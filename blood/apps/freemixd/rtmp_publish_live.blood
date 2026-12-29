@@ -107,7 +107,8 @@ priv struct RtmpReader {
     deck: RtmpDeck = RtmpDeck {}
     pace: ListenerPace = ListenerPace {}
     /// Whole ticks a start waits for, and that are never taken for delay nobody needs. Each time a playing queue runs dry
-    /// it asks for two more, up to half of `most`. What was learned outlives a connection.
+    /// it asks for `RESERVE_STEP` more, up to half of `most`, and for fewer again after a long time without. What was learned
+    /// outlives a connection.
     reserve: u64 = RTMP_DECK_PRIME
     started_ms: Option<u64> = .None
     /// The last output, or the first input after a pause.
@@ -237,7 +238,7 @@ priv fn rtmp_start_child(mut r: RtmpReader, mut dead: Vec<u64>, shape: freemix.n
     r.decoders += 1
     r.moved_ms = now_ms
     r.deck = RtmpDeck { video: shape.video, audio: shape.audio }
-    pace_renew(mut r.pace)
+    r.reserve = pace_renew(mut r.pace, r.reserve)
     true
 }
 
@@ -494,7 +495,7 @@ priv fn rtmp_run_dry(mut r: RtmpReader, video: bool) {
     if r.pace.begun || (!video && r.deck.primed) { r.underruns += 1 }
     if video && r.deck.primed {
         r.deck.primed = false
-        r.reserve = std.num.min<u64>(r.reserve + 2, r.most / 2)
+        r.reserve = pace_raise(mut r.pace, r.reserve, r.most / 2)
     }
     pace_dry(mut r.pace, rtmp_owed(r))
 }
@@ -515,6 +516,7 @@ priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
     }
     if video && !r.pace.begun && !rtmp_open(mut r) { return .None }
     r.deck.primed = true
+    if video { pace_back(mut r.pace) }
     // It plays, so what went wrong before is over.
     r.fault = if r.deck.blind { .Some(NO_PICTURES.clone()) } else { .None }
     let tick = RtmpPublishTick {}
@@ -539,6 +541,7 @@ priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
             duration_ns: (c.rate.pts_ns(r.deck.frames_out) - pts).to_u64()
         })
         pace_note(mut r.pace, rtmp_waiting(r), r.reserve, c.rate, rtmp_owed(r))
+        r.reserve = pace_ease(mut r.pace, r.reserve, RTMP_DECK_PRIME, c.rate)
     }
     .Some(tick)
 }

@@ -10,7 +10,7 @@ priv const SRT_BUFFER_FRAMES: u64 = 8
 priv const SRT_BURST_FRAMES: u64 = 16
 priv const SRT_ROOM_BYTES: u64 = 268_435_456
 /// Whole pictures held before a connection starts to play. Each time an input runs dry it holds
-/// this many more before it plays on, up to five eighths of its room.
+/// `RESERVE_STEP` more before it plays on, up to five eighths of its room, and fewer again after a long time without.
 priv const SRT_PRIME_FRAMES: u64 = 2
 priv const SRT_RATE: u64 = 48_000
 /// A full queue is not read for this long before ticks are dropped. What comes meanwhile waits in the child, most
@@ -185,7 +185,7 @@ priv fn srt_flush(mut r: SrtReader) {
     r.skip_frames = 0
     r.blind = false
     r.primed = false
-    pace_renew(mut r.pace)
+    r.reserve = pace_renew(mut r.pace, r.reserve)
     r.frames_out = 0
     r.samples_out = 0
 }
@@ -488,12 +488,13 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
         pace_dry(mut r.pace, srt_owed(r))
         if video && r.primed {
             r.primed = false
-            r.reserve = std.num.min<u64>(r.reserve + SRT_PRIME_FRAMES, r.room * 5 / 8)
+            r.reserve = pace_raise(mut r.pace, r.reserve, r.room * 5 / 8)
         }
         return .None
     }
     if video && !r.pace.begun && !srt_open(mut r) { return .None }
     r.primed = true
+    if video { pace_back(mut r.pace) }
     let tick = SrtTick {}
     let cut: Option<freemix.live_source.Cut> = if video { srt_give(mut r, samples) } else { .None }
     if r.plan.grant.audio { tick.sound = .Some(srt_take_sound(mut r, samples, cut)) }
@@ -516,6 +517,7 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
             duration_ns: (c.rate.pts_ns(r.frames_out) - pts).to_u64()
         })
         pace_note(mut r.pace, srt_waiting(r), r.reserve, c.rate, srt_owed(r))
+        r.reserve = pace_ease(mut r.pace, r.reserve, SRT_PRIME_FRAMES, c.rate)
     }
     .Some(tick)
 }

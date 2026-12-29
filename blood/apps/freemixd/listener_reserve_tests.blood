@@ -109,7 +109,7 @@ test "listener reserve: an RTMP publisher plays at each new start of its decoder
         for spells in 0..RESERVE_SPELLS {
             let name = "sound ${sound}, ${spells} spells"
             r.deck = RtmpDeck { video: true, audio: sound }
-            pace_renew(mut r.pace)
+            r.reserve = pace_renew(mut r.pace, r.reserve)
             let shown = reserve_rtmp_play(mut r, 90, true, 0)
             assert "${name}: starts ${shown >= 60}" == "${name}: starts true"
             assert reserve_rtmp_play(mut r, 40, false, 0) < 40
@@ -129,4 +129,85 @@ test "listener reserve: an RTMP publisher whose sound comes later than its pictu
             assert "${late} ${reserve}: ${shown >= 80}" == "${late} ${reserve}: true"
         }
     }
+}
+
+test "listener reserve: it goes down by two after ten minutes of pictures without a dry spell, in all connections together" {
+    for (num, den, ticks) in [(30u64, 1u64, 18_000u64), (30_000, 1_001, 17_983), (60, 1, 36_000)] {
+        let rate = freemix.types.FrameRate { num, den }
+        let p = ListenerPace {}
+        let reserve = 7u64
+        for _ in 1..ticks { reserve = pace_ease(mut p, reserve, 4, rate) }
+        assert reserve == 7
+        // A connection that ends, with a queue that ran dry before anybody noticed, changes nothing.
+        reserve = pace_raise(mut p, reserve, 12)
+        assert reserve == 9
+        reserve = pace_renew(mut p, reserve)
+        assert reserve == 7
+        pace_back(mut p)
+        reserve = pace_ease(mut p, reserve, 4, rate)
+        assert reserve == 5
+        for _ in 0..ticks { reserve = pace_ease(mut p, reserve, 4, rate) }
+        for _ in 0..ticks { reserve = pace_ease(mut p, reserve, 4, rate) }
+        assert reserve == 4
+        // A real spell raises it, up to the top, and the time starts again.
+        for _ in 1..ticks { reserve = pace_ease(mut p, reserve, 4, rate) }
+        reserve = pace_raise(mut p, reserve, 5)
+        pace_back(mut p)
+        for _ in 1..ticks { reserve = pace_ease(mut p, reserve, 4, rate) }
+        assert reserve == 5 && pace_ease(mut p, reserve, 4, rate) == 4
+    }
+}
+
+test "listener reserve: an SRT input gives back what it learned to wait for, and shows every tick meanwhile" {
+    for sound in [true, false] {
+        provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard } {
+            let r = reserve_srt(SRT_BURST_FRAMES, sound)?
+            let dead: Vec<u64> = []
+            r.reserve = 10
+            assert reserve_srt_play(mut r, mut dead, 0, 90, true) >= 30 && r.frames.len() >= 9
+            let (at, late) = (90u64, r.underruns)
+            for want in [8u64, 6, 4, 2, 2] {
+                // Ten minutes, but for one picture.
+                r.pace.calm = RESERVE_EASE_S * 30 - 1
+                assert reserve_srt_play(mut r, mut dead, at, 600, true) == 600
+                assert "${sound} ${want}: ${r.reserve} ${r.frames.len() <= want + 1}" == "${sound} ${want}: ${want} true"
+                at += 600
+            }
+            assert r.underruns == late && r.pace.most == 1
+        } }
+    }
+}
+
+test "listener reserve: the end of an SRT connection teaches nothing, and the next one keeps what was learned" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard } {
+        let r = reserve_srt(SRT_BURST_FRAMES, true)?
+        let dead: Vec<u64> = []
+        r.reserve = 6
+        let at = 0u64
+        for n in 0..5u64 {
+            assert reserve_srt_play(mut r, mut dead, at, 90, true) >= 60
+            let calm = r.pace.calm
+            assert calm >= 60 * (n + 1)
+            // The pictures stop, and only then the connection ends.
+            assert reserve_srt_play(mut r, mut dead, at + 90, 20, false) < 20 && r.reserve == 8
+            SrtStage.end(r.child ?? 1, "")
+            srt_pump(mut r, mut dead, 1, (at + 110) * RESERVE_TICK_MS)
+            assert r.reserve == 6 && r.pace.calm >= calm
+            at += 150
+        }
+    } }
+}
+
+test "listener reserve: an RTMP publisher gives back what it learned to wait for" {
+    let r = reserve_rtmp(true)?
+    r.reserve = 10
+    let _ = reserve_rtmp_play(mut r, 90, true, 0)
+    let (late, held) = (r.underruns, r.deck.frames.len())
+    assert held >= 9
+    for want in [8u64, 6, 4, 4] {
+        r.pace.calm = RESERVE_EASE_S * 30 - 1
+        assert reserve_rtmp_play(mut r, 600, true, 0) == 600
+        assert "${want}: ${r.reserve} ${r.deck.frames.len() <= want + 1}" == "${want}: ${want} true"
+    }
+    assert r.underruns == late
 }
