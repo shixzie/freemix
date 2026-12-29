@@ -100,6 +100,26 @@ def named():
     return rs.named("two", READ_US)
 
 
+READING = []  # What the measured reads say about a red `two`.
+
+
+def how_to_read(ms, count):
+    """The printed sums lack the reads that were refused, so they are low whoever is to blame. What tells is how long all the
+    expected reads would have taken at the measured time for each: one thread has 1000 ms in a second, for the pictures it
+    stores too."""
+    if not all(count):
+        return f"{named()}: a second of the play has no read at all, so these reads do not say whether the thread had room"
+    whole = [round(a / n * reads_a_second()) for a, n in zip(ms, count)]
+    most = max(whole)
+    if most <= 800:
+        says = "the thread had room, so a refused read or a lost picture speaks against the product"
+    elif most <= 900:
+        says = "the thread had little room: repeat a red run before anybody judges it"
+    else:
+        says = "one thread cannot do that here, so a red run says nothing about the product: repeat it on a quiet machine or with a smaller show"
+    return f"{named()}: all {reads_a_second()} reads would have taken {whole} ms in the seconds of the play; {says}"
+
+
 def were_slow(d, begun):
     """How long the reads below the decks' folder took in each second of the play, by the shim's log."""
     ms, count = [0.0] * (PLAY - 2), [0] * (PLAY - 2)
@@ -109,6 +129,7 @@ def were_slow(d, begun):
             count[int(start - begun)] += 1
     rx.check(f"{named()}: the reads of the decks took more than {LIMIT_MS} ms in each second", min(ms) > LIMIT_MS,
              f"{[round(x) for x in ms]} ms in {count} reads, and {reads_a_second()} were expected")
+    READING.append(how_to_read(ms, count))
 
 
 def stored(folder):
@@ -225,6 +246,8 @@ def main():
             c.stop()
         mtx.kill()
     rs.note(what)
+    for line in READING:
+        print("NOTE " + line, flush=True)
     if rx.FAILED:
         print(f"{len(rx.FAILED)} failed")
         raise SystemExit(1)
