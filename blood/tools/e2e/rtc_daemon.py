@@ -276,9 +276,9 @@ def stall(held):
     calm = breaks(studio)[me]
     time.sleep(10)
     calm = breaks(studio)[me] - calm
-    # By the model of the queue 80 ms never break a voice at 25 pictures a second. 200 ms always do the first time; for a while after
-    # it the voice is late and bears more, so the second may pass.
-    for ms, times, rest in ((80, 5, 3), (200, 2, 40)):
+    # By the model of the queue 80 ms never break a voice at 25 pictures a second. 200 ms always do the first time. After it
+    # she waits 60 ms more for three minutes, so the second may pass and 150 ms do.
+    for ms, times, rest in ((80, 5, 3), (200, 2, 40), (150, 2, 10)):
         before, pictures = breaks(studio)[me], ana.look()["out_video"]["frames"]
         spans = []
         for _ in range(times):
@@ -332,6 +332,11 @@ def stall(held):
             continue
         if ms == 80:
             check("stalls of 80 ms are not heard and not counted", not silences and count == 0)
+        elif ms == 150:
+            if longest > 170:
+                print("  NOTE the line stood still for %.0f ms, so nothing is said about the usual stall" % longest, flush=True)
+            else:
+                check("since her first break the usual stall of 150 ms is not heard", not silences and count == 0, "%s, %d" % (silences, count))
         else:
             check("the first stall of %d ms breaks the voice" % ms, len(heard[0][1]) == 1, heard[0][1])
             check("no stall breaks it twice, and each break is counted", all(len(row) <= 1 for _, row, _ in heard) and len(silences) <= count <= 2 * len(spans), "%d for %d silences" % (count, len(silences)))
