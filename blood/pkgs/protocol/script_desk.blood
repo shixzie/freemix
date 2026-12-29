@@ -153,6 +153,8 @@ pub enum ScriptDeskValue {
     Number { value: i64 }
     Flag { value: bool }
     Text { value: str }
+    /// An input by its ID.
+    Input { id: u64 }
 }
 
 @derive(Eq, Show, std.Json)

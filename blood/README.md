@@ -640,6 +640,49 @@ MCP client entry (the token comes from the client's environment, never from a to
   end
   ```
 
+  A script can name an input in three ways:
+
+  | You write | It means | Use it for |
+  |---|---|---|
+  | `cut 3` | the third input in the list, whichever that is now | "the third camera on the desk today" |
+  | `cut "Camera 3"` | the input with exactly this name; refused once it is renamed | a saved script that people read |
+  | `cut id 3` | the input with the ID 3, which the command line, cues and shortcuts take; refused once it is removed | a saved script that must outlive a rename |
+
+  Places move when an input is removed or moved, so a saved script with a place can then mean another input without a
+  refusal: with the inputs 1, 2, 4 and 5, `cut 4` puts input 5 on air and `cut id 4` puts input 4 there. An ID is not
+  given to another input later. `id` has this meaning only before a number written out and before `of`;
+  a variable may still be called `id`. The largest number that a script can write is 9223372036854775808; an input
+  with a larger ID goes by its name. In a WebAssembly module an ID is the number with a length of -1.
+
+  `program` and `preview` as values are places too, and 0 when there is none. They hold for the list as it is in that
+  moment: a script that keeps the value over a `wait`, or compares it with a number, can mean another input after the
+  list has changed, and nothing is refused. To keep an input, take its ID:
+
+  ```text
+  needs switch, state, wait
+  let back = id of program
+  cut "Replay"
+  wait 100
+  cut back
+  if id of preview == id 3
+    preview back
+  end
+  ```
+
+  `id of program` and `id of preview` give the ID of the input that is there now. An ID goes into every command that
+  takes an input, and `==` and `!=` compare it with another ID. It is no number, so there are no sums with it. The
+  variable means the same input after the list has changed and after a restart, and a command with it is refused once
+  the input is removed. With no input there the script fails; `program` and `preview` are 0 then, so ask first where
+  that can be. A WebAssembly module has only the places.
+
+  **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 ("Camera 5")`.
+  A refused command names none. When a script fails they also say why.
+
+  The log of a real run does not say why a script in text failed. It has `script_failed:runtime:LINE:COLUMN` and no
+  more, on purpose: the sentence can name the script's variables and values ("secret is not defined"), and the log
+  stays on the disk and goes on after a restart, while the answer of a trial is gone once it was read. Try the script
+  to read the sentence.
+
   `true` means the draft accepted the command. Saving the part and completing playback happen separately.
   A handled conflict or unavailable action returns `false` and still costs one action. You can use a different
   ordinary command immediately. Wait at least one frame before repeating that command or using `try` again.

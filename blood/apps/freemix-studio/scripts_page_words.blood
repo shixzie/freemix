@@ -137,7 +137,7 @@ priv fn scripts_page_held(s: ScriptsPageState, d: ScriptsPageData) -> freemix.ui
     if detail.row.module.is_some() { return freemix.ui.guide_text("The module goes on after its wait, with its memory as it was.", "El módulo sigue tras su espera, con su memoria tal como estaba.") }
     let out: Vec<str> = []
     for v in text.variables {
-        let value = match v.value { .Number { value } => "${value}", .Flag { value } => "${value}", .Text { value } => "“${feed_page_plain(value)}”" }
+        let value = match v.value { .Number { value } => "${value}", .Flag { value } => "${value}", .Text { value } => "“${feed_page_plain(value)}”", .Input { id } => "id ${id}" }
         out.push("${feed_page_plain(v.name)} = ${value}")
     }
     let more = if detail.pages > 1 { freemix.ui.guide_text(" · more with: script show ${s.script}", " · más con: script show ${s.script}") } else { freemix.ui.guide_text("", "") }
@@ -168,8 +168,7 @@ priv fn scripts_page_log_line(row: freemix.protocol.ScriptLogLine) -> freemix.ui
 priv fn scripts_page_plain(text: str) -> str {
     let out = ""
     for c: u32 in text.chars() {
-        let bad = c < 32 || (c >= 127 && c < 160) || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
-        if bad { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
+        if freemix.routing.script_board_hidden(c) { out.push(" ") } else { out.push(std.text.from_scalar(c)) }
     }
     out
 }
@@ -183,20 +182,22 @@ priv fn scripts_page_log(s: ScriptsPageState, d: ScriptsPageData, room: u64) -> 
     out
 }
 
-/// How a trial ended, in one sentence.
+/// How a trial ended. It stays on the page while others move and rename inputs,
+/// so it says of when its names are.
 priv fn scripts_page_tried(t: freemix.protocol.ScriptTrialReport) -> freemix.ui.GuideText {
     let why = if t.message is .Some(said) { scripts_page_plain(said) } else if t.issue is .Some(word) { word.clone() } else { "" }
     match t.state {
-        "done" => freemix.ui.guide_text("Tried: it ends by itself after ${t.frames} frames. Nothing was changed.", "Probado: termina solo tras ${t.frames} fotogramas. No se cambió nada."),
+        "done" => freemix.ui.guide_text("Tried: it ends by itself after ${t.frames} frames. Nothing was changed. Names are as of this trial.", "Probado: termina solo tras ${t.frames} fotogramas. No se cambió nada. Los nombres son los del momento de la prueba."),
         "failed" => if t.issue == .Some("permission_denied") { scripts_page_issue("permission_denied") }
-            else { freemix.ui.guide_text("Tried: it FAILS after ${t.frames} frames: ${why}. Nothing was changed.", "Probado: FALLA tras ${t.frames} fotogramas (en inglés: ${why}). No se cambió nada.") },
+            else { freemix.ui.guide_text("Tried: it FAILS after ${t.frames} frames: ${why}. Nothing was changed. Names are as of this trial.", "Probado: FALLA tras ${t.frames} fotogramas (en inglés: ${why}). No se cambió nada. Los nombres son los del momento de la prueba.") },
         "running" => freemix.ui.guide_text("The trial takes too long. Nothing was changed.", "La prueba tarda demasiado. No se cambió nada."),
-        _ => freemix.ui.guide_text("Tried: it still runs after ${t.frames} frames. Nothing was changed.", "Probado: sigue en marcha tras ${t.frames} fotogramas. No se cambió nada."),
+        _ => freemix.ui.guide_text("Tried: it still runs after ${t.frames} frames. Nothing was changed. Names are as of this trial.", "Probado: sigue en marcha tras ${t.frames} fotogramas. No se cambió nada. Los nombres son los del momento de la prueba."),
     }
 }
 
 priv fn scripts_page_trial_line(line: freemix.protocol.ScriptTrialLine) -> freemix.ui.GuideText {
     let text = scripts_page_plain(line.text)
+    if line.input is .Some(input) { text.push(" (${freemix.routing.script_input_shown(input.name)})") }
     if line.kind == "waits" { return freemix.ui.guide_text("+${line.at}  would wait ${text} frames", "+${line.at}  esperaría ${text} fotogramas") }
     if line.kind == "said" { return freemix.ui.guide_text("+${line.at}  would say: ${text}", "+${line.at}  diría: ${text}") }
     match line.verdict ?? "" {
@@ -255,7 +256,8 @@ priv fn scripts_page_guides(mut o: Vec<GuideEntry>) {
 priv fn scripts_page_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "scripts.script", .Open, "Script to look at", "Guion que se mira", "Its state, its rights and its log are below.", "Abajo están su estado, sus permisos y su registro.")
     guide_field(mut o, "scripts.name", .Edit, "Name of the script", "Nombre del guion", "It is saved with either Save button.", "Se guarda con cualquiera de los dos botones de guardar.")
-    guide_field(mut o, "scripts.file", .Edit, "File to save as a script", "Archivo que se guarda como guion", "The full path on this computer of a text script or a .wasm module.", "La ruta completa en este ordenador de un guion de texto o un módulo .wasm.")
+    guide_field(mut o, "scripts.file", .Edit, "File to save as a script", "Archivo que se guarda como guion", "In a script, cut 4 puts input 5 on air and nothing is refused when the inputs are 1, 2, 4 and 5: a number is an input's place in the list, not its ID. Places move when an input is removed or moved; a name in quotes and an ID do not: cut id 5 puts input 5 on air. This field takes the full path on this computer of a text script or a .wasm module.",
+        "En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza cuando las entradas son 1, 2, 4 y 5: un número es el puesto de una entrada en la lista, no su ID. Los puestos cambian al quitar o mover una entrada; un nombre entre comillas y un ID, no: cut id 5 pone al aire la entrada 5. Este campo lleva la ruta completa en este ordenador de un guion de texto o un módulo .wasm.")
 }
 
 priv fn scripts_page_menu() -> Vec<MenuRow> {

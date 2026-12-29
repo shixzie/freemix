@@ -88,6 +88,7 @@ priv fn script_desk_pages(source: str, variables: Vec<freemix.model.ScriptResume
             .Number { value } => .Number { value },
             .Flag { value } => .Flag { value },
             .Text { value } => .Text { value: value.clone() },
+            .Input { id } => .Input { id },
         }
         let shown = freemix.protocol.ScriptDeskVariable { name: saved.name.clone(), value }
         let cost = std.json.encode(shown).len() + 1
