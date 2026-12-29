@@ -21,8 +21,8 @@ priv fn collect(id: u64, ticks: u64, ms: u64) -> Got needs { Sources, std.sys.Cl
     out
 }
 
-/// True, or false when a tool is missing and the machine does not have to have it.
-/// Pictures and a tone as MPEG-TS. A playlist of it needs `aac`: FFmpeg 7.1 does not open one whose sound is MP2.
+/// Pictures and a tone as MPEG-TS. False when FFmpeg is missing and the machine does not have to have it.
+/// A playlist of it needs `aac`: FFmpeg 7.1.4 and 7.1.5 do not open one whose sound is MP2.
 priv fn make_stream(path: str, seconds: u64, sound: str = "mp2") -> bool needs { freemix.process.Processes, std.sys.Env, std.test.Asserts } fails { freemix.process.ProcError } {
     let made = run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=${seconds}",
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=${seconds}", "-c:v", "mpeg2video", "-g", "5", "-c:a", sound.clone(), path.clone()])?
@@ -38,6 +38,20 @@ priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer { std.sys.Net.close_quiet(move fd) }
     std.sys.Net.local_port(fd)?
+}
+
+/// Waits until something listens on this computer's `port`. A server that was just started needs up to seconds for that
+/// on a busy machine, and a source that calls before it keeps the refusal as its last error.
+priv fn await_port(port: u16) needs { std.sys.Clock, std.sys.Net, std.test.Asserts } {
+    let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.test.assert_msg(false, "nothing listens on port ${port} after 60 s")
 }
 
 test "url transports: a playlist of three qualities downloads only the first" {
@@ -100,10 +114,11 @@ test "url transports: an HTTPS stream plays from an authority we trust and from 
         let dir = std.test.TempDir.with_prefix("fmtls")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !ffmpeg_speaks("https", false) || !make_stream(std.path.join(root, "whole.ts"), 3)? || !make_identity(root)? { return }
+        if !ffmpeg_speaks("https", false) || !make_stream(std.path.join(root, "whole.ts"), 3)? { return }
+        if !make_identity(root)? { skip_without("openssl"); return }
         let port = free_port()?
         let server = background("openssl", ["s_server", "-accept", "127.0.0.1:${port}", "-cert", "s.pem", "-key", "s.key", "-WWW", "-quiet"], root)?
-        std.sys.Clock.sleep(std.time.millis(300))
+        await_port(port)
         let spec = SourceSpec { input: .Url("https://127.0.0.1:${port}/whole.ts"), video: .Some(SMALL), audio: true, retries: 3 }
         let stranger = Sources.open(spec)?
         let refused = collect(stranger, 1, 20_000)?

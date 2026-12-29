@@ -1,19 +1,5 @@
 namespace freemix.live_source
 
-/// Waits until something listens on this computer's `port`. A server that was just started needs up to seconds for that
-/// on a busy machine, and a source that calls before it keeps the refusal as its last error.
-priv fn await_port(port: u16) needs { std.sys.Clock, std.sys.Net, std.test.Asserts } {
-    let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
-    while std.sys.Clock.now() < until {
-        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
-            std.sys.Net.close_quiet(move fd)
-            return
-        }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-    assert false
-}
-
 // FFmpeg 7.1.5 cannot open the MP2 sound of a playlist through its `movie` filter, which is how a network address is read;
 // 9.1 can. This is the one test that keeps such sound: the others use AAC, which both can open.
 test "playlist sound: MP2 plays where this FFmpeg can open it, and the input has a reason where it cannot" {

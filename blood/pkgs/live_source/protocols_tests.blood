@@ -13,14 +13,20 @@ priv fn protocol_listed(list: str, protocol: str, heading: str) -> bool {
     false
 }
 
+/// Says in one line what a test cannot run without. The test passes then, or fails where FFmpeg is required.
+priv fn skip_without(what: str) needs { std.sys.Env, std.os.Libc, std.test.Asserts } {
+    let said = "SKIPPED without ${what}"
+    let _ = try std.os.print("${said}\n")
+    std.test.assert_msg(std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None, said)
+}
+
 /// Whether the FFmpeg that runs here reads this protocol and, if the test sends with it too, writes it. If not, one line
-/// says so, and the test ends there: it passes, or fails where FFmpeg is required. Without any FFmpeg the test itself says so.
+/// says so, and the test ends there: it passes, or fails where FFmpeg is required. Without any FFmpeg the test goes on: the
+/// clip it makes first fails where FFmpeg is required, and ends the test without a word where it is not.
 priv fn ffmpeg_speaks(protocol: str, sends: bool) -> bool needs { freemix.process.Processes, std.sys.Env, std.os.Libc, std.test.Asserts } {
     let list = output_of(["-hide_banner", "-protocols"])
     if list.is_empty() || protocol_listed(list, protocol, "Input:") && (!sends || protocol_listed(list, protocol, "Output:")) { return true }
-    let said = "SKIPPED without protocol ${protocol}"
-    let _ = try std.os.print("${said}\n")
-    std.test.assert_msg(std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None, said)
+    skip_without("protocol ${protocol}")
     false
 }
 
