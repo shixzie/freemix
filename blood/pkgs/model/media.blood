@@ -2027,7 +2027,7 @@ pub fn ProjectGrading.validate(grading: ProjectGrading) -> () fails { ModelError
         while j < i {
             let prior = grading.luts[j]
             if prior.id == lut.id { fail ModelError.DuplicateId { what: "luts.id", id: lut.id } }
-            if prior.name == lut.name { fail ModelError.DuplicateName { what: "luts.name", name: lut.name } }
+            if prior.name == lut.name { fail ModelError.DuplicateName { what: "luts.name", name: lut.name.clone() } }
             j += 1
         }
         i += 1
