@@ -11,3 +11,14 @@ test "title text of a feed holds 4,096 characters of any script and not one more
     }
     assert CoercionError.TooManyCharacters { limit: 4_096, actual: 4_097 }.message() == "text has 4097 characters; limit is 4096"
 }
+
+test "title text of a feed over both limits is refused for its characters, and a smaller byte limit still counts bytes" {
+    let policy = CoercionPolicy.default()
+    let long = "a".repeat(16_385)
+    assert (try coerce_title_value(.String(long.clone()), .Text, policy)) is .Err(.TooManyCharacters { limit: 4_096, actual: 16_385 })
+    // The name of a picture has only the byte limit.
+    assert (try coerce_title_value(.String(long), .Image, policy)) is .Err(.TextTooLong { limit: 16_384, actual: 16_385 })
+    let small = CoercionPolicy { rounding: .Reject, empty_string_is_missing: true, max_text_bytes: 8 }
+    assert coerce_title_value(.String("😀😀"), .Text, small)? == .Text("😀😀")
+    assert (try coerce_title_value(.String("😀😀😀"), .Text, small)) is .Err(.TextTooLong { limit: 8, actual: 12 })
+}
