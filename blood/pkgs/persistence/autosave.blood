@@ -70,6 +70,18 @@ pub fn list_autosaves(root: str) -> Vec<AutosaveGeneration> needs { std.sys.Fs }
     out
 }
 
+/// The saved project, if there is one, and its autosaves: whatever may still name a file of the project.
+/// It fails if there are more autosaves than we ever keep. A start looks into all of them, and a project from elsewhere could
+/// hold it up with thousands.
+fn saved_project_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { PersistenceError } {
+    let out: Vec<str> = []
+    if path_exists(manifest_path(root))? { out.push(manifest_path(root)) }
+    let saved = list_autosaves(root)?
+    if saved.len() > MAX_AUTOSAVE_GENERATIONS { fail PersistenceError.AutosaveRetention { requested: saved.len(), maximum: MAX_AUTOSAVE_GENERATIONS } }
+    for row in saved { out.push(row.path.clone()) }
+    out
+}
+
 /// Atomically writes `project` as the next autosave generation and prunes
 /// all but the newest `retain` generations. A failed write leaves existing
 /// generations intact. Never touches `project.json`.
