@@ -29,6 +29,13 @@ priv fn sl_spec(p: freemix.model.Project, mode: str, port: u64, words: [str]) ->
     move spec
 }
 
+/// The sender's own latency. Its send buffer has room for that, and not for a receiver that asks for more.
+priv fn sl_latency(mut spec: freemix.live_sink.SinkSpec, latency_ms: u32) {
+    if spec.target is .Srt { host, port, mode, stream_id, passphrase, .. } {
+        spec.target = .Srt { host: host.clone(), port, mode, latency_ms: latency_ms.to_u64(), stream_id: stream_id.clone(), passphrase: passphrase.clone() }
+    }
+}
+
 /// A 1 kHz tone in one channel only.
 priv fn sl_sound(n: u64, width: u64, loud: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(1_600 * width)
@@ -231,9 +238,7 @@ priv fn sl_flash(port: u64, latency_ms: u32) -> u64
     fails { BootError, MediaError, freemix.daemon_arguments.ArgError, freemix.live_sink.SinkError } {
     let id = sl_listen(port, latency_ms)?
     let spec = sl_spec(srt_project(.Listener)?, "caller", port, [])?
-    if spec.target is .Srt { host, port, mode, stream_id, passphrase, .. } {
-        spec.target = .Srt { host: host.clone(), port, mode, latency_ms: latency_ms.to_u64(), stream_id: stream_id.clone(), passphrase: passphrase.clone() }
-    }
+    sl_latency(mut spec, latency_ms)
     let size = spec.width * spec.height * 4
     let black: Vec<u8> = Vec.filled(size, 0u8)
     let white: Vec<u8> = Vec.filled(size, 255u8)
@@ -371,6 +376,8 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
             defer sn_close(back)
             let net = SlNet { front, back, to: std.sys.SocketAddr.localhost((SL_PORT + 14).to_u16()) }
             let spec = sl_spec(srt_project(.Listener)?, "caller", SL_PORT + 13, [])?
+            // A hole that nobody can repair stays open that long, and the sender holds what it sent since.
+            sl_latency(mut spec, 2_000)
             let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
             let handle = freemix.live_sink.Sinks.open(spec)?
             let sent = 0u64
