@@ -32,7 +32,8 @@ priv fn fake_tools(dir: str, office: str, pages: str) -> FakeTools needs { std.s
 
 priv fn draw_with(f: FakeTools, limits: RenderLimits) -> Result<Vec<PagePicture>, RenderFault>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } {
-    try draw_deck(.Pptx, b"deck", "${f.dir}/scratch", f.tools, limits)
+    let told: Vec<PlayoutNote> = []
+    try draw_deck(.Pptx, b"deck", "${f.dir}/scratch", f.tools, limits, mut told)
 }
 
 test "presentation input: programs are found by absolute path only, and are told what a slide needs" {

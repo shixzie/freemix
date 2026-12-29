@@ -37,17 +37,18 @@ NAMES = " ".join('xmlns:%s="%s"' % row for row in (("office", OFFICE + "office:1
                                                   ("svg", OFFICE + "svg-compatible:1.0"), ("style", OFFICE + "style:1.0"), ("fo", OFFICE + "xsl-fo-compatible:1.0"), ("xlink", "http://www.w3.org/1999/xlink")))
 
 
-def deck(path, pages, link=None):
-    """An ODP of text slides; the first one shows the picture at `link`."""
+def deck(path, pages, link=None, font=None):
+    """An ODP of text slides; the first one shows the picture at `link`. `font` is for all the text."""
     kind = "application/vnd.oasis.opendocument.presentation"; body = ""
+    style = '<office:automatic-styles><style:style style:name="T" style:family="text"><style:text-properties fo:font-family="\'%s\'"/></style:style></office:automatic-styles>' % font if font else ""
     for n in range(pages):
-        body += '<draw:page draw:name="p%d" draw:master-page-name="M"><draw:frame svg:width="20cm" svg:height="3cm" svg:x="2cm" svg:y="2cm"><draw:text-box><text:p>Slide %d</text:p></draw:text-box></draw:frame>' % (n, n + 1)
+        body += '<draw:page draw:name="p%d" draw:master-page-name="M"><draw:frame svg:width="20cm" svg:height="3cm" svg:x="2cm" svg:y="2cm"><draw:text-box><text:p><text:span text:style-name="T">Slide %d</text:span></text:p></draw:text-box></draw:frame>' % (n, n + 1)
         if link and n == 0: body += '<draw:frame svg:width="5cm" svg:height="5cm" svg:x="2cm" svg:y="8cm"><draw:image xlink:href="%s" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>' % link
         body += "</draw:page>"
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("mimetype", kind)
         z.writestr("META-INF/manifest.xml", '<?xml version="1.0"?><manifest:manifest xmlns:manifest="%smanifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="%s"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/><manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/></manifest:manifest>' % (OFFICE, kind))
-        z.writestr("content.xml", '<?xml version="1.0"?><office:document-content %s office:version="1.2"><office:body><office:presentation>%s</office:presentation></office:body></office:document-content>' % (NAMES, body))
+        z.writestr("content.xml", '<?xml version="1.0"?><office:document-content %s office:version="1.2">%s<office:body><office:presentation>%s</office:presentation></office:body></office:document-content>' % (NAMES, style, body))
         z.writestr("styles.xml", '<?xml version="1.0"?><office:document-styles %s office:version="1.2"><office:automatic-styles><style:page-layout style:name="PM"><style:page-layout-properties fo:page-width="28cm" fo:page-height="21cm"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name="M" style:page-layout-name="PM"/></office:master-styles></office:document-styles>' % NAMES)
 
 
@@ -209,8 +210,36 @@ if os.listdir(RUN + "/tmp"): fail("the daemon left %r" % os.listdir(RUN + "/tmp"
 if waiting() - sockets: fail("LibreOffice's sockets stay behind: %r" % (waiting() - sockets))
 passed("freemixd without namespaces: both decks are drawn, the kernel holds the filter against %s, and the remark about a missing wall is gone" % " and ".join(sorted(seen)))
 
+# ---- a font that only a setting outside the system's folders names, in a folder that is reached by a link
+rows = [x.split("|") for x in subprocess.run(["fc-list", "--format", "%{file}|%{family[0]}|%{style[0]}\\n"], capture_output=True, text=True, timeout=60).stdout.splitlines()]
+rows = sorted(x for x in rows if len(x) == 3 and x[0].endswith(".ttf") and x[2] in ("Regular", "Book") and x[1].isascii() and x[1].isprintable())
+if not rows: fail("this system has no plain TrueType font to copy")
+FONTS, FAMILY = os.path.dirname(RUN) + "/fonts", "Q" + rows[0][1][1:]
+os.makedirs(FONTS + "/real/one"); os.makedirs(FONTS + "/conf"); os.symlink(FONTS + "/real", FONTS + "/link")
+with open(rows[0][0], "rb") as f: data = f.read()
+for name in (rows[0][1], rows[0][1].replace(" ", "")):
+    for code in ("ascii", "utf-16-be"): data = data.replace(name.encode(code), ("Q" + name[1:]).encode(code))
+with open(FONTS + "/real/one/own.ttf", "wb") as f: f.write(data)
+with open(FONTS + "/fonts.conf", "w") as f: f.write('<?xml version="1.0"?>\n<fontconfig><include>/etc/fonts/fonts.conf</include><include>%s/conf</include></fontconfig>\n' % FONTS)
+with open(FONTS + "/conf/10-own.conf", "w") as f: f.write('<?xml version="1.0"?>\n<fontconfig><dir>%s/link</dir></fontconfig>\n' % FONTS)
+deck(RUN + "/own.odp", 1, font=FAMILY)
+# Without the setting the PDF has another font, or this proves nothing.
+r = subprocess.run(["soffice", "-env:UserInstallation=file://%s/plain" % RUN, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", RUN, RUN + "/own.odp"], env=plain(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+used = subprocess.run(["pdffonts", RUN + "/own.pdf"], capture_output=True, text=True, timeout=30).stdout
+if not used.count("\n") > 2 or FAMILY.replace(" ", "") in used: fail("without the setting: exit %d, %s" % (r.returncode, used))
+# The page tool of the daemon: it draws only if the font is in the PDF, and if a file of the account is closed to it.
+os.makedirs(RUN + "/tools/pages")
+with open(RUN + "/tools/pages/pdftoppm", "w") as f:
+    f.write('#!/bin/sh\nfor word; do pdf=$last; last=$word; done\npdffonts "$pdf" | grep -q "%s" || exit 7\ncat "%s/secret" >/dev/null 2>&1 && exit 8\nexec /usr/bin/pdftoppm "$@"\n' % (FAMILY.replace(" ", ""), OUT))
+os.chmod(RUN + "/tools/pages/pdftoppm", 0o755)
+own = dict(shut, FONTCONFIG_FILE=FONTS + "/fonts.conf", FREEMIX_PDFTOPPM=RUN + "/tools/pages/pdftoppm")
+d = data_daemon.Daemon(p, RUN + "/fonts.freemix", "--presentation", "42=" + RUN + "/own.odp", extra=own, wait=200)
+log = open(d.log).read(); d.stop()
+if "1 pages were drawn by the installed converters" not in log or "fontconfig" in log: fail("the deck in a font of its own:\n" + log[-1500:])
+passed("a slide is drawn in a font that only a setting outside the system's folders names, and the account's files stay closed")
+
 # ---- doctor says the same
-r = subprocess.run([BIN + "/freemix-cli", "doctor", "--json"], env=dict(plain(), PATH=shut["PATH"]), capture_output=True, text=True, timeout=120)
-row = [c for c in json.loads(r.stdout)["checks"] if c["check"] in ("slides.wall", "slides.files")]
-if len(row) != 2 or any(c["state"] != "ok" for c in row): fail("doctor says %r" % row)
+r = subprocess.run([BIN + "/freemix-cli", "doctor", "--json"], env=dict(plain(), PATH=shut["PATH"], FONTCONFIG_FILE=FONTS + "/fonts.conf"), capture_output=True, text=True, timeout=120)
+row = [c for c in json.loads(r.stdout)["checks"] if c["check"] in ("slides.wall", "slides.files", "slides.fonts")]
+if len(row) != 3 or any(c["state"] != "ok" for c in row): fail("doctor says %r" % row)
 passed("doctor: " + "; ".join(c["detail"] for c in row))

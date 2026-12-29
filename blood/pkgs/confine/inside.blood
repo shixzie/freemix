@@ -267,6 +267,14 @@ priv fn converter_home(program: str) -> Option<str> {
     if keep < 3 || home_folder(out) { .None } else { .Some(out) }
 }
 
+/// Whether every converter may read `path`, which has no links in it: it lies in one of the system's folders.
+pub fn converter_sees(path: str) -> bool { lies_in(path, SYSTEM_SHOWN) || lies_in(path, PROGRAMS_SHOWN) || lies_in(path, CONVERTER_SHOWN) }
+
+priv fn lies_in(path: str, places: [str]) -> bool {
+    for place in places { if path == place || path.starts_with("${place}/") { return true } }
+    false
+}
+
 /// Somebody's home, or a folder that holds homes, by its name. Fedora's fixed images keep them in `/var/home`.
 pub fn home_folder(folder: str) -> bool {
     let parts = folder.split("/")

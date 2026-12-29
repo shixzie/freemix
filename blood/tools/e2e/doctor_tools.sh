@@ -48,7 +48,7 @@ trap 'pkill -KILL -u "$WHO" 2>/dev/null || true' EXIT
 n=0
 while [ ! -S "$ROOM/run/pipewire-0" ]; do n=$((n + 1)); [ "$n" -lt 50 ] || { cat "$FM_WORK/pipewire"; fail "PipeWire does not start"; }; sleep 0.2; done
 look
-for row in media.ffmpeg media.ffprobe media.codecs media.trial web.chromium slides.office slides.pages slides.wall slides.files desktop.pipewire fonts system.kernel; do finds "$row" ok ok; done
+for row in media.ffmpeg media.ffprobe media.codecs media.trial web.chromium slides.office slides.pages slides.wall slides.files slides.fonts desktop.pipewire fonts system.kernel; do finds "$row" ok ok; done
 python3 -c 'import json,sys
 for c in json.load(open(sys.argv[1]))["checks"]:
     if c["check"].split(".")[0] in ("media","web","slides","desktop","fonts","system"): print("  %-9s %-26s %s" % (c["finding"], c["check"], c["detail"]))' "$FM_WORK/said"
@@ -112,6 +112,7 @@ finds fonts.ja lacks warning
 fake fc-list 'exit 1'
 look
 finds fonts missing warning
+finds slides.fonts unknown warning
 clear_fakes
 TRY_PATH=$PLAIN
 pass "a broken LibreOffice and missing fonts are found, and forbidden namespaces do not open the network to converters"

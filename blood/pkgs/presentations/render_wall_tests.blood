@@ -109,11 +109,69 @@ test "presentation input: the socket that LibreOffice leaves is found by the nam
     }
 }
 
-test "presentation input: the converter's room is its folder, and font settings only where they are" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
-        std.sys.Fs.make_dir_all("/srv/fonts")?
-        std.sys.Env.TestControl.set("FONTCONFIG_PATH", "/srv/fonts")
-        std.sys.Env.TestControl.set("FONTCONFIG_FILE", "/srv/none.conf")
-        assert render_room(ConversionSandbox.new("/tmp/deck", .Pptx)) == RenderRoom { written: ["/tmp/deck"], shown: ["/srv/fonts"] }
+test "presentation input: a font is shown with its folder, but alone where that is a home or holds one" {
+    let rows: Vec<(str, str)> = [
+        ("/srv/fonts/a.ttf", "/srv/fonts"), ("/home/ana/.fonts/a.ttf", "/home/ana/.fonts"), ("/data/ana/fonts/a.ttf", "/data/ana/fonts"),
+        ("/fonts/a.ttf", "/fonts/a.ttf"), ("/a.ttf", "/a.ttf"), ("/home/ben/a.ttf", "/home/ben/a.ttf"), ("/root/x/a.ttf", "/root/x/a.ttf"), ("/var/home/ben/a.ttf", "/var/home/ben/a.ttf"),
+        // The home of this account, wherever it is, and what is above it.
+        ("/data/ana/a.ttf", "/data/ana/a.ttf"), ("/data/sub/a.ttf", "/data/sub"), ("/data/a.ttf", "/data/a.ttf"),
+    ]
+    for (file, place) in rows { assert font_place(file, "/data/ana") == place }
+    assert font_place("/srv/people/a.ttf", "/srv/people/of/ana") == "/srv/people/a.ttf" && font_place("/srv/people/a.ttf", "/srv/peoples") == "/srv/people"
+}
+
+test "presentation input: the fonts and settings that fontconfig names are shown, through links and without the system's own" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("fm-font")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for folder in ["real", "conf", "home/x"] { std.sys.Fs.make_dir_all("${dir}/${folder}")? }
+        for file in ["real/a.ttf", "real/b.ttf", "conf/fonts.conf", "conf/not.conf", "home/c.ttf"] { std.sys.Fs.write_atomic("${dir}/${file}", b"x")? }
+        std.sys.Fs.symlink("${dir}/real", "${dir}/link")?
+        let files = "${dir}/link/a.ttf\n${dir}/real/b.ttf\n${dir}/home/c.ttf\n${dir}/gone/d.ttf\n/usr/share/fonts/e.ttf\nrelative.ttf\n"
+        let settings = "+ ${dir}/conf/fonts.conf: No description\n- /etc/fonts/x.conf: Off: it is\n+ /etc/fonts/fonts.conf: Default\nwords\n"
+        assert font_room(files, settings, "${dir}/home") == FontRoom { shown: ["${dir}/conf", "${dir}/real", "${dir}/home/c.ttf"] }
+        // More places than one argument holds: the rest is named.
+        let many = ""
+        for i in 0..FONT_PLACES + 2 {
+            std.sys.Fs.make_dir_all("${dir}/many/${i}")?
+            std.sys.Fs.write_atomic("${dir}/many/${i}/a.ttf", b"x")?
+            many.push("${dir}/many/${i}/a.ttf\n")
+        }
+        let room = font_room(many, "", "/")
+        assert room.shown.len() + room.left.len() == FONT_PLACES + 2 && room.left.len() >= 2 && room.left.contains("${dir}/many/${FONT_PLACES + 1}")
+        assert !room.shown.contains(room.left[0])
     }
+}
+
+test "presentation input: fonts are asked for before our filter only, with the converter's own settings, and a silent fontconfig is told" {
+    if !std.os.linux() { return }
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fm-font")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        // The office ends well only if the word of the wall names the folder of the font.
+        let f = fake_tools(dir, GOOD_OFFICE, GOOD_PAGES)?
+        for folder in ["fc", "own", "mute"] { std.sys.Fs.make_dir_all("${dir}/${folder}")? }
+        std.sys.Fs.write_atomic("${dir}/own/a.ttf", b"x")?
+        let _ = fake_program("${dir}/fc", "fc-list", "[ \"$$1 $$2\" = '--format %{file}\\n' ] || exit 1\necho \"$$HOME $$FONTCONFIG_FILE\" >> ${dir}/asked\necho ${dir}/own/a.ttf")?
+        let _ = fake_program("${dir}/fc", "fc-conflist", "exit 0")?
+        let _ = fake_program("${dir}/mute", "fc-list", "exit 1")?
+        let wall = fake_program(dir, "wall", "case \"$$2\" in *'\"${dir}/own\"'*) echo shown >> ${dir}/words ;; *) echo not >> ${dir}/words ;; esac\nshift 2\nexec \"$$@\"")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("FONTCONFIG_FILE", "/srv/x.conf")
+            for (place, closed, words, asked) in [("fc", true, "shown\nshown\n", true), ("fc", false, "not\nnot\n", false), ("mute", true, "not\nnot\n", false)] {
+                for name in ["words", "asked"] { std.sys.Fs.write_atomic("${dir}/${name}", b"")? }
+                std.sys.Env.TestControl.set("PATH", "${dir}/${place}:/bin:/usr/bin")
+                let tools = RenderTools { office: f.tools.office.clone(), pages: .Some(.Pdftoppm { program: "${dir}/pdftoppm" }), wall: .Filter { program: wall.clone() }, files_closed: closed }
+                let told: Vec<PlayoutNote> = []
+                assert draw_deck(.Pptx, b"deck", "${dir}/scratch", tools, RenderLimits {}, mut told)?.len() == 3
+                assert std.sys.Fs.read_text("${dir}/words")? == words
+                let said = std.sys.Fs.read_text("${dir}/asked")?
+                assert said.is_empty() != asked && (!asked || (said.contains("/scratch/freemix-deck-") && said.contains("/home /srv/x.conf\n")))
+                assert told.len() == (if place == "mute" { 1u64 } else { 0 }) && (told.is_empty() || told[0] == .FontsUnknown)
+            }
+        }
+    } }
 }

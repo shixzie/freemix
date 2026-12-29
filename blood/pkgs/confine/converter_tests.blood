@@ -77,4 +77,6 @@ test "hostile: a converter is shown its own installation and never a whole home"
         ("/var/home/ana/soffice", .None), ("/var/home/ana/program/soffice", .None), ("/var/home/soffice", .None), ("/var/home/ana/bin/pdftoppm", .Some("/var/home/ana/bin")), ("/var/lib/office/program/soffice", .Some("/var/lib/office")),
     ]
     for (program, home) in rows { assert converter_home(program) == home }
+    for path in ["/usr/share/fonts/a.ttf", "/etc/fonts/fonts.conf", "/nix/store/x/a.ttf", "/var/lib/libreoffice", "/lib64/x"] { assert converter_sees(path) }
+    for path in ["/usrx/a.ttf", "/srv/fonts/a.ttf", "/etc/shadow", "/var/lib/x", "/", "/home/ana/usr/a.ttf"] { assert !converter_sees(path) }
 }

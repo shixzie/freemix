@@ -125,19 +125,9 @@ priv fn run_step(spec: freemix.process.ProcSpec, step: RenderStep, limit_ms: u64
 priv fn render_env(box: ConversionSandbox) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["LC_ALL=C.UTF-8", "HOME=${box.home}", "TMPDIR=${box.root}/tmp", "SAL_USE_VCLPLUGIN=svp"]
     env.push("PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
-    // Which fonts the host offers.
-    for name in ["FONTCONFIG_FILE", "FONTCONFIG_PATH"] { if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") } }
+    // Which fonts the host offers. Those of a home are not among them, for the converter's home is a folder of ours.
+    for row in font_env() { env.push(row.clone()) }
     env
-}
-
-/// The folder of this conversion, and what the environment names to say which fonts there are. Fonts elsewhere in a home are
-/// not found, as before, for the converter's home is a folder of ours.
-priv fn render_room(box: ConversionSandbox) -> RenderRoom needs { std.sys.Fs, std.sys.Env } {
-    let room = RenderRoom { written: [box.root.clone()] }
-    for name in ["FONTCONFIG_FILE", "FONTCONFIG_PATH"] {
-        if std.sys.Env.var(name) is .Some(path) && path.starts_with("/") && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() { room.shown.push(path) }
-    }
-    room
 }
 
 /// How LibreOffice names the folder of a profile: the digest of the link to it in UTF-16, each byte in as few digits as it needs.
@@ -199,7 +189,7 @@ priv fn read_drawn(folder: str, limits: RenderLimits) -> Vec<PagePicture> needs 
     out
 }
 
-priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], tools: RenderTools, limits: RenderLimits)
+priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], tools: RenderTools, limits: RenderLimits, mut told: Vec<PlayoutNote>)
     -> Vec<PagePicture> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { RenderFault } {
     let .Some(pages) = tools.pages else { fail RenderFault.PageToolMissing }
     let drawn = "${box.root}/pages"
@@ -208,9 +198,11 @@ priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], too
     }
     scratch_file(box.source, bytes)?
     let watched: Option<(str, u64)> = .Some((box.root.clone(), limits.disk_bytes))
-    let spec = freemix.process.ProcSpec { program: "/bin/sh", cwd: .Some(box.root.clone()), env: .Some(render_env(box)), stderr_limit: MAX_DIAGNOSTIC_BYTES }
+    let env = render_env(box)
+    let room = RenderRoom { written: [box.root.clone()] }
+    if tools.files_closed { room.shown = ask_fonts(env, mut told) }
+    let spec = freemix.process.ProcSpec { program: "/bin/sh", cwd: .Some(box.root.clone()), env: .Some(env), stderr_limit: MAX_DIAGNOSTIC_BYTES }
     let pdf = box.source.clone()
-    let room = render_room(box)
     if format.needs_conversion() {
         let .Some(office) = tools.office else { fail RenderFault.OfficeMissing }
         scratch_file("${box.profile}/user/registrymodifications.xcu", std.bytes.of_str(office_settings()).view_of())?
@@ -231,8 +223,8 @@ priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], too
 }
 
 /// Draws every slide of a deck, hidden ones included. `scratch` is an existing folder for
-/// temporary files. Nothing stays there, whatever happens.
-pub fn draw_deck(format: DocumentFormat, bytes: [u8], scratch: str, tools: RenderTools, limits: RenderLimits) -> Vec<PagePicture>
+/// temporary files. Nothing stays there, whatever happens. `told` gets what the operator should know of the fonts.
+pub fn draw_deck(format: DocumentFormat, bytes: [u8], scratch: str, tools: RenderTools, limits: RenderLimits, mut told: Vec<PlayoutNote>) -> Vec<PagePicture>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { RenderFault } {
     if format == .Keynote { fail RenderFault.Failed { step: .Office } }
     if format.needs_conversion() && tools.office.is_none() { fail RenderFault.OfficeMissing }
@@ -241,5 +233,5 @@ pub fn draw_deck(format: DocumentFormat, bytes: [u8], scratch: str, tools: Rende
     let root = std.path.join(scratch, "freemix-deck-${pid}-${nonce}")
     std.sys.Fs.create_dir_mode(root, 0o700) catch { _ => fail RenderFault.Storage }
     defer { let _ = try std.sys.Fs.remove_tree(root) }
-    draw_in(ConversionSandbox.new(root, format), format, bytes, tools, limits)?
+    draw_in(ConversionSandbox.new(root, format), format, bytes, tools, limits, mut told)?
 }

@@ -101,8 +101,8 @@ test "install: a process called freemixd and a named LibreOffice are told and ne
         std.sys.Env.TestControl.set("FREEMIX_SOFFICE", "/tmp/soffice")
         let slides: Vec<DoctorRow> = []
         doctor_slides(mut slides)
-        // The system's shell tries the wall around the converters.
-        assert Started.started().all { program => program == "/bin/sh" }
+        // The system's shell tries the wall around the converters, and fontconfig says which fonts there are.
+        assert Started.started().all { program => program is "/bin/sh" | "fc-list" | "fc-conflist" }
         assert slides[0].id == "slides.office" && slides[0].word == "untried" && slides[0].text.contains("/tmp/soffice")
         // One that PATH finds as well is asked for its version as before.
         std.sys.Env.TestControl.set("PATH", "/tmp")

@@ -9499,6 +9499,22 @@ msgctxt "cli.01563164747b"
 msgid "this system cannot keep LibreOffice and the PDF tools from this account's files"
 msgstr "لا يستطيع هذا النظام منع LibreOffice وأدوات PDF من فتح ملفات هذا الحساب"
 
+msgctxt "cli.a13d0a9cf94e"
+msgid "fc-list or fc-conflist does not run, so converters find only the fonts in the system's folders"
+msgstr "لا يعمل fc-list أو fc-conflist، لذلك لا تجد برامج التحويل إلا الخطوط الموجودة في مجلدات النظام"
+
+msgctxt "cli.2f8c72df8055"
+msgid "converters get every font that fontconfig names; places outside the system's folders: {a}"
+msgstr "تحصل برامج التحويل على كل خط يحدده fontconfig؛ عدد المواضع خارج مجلدات النظام: {a}"
+
+msgctxt "cli.53b15c69d75f"
+msgid "converters do not get every font that fontconfig names; left out: {a}"
+msgstr "لا تحصل برامج التحويل على كل خط يحدده fontconfig؛ ما استُبعد: {a}"
+
+msgctxt "cli.db69d1795058"
+msgid "Put those fonts into /usr/local/share/fonts."
+msgstr "ضع هذه الخطوط في /usr/local/share/fonts."
+
 msgctxt "cli.5ef31adb832c"
 msgid "Open only presentations that you trust. Linux 5.13 or newer with Landlock switched on keeps them apart."
 msgstr "افتح العروض التقديمية التي تثق بها فقط. يمنع Linux 5.13 أو أحدث ذلك عند تفعيل Landlock."

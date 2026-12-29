@@ -183,7 +183,7 @@ pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, s
         let tools = find_render_tools(own)
         if tools.wall is .SettingsOnly { remarks.push(.NetworkOpen) }
         if !tools.files_closed { remarks.push(.FilesOpen) }
-        let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}) catch { fault => fail not_drawn(fault, tools) }
+        let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}, mut remarks) catch { fault => fail not_drawn(fault, tools) }
         if drawn.len() != deck.pages.len() {
             if grant.format != .Pdf || !assets.is_empty() {
                 fail PlayoutError.Render { fault: .PageCount { drawn: drawn.len(), wanted: deck.pages.len() } }
@@ -209,7 +209,7 @@ pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, s
     }
     remarks.push(.Drawn { pages: count, kept })
     let staged = stage_pages(root, deck, assets, settings, budget)?
-    for remark in remarks { staged.remarks.push(remark) }
+    for remark in move remarks { staged.remarks.push(move remark) }
     if !kept { if write_drawn_list(list_path, staged, deck, wanted) is .Some(made) { staged.created.push(made) } }
     staged
 }

@@ -304,6 +304,7 @@ priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Proce
     if pages is .Some(tool) { out.push(doctor_fine("slides.pages", "PDF pages are drawn by ${tool}")) }
     else { out.push(DoctorRow { id: "slides.pages", state: .Warning, word: "missing", text: "neither pdftoppm nor mutool; PDF files and presentations cannot be inputs", fix: "Install the system's package poppler-utils." }) }
     let closed = doctor_slide_walls(path, mut out)
+    if closed { out.push(doctor_slide_fonts()) }
     if closed && office is .Some(found) && freemix.presentations.leads_elsewhere(found.program()) {
         out.push(DoctorRow { id: "slides.starter", state: .Warning, word: "elsewhere", text: "${found.program()} is not LibreOffice's own soffice, and FreeMix lets it read only its own folder", fix: "Set FREEMIX_SOFFICE to the soffice in LibreOffice's folder program." })
     }
@@ -318,6 +319,24 @@ priv fn doctor_behind(wall: freemix.presentations.NetworkWall, words: str) -> bo
 priv fn doctor_slide_files(closed: bool) -> DoctorRow {
     if closed { return doctor_fine("slides.files", "converters read only the system's files and their own installation") }
     DoctorRow { id: "slides.files", state: .Warning, word: "open", text: "this system cannot keep LibreOffice and the PDF tools from this account's files", fix: "Open only presentations that you trust. Linux 5.13 or newer with Landlock switched on keeps them apart." }
+}
+
+/// Asked as the daemon asks before it draws, but that has a fresh home and maybe other settings.
+priv fn doctor_slide_fonts() -> DoctorRow needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C.UTF-8", "HOME=/nonexistent", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"]
+    for row in freemix.presentations.font_env() { env.push(row.clone()) }
+    let files = doctor_try("fc-list", freemix.presentations.FONT_FILES, .Some(env.clone()))
+    let settings = doctor_try("fc-conflist", [], .Some(env))
+    if files.code != .Some(0) || settings.code != .Some(0) { return doctor_font_row(.None) }
+    doctor_font_row(.Some(freemix.presentations.font_room(files.out, settings.out, std.sys.Env.var("HOME") ?? "/")))
+}
+
+priv fn doctor_font_row(room: Option<freemix.presentations.FontRoom>) -> DoctorRow {
+    let .Some(got) = room else {
+        return DoctorRow { id: "slides.fonts", state: .Warning, word: "unknown", text: "fc-list or fc-conflist does not run, so converters find only the fonts in the system's folders", fix: "Install the system's package fontconfig." }
+    }
+    if got.left.is_empty() { return doctor_fine("slides.fonts", "converters get every font that fontconfig names; places outside the system's folders: ${got.shown.len()}") }
+    DoctorRow { id: "slides.fonts", state: .Warning, word: "left", text: "converters do not get every font that fontconfig names; left out: ${got.left[0]}", fix: "Put those fonts into /usr/local/share/fonts." }
 }
 
 /// What keeps converters from the network and from the account's files. True if the files are closed to them.

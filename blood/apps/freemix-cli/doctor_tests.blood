@@ -271,6 +271,8 @@ test "install: doctor says whether slide converters can open the account's files
         if std.os.linux() {
             assert found(rows, "slides.wall") == "blocked"
             assert found(tight, "slides.files") == "ok" && found(tight, "slides.wall") == "ok"
+            // It matters behind that wall only.
+            assert found(tight, "slides.fonts") == "unknown" && found(rows, "slides.fonts") == "-"
         }
     }
 }
@@ -284,6 +286,7 @@ test "install: every warning of the outside programs has a word and Spanish" {
         let version = said(0, "Chromium 143.0.1.1\n")
         for (v, p) in [(said(1, ""), said(1, "")), (version.clone(), said(0, "")), (version.clone(), said(1, "", "No usable sandbox")), (said(0, "Chromium 9.0\n"), said(0, "")), (version, said(0, DOCTOR_PAGE))] { rows.push(doctor_browser("/c", v, p)) }
         rows.push(doctor_slide_files(true))
+        for room in [Option.Some(freemix.presentations.FontRoom {}), .None, .Some(freemix.presentations.FontRoom { left: ["/srv/fonts"] })] { rows.push(doctor_font_row(room)) }
         for code in [0i64, 3, 8] { rows.push(doctor_pipewire(said(code, "x\n"))) }
         for text in ["", "org.freedesktop.portal.ScreenCast 5\norg.freedesktop.portal.GlobalShortcuts 2\n"] { for row in doctor_portals(said(0, text)) { rows.push(row.clone()) } }
         rows.push(doctor_portals(said(3, ""))[0].clone())
