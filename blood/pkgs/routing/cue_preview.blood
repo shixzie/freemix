@@ -25,6 +25,7 @@ pub fn cue_preview_text(p: freemix.protocol.CueGoPreview) -> str {
         out.push("  +${s.in_frames} frames: list ${s.list} cue ${s.cue} step ${s.step}: ${s.does.token()}")
         if s.input is .Some(input) { out.push(" input:${input.value}") }
         if s.channel is .Some(channel) { out.push(" channel:${channel}") }
+        if s.cut { out.push(" cut") }
         out.push("\n")
     }
     if p.steps.is_empty() { out.push("  no steps\n") }

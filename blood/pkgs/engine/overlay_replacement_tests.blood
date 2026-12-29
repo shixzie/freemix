@@ -17,7 +17,7 @@ priv fn orp_released(out: StepOutcome) {
     let commands: Vec<EngineCommand> = [.TitleOffAir { input: input4() }]
     let .Ok(cue) = cue_action_to_command(show, .TitleOff { input: cs_fix(4) }, 1) else { assert false; return }
     commands.push(cue)
-    let .Ok(script) = script_action_to_command(show, .TitleOff(.Number(4u32)), 1) else { assert false; return }
+    let .Ok(script) = script_action_to_command(show, .TitleOff { input: .Number(4u32) }, 1) else { assert false; return }
     commands.push(script)
     for command in commands {
         assert command is .TitleOffAir { input } && input == input4()

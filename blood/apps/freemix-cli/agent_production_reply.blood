@@ -111,7 +111,7 @@ priv struct AgentCuePicture { preview: Option<str>, program: Option<str>, overla
 priv struct AgentCueOverlay { channel: u8, input: str }
 
 @derive(std.Json)
-priv struct AgentCueGoStep { in_frames: str, list: str, cue: str, step: u32, does: str, input: Option<str>, channel: Option<u8> }
+priv struct AgentCueGoStep { in_frames: str, list: str, cue: str, step: u32, does: str, input: Option<str>, channel: Option<u8>, cut: bool }
 
 @derive(std.Json)
 priv struct AgentCueGoFault { in_frames: str, list: str, cue: str, step: u32, issue: str }
@@ -151,7 +151,7 @@ priv fn agent_cue_preview(msg: freemix.protocol.CueDeskMessage, list: u64) -> Ag
         frame: "${msg.frame}", list: "${p.list}", cue: agent_decimal(p.cue), refused: p.refused.clone(), needs: p.needs.clone(),
         steps: p.steps.map { s => AgentCueGoStep {
             in_frames: "${s.in_frames}", list: "${s.list}", cue: "${s.cue}", step: s.step, does: s.does.token(), input: agent_input_text(s.input),
-            channel: s.channel } },
+            channel: s.channel, cut: s.cut } },
         more: p.more, fault, before: agent_cue_picture(p.before), now: agent_cue_picture(p.now), after: agent_cue_picture(p.after),
         standby: agent_decimal(p.standby),
     }

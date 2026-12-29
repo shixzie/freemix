@@ -297,16 +297,20 @@ pub enum ScriptAction {
         effect: TakeEffect,
         frames: u32,
     },
+    /// `cut` on the four overlay actions: at once, whatever transition the channel is set up with.
     OverlayOn {
         channel: u8,
         input: InputRef,
+        cut: bool = false,
     },
     OverlayOff {
         channel: u8,
+        cut: bool = false,
     },
     TitleOn {
         input: InputRef,
         channel: u8,
+        cut: bool = false,
     },
     TitleText {
         input: InputRef,
@@ -319,7 +323,10 @@ pub enum ScriptAction {
         add: bool,
         value: i64,
     },
-    TitleOff(InputRef),
+    TitleOff {
+        input: InputRef,
+        cut: bool = false,
+    },
     FadeToBlack {
         active: bool,
         frames: u32,
@@ -391,9 +398,14 @@ pub enum Verb {
     PageLast,
     PageGoto,
     Clock,
+    /// The overlay verbs that cut. The four without the word play the transition of the channel.
+    OverlayCut,
+    OverlayOffCut,
+    TitleOnCut,
+    TitleOffCut,
 }
 
-pub fn Verb.all() -> [Verb; 32] {
+pub fn Verb.all() -> [Verb; 36] {
     [
         Verb.Preview,
         Verb.Cut,
@@ -427,6 +439,10 @@ pub fn Verb.all() -> [Verb; 32] {
         Verb.PageLast,
         Verb.PageGoto,
         Verb.Clock,
+        Verb.OverlayCut,
+        Verb.OverlayOffCut,
+        Verb.TitleOnCut,
+        Verb.TitleOffCut,
     ]
 }
 
@@ -465,6 +481,10 @@ pub fn Verb.word(v: Verb) -> str {
         .PageLast => "page_last",
         .PageGoto => "page_goto",
         .Clock => "clock",
+        .OverlayCut => "overlay_cut",
+        .OverlayOffCut => "overlay_off_cut",
+        .TitleOnCut => "title_on_cut",
+        .TitleOffCut => "title_off_cut",
     }
 }
 
@@ -482,11 +502,13 @@ pub fn Verb.arity(v: Verb) -> (u64, u64) {
         .Cut => (0, 1),
         .Transition => (1, 2),
         .Stinger | .Clock => (2, 3),
-        .Overlay | .TitleOn | .Gain | .Seek | .PageGoto => (2, 2),
+        .Overlay | .OverlayCut | .TitleOn | .TitleOnCut | .Gain | .Seek | .PageGoto => (2, 2),
         .TitleText | .TitleNumber | .TitleAdd => (3, 3),
         .Preview
         | .OverlayOff
+        | .OverlayOffCut
         | .TitleOff
+        | .TitleOffCut
         | .Ftb
         | .FtbOff
         | .Mute

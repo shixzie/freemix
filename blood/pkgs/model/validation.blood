@@ -744,7 +744,7 @@ priv fn validate_cue_action_refs(project: Project, action: CueAction, mut errors
         .Take { input } | .Fade { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } | .Preview { input } => {
             validate_cue_input_ref(project, action.clone(), input, mut errors)
         },
-        .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. } | .TitleNumber { input, .. } => {
+        .TitleOn { input, .. } | .TitleOff { input, .. } | .TitleText { input, .. } | .TitleNumber { input, .. } => {
             validate_cue_input_ref(project, action.clone(), input, mut errors)
             if input.fixed() is .Some(fixed) {
                 if !is_title_input_kind(project, fixed) {

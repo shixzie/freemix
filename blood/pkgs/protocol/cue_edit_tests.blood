@@ -26,6 +26,18 @@ test "cue authoring: wire edits round trip and stay in bounds" {
         .MoveCue { list: 1, cue: 3, index: 63 }, .RemoveCue { list: 1, cue: 3 }, .Remove { list: 1 }, .Reorder { lists: [2, 1] },
     ]
     for cmd in good { assert cew_valid(cmd) && std.json.decode<CueEditCommand>(std.json.encode(cmd))? == cmd }
+    // The exact text of the four overlay steps. One that says nothing plays the transition of its channel.
+    let told: Vec<(CueEditStep, str)> = [
+        (.Overlay { channel: WireOverlayChannelId { number: 2 }, input: .Preview, cut: true }, "{\"Overlay\":{\"channel\":2,\"input\":\"Preview\",\"cut\":true}}"),
+        (.OverlayOff { channel: WireOverlayChannelId { number: 2 }, cut: true }, "{\"OverlayOff\":{\"channel\":2,\"cut\":true}}"),
+        (.TitleOn { input: .Preview, cut: true }, "{\"TitleOn\":{\"input\":\"Preview\",\"cut\":true}}"), (.TitleOff { input: .Preview, cut: true }, "{\"TitleOff\":{\"input\":\"Preview\",\"cut\":true}}"),
+    ]
+    for (step, text) in told {
+        assert std.json.encode(step) == text && std.json.decode<CueEditStep>(text)? == step
+        let bare = std.json.decode<CueEditStep>(text.replace(",\"cut\":true", ""))?
+        assert std.json.encode(bare) == text.replace("true", "false")
+        assert (try std.json.decode<CueEditStep>(text.replace("true", "1"))).is_err()
+    }
     let bad: Vec<CueEditCommand> = [
         .Remove { list: 0 }, .RemoveCue { list: 1, cue: 0 }, .Rename { list: 1, name: "" }, .MoveCue { list: 1, cue: 1, index: 64 },
         .Create { definition: definition.clone(), index: .Some(8) }, .Reorder { lists: [] }, .Reorder { lists: [1, 1] }, .Reorder { lists: [0] },

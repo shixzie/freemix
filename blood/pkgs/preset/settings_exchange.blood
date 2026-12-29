@@ -288,7 +288,7 @@ pub fn expand_settings_template(template: SettingsTemplate, inputs: Vec<u64>) ->
             shortcuts.push(template_spec("Fade to input ${inputs[i]}", ShortcutKey.stroke("${i + 1}", false, true, false), "take.${inputs[i]}.fade.${frames}"))
         },
         .Overlays => for i in 1..=8 {
-            shortcuts.push(template_spec("Overlay ${i} selected", ShortcutKey.stroke("${i}", false, false, true), "overlay_on.${i}.selected"))
+            shortcuts.push(template_spec("Overlay ${i} selected", ShortcutKey.stroke("${i}", false, false, true), "overlay_on.${i}.selected.play"))
         },
         .Media => {
             shortcuts.push(template_spec("Play selected", ShortcutKey.stroke("P", false, false, false), "media_play.selected"))

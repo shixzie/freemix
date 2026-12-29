@@ -41,11 +41,15 @@ FM_ACTION(transition, int effect, int effect_len, fm_i64 frames, int input_or_an
 FM_ACTION(stinger, fm_i64 slot, fm_i64 frames, int input_or_any, int len);
 FM_ACTION(ftb, fm_i64 frames);
 FM_ACTION(ftb_off, fm_i64 frames);
-/* overlays */
+/* overlays: with the transition that the channel is set up with; the _cut forms at once */
 FM_ACTION(overlay, fm_i64 channel, int input, int len);
 FM_ACTION(overlay_off, fm_i64 channel);
 FM_ACTION(title_on, int input, int len, fm_i64 channel);
 FM_ACTION(title_off, int input, int len);
+FM_ACTION(overlay_cut, fm_i64 channel, int input, int len);
+FM_ACTION(overlay_off_cut, fm_i64 channel);
+FM_ACTION(title_on_cut, int input, int len, fm_i64 channel);
+FM_ACTION(title_off_cut, int input, int len);
 /* scores */
 FM_ACTION(title_number, int input, int len, fm_i64 field, fm_i64 value);
 FM_ACTION(title_add, int input, int len, fm_i64 field, fm_i64 amount);

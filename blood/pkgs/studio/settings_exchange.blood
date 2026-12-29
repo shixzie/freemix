@@ -44,6 +44,15 @@ priv fn exchange_hex(text: str) -> str {
     out.to_str()
 }
 
+/// The last word of an overlay step: `cut`, or `play` for the transition that the channel is set up with. A file written
+/// before there were such words has none, and `old` says what the step did then.
+priv fn exchange_cut(p: [str], at: u64, old: bool) -> Option<bool> {
+    if p.len() == at { return .Some(old) }
+    match p[at] { "cut" => .Some(true), "play" => .Some(false), _ => .None }
+}
+
+priv fn exchange_cut_word(cut: bool) -> str { if cut { "cut" } else { "play" } }
+
 // Only the steps an edit can save. The daemon refuses the others too, but one
 // refused half way would leave an import half done.
 priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction> {
@@ -56,10 +65,11 @@ priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction>
             if !(effect is .Cut | .Mix(.Fade)) { return .None }
             .Some(.Take { input, effect, duration_frames: exchange_number(p[3])?.to_u32() })
         }
-        "overlay_on" if n == 3 => {
+        "overlay_on" if n == 3 || n == 4 => {
             let channel = exchange_number(p[1])?
             if channel < 1 || channel > 8 { return .None }
-            .Some(.OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: exchange_input(p[2])? })
+            .Some(.OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: exchange_input(p[2])?,
+                cut: exchange_cut(p.view_of(), 3, true)? })
         }
         "title_text" if n == 4 && p[3] != freemix.protocol.HIDDEN_TITLE_VALUE => .Some(.TitleText {
             input: exchange_input(p[1])?, field: freemix.protocol.WireTitleFieldId { value: exchange_number(p[2])? }, text: exchange_unhex(p[3])?,
@@ -71,10 +81,10 @@ priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction>
         "visual" => .Some(.Visual { control: freemix.types.visual_shortcut(p.view_of())? }),
         "run_script" if n == 2 => .Some(.RunScript { script: exchange_number(p[1])? }),
         "preview" if n == 2 => .Some(.Preview { input: exchange_input(p[1])? }),
-        "overlay_off" if n == 2 => {
+        "overlay_off" if n == 2 || n == 3 => {
             let channel = exchange_number(p[1])?
             if channel < 1 || channel > 8 { return .None }
-            .Some(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() } })
+            .Some(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, cut: exchange_cut(p.view_of(), 2, false)? })
         }
         "fade_to_black" if n == 3 => {
             let frames = exchange_number(p[2])?
@@ -132,7 +142,7 @@ priv fn exchange_token(step: freemix.protocol.WireCueAction) -> Option<str> {
             let target = if input is .Some(t) { t.token() } else { "-" }
             .Some("take.${target}.${effect.token()}.${duration_frames}")
         }
-        .OverlayOn { channel, input } => .Some("overlay_on.${channel.number}.${input.token()}"),
+        .OverlayOn { channel, input, cut } => .Some("overlay_on.${channel.number}.${input.token()}.${exchange_cut_word(cut)}"),
         .TitleText { input, field, text } => .Some("title_text.${input.token()}.${field.value}.${exchange_hex(text)}"),
         .Media { input, operation } => .Some(match operation {
             .Play => "media_play.${input.token()}", .Pause => "media_pause.${input.token()}",
@@ -141,7 +151,7 @@ priv fn exchange_token(step: freemix.protocol.WireCueAction) -> Option<str> {
         .Visual { control: p } => .Some("visual.${p.scene}.${p.layer}.${p.key}.${p.index}.${p.millionths}"),
         .RunScript { script } => .Some("run_script.${script}"),
         .Preview { input } => .Some("preview.${input.token()}"),
-        .OverlayOff { channel } => .Some("overlay_off.${channel.number}"),
+        .OverlayOff { channel, cut } => .Some("overlay_off.${channel.number}.${exchange_cut_word(cut)}"),
         .FadeToBlack { active, duration_frames } => .Some("fade_to_black.${if active { "1" } else { "0" }}.${duration_frames}"),
         _ => .None,
     }

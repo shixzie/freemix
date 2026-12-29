@@ -26,6 +26,8 @@ test "go preview: the console line asks for it, and the text lists steps, pictur
     dark.validate()?
     let said = cue_preview_text(dark)
     for part in ["step 0: overlay-off channel:8\n", "+9 frames: list 1 cue 2 step 1: to-black\n", "overlay2=input:6 black standby=3"] { assert said.contains(part) }
+    dark.steps[0].cut = true
+    assert cue_preview_text(dark).contains("step 0: overlay-off channel:8 cut\n")
     dark.steps[0].channel = .Some(9)
     assert (try dark.validate()).is_err()
     p.steps = []

@@ -312,7 +312,9 @@ priv fn overlay_desk_move(mut queue: Vec<OverlayQueueEntry>, from: u64, to: u64)
 /// already, and the step changes nothing. Ask when the step is applied: the steps before it may have changed the channel.
 /// Where the desk refuses, the plain command stays and does what it can, or gives the refusal that it always had. Every
 /// other command comes back as it is.
-pub fn overlay_step(show: ShowState, command: EngineCommand) -> Result<Option<EngineCommand>, freemix.command.Rejection> {
+/// `cut`: the step says that it cuts, or was saved before a step could say anything else. Then the plain command stays.
+pub fn overlay_step(show: ShowState, command: EngineCommand, cut: bool = false) -> Result<Option<EngineCommand>, freemix.command.Rejection> {
+    if cut { return .Ok(overlay_step_cut(show, command)) }
     match command {
         .TakeOverlay { channel, source } => overlay_step_on(show, channel, source, command),
         .TitleTake { input, channel } => {
@@ -333,6 +335,20 @@ pub fn overlay_step(show: ShowState, command: EngineCommand) -> Result<Option<En
         _ => .Ok(.Some(command.clone())),
     }
 }
+
+/// The plain command, to the frame: a channel that moves stops moving, a title that is on already plays in again, and
+/// "title off" for a title that is not on air is refused. Only a channel that is off already is no refusal: no step that was
+/// saved before could say "off, with a cut".
+priv fn overlay_step_cut(show: ShowState, command: EngineCommand) -> Option<EngineCommand> {
+    let channel: u8 = match command {
+        .OverlayOff { channel } => channel,
+        .OverlayDesk { edit } => if edit.change is .Off { .. } { edit.channel } else { return .Some(command.clone()) },
+        _ => return .Some(command.clone()),
+    }
+    if overlay_step_is_off(show, channel) { .None } else { .Some(command.clone()) }
+}
+
+priv fn overlay_step_is_off(show: ShowState, channel: u8) -> bool { show.switcher.overlay_channel(channel) is .Some(ch) && !ch.active }
 
 /// The channel that shows `input` or brings it on: `first` if it does, else the lowest.
 priv fn overlay_step_shows(show: ShowState, input: freemix.types.InputId, first: Option<u8>) -> Option<u8> {

@@ -1,0 +1,112 @@
+namespace freemix.engine
+
+// Overlay steps that cut (SW-005): those that say so, and those that were saved before a step could say anything. The helpers
+// `odr_` are in overlay_doors_tests and `oot_` in overlay_outro_tests. The title is input 4.
+
+/// The step as it stands in a project from before: without the word.
+priv fn osc_old(step: freemix.model.CueAction) -> freemix.model.CueAction {
+    let text = std.json.encode(step)
+    let bare = text.replace(",\"cut\":true", "").replace(",\"cut\":false", "")
+    assert bare != text && !bare.contains("cut")
+    let .Ok(read) = (try std.json.decode<freemix.model.CueAction>(bare)) else { assert false; return step.clone() }
+    read
+}
+
+priv fn osc_step(titled: bool, on: bool) -> freemix.model.CueAction {
+    if titled {
+        if on { .TitleOn { input: cs_fix(4), cut: true } } else { .TitleOff { input: cs_fix(4), cut: true } }
+    } else {
+        if on { .Overlay { channel: 2, input: cs_fix(4), cut: true } } else { .OverlayOff { channel: 2, cut: true } }
+    }
+}
+
+/// What every door sent before steps played: the plain command, which cuts.
+priv fn osc_plain(show: ShowState, titled: bool, channel: u8, on: bool) -> ShowState {
+    let command: EngineCommand = if titled {
+        if on { .TitleTake { input: input4(), channel } } else { .TitleOffAir { input: input4() } }
+    } else {
+        if on { .TakeOverlay { channel, source: input4() } } else { .OverlayDesk { edit: OverlayDeskEdit { channel, change: .Off { cut: true } } } }
+    }
+    ok(show, command).show
+}
+
+test "overlay steps that cut: they are the plain command on a channel that fades, wipes or cuts, at rest and on its way" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Fade, .Wipe, .Cut] {
+        for titled in [false, true] {
+            let rest = odr_rest(kind)
+            let shown = odr_show(kind)
+            // The hand has put the title on or off 3 frames ago, and a cut ends that.
+            let coming = oot_ticks(odr_hand(rest, 2, true), 3)
+            let rows: Vec<(ShowState, bool)> = [(rest, true), (shown, false), (coming.clone(), true), (coming, false)]
+            for i in 0..rows.len() {
+                let (show, on) = rows[i].clone()
+                let does = osc_step(titled, on)
+                for key in [false, true] {
+                    // A title step names no channel. It gets the lowest free one, and from a cue the one that has the title.
+                    let channel: u8 = if titled && on && (i == 0 || key) { 1 } else { 2 }
+                    let want = osc_plain(show, titled, channel, on)
+                    let after = if key { odr_by_key(show, [does.clone()]) } else { odr_by_cue(show, [does.clone()]) }
+                    assert (kind, titled, i, key, odr_same(after, want)) == (kind, titled, i, key, (true, true))
+                    let ch = after.switcher.overlays[(channel - 1).to_u64()].clone()
+                    assert (kind, titled, i, key, ch.active, ch.is_transitioning()) == (kind, titled, i, key, on, false)
+                }
+            }
+        }
+    }
+}
+
+test "overlay steps that cut: a step from before the word does what it did, and a new one plays" {
+    let show = odr_show(.Fade)
+    let rest = odr_rest(.Fade)
+    // Three of them cut. Off for a channel is newer than they are and has always played.
+    for (does, cuts) in [(osc_step(false, true), true), (osc_step(true, true), true), (osc_step(true, false), true), (osc_step(false, false), false)] {
+        let old = osc_old(does)
+        assert (does.clone(), old.cuts_overlay()) == (does.clone(), cuts)
+        let from = if does is .Overlay { .. } | .TitleOn { .. } { rest.clone() } else { show.clone() }
+        for after in [odr_by_cue(from, [old.clone()]), odr_by_key(from, [old.clone()])] {
+            assert (does.clone(), after.switcher.overlays.any { ch => ch.is_transitioning() }) == (does.clone(), !cuts)
+            assert !cuts || odr_same(after, odr_by_cue(from, [does.clone()])) == (true, true)
+        }
+        // Saved again it carries the word, and means the same.
+        let text = std.json.encode(old)
+        assert text.contains("\"cut\":${cuts}")
+    }
+    // The doors' own tests hold what a step does that says no. Here only that it is not this.
+    let played = odr_by_cue(rest, [.Overlay { channel: 2, input: cs_fix(4), cut: false }])
+    assert played.switcher.overlays[1].is_transitioning() && played.switcher.overlays[1].opacity == 0
+}
+
+test "overlay steps that cut: a script cuts with its own words, and what is off already is refused only for a title" {
+    let show = odr_show(.Fade)
+    let rest = odr_rest(.Fade)
+    let input = freemix.script.InputRef.Number(4u32)
+    let rows: Vec<(ShowState, freemix.script.ScriptAction, EngineCommand)> = [
+        (rest.clone(), .OverlayOn { channel: 2, input, cut: true }, .TakeOverlay { channel: 2, source: input4() }),
+        (rest.clone(), .TitleOn { input, channel: 2, cut: true }, .TitleTake { input: input4(), channel: 2 }),
+        (show.clone(), .OverlayOff { channel: 2, cut: true }, .OverlayOff { channel: 2 }),
+        (show, .TitleOff { input, cut: true }, .TitleOffAir { input: input4() }),
+    ]
+    for i in 0..rows.len() {
+        let (from, line, plain) = rows[i].clone()
+        let ran = run_script_actions(from, [line], 10)
+        assert (i, ran.applied, ran.failure is .None) == (i, 1, true)
+        assert (i, odr_same(ran.show, ok(from, plain).show)) == (i, (true, true))
+    }
+    // Nothing is on. A channel that is off already does not stop a list, and "title off" refuses it as it always did.
+    let mute: freemix.model.CueAction = .AudioMute { input: cs_fix(3), muted: true }
+    for after in [odr_by_cue(rest, [.OverlayOff { channel: 2, cut: true }, mute.clone()]), odr_by_key(rest, [.OverlayOff { channel: 2, cut: true }, mute.clone()])] {
+        assert after.inputs[2].strip.muted && odr_same(after, rest) == (true, true)
+    }
+    let off: freemix.model.CueAction = .TitleOff { input: cs_fix(4), cut: true }
+    for does in [off.clone(), osc_old(off)] {
+        let steps: Vec<freemix.model.CueAction> = [mute.clone(), does.clone()]
+        let next = rest.clone()
+        next.cues = restore_cue_sheets(next, [cs_list(1, [cs_cue(1, steps)])], [])
+        assert cs_issue(plan_cue(next, 1, .Go { cue: .None }, 10)) == "title_not_on_air"
+        assert cs_refused(step(cs_shortcut(rest, .Actions { actions: steps }), .FireShortcut { shortcut: 1, frame: 10 })) == "title_not_on_air"
+    }
+    let ran = run_script_actions(rest, [freemix.script.ScriptAction.OverlayOff { channel: 2, cut: true }, .Mute { input: .Number(3u32), muted: true }], 10)
+    assert ran.applied == 2 && ran.failure is .None && ran.show.inputs[2].strip.muted && ran.show.switcher == rest.switcher
+    let not = run_script_actions(rest, [freemix.script.ScriptAction.TitleOff { input, cut: true }], 10)
+    assert not.applied == 0 && not.failure is .Some(_)
+}

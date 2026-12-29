@@ -21,10 +21,14 @@ test "go preview: the Cue page asks about the cue on standby and says what GO wo
     dark.steps = [freemix.protocol.CueGoStep { in_frames: 0, list: s.list, cue: wish.cue ?? 1, step: 0, does: .OverlayOff, input: .None, channel: .Some(3) },
         freemix.protocol.CueGoStep { in_frames: 0, list: s.list, cue: wish.cue ?? 1, step: 1, does: .ToBlack, input: .None }]
     dark.after.black = true
-    s.preview = .Some(dark)
+    s.preview = .Some(dark.clone())
     let gone = cue_board_preview(s, view)
     assert gone.starts_with("GO: overlay off 3, fade to black") && gone.contains("Program goes black")
     assert cue_board_preview(s, view, .Es).contains("Programa pasa a negro")
+    dark.steps[0].cut = true
+    s.preview = .Some(dark.clone())
+    assert cue_board_preview(s, view).starts_with("GO: overlay off 3 (cuts), fade to black")
+    assert cue_board_preview(s, view, .Es).starts_with("GO: quitar superposición 3 (al corte), fundir a negro")
     p.steps = []
     p.refused = .Some("unbound")
     s.preview = .Some(p.clone())

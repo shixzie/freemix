@@ -48,7 +48,8 @@ priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputVie
         let channel = if step.channel is .Some(number) { " ${number}" } else { "" }
         let after = if step.in_frames == 0 { "" } else { " +${cue_board_clock(step.in_frames, view.show_rate)}" }
         let action = if lang == .Es { words.1.clone() } else { words.0.clone() }
-        steps.push("${action}${channel}${target}${after}")
+        let cut = if step.cut { if lang == .Es { " (al corte)" } else { " (cuts)" } } else { "" }
+        steps.push("${action}${channel}${target}${cut}${after}")
     }
     if p.more || p.steps.len() > 4 { steps.push("…") }
     if steps.is_empty() { steps.push(vs_say("no steps / sin pasos", lang)) }

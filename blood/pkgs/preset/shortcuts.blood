@@ -499,13 +499,13 @@ priv fn valid_cue_token(token: str) -> Option<CueTokenInfo> {
         return .Some(CueTokenInfo { takes_program: true, text_bytes: 0 })
     }
     if kind == "overlay_on" {
-        if n == 3 && parse_channel(parts[1]) && parse_input_target(parts[2]) {
+        if (n == 3 || (n == 4 && parts[3] is "cut" | "play")) && parse_channel(parts[1]) && parse_input_target(parts[2]) {
             return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
         }
         return .None
     }
     if kind == "overlay_off" {
-        if n == 2 && parse_channel(parts[1]) {
+        if (n == 2 || (n == 3 && parts[2] is "cut" | "play")) && parse_channel(parts[1]) {
             return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
         }
         return .None

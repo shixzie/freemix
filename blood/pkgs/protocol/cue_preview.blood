@@ -18,6 +18,8 @@ pub struct CueGoStep {
     pub input: Option<WireInputId>
     /// The overlay channel it changes.
     @std.Json(omit_empty: true) pub channel: Option<u8> = .None
+    /// An overlay step that cuts, whatever its channel is set up with.
+    pub cut: bool = false
 }
 
 @derive(Copy, Eq, Show, std.Json)

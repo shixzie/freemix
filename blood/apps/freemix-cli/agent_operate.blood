@@ -14,7 +14,7 @@ priv fn agent_operate_owns(path: str) -> bool {
 
 priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     let shortcut = agent_param("shortcut", .Id, "Shortcut ID from shortcuts.list.")
-    out.push(agent_spec("shortcuts.list", "Saved shortcuts (macros): ID, name, key, the kinds of their steps, and whether they need a selected input, editing or audio rights. Never the title text a step writes.", .Viewer, "inspect", false))
+    out.push(agent_spec("shortcuts.list", "Saved shortcuts (macros): ID, name, key, the kinds of their steps, whether they need a selected input, editing or audio rights, and whether an overlay step cuts. Never the title text a step writes.", .Viewer, "inspect", false))
     out.push(agent_spec("shortcuts.run", "Runs a saved shortcut now, as its key would. It can take inputs to air. Refused if it is off, or needs editing or audio rights that this role lacks.",
         .Operator, "automation", true, [shortcut.clone(), agent_param("selected", .Id, "Input that the shortcut acts on, if shortcuts.list says needsSelection.", true)]))
     out.push(agent_spec("shortcuts.save", "Creates a shortcut under an unused ID, or replaces the name, state and steps of a saved one; its key stays. It runs nothing.",
@@ -255,6 +255,8 @@ priv struct AgentShortcutRow {
     needsSelection: bool
     needsEdit: bool
     needsAudio: bool
+    /// An overlay step of it cuts, whatever its channel is set up with.
+    cuts: bool
 }
 
 @derive(std.Json)
@@ -269,7 +271,7 @@ priv fn agent_shortcuts(s: freemix.protocol.SnapshotMessage) -> AgentShortcuts {
     for row in s.shortcuts {
         items.push(AgentShortcutRow { shortcut: "${row.id}", name: agent_display_name(row.name), enabled: row.enabled,
             key: if row.key is .Some(key) { .Some(freemix.protocol.shortcut_key_text(key)) } else { .None }, osc: row.osc.clone(),
-            runs: freemix.routing.shortcut_run_text(row.run), needsSelection: row.needs_selection, needsEdit: row.needs_edit, needsAudio: row.needs_audio })
+            runs: freemix.routing.shortcut_run_text(row.run), needsSelection: row.needs_selection, needsEdit: row.needs_edit, needsAudio: row.needs_audio, cuts: row.cuts })
     }
     AgentShortcuts { items, total: s.shortcut_count.to_u64() }
 }

@@ -2428,11 +2428,13 @@ pub fn cue_action_to_command(
             let id = resolve_input_target(show, input, selected)?
             .Ok(.TakeWithTransition { input: id, kind: .Fade, duration_frames })
         }
-        .TitleOn { input } => {
+        .TitleOn { input, cut } => {
             let id = resolve_input_target(show, input, selected)?
-            .Ok(.TitleTake { input: id, channel: overlay_step_channel(show, id) ?? show.free_overlay_channel() })
+            // One that cuts takes the free channel, as it always did.
+            let shown: Option<u8> = if cut { .None } else { overlay_step_channel(show, id) }
+            .Ok(.TitleTake { input: id, channel: shown ?? show.free_overlay_channel() })
         }
-        .TitleOff { input } => {
+        .TitleOff { input, .. } => {
             let id = resolve_input_target(show, input, selected)?
             .Ok(.TitleOffAir { input: id })
         }
@@ -2481,7 +2483,7 @@ pub fn cue_action_to_command(
         } else {
             .Ok(.StreamStop { target })
         },
-        .Overlay { channel, input } => {
+        .Overlay { channel, input, .. } => {
             let id = resolve_input_target(show, input, selected)?
             .Ok(.TakeOverlay { channel: channel.to_u8(), source: id })
         }
@@ -2498,7 +2500,7 @@ pub fn cue_action_to_command(
             let id = resolve_input_target(show, input, selected)?
             .Ok(.SelectPreview { input: id })
         }
-        .OverlayOff { channel } => .Ok(overlay_off_step(channel.to_u8())),
+        .OverlayOff { channel, cut } => .Ok(overlay_off_step(channel.to_u8(), cut)),
         .FadeToBlack { active, duration_frames } => .Ok(.SetFadeToBlack { active, duration_frames }),
         .Wait { .. } | .Delay { .. } => .Err(reject_unavailable(
             "action",
@@ -2802,7 +2804,7 @@ fn apply_shortcut_fire(
                 // Guard in execution order. A field's existence must never
                 // change which earlier failing step a browser hears about.
                 let allowed = visible_cue_command(show, command, public_only)?
-                apply_cue_step(mut show, allowed, mut events)?
+                apply_cue_step(mut show, allowed, actions[i].cuts_overlay(), mut events)?
             }
         }
         .Cue { list, operation } => {

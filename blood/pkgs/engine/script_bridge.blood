@@ -90,12 +90,12 @@ pub fn script_action_to_command(
                 }),
             }
         }
-        .OverlayOn { channel, input } => {
+        .OverlayOn { channel, input, .. } => {
             let source = resolve_script_input(show, input)?
             .Ok(.TakeOverlay { channel, source })
         }
-        .OverlayOff { channel } => .Ok(.OverlayOff { channel }),
-        .TitleOn { input, channel } => {
+        .OverlayOff { channel, .. } => .Ok(.OverlayOff { channel }),
+        .TitleOn { input, channel, .. } => {
             let id = resolve_script_input(show, input)?
             .Ok(.TitleTake { input: id, channel })
         }
@@ -116,8 +116,8 @@ pub fn script_action_to_command(
                 value
             })
         }
-        .TitleOff(reference) => {
-            let id = resolve_script_input(show, reference)?
+        .TitleOff { input, .. } => {
+            let id = resolve_script_input(show, input)?
             .Ok(.TitleOffAir { input: id })
         }
         .FadeToBlack { active, frames } => .Ok(.SetFadeToBlack { active, duration_frames: frames }),
@@ -173,11 +173,19 @@ pub fn script_action_to_command(
     }
 }
 
+/// Whether the script asked for a cut by the word.
+priv fn script_cuts(action: freemix.script.ScriptAction) -> bool {
+    match action {
+        .OverlayOn { cut, .. } | .OverlayOff { cut, .. } | .TitleOn { cut, .. } | .TitleOff { cut, .. } => cut,
+        _ => false,
+    }
+}
+
 /// The planner and the committed batch use the same input resolution and reducer.
 priv fn apply_script_action(mut show: ShowState, action: freemix.script.ScriptAction, frame: u64, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
     let command = script_action_to_command(show, action, frame)?
-    let .Some(step) = overlay_step(show, command)? else { return .Ok(()) }
+    let .Some(step) = overlay_step(show, command, script_cuts(action))? else { return .Ok(()) }
     reduce_command(mut show, step, mut events, false)?
     .Ok(())
 }

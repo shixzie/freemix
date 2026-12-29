@@ -14923,9 +14923,9 @@ msgctxt "studio.ad04b598637b"
 msgid "When this cue is done, the next one fires by itself."
 msgstr "عند اكتمال هذه الإشارة تُطلَق الإشارة التالية تلقائيًا."
 
-msgctxt "studio.a102e3f17c2b"
-msgid "Whether the step starts or stops the stream, or mutes or opens the sound."
-msgstr "يحدّد ما إذا كانت الخطوة تبدأ البث أو توقفه، أو تكتم الصوت أو تفتحه."
+msgctxt "studio.f62f7bb6ae9a"
+msgid "Whether the step starts or stops the stream, mutes or opens the sound, or uses the overlay channel's own transition. Without it an overlay cuts."
+msgstr "يحدد هل تبدأ الخطوة البث أو توقفه، أو تكتم الصوت أو تفتحه، أو تستخدم انتقال قناة الطبقة العلوية نفسها. من دونه تظهر الطبقة أو تختفي بقطع مباشر."
 
 msgctxt "studio.c127df231873"
 msgid "Add Step"
@@ -14995,9 +14995,29 @@ msgctxt "studio.d4c76f463480"
 msgid "Remove step"
 msgstr "إزالة الخطوة"
 
-msgctxt "studio.1e63661dd10b"
-msgid "Stream on, or muted"
-msgstr "البث مفعّل أو الصوت مكتوم"
+msgctxt "studio.b904f2eef9ca"
+msgid "Stream on, muted, or with transition"
+msgstr "البث مفعّل أو الصوت مكتوم أو مع انتقال"
+
+msgctxt "studio.3e29a2cdd7f5"
+msgid "With transition"
+msgstr "مع انتقال"
+
+msgctxt "studio.577aeee7d0d0"
+msgid "cuts"
+msgstr "بقطع مباشر"
+
+msgctxt "studio.9a2688a951f7"
+msgid "Overlay on, cut"
+msgstr "إظهار الطبقة العلوية بقطع مباشر"
+
+msgctxt "studio.f81d5ddfc692"
+msgid "Overlay off, cut"
+msgstr "إخفاء الطبقة العلوية بقطع مباشر"
+
+msgctxt "studio.717c18d8a91b"
+msgid "Its overlay steps cut"
+msgstr "خطوات الطبقات العلوية فيه بقطع مباشر"
 
 msgctxt "studio.a69cae6c0a4c"
 msgid "Cue {n}"
@@ -32535,9 +32555,9 @@ msgctxt "studio.bf21a6f41a74"
 msgid "Shows the next queue entries."
 msgstr "يعرض عناصر الطابور التالية."
 
-msgctxt "studio.012b5ed42de4"
-msgid "Saves the transition and its length for this channel. The next take uses it."
-msgstr "يحفظ الانتقال ومدته لهذه القناة. يُستخدم في الإخراج التالي."
+msgctxt "studio.bf083ab3e38b"
+msgid "Saves the transition and its length for this channel. The next take uses it. On the mixes 2 to 16 vMix functions play only a fade; any other transition cuts there."
+msgstr "يحفظ الانتقال ومدته لهذه القناة. يُستخدم في الإخراج التالي. على المزجات من 2 إلى 16 لا تشغّل دوال vMix إلا التلاشي؛ وأي انتقال آخر يكون هناك بقطع مباشر."
 
 msgctxt "studio.2c6f6a83ca2d"
 msgid "Saves position and border. A channel that is on changes at once."

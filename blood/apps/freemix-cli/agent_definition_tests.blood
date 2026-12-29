@@ -160,6 +160,8 @@ priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
         .Preview { input: .Program }, .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 } },
         .FadeToBlack { active: true, duration_frames: 1 }, .FadeToBlack { active: false, duration_frames: 3_600 },
         .Visual { control: freemix.types.VisualParameter { scene: ADT_BIG, layer: 7, key: "tint", index: 0, millionths: 0 } },
+        .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 1 }, input, cut: true }, .TitleOn { input, cut: true },
+        .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 1 }, cut: true }, .TitleOff { input, cut: true },
     ]
 }
 
@@ -207,6 +209,7 @@ test "agent definition: cue steps refuse what their kind does not take" {
         "{'kind':'page','input':'1'}", "{'kind':'page','input':'1','page':-1}", "{'kind':'page','page':1}",
         "{'kind':'cue','list':'1'}", "{'kind':'cut','extra':1}", "{'kind':'run'}", "'cut'",
         "{'kind':'preview'}", "{'kind':'overlay_off','channel':9}", "{'kind':'overlay_off','channel':2,'input':'1'}",
+        "{'kind':'take','input':'1','cut':true}", "{'kind':'cut','cut':true}", "{'kind':'overlay','input':'1','channel':2,'cut':1}",
         "{'kind':'fade_to_black','frames':10}", "{'kind':'fade_to_black','on':true,'frames':0}",
     ] {
         assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "invalid_argument"
@@ -214,6 +217,12 @@ test "agent definition: cue steps refuse what their kind does not take" {
     assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[{'kind':'script'}]}") == "unsupported"
     let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet([.Script { script: 77 }]))
     assert text.contains("\"kind\":\"script\"") && !text.contains("77")
+    // An overlay step that says nothing of a cut plays the transition of its channel.
+    let args = "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[{'kind':'overlay','input':'1','channel':2},{'kind':'overlay_off','channel':2},{'kind':'title_on','input':'1'},{'kind':'title_off','input':'1','cut':false}]}"
+    let .Some(.CueEdit { operation: .AddCue { cue, .. } }) = adt_change("cuesheets.addCue", args) else { assert false; return }
+    let input: freemix.protocol.WireInputTarget = .Input(freemix.protocol.WireInputId { value: 1 })
+    let channel = freemix.protocol.WireOverlayChannelId { number: 2 }
+    assert cue.steps == [.Overlay { channel, input, cut: false }, .OverlayOff { channel, cut: false }, .TitleOn { input, cut: false }, .TitleOff { input, cut: false }]
     assert adt_refusal("cuesheets.replace", "{'list':'1','name':'Main'}") == "invalid_argument"
     assert adt_refusal("cuesheets.reorder", "{'lists':['1','1']}") == "invalid_argument"
     assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':' ','autoFollow':false,'steps':[]}") == "invalid_argument"

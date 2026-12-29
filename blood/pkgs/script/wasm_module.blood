@@ -86,13 +86,13 @@ pub fn WasmCall.args(call: WasmCall) -> Vec<WasmArg> {
             .Cut => [.MaybeInput],
             .Transition => [.Effect, .Number, .MaybeInput],
             .Stinger => [.Number, .Number, .MaybeInput],
-            .Overlay => [.Number, .Input],
-            .TitleOn | .Gain | .Seek | .PageGoto => [.Input, .Number],
+            .Overlay | .OverlayCut => [.Number, .Input],
+            .TitleOn | .TitleOnCut | .Gain | .Seek | .PageGoto => [.Input, .Number],
             .TitleText => [.Input, .Number, .Text],
             .TitleNumber | .TitleAdd => [.Input, .Number, .Number],
             .Clock => [.Text, .Text, .Number],
-            .OverlayOff | .Ftb | .FtbOff | .RecordStart | .RecordStop | .StreamStart | .StreamStop => [.Number],
-            .Preview | .TitleOff | .Mute | .Unmute | .Play | .Pause | .Restart | .PageNext | .PagePrevious
+            .OverlayOff | .OverlayOffCut | .Ftb | .FtbOff | .RecordStart | .RecordStop | .StreamStart | .StreamStop => [.Number],
+            .Preview | .TitleOff | .TitleOffCut | .Mute | .Unmute | .Play | .Pause | .Restart | .PageNext | .PagePrevious
             | .PageFirst | .PageLast => [.Input],
         },
     }

@@ -20,6 +20,7 @@ pub enum CueEditNumber {
 @derive(Copy, Eq, Show, std.Json)
 pub enum CueEditMedia { Play, Pause, Stop, Restart, Next, Previous, Seek { frame: u64 } }
 
+/// `cut` on the four overlay steps: true cuts, false plays the transition that the channel is set up with.
 /// Every step a project can hold. `Script` cannot run from a cue: it is shown
 /// and may stay where it is, but cannot be added.
 @derive(Eq, Show, std.Json)
@@ -27,14 +28,14 @@ pub enum CueEditStep {
     Take { input: WireInputTarget }
     Cut
     Fade { input: WireInputTarget, duration_frames: u32 }
-    TitleOn { input: WireInputTarget }
-    TitleOff { input: WireInputTarget }
+    TitleOn { input: WireInputTarget, cut: bool = false }
+    TitleOff { input: WireInputTarget, cut: bool = false }
     TitleText { input: WireInputTarget, field: u64, text: str }
     TitleNumber { input: WireInputTarget, field: u64, update: CueEditNumber }
     Media { input: WireInputTarget, operation: CueEditMedia }
     Page { input: WireInputTarget, page: u32 }
     Stream { target: u64, on: bool }
-    Overlay { channel: WireOverlayChannelId, input: WireInputTarget }
+    Overlay { channel: WireOverlayChannelId, input: WireInputTarget, cut: bool = false }
     AudioMute { input: WireInputTarget, muted: bool }
     AudioGain { input: WireInputTarget, gain_millidb: i64 }
     Visual { control: freemix.types.VisualParameter }
@@ -43,7 +44,7 @@ pub enum CueEditStep {
     Script { script: u64 }
     Cue { list: u64, cue: u64 }
     Preview { input: WireInputTarget }
-    OverlayOff { channel: WireOverlayChannelId }
+    OverlayOff { channel: WireOverlayChannelId, cut: bool = false }
     /// `active` fades to black, otherwise back from it.
     FadeToBlack { active: bool, duration_frames: u32 }
 }
@@ -118,7 +119,7 @@ priv fn cue_edit_number(n: i64) -> bool { n >= -MAX_CUE_EDIT_NUMBER && n <= MAX_
 
 pub fn CueEditStep.target(step: CueEditStep) -> Option<WireInputTarget> {
     match step {
-        .Take { input } | .Fade { input, .. } | .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. }
+        .Take { input } | .Fade { input, .. } | .TitleOn { input, .. } | .TitleOff { input, .. } | .TitleText { input, .. }
             | .TitleNumber { input, .. } | .Media { input, .. } | .Page { input, .. } | .Overlay { input, .. }
             | .AudioMute { input, .. } | .AudioGain { input, .. } | .Preview { input } => .Some(input),
         _ => .None,
@@ -132,7 +133,7 @@ pub fn CueEditStep.is_valid(step: CueEditStep) -> bool {
         .TitleText { text, .. } => text.len() <= MAX_CUE_EDIT_TEXT_BYTES,
         .TitleNumber { update, .. } => match update { .Set { value } => cue_edit_number(value), .Add { delta } => cue_edit_number(delta) },
         .Stream { target, .. } => target != 0,
-        .Overlay { channel, .. } | .OverlayOff { channel } => channel.number >= 1 && channel.number <= 8,
+        .Overlay { channel, .. } | .OverlayOff { channel, .. } => channel.number >= 1 && channel.number <= 8,
         .AudioGain { gain_millidb, .. } => gain_millidb >= -96_000 && gain_millidb <= 12_000,
         .Visual { control: p } => p.is_valid(),
         .Wait { frames } => frames >= 1 && frames <= MAX_CUE_WAIT_FRAMES,

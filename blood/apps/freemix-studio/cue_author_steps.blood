@@ -84,7 +84,10 @@ priv fn ca_firsted(step: CaStep) -> bool {
 
 priv fn ca_seconded(kind: CaKind) -> bool { kind is .TitleText | .TitleSet | .TitleAdd | .Cue | .Visual }
 
-priv fn ca_switched(kind: CaKind) -> bool { kind is .Stream | .Mute }
+/// The steps that put an overlay on or off. Their switch is on for the channel's transition and off for a cut.
+priv fn ca_overlaid(kind: CaKind) -> bool { kind is .Overlay | .OverlayOff | .TitleOn | .TitleOff }
+
+priv fn ca_switched(kind: CaKind) -> bool { kind is .Stream | .Mute || ca_overlaid(kind) }
 
 /// The step as another kind. A value means something else there, so it goes.
 priv fn ca_turned(step: CaStep, kind: CaKind) -> CaStep {
@@ -113,8 +116,14 @@ priv fn ca_step_form(step: freemix.protocol.CueEditStep) -> CaStep {
             out.kind = .Fade
             out.first = "${duration_frames}"
         }
-        .TitleOn { .. } => out.kind = .TitleOn,
-        .TitleOff { .. } => out.kind = .TitleOff,
+        .TitleOn { cut, .. } => {
+            out.kind = .TitleOn
+            out.on = !cut
+        }
+        .TitleOff { cut, .. } => {
+            out.kind = .TitleOff
+            out.on = !cut
+        }
         .TitleText { field, text, .. } => {
             out.kind = .TitleText
             out.first = text.clone()
@@ -149,8 +158,9 @@ priv fn ca_step_form(step: freemix.protocol.CueEditStep) -> CaStep {
             out.first = "${target}"
             out.on = on
         }
-        .Overlay { channel, .. } => {
+        .Overlay { channel, cut, .. } => {
             out.kind = .Overlay
+            out.on = !cut
             out.first = "${channel.number}"
         }
         .AudioMute { muted, .. } => {
@@ -180,8 +190,9 @@ priv fn ca_step_form(step: freemix.protocol.CueEditStep) -> CaStep {
             out.second = "${cue}"
         }
         .Preview { .. } => out.kind = .Preview,
-        .OverlayOff { channel } => {
+        .OverlayOff { channel, cut } => {
             out.kind = .OverlayOff
+            out.on = !cut
             out.first = "${channel.number}"
         }
         .FadeToBlack { active, duration_frames } => {
@@ -214,8 +225,8 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
     let made: freemix.protocol.CueEditStep = match step.kind {
         .Take => .Take { input },
         .Cut => .Cut,
-        .TitleOn => .TitleOn { input },
-        .TitleOff => .TitleOff { input },
+        .TitleOn => .TitleOn { input, cut: !step.on },
+        .TitleOff => .TitleOff { input, cut: !step.on },
         .Mute => .AudioMute { input, muted: step.on },
         .Kept => {
             let .Some(kept) = step.kept else { return ca_need("Choose what the step does.", "Elige qué hace el paso.") }
@@ -260,12 +271,12 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
         .Overlay => {
             let number = ca_count(step.first) ?? 0
             if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
-            .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input }
+            .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input, cut: !step.on }
         }
         .OverlayOff => {
             let number = ca_count(step.first) ?? 0
             if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
-            .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() } }
+            .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, cut: !step.on }
         }
         .Gain => {
             let gain_millidb = ca_decimal(step.first, 3) ?? 99_999

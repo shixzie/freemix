@@ -11,7 +11,7 @@ priv struct KeyDraft { name: str = "", enabled: bool = true, key: str = "", scop
 priv enum ActionMode { Keep, Steps, Cue, Script }
 
 @derive(Copy, Eq, Show)
-priv enum StepKind { Cut, Take, Fade, Overlay, Title, Play, Pause, Restart, Seek, Script, Preview, OverlayOff, ToBlack, FromBlack }
+priv enum StepKind { Cut, Take, Fade, Overlay, Title, Play, Pause, Restart, Seek, Script, Preview, OverlayOff, ToBlack, FromBlack, OverlayCut, OverlayOffCut }
 
 @derive(Copy, Eq, Show)
 priv enum CueKind { Go, Stop, Back, Skip, Reset }
@@ -218,12 +218,12 @@ priv fn check_step_input(s: KeymapSource, target: freemix.protocol.WireInputTarg
     match target { .Input(id) => s.inputs.any { row => row.id == id.value }, _ => true }
 }
 
-priv fn step_needs_target(kind: StepKind) -> bool { !(kind is .Cut | .Script | .OverlayOff | .ToBlack | .FromBlack) }
+priv fn step_needs_target(kind: StepKind) -> bool { !(kind is .Cut | .Script | .OverlayOff | .OverlayOffCut | .ToBlack | .FromBlack) }
 
 /// What the number field means for a step, or empty text when it is unused.
 priv fn step_number_help(kind: StepKind) -> str {
     match kind {
-        .Fade | .ToBlack | .FromBlack => "Frames, 1 to 3600", .Overlay | .OverlayOff => "Channel, 1 to 8", .Title => "Title field number", .Seek => "Frame",
+        .Fade | .ToBlack | .FromBlack => "Frames, 1 to 3600", .Overlay | .OverlayCut | .OverlayOff | .OverlayOffCut => "Channel, 1 to 8", .Title => "Title field number", .Seek => "Frame",
         .Script => "Script number", _ => "",
     }
 }
@@ -242,8 +242,8 @@ priv fn plan_step(s: KeymapSource, a: ActionDraft) -> Result<freemix.protocol.Wi
             .Some(frames) => .Ok(.Take { input: .Some(target), effect: .Mix(.Fade), duration_frames: frames.to_u32() }),
             .None => .Err("Enter the fade length, 1 to 3600 frames."),
         },
-        .Overlay => match whole(a.number, 1, 8) {
-            .Some(number) => .Ok(.OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input: target }),
+        .Overlay | .OverlayCut => match whole(a.number, 1, 8) {
+            .Some(number) => .Ok(.OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input: target, cut: a.kind == .OverlayCut }),
             .None => .Err("Enter the overlay channel, 1 to 8."),
         },
         .Title => match whole(a.number, 1, std.u64.MAX) {
@@ -267,8 +267,8 @@ priv fn plan_step(s: KeymapSource, a: ActionDraft) -> Result<freemix.protocol.Wi
             .None => .Err("Enter the script number, 1 or more."),
         },
         .Preview => .Ok(.Preview { input: target }),
-        .OverlayOff => match whole(a.number, 1, 8) {
-            .Some(number) => .Ok(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() } }),
+        .OverlayOff | .OverlayOffCut => match whole(a.number, 1, 8) {
+            .Some(number) => .Ok(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, cut: a.kind == .OverlayOffCut }),
             .None => .Err("Enter the overlay channel, 1 to 8."),
         },
         .ToBlack | .FromBlack => match whole(a.number, 1, 3_600) {
@@ -501,7 +501,7 @@ priv fn step_text(s: KeymapSource, step: freemix.protocol.WireCueAction) -> str 
         .Take { input: .None, .. } => "Cut",
         .Take { effect: .Cut, .. } => "Take ${target}",
         .Take { duration_frames, .. } => "Fade to ${target} in ${duration_frames}",
-        .OverlayOn { channel, .. } => "Overlay ${channel.number}: ${target}",
+        .OverlayOn { channel, cut, .. } => "Overlay ${channel.number}: ${target}${if cut { ", cuts" } else { "" }}",
         .TitleText { field, .. } => "Title ${target}, field ${field.value}",
         .Media { operation, .. } => match operation {
             .Play => "Play ${target}", .Pause => "Pause ${target}", .Restart => "Restart ${target}", .Seek { frame } => "Seek ${target} to ${frame}",
@@ -509,7 +509,7 @@ priv fn step_text(s: KeymapSource, step: freemix.protocol.WireCueAction) -> str 
         .Visual { control: p } => "Visual ${p.scene}/${p.layer}/${p.key}/${p.index} = ${designer_decimal(p.millionths, 6)}",
         .RunScript { script } => "Script ${script}",
         .Preview { .. } => "Select ${target} on Preview",
-        .OverlayOff { channel } => "Overlay ${channel.number} off",
+        .OverlayOff { channel, cut } => "Overlay ${channel.number} off${if cut { ", cuts" } else { "" }}",
         .FadeToBlack { active, duration_frames } => if active { "Fade to black in ${duration_frames}" } else { "Fade from black in ${duration_frames}" },
         _ => "Other step",
     }

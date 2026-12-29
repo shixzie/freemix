@@ -26,8 +26,8 @@ priv fn exchange_step(action: freemix.model.CueAction) -> Option<freemix.protoco
         .Cut => .Some(.Take { input: .None, effect: .Cut, duration_frames: 0 }),
         .Take { input } => .Some(.Take { input: .Some(exchange_target(input)), effect: .Cut, duration_frames: 0 }),
         .Fade { input, duration_frames } => .Some(.Take { input: .Some(exchange_target(input)), effect: .Mix(.Fade), duration_frames }),
-        .Overlay { channel, input } => .Some(.OverlayOn {
-            channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: exchange_target(input),
+        .Overlay { channel, input, cut } => .Some(.OverlayOn {
+            channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: exchange_target(input), cut,
         }),
         .TitleText { input, field, text } => .Some(.TitleText {
             input: exchange_target(input), field: freemix.protocol.WireTitleFieldId { value: field }, text: text.clone(),
@@ -41,7 +41,7 @@ priv fn exchange_step(action: freemix.model.CueAction) -> Option<freemix.protoco
         .Visual { control: p } => .Some(.Visual { control: p.clone() }),
         .Script { script } => .Some(.RunScript { script }),
         .Preview { input } => .Some(.Preview { input: exchange_target(input) }),
-        .OverlayOff { channel } => .Some(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() } }),
+        .OverlayOff { channel, cut } => .Some(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, cut }),
         .FadeToBlack { active, duration_frames } => .Some(.FadeToBlack { active, duration_frames }),
         _ => .None,
     }

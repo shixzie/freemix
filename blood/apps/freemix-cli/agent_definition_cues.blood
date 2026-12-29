@@ -32,6 +32,7 @@ priv struct AdStep {
     @std.Json(omit_empty: true) millionths: Option<i64> = .None
     /// Counted from 0.
     @std.Json(omit_empty: true) page: Option<u32> = .None
+    @std.Json(omit_empty: true) cut: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -57,7 +58,7 @@ priv struct AdCueSheet {
     cues: Vec<std.json.Value>
 }
 
-priv const AD_STEPS: str = "Rows {kind, ...}: cut; take, title_on or title_off {input}; fade {input, frames}; title_text {input, field, text}; title_number {input, field, set or add: decimal string}; media {input, action: play|pause|stop|restart|next|previous|seek, frame for seek: decimal string}; page {input: a slideshow, page: from 0}; stream {target, on}; preview {input}; overlay {input, channel}; overlay_off {channel}; fade_to_black {on: false fades back, frames}; audio_mute {input, muted}; audio_gain {input, gainMillidb}; visual {scene, layer, key, index: 0..255, millionths: 0..1000000}; wait {frames}; delay {millis}; cue {list, cue}. IDs are strings; input also takes preview, program or selected."
+priv const AD_STEPS: str = "Rows {kind, ...}: cut; take {input}; title_on or title_off {input, cut}; fade {input, frames}; title_text {input, field, text}; title_number {input, field, set or add: decimal string}; media {input, action: play|pause|stop|restart|next|previous|seek, frame for seek: decimal string}; page {input: a slideshow, page: from 0}; stream {target, on}; preview {input}; overlay {input, channel, cut}; overlay_off {channel, cut}; fade_to_black {on: false fades back, frames}; audio_mute {input, muted}; audio_gain {input, gainMillidb}; visual {scene, layer, key, index: 0..255, millionths: 0..1000000}; wait {frames}; delay {millis}; cue {list, cue}. cut: true cuts, and false or left out plays the transition that the overlay channel is set up with. IDs are strings; input also takes preview, program or selected."
 
 priv fn ad_cue_write(path: str, about: str, more: Vec<AgentParam> = []) -> AgentSpec {
     let params: Vec<AgentParam> = [agent_param("list", .Id, "Cue list ID from cues.list.")]
@@ -123,6 +124,7 @@ priv fn ad_step_members(s: AdStep) -> Vec<str> {
     if s.index.is_some() { out.push("index") }
     if s.millionths.is_some() { out.push("millionths") }
     if s.page.is_some() { out.push("page") }
+    if s.cut.is_some() { out.push("cut") }
     out
 }
 
@@ -130,14 +132,15 @@ priv fn ad_step_members(s: AdStep) -> Vec<str> {
 priv fn ad_step_needs(s: AdStep) -> Vec<str> fails { AgentError } {
     match s.kind {
         "cut" => [],
-        "take" | "title_on" | "title_off" | "preview" => ["input"],
+        "take" | "preview" => ["input"],
+        "title_on" | "title_off" => if s.cut.is_some() { ["input", "cut"] } else { ["input"] },
         "fade" => ["input", "frames"],
         "title_text" => ["input", "field", "text"],
         "title_number" => if s.add.is_some() { ["input", "field", "add"] } else { ["input", "field", "set"] },
         "media" => if (s.action ?? "") == "seek" { ["input", "action", "frame"] } else { ["input", "action"] },
         "stream" => ["target", "on"],
-        "overlay" => ["input", "channel"],
-        "overlay_off" => ["channel"],
+        "overlay" => if s.cut.is_some() { ["input", "channel", "cut"] } else { ["input", "channel"] },
+        "overlay_off" => if s.cut.is_some() { ["channel", "cut"] } else { ["channel"] },
         "fade_to_black" => ["frames", "on"],
         "audio_mute" => ["input", "muted"],
         "audio_gain" => ["input", "gainMillidb"],
@@ -174,14 +177,14 @@ priv fn ad_step_media(s: AdStep) -> freemix.protocol.CueEditMedia fails { AgentE
     }
 }
 
-/// The defaults below are never used: the members were just counted.
+/// The defaults below are never used, but for `cut`: the members were just counted.
 priv fn ad_wire_step(s: AdStep) -> freemix.protocol.CueEditStep fails { AgentError } {
     if ad_step_members(s) != ad_step_needs(s)? { fail agent_bad("steps") }
     match s.kind {
         "cut" => .Cut,
         "take" => .Take { input: ad_step_input(s)? },
-        "title_on" => .TitleOn { input: ad_step_input(s)? },
-        "title_off" => .TitleOff { input: ad_step_input(s)? },
+        "title_on" => .TitleOn { input: ad_step_input(s)?, cut: s.cut ?? false },
+        "title_off" => .TitleOff { input: ad_step_input(s)?, cut: s.cut ?? false },
         "fade" => .Fade { input: ad_step_input(s)?, duration_frames: s.frames ?? 0 },
         "title_text" => .TitleText { input: ad_step_input(s)?, field: ad_step_id(s.field)?, text: s.text.clone() ?? "" },
         "title_number" => {
@@ -192,7 +195,7 @@ priv fn ad_wire_step(s: AdStep) -> freemix.protocol.CueEditStep fails { AgentErr
         "media" => .Media { input: ad_step_input(s)?, operation: ad_step_media(s)? },
         "page" => .Page { input: ad_step_input(s)?, page: s.page ?? 0 },
         "stream" => .Stream { target: ad_step_id(s.target)?, on: s.on ?? false },
-        "overlay" => .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: s.channel ?? 0 }, input: ad_step_input(s)? },
+        "overlay" => .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: s.channel ?? 0 }, input: ad_step_input(s)?, cut: s.cut ?? false },
         "audio_mute" => .AudioMute { input: ad_step_input(s)?, muted: s.muted ?? false },
         "audio_gain" => .AudioGain { input: ad_step_input(s)?, gain_millidb: s.gain_millidb ?? 0 },
         "visual" => .Visual { control: freemix.types.VisualParameter {
@@ -203,7 +206,7 @@ priv fn ad_wire_step(s: AdStep) -> freemix.protocol.CueEditStep fails { AgentErr
         "delay" => .Delay { millis: s.millis ?? 0 },
         "cue" => .Cue { list: ad_step_id(s.list)?, cue: ad_step_id(s.cue)? },
         "preview" => .Preview { input: ad_step_input(s)? },
-        "overlay_off" => .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: s.channel ?? 0 } },
+        "overlay_off" => .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: s.channel ?? 0 }, cut: s.cut ?? false },
         "fade_to_black" => .FadeToBlack { active: s.on ?? false, duration_frames: s.frames ?? 0 },
         _ => fail agent_bad("steps"),
     }
@@ -215,8 +218,14 @@ priv fn ad_step(step: freemix.protocol.CueEditStep) -> AdStep {
     match step {
         .Cut => {},
         .Take { .. } => { out.kind = "take" },
-        .TitleOn { .. } => { out.kind = "title_on" },
-        .TitleOff { .. } => { out.kind = "title_off" },
+        .TitleOn { cut, .. } => {
+            out.kind = "title_on"
+            out.cut = .Some(cut)
+        },
+        .TitleOff { cut, .. } => {
+            out.kind = "title_off"
+            out.cut = .Some(cut)
+        },
         .Fade { duration_frames, .. } => {
             out.kind = "fade"
             out.frames = .Some(duration_frames)
@@ -247,8 +256,9 @@ priv fn ad_step(step: freemix.protocol.CueEditStep) -> AdStep {
             out.target = .Some("${target}")
             out.on = .Some(on)
         },
-        .Overlay { channel, .. } => {
+        .Overlay { channel, cut, .. } => {
             out.kind = "overlay"
+            out.cut = .Some(cut)
             out.channel = .Some(channel.number)
         },
         .AudioMute { muted, .. } => {
@@ -282,8 +292,9 @@ priv fn ad_step(step: freemix.protocol.CueEditStep) -> AdStep {
         },
         .Script { .. } => { out.kind = "script" },
         .Preview { .. } => { out.kind = "preview" },
-        .OverlayOff { channel } => {
+        .OverlayOff { channel, cut } => {
             out.kind = "overlay_off"
+            out.cut = .Some(cut)
             out.channel = .Some(channel.number)
         },
         .FadeToBlack { active, duration_frames } => {

@@ -654,6 +654,10 @@ MCP client entry (the token comes from the client's environment, never from a to
   Cues and shortcuts can also select Preview, take an overlay off and fade to black or back. In a shortcut that is
   `freemix-cli remote HOST:PORT shortcut add 1 Dark do preview:4 overlay-off:2 to-black:25` (`from-black:25` comes back).
   Overlays that a cue, shortcut, trigger or script puts on or takes off use the transition of their channel.
+  A step can say that it cuts instead: in a shortcut `overlay:2:4:cut` and `overlay-off:2:cut`, in Studio's cue editor the
+  switch "With transition", for an agent `cut: true`, and in a script the words `overlay_cut 2, 4`, `overlay_off_cut 2`,
+  `title_on_cut 4, 2` and `title_off_cut 4`. In WebAssembly they are functions of their own beside `overlay` and the others.
+  Cue and shortcut steps that were saved before there was this choice still cut, and the lists say so.
   An overlay that is on or off already as the step asks is left as it is, and the steps after it run.
   An input that is on Preview already may be selected again. While a fade runs nothing can be selected: put
   a wait a few frames longer than the fade first. A cue that another cue fires does not see the Preview which that cue selected.

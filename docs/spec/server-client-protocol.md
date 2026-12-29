@@ -5744,6 +5744,14 @@ implementation). Each part adds its sentence here when it lands.
   carry the overlay `channel` it changes, and each previewed picture says
   with `black` whether Program is black or on its way there. A saved shortcut
   still holds no wait: a timed sequence is a cue or a script.
+  `Overlay`, `OverlayOff`, `TitleOn` and `TitleOff` of `CueEditStep`, and `OverlayOn`
+  and `OverlayOff` of a shortcut's steps, carry a Boolean `cut`, `false` if left out:
+  the step cuts, whatever its channel is set up with. In a project the same steps of
+  `CueAction` carry it, and there a step without it is read as it behaved before:
+  `Overlay`, `TitleOn` and `TitleOff` cut, `OverlayOff` does not. The format's number
+  does not change for it. `CueGoStep.cut` and `ShortcutEntry.cuts` tell everybody. A
+  shortcut in a settings file ends its overlay tokens with `.cut` or `.play`; without
+  either they mean what they meant.
   A build from before this addition cannot read a snapshot that contains one
   of the new steps, so it cannot connect to such a show, although it says
   2.201 too.

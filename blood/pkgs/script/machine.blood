@@ -944,19 +944,19 @@ priv fn build_action(
                 frames,
             })
         }
-        .Overlay => {
+        .Overlay | .OverlayCut => {
             let channel = args.integer("an overlay channel", 0i64, 255i64)?.to_u8()
             let input = args.input()?
-            Result.Ok(ScriptAction.OverlayOn { channel, input })
+            Result.Ok(ScriptAction.OverlayOn { channel, input, cut: verb is Verb.OverlayCut })
         }
-        .OverlayOff => {
+        .OverlayOff | .OverlayOffCut => {
             let channel = args.integer("an overlay channel", 0i64, 255i64)?.to_u8()
-            Result.Ok(ScriptAction.OverlayOff { channel })
+            Result.Ok(ScriptAction.OverlayOff { channel, cut: verb is Verb.OverlayOffCut })
         }
-        .TitleOn => {
+        .TitleOn | .TitleOnCut => {
             let input = args.input()?
             let channel = args.integer("an overlay channel", 0i64, 255i64)?.to_u8()
-            Result.Ok(ScriptAction.TitleOn { input, channel })
+            Result.Ok(ScriptAction.TitleOn { input, channel, cut: verb is Verb.TitleOnCut })
         }
         .TitleText => {
             let input = args.input()?
@@ -977,7 +977,7 @@ priv fn build_action(
                 value,
             })
         }
-        .TitleOff => Result.Ok(ScriptAction.TitleOff(args.input()?)),
+        .TitleOff | .TitleOffCut => Result.Ok(ScriptAction.TitleOff { input: args.input()?, cut: verb is Verb.TitleOffCut }),
         .Ftb | .FtbOff => {
             let frames = args.integer("a duration in frames", 0i64, std.u32.MAX.to_i64())?.to_u32()
             Result.Ok(ScriptAction.FadeToBlack {
