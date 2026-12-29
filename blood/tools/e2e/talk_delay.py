@@ -139,7 +139,7 @@ def measure(held):
     desk.talk(1, True)
     time.sleep(3)
     check("nobody hears anything before the first word", all(ear[k].quiet(1) for k in ("node", "page")) and not phone.loud, [k for k in ("node", "page") if not ear[k].quiet(1)])
-    rows, spoiled, dice = [], 0, random.Random(time.time())
+    rows, spoiled, silent, dice = [], 0, 0, random.Random(time.time())
     for n in range(WORDS + 2):
         began = time.time()
         desk.first, desk.level = None, LOUD
@@ -152,6 +152,8 @@ def measure(held):
         if desk.missing(began) and not desk.why:
             # A word that was not sent whole measures nothing, and may come late into the next one.
             spoiled += 1
+            causes = [cause for at, cause in list(desk.left_out) if at >= began]
+            silent += causes.count(desk.DAEMON) > causes.count(desk.SCRIPT)
             time.sleep(1)
             continue
         if None in late:
@@ -164,6 +166,7 @@ def measure(held):
         for k in range(3):
             r[k] -= 10
     check("words were measured", rows, "%d, and %d left out of the table because blocks of them were not sent; %s" % (len(rows), spoiled, desk.lateness()))
+    check("at most one word was lost because the daemon did not answer in time", silent <= 1, "%d of %d; %s" % (silent, WORDS + 2, desk.lateness()))
     print("  this run: " + ", ".join("%s %.0f" % (way, statistics.median(r[k] for r in rows)) for k, way in enumerate(WAY)))
     desk.level, desk.first = LOUD, None
     time.sleep(6.5)
