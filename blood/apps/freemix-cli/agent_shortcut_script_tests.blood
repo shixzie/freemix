@@ -63,14 +63,17 @@ test "agent shortcut steps: a script runs only if the launch names it, and other
         for (shortcut, grant, words) in refused {
             let no = agt_err(asg_run(shortcut, 5, grant)?, "grant_required")?
             std.r#test.assert_eq("${shortcut} with ${grant}: ${agent_text(no, "message")?}", agent_text(no, "message")?.contains(words), true)
+            // The daemon in memory keeps the commands of the newest session only.
+            assert DtDaemon.commands().is_empty()
         }
         // With an administrator's session it is the same.
         let _ = agt_err(aot_call("shortcuts.run", r#","shortcut":"11","needsEdit":true"#, 5, "automation,edit")?, "grant_required")?
         assert DtDaemon.commands().is_empty() && DtDaemon.revision() == 5
 
         let _ = agt_ok(asg_run(13, 5, "automation")?)?
+        assert DtDaemon.commands().len() == 1 && DtDaemon.revision() == 6
         let _ = agt_ok(asg_run(11, 6, "automation,script:1")?)?
-        assert DtDaemon.commands().len() == 2 && DtDaemon.revision() == 7
+        assert DtDaemon.commands().len() == 1 && DtDaemon.revision() == 7
         // The same call again, from a launch that has lost the grant, gets the receipt and runs nothing.
         let _ = agt_ok(asg_run(11, 6, "automation")?)?
         assert DtDaemon.revision() == 7
