@@ -26,8 +26,9 @@ def samples(path):
 def quarter_peak(x, start, seconds):
     """The true peak of a tone at a quarter of the rate: two neighbours are a quarter turn apart, so they give its size exactly.
     A meter would also hear the edges of a piece that is cut out of a tone."""
-    part = x[int(start * RATE):int((start + seconds) * RATE)]
-    check("%.1f s of sound from %.1f s" % (seconds, start), len(part) == int(seconds * RATE))
+    first, size = round(start * RATE), round(seconds * RATE)
+    part = x[first:first + size]
+    check("%.1f s of sound from %.1f s" % (seconds, start), len(part) == size, "" if len(part) == size else "%d samples of %d" % (len(part), size))
     return db(max(math.hypot(a, b) for a, b in zip(part, part[1:])))
 
 
