@@ -305,8 +305,8 @@ def tar(tree, out, name):
 def promised():
     """The oldest C library and kernel, as the programs state them."""
     text = Path(ROOT, "pkgs/install/release.blood").read_text(encoding="utf-8")
-    glibc = re.search(r'OLDEST_GLIBC: str = "(\d+\.\d+)"', text)
-    kernel = re.search(r"OLDEST_KERNEL: \(u64, u64\) = \((\d+), (\d+)\)", text)
+    glibc = re.search(r'^pub const OLDEST_GLIBC: str = "(\d+\.\d+)"', text, re.M)
+    kernel = re.search(r"^pub const OLDEST_KERNEL: \(u64, u64\) = \((\d+), (\d+)\)", text, re.M)
     if not glibc or not kernel:
         stop("pkgs/install/release.blood does not name the oldest systems")
     return glibc[1], kernel[1] + "." + kernel[2]
@@ -361,8 +361,10 @@ SOURCES = {
 
 def too_new(data, name, packed):
     """One line for each thing that the program asks for and the oldest promised glibc has not. `packed`: packed relocations are no finding."""
-    said, lines = promised()[0], []
-    for version, symbol, library in asked_of_glibc(data, name):
+    said, lines, asked = promised()[0], [], asked_of_glibc(data, name)
+    if not asked:
+        return ["%s names no version of glibc, so nothing shows which one it needs" % name]
+    for version, symbol, library in asked:
         number = re.fullmatch(r"GLIBC_(\d+)\.(\d+)(\.\d+)?", version)
         if version == "GLIBC_ABI_DT_RELR":
             if not packed:

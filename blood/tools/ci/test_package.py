@@ -155,7 +155,8 @@ class OldestGlibc(unittest.TestCase):
         whole = program(OLD)
         bare = bytearray(whole)
         struct.pack_into("<H", bare, 0x3C, 0)
-        for data, why in ((b"", "no 64-bit"), (b"#!/bin/sh\n", "no 64-bit"), (whole[:-1], "broken"), (whole[:64], "broken"), (bytes(bare), "no section table")):
+        for data, why in ((b"", "no 64-bit"), (b"#!/bin/sh\n", "no 64-bit"), (whole[:-1], "broken"), (whole[:64], "broken"), (bytes(bare), "no section table"),
+                          (program({}), "names no version"), (program({"libgcc_s.so.1": {"GCC_3.0": ["_Unwind_Resume"]}}), "names no version")):
             with self.subTest(why=why, size=len(data)):
                 self.assertIn(why, self.judge({"a": data})[1])
 
@@ -180,9 +181,15 @@ class OldestGlibc(unittest.TestCase):
 
 
 class Promise(unittest.TestCase):
-    def test_the_words_of_the_program_say_what_is_promised(self):
-        text = Path(package.ROOT, "pkgs/install/release.blood").read_text(encoding="utf-8")
-        self.assertIn('OLDEST_GLIBC: str = "%s"' % package.promised()[0], text)
+    def test_a_line_in_a_comment_promises_nothing(self):
+        said = 'pub const OLDEST_GLIBC: str = "2.34"\npub const OLDEST_KERNEL: (u64, u64) = (5, 4)\n'
+        old = '// pub const OLDEST_GLIBC: str = "2.17"\n// pub const OLDEST_KERNEL: (u64, u64) = (3, 2)\n'
+        with tempfile.TemporaryDirectory() as root, patch.object(package, "ROOT", root):
+            package.put(root, "pkgs/install/release.blood", (old + said).encode())
+            self.assertEqual(package.promised(), ("2.34", "5.4"))
+            package.put(root, "pkgs/install/release.blood", old.encode())
+            with self.assertRaisesRegex(SystemExit, "does not name the oldest systems"):
+                package.promised()
 
 
 if __name__ == "__main__":

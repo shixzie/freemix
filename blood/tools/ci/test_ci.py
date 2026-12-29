@@ -172,6 +172,25 @@ class Order(unittest.TestCase):
         self.assertEqual(self.ran(steps, fails=["a"]), (["+a", "-a", "+c", "-c"], ["b"]))
 
 
+class Again(unittest.TestCase):
+    """A machine that an earlier run has used."""
+
+    def left(self, slot):
+        """What is in the slot's bin/ after the beginning of SETUP. No tree has arrived, so it ends there, with 90."""
+        with tempfile.TemporaryDirectory() as top:
+            os.makedirs(os.path.join(top, slot, "bin"))
+            with open(os.path.join(top, slot, "bin", "freemix-cli"), "w") as file:
+                file.write("built from another change")
+            text = onhost.SETUP.replace("/root/ws", top).replace("/run-dir", top)
+            ended = subprocess.run(["sh", "-c", text], env=dict(os.environ, S=slot, TREE="none"), capture_output=True, text=True)
+            self.assertEqual(ended.returncode, 90, ended.stderr)
+            return os.listdir(os.path.join(top, slot, "bin"))
+
+    def test_a_change_finds_no_program_of_an_earlier_one(self):
+        self.assertEqual(self.left("change"), [])
+        self.assertEqual(self.left("mine"), ["freemix-cli"])
+
+
 class Outside(unittest.TestCase):
     """A change from outside is data. Nothing in it may run on the computer that holds the key."""
 
