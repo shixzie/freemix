@@ -134,6 +134,19 @@ device under `dry` in show frames from the session's first, `end` exclusive, wit
 the missing `samples`. Both count at most ten seconds of one hole: a device that
 is quiet for longer is idle.
 
+When PipeWire changes its block size during a show, a device's sound has a hole
+of up to about 93 ms at 48 kHz; FreeMix reports the hole. The device's sound
+itself comes later then, and on a busy computer the hole can be longer. Any
+program that opens or closes a sound device can cause such a change. To keep the
+block fixed for a show, set it before the show, as the user whose PipeWire it is:
+
+```text
+pw-metadata -n settings 0 clock.force-quantum 1024
+```
+
+It holds until it is set to 0, or until PipeWire starts again. Setting it can be
+such a change itself, so do not do it on air.
+
 The audio plan shall be flat and preallocated. Parameter changes must not wait on a
 lock. Gain changes interpolate over a configured sample window.
 Plugin latency contributes to delay compensation. A plugin that cannot complete
