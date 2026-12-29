@@ -13,6 +13,8 @@ TEXT = "HH\nHH"
 LEAD = 16
 # Pixels between two rounds: the box must stay empty for more than LEAD pictures, or a round begins in the tail of the last.
 GAP = 48
+# The background is 128 and the letters 255. Coding noise reaches 129.
+INK = 192
 
 
 class Plan:
@@ -41,7 +43,7 @@ def run(*words):
 
 
 def new_show(name, rate):
-    """Program is a black colour, so whatever has ink is the title."""
+    """Program is one grey, luma 128, so whatever is much brighter is the title."""
     bundle = "%s/%s.freemix" % (ROOT, name)
     run(BIN + "/freemix-cli", "new", bundle)
     with open(bundle + "/project.json") as f: whole = json.load(f)
@@ -66,7 +68,7 @@ def credits(d, roll):
                   "fitMin": 0, "widthPermille": 1000, "maxLines": 0, "ellipsis": "",
                   "outline": {"color": white, "width": 2}, "shadow": {"color": white, "x": 0, "y": SHADOW}},
         "content": {"kind": "ticker", "field": "1", "right": False, "roll": roll, "speed": SPEED, "gap": GAP, "atMs": "0"}}}, "edit")
-    page = d.agent("designs.elements", {"title": str(TITLE)})
+    page = d.agent("designs.elements", {"title": str(TITLE), "at": d.agent("designs.get", {"title": str(TITLE)})["revision"]})
     content = page["rows"][0]["content"]
     need(content["roll"] == roll and content["right"] is False, "the design is read back as %r" % content)
 
@@ -79,7 +81,7 @@ def ended(d, seconds=1.0):
     link = Control(d.control, d.keys["admin"])
     try: said = [body for kind, body in link.told(seconds) if kind == "InputAvailability"]
     finally: link.close()
-    return [row["value"] for row in said[-1].get("ended_rolls", [])] if said else None
+    return said[-1].get("ended_rolls", []) if said else None
 
 
 def hears(d, want, what, limit=20):
@@ -94,7 +96,7 @@ def pictures(path, rate):
     need(rows and len(raw) == len(rows) * W * H, "%d pictures and %d bytes" % (len(rows), len(raw)))
     out = {}
     for i, at in enumerate(rows):
-        ink = [y for y in range(H) if max(raw[(i * H + y) * W:(i * H + y + 1) * W]) > 128]
+        ink = [y for y in range(H) if max(raw[(i * H + y) * W:(i * H + y + 1) * W]) > INK]
         out[round(float(at.strip(",")) * rate[0] / rate[1])] = (ink[0], ink[-1]) if ink else None
     return out
 
