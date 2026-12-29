@@ -37938,3 +37938,7 @@ msgstr "يستبدل Guides set كل خطوط الإرشاد، حتى ما ضب�
 msgctxt "cli.725ed2e1a36a"
 msgid "refused if the show has changed since revision N of guides list."
 msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."
+
+msgctxt "studio.05f11235f886"
+msgid "This script does something that your key may not do. Take that part out, or ask an administrator to save it."
+msgstr "يفعل هذا البرنامج النصي شيئًا لا يسمح به مفتاحك. أزِل ذلك الجزء، أو اطلب من مسؤول حفظه."

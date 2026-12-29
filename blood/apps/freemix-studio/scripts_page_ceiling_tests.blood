@@ -1,0 +1,24 @@
+namespace freemix_studio_main
+
+// `srt_*` are the Scripts page and its session from their own tests.
+
+test "script page: a script that may do more than its author is refused with what to do next, not with a code" {
+    provide { freemix.client.ClientTransport.Memory } {
+        // Graphics may save scripts, but may not cut.
+        let r = srt_open(.Graphics, [srt_row(1, "Opening")])?
+        r.page.state.path = "/shows/cut.txt"
+        assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str("cut\n")))
+        let sent = srt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].payload is .SetScript { .. }
+        // As the daemon answers: the word is in the field, the code only says "forbidden".
+        srt_reject(sent[0], "forbidden", "capability_not_permitted")?
+        assert srt_serve(mut r)?.is_empty() && !scripts_page_open(r.page.state)
+        let said = r.page.state.note.clone()
+        std.test.assert_eq("English", said.en, "This script does something that your key may not do. Take that part out, or ask an administrator to save it.")
+        std.test.assert_eq("Spanish", said.es, "Este guion hace algo que tu clave no puede hacer. Quita esa parte o pide a un administrador que lo guarde.")
+        // What was typed is still there to be saved again.
+        assert r.page.state.path == "/shows/cut.txt"
+        // A role that may not save at all still hears that.
+        assert scripts_page_issue("permission_denied").en == "This key may not do that."
+    }
+}

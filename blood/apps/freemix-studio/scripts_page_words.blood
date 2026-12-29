@@ -7,6 +7,9 @@ namespace freemix_studio_main
 priv fn scripts_page_issue(token: str) -> freemix.ui.GuideText {
     match token {
         "permission_denied" | "forbidden" | "role_denied" => freemix.ui.guide_text("This key may not do that.", "Esta clave no puede hacer eso."),
+        // The key may save scripts, but not this one. Which order it is about stays in the daemon's message.
+        "capability_not_permitted" => freemix.ui.guide_text("This script does something that your key may not do. Take that part out, or ask an administrator to save it.",
+            "Este guion hace algo que tu clave no puede hacer. Quita esa parte o pide a un administrador que lo guarde."),
         "script_missing" | "script_removed" | "not_found" => freemix.ui.guide_text("The project no longer has this script.", "El proyecto ya no tiene este guion."),
         "script_module_missing" => freemix.ui.guide_text("The project folder no longer has the module of this script. Save the .wasm file again.", "La carpeta del proyecto ya no tiene el módulo de este guion. Guarda otra vez el archivo .wasm."),
         "script_module_damaged" => freemix.ui.guide_text("The module of this script is damaged in the project folder. Save the .wasm file again.", "El módulo de este guion está dañado en la carpeta del proyecto. Guarda otra vez el archivo .wasm."),
