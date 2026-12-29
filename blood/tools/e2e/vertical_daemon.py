@@ -92,7 +92,8 @@ def reference_edits(plan, show, screens):
         need(d.agent("scenes.layers", scene).get("reference") == settings, f"missing {fit} on readback")
         displays(d, corner, B)
     d.agent("scenes.clearReference", scene, "edit")
-    need("reference" not in d.agent("scenes.layers", scene), "clearReference did not restore absolute pixels")
+    # The tool's schema promises the field: null is a scene without a reference size.
+    need(d.agent("scenes.layers", scene).get("reference", "missing") is None, "clearReference did not restore absolute pixels")
     displays(d)
     d.stop()
     print("PASS Fit, Fill and clearReference on clean and guided displays", flush=True)

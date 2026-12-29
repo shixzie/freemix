@@ -1,0 +1,297 @@
+namespace freemix_cli_main
+
+// Every tool's answer against its own schema, with no show and no daemon. Of each
+// schema an answer is made and read into the record that the tool answers with; what
+// that record writes again has to fit the schema. A field that the record leaves out
+// when it is empty, but that the schema promises, is missing then. A field that the
+// record writes and the schema does not know, or a null that it forbids, is named too.
+//
+// Not seen here: a field with `omit_empty` that the schema does not know at all, for
+// an empty one is never written. Such a field needs a sample of its own, or no
+// `omit_empty`: then null is written, and found.
+
+@derive(Copy, Eq, Show)
+priv enum AasKind {
+    /// Everything is there, with one row in each list.
+    Full
+    /// What may be left out is left out, what may be null is null, one such row in each list.
+    Lean
+    /// The same with empty lists.
+    Bare
+}
+
+priv const AAS_KINDS: [AasKind; 3] = [.Full, .Lean, .Bare]
+
+/// Answers that are put together by hand. `sources.list` has its samples in
+/// admission_desk_tests.blood; the receipt of the other two is checked below.
+priv const AAS_BY_HAND: [str; 3] = ["sources.list", "keys.set", "keys.remove"]
+
+/// A text that the field's record takes.
+priv fn aas_word(name: str) -> str {
+    match name {
+        "fit" => "Fit",
+        "trigger" => "Toggle",
+        "cycle" => "Loop",
+        "group" => "A",
+        "blend" => "Normal",
+        "reason" => "Loading",
+        "curve" => "Straight",
+        "master" | "red" | "green" | "blue" => "0,0 10000,10000",
+        "hue_hue" | "hue_saturation" | "luma_saturation" => "0,0",
+        _ => "text",
+    }
+}
+
+/// A value for a field whose schema says nothing of it.
+priv fn aas_any(name: str) -> std.json.Value {
+    match name {
+        "source" => agent_string("Level"),
+        "tap" => agent_string("Program"),
+        _ => std.json.Value.from_u64(0),
+    }
+}
+
+priv fn aas_required(schema: std.json.Value, name: str) -> bool {
+    let .Some(required) = schema.get_view("required") else { return false }
+    for i in 0..required.len() { if (required.at(i) catch { _ => .Null }).as_str() == .Some(name.clone()) { return true } }
+    false
+}
+
+priv fn aas_object(schema: std.json.Value, kind: AasKind) -> std.json.Value {
+    let out = std.json.object()
+    if schema.get_view("properties") is .Some(properties) && properties is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if kind != .Full && !aas_required(schema, name) { continue }
+            out.push(name, aas_value(values.get(i), name, kind))
+        }
+    }
+    out.finish()
+}
+
+/// An answer that a schema allows. Knows what `agent_answer_schema` writes.
+priv fn aas_value(schema: std.json.Value, name: str, kind: AasKind) -> std.json.Value {
+    let .Some(kinds) = schema.get_view("type") else { return aas_any(name) }
+    if kind != .Full && kinds.is_array() { return .Null }
+    let first = if kinds.is_array() { kinds.at(0) catch { _ => .Null } } else { kinds.clone() }
+    let what = first.as_str() ?? ""
+    match what {
+        "object" => aas_object(schema, kind),
+        "array" => {
+            let rows = std.buf.new<std.json.Value>()
+            if kind != .Bare && schema.get_view("items") is .Some(item) { rows.push(aas_value(item, name, kind)) }
+            .List { items: move rows }
+        },
+        "integer" => std.json.Value.from_u64(1),
+        "boolean" => .Bool { value: true },
+        _ => agent_string(if schema.get_view("pattern").is_some() { "1" } else { aas_word(name) }),
+    }
+}
+
+/// Reads an answer into its record, and gives back what the record writes.
+priv fn aas_lap<T: std.Json>(sent: std.json.Value) -> std.json.Value fails { AgentError } {
+    let record = std.json.decode<T>(sent.encode()) catch { e => fail agent_error("not_read", "${e.field ?? "?"} at ${e.at}: ${e.expected}") }
+    agent_value(record)?
+}
+
+/// The surface desk's page goes through what takes the wire's own fields away.
+priv fn aas_surfaces(sent: std.json.Value) -> std.json.Value fails { AgentError } {
+    let page = std.json.object()
+    page.push("server", agent_value(gxt_server())?)
+    page.push("request_id", agent_string("r1"))
+    if sent is .Object { keys, values } { for i in 0..keys.len() { page.push(keys.get(i), values.get(i)) } }
+    let text = page.finish().encode()
+    let read = std.json.decode<freemix.protocol.SurfaceDeskMessage>(text) catch { e => fail agent_error("not_read", "${e.field ?? "?"} at ${e.at}: ${e.expected}") }
+    agent_surface_data(read)?
+}
+
+/// One line for each record that a tool answers with. A new tool comes in here too.
+priv fn aas_answer(path: str, sent: std.json.Value) -> std.json.Value fails { AgentError } {
+    match path {
+        "show.get" => aas_lap<AgentShowView>(sent)?,
+        "inputs.list" => aas_lap<AgentInputPage>(sent)?,
+        "inputs.get" => aas_lap<AgentInputView>(sent)?,
+        "mixes.list" => aas_lap<AgentMixList>(sent)?,
+        "overlays.list" => aas_lap<AgentOverlayList>(sent)?,
+        "playlist.get" => aas_lap<AgentPlaylistPage>(sent)?,
+        "outputs.get" => aas_lap<AgentOutputView>(sent)?,
+        "streams.services" => aas_lap<AgentServices>(sent)?,
+        "streams.compare" => aas_lap<AgentCompared>(sent)?,
+        "cues.list" => aas_lap<AgentCueIndex>(sent)?,
+        "cues.get" => aas_lap<AgentCueSheet>(sent)?,
+        "cues.preview" => aas_lap<AgentCuePreview>(sent)?,
+        "clocks.list" => aas_lap<AgentClockPage>(sent)?,
+        "feeds.mappings" | "data.mappings" => aas_lap<AgentFeedMappings>(sent)?,
+        "feeds.sources" | "data.sources" => aas_lap<AgentFeedSources>(sent)?,
+        "data.preview" => aas_lap<AgentDataPreview>(sent)?,
+        "scripts.list" => aas_lap<AgentScripts>(sent)?,
+        "scripts.get" => aas_lap<AgentScriptDetail>(sent)?,
+        "scripts.log" => aas_lap<AgentScriptLog>(sent)?,
+        "iso.status" => aas_lap<AgentIso>(sent)?,
+        "titles.list" | "titles.takeable" => aas_lap<GxTitles>(sent)?,
+        "titles.get" => aas_lap<GxTitle>(sent)?,
+        "scenes.proposeKey" => aas_lap<GxKeyProposal>(sent)?,
+        "scenes.list" => aas_lap<GxScenes>(sent)?,
+        "scenes.layers" => aas_lap<GxLayers>(sent)?,
+        "animation.tracks" => aas_lap<GxTracks>(sent)?,
+        "animation.targets" => aas_lap<GxTargets>(sent)?,
+        "sets.list" | "sets.live" => aas_lap<GxSets>(sent)?,
+        "sets.layers" => aas_lap<GxSetLayers>(sent)?,
+        "sets.presets" => aas_lap<GxPresets>(sent)?,
+        "sets.cameras" => aas_lap<GxCameras>(sent)?,
+        "mixer.get" => aas_lap<AgentAudioStrips>(sent)?,
+        "mixer.meters" => aas_lap<AgentLevels>(sent)?,
+        "mixer.buses" => aas_lap<AgentAudioBuses>(sent)?,
+        "mixer.patch" => aas_lap<AgentAudioPatch>(sent)?,
+        "mic.get" => aas_lap<AgentAudioMics>(sent)?,
+        "plugins.get" => aas_lap<AgentAudioChains>(sent)?,
+        "plugins.parameters" => aas_lap<AgentAudioParameters>(sent)?,
+        "replay.status" => aas_lap<AgentReplayStatus>(sent)?,
+        "replay.decks" => aas_lap<AgentReplayDecks>(sent)?,
+        "replay.events" => aas_lap<AgentReplayEvents>(sent)?,
+        "replay.lists" => aas_lap<AgentReplayLists>(sent)?,
+        "replay.list" => aas_lap<AgentReplayListPage>(sent)?,
+        "reels.list" => aas_lap<AgentReelRows>(sent)?,
+        "reels.get" => aas_lap<AgentReelDetail>(sent)?,
+        "replay.bins" => aas_lap<AgentReplayBins>(sent)?,
+        "grades.targets" | "grades.layers" => aas_lap<AuGradeRows>(sent)?,
+        "grades.library" => aas_lap<AuGrades>(sent)?,
+        "grades.luts" => aas_lap<AuLuts>(sent)?,
+        "grades.preview" => aas_lap<AuPreview>(sent)?,
+        "overlayDesk.channels" => aas_lap<AuOverlayChannels>(sent)?,
+        "overlayDesk.queue" => aas_lap<AuOverlayQueue>(sent)?,
+        "overlayDesk.sources" => aas_lap<AuOverlaySources>(sent)?,
+        "overlayDesk.outputs" => aas_lap<AuOverlayOutputs>(sent)?,
+        "dsp.get" => aas_lap<AuDsp>(sent)?,
+        "audioRoutes.get" => aas_lap<AuRoutes>(sent)?,
+        "cuesheets.get" => aas_lap<AdCueSheet>(sent)?,
+        "medialists.list" | "medialists.live" => aas_lap<AdLists>(sent)?,
+        "medialists.get" => aas_lap<AdListSheet>(sent)?,
+        "triggers.list" => aas_lap<AdTriggerInputs>(sent)?,
+        "triggers.get" => aas_lap<AdTriggerSheet>(sent)?,
+        "designs.get" => aas_lap<AdDesign>(sent)?,
+        "designs.elements" | "designs.fields" | "designs.groups" => aas_lap<AdDesignPage>(sent)?,
+        "browser.list" => aas_lap<AgentBrowserPages>(sent)?,
+        "stats.get" => aas_lap<freemix.protocol.StatisticsPage>(sent)?,
+        "alerts.list" | "alerts.ack" | "alerts.silence" | "alerts.unsilence" => aas_lap<AgentAlerts>(sent)?,
+        "alerts.rules" | "alerts.rule_set" | "alerts.rule_reset" => aas_lap<AgentRules>(sent)?,
+        "support.read" | "support.bundle" => aas_lap<AgentBundle>(sent)?,
+        "relay.nodes" | "relay.approve" | "relay.revoke" => aas_lap<AgentRelayNodes>(sent)?,
+        "telestrator.list" => aas_lap<AgentDrawBoards>(sent)?,
+        "telestrator.people" => aas_lap<AgentDrawCrowds>(sent)?,
+        "shortcuts.list" => aas_lap<AgentShortcuts>(sent)?,
+        "ptz.list" => aas_lap<AgentPtzCameras>(sent)?,
+        "keys.list" => aas_lap<AgentKeys>(sent)?,
+        "installation.check" => aas_lap<DoctorJson>(sent)?,
+        "keys.test" => aas_lap<AgentKeyTest>(sent)?,
+        "multiview.get" => aas_lap<AgentMultiviews>(sent)?,
+        "delays.list" => aas_lap<AgentDelays>(sent)?,
+        "control.status" => aas_lap<ControllerView>(sent)?,
+        "pages.get" => aas_lap<PageShown>(sent)?,
+        "pages.list" => aas_lap<SlideRows>(sent)?,
+        "data.refresh" | "data.select" | "data.hold" | "data.resume" => aas_lap<AgentDataTaken>(sent)?,
+        "data.grants" => aas_lap<AgentFeedGrants>(sent)?,
+        "data.test" => aas_lap<AgentFeedTest>(sent)?,
+        "data.add" | "data.map" | "data.remove" => aas_lap<AgentFeedKept>(sent)?,
+        "scripts.try" => aas_lap<AgentTrial>(sent)?,
+        "scripts.wat" => aas_lap<AgentWat>(sent)?,
+        "scripts.send" => aas_lap<AgentScriptModule>(sent)?,
+        "outputs.still" => aas_lap<StillReceipt>(sent)?,
+        "outputs.routes" => aas_lap<AgentRoutes>(sent)?,
+        "devices.displays" => aas_lap<AgentDisplays>(sent)?,
+        "diagnostics.get" => aas_lap<AgentDiagnostics>(sent)?,
+        "access.status" | "access.revoke" | "access.cancelPairing" => aas_lap<AgentWebAccess>(sent)?,
+        "guests.list" => aas_lap<AgentGuests>(sent)?,
+        "guests.admit" | "guests.allow" | "guests.remove" | "guests.say" => aas_lap<AgentGuestDone>(sent)?,
+        "titles.preview" => aas_lap<AgentTitlePreview>(sent)?,
+        "sip.list" | "sip.answer" | "sip.hold" | "sip.hangup" | "sip.dial" | "sip.press" | "sip.keys" | "sip.music" => aas_lap<AgentPhones>(sent)?,
+        "surfaces.list" => aas_surfaces(sent)?,
+        _ => fail agent_error("not_named", "aas_answer does not name the record of this tool"),
+    }
+}
+
+/// A row that goes out without its nulls, as it goes out.
+priv fn aas_lean_row(path: str, sent: std.json.Value) -> std.json.Value fails { AgentError } {
+    ad_lean(match path {
+        "cuesheets.get" => aas_lap<AdCue>(sent)?,
+        "triggers.get" => aas_lap<AdTrigger>(sent)?,
+        "designs.elements" => aas_lap<AdElement>(sent)?,
+        "designs.fields" => aas_lap<AdField>(sent)?,
+        "designs.groups" => aas_lap<AdGroup>(sent)?,
+        _ => fail agent_error("not_named", "aas_lean_row does not name this row"),
+    })
+}
+
+/// The tools with such rows, and the list they stand in.
+priv const AAS_LEAN_ROWS: [(str, str); 5] = [("cuesheets.get", "cues"), ("triggers.get", "rules"), ("designs.elements", "rows"), ("designs.fields", "rows"), ("designs.groups", "rows")]
+
+priv fn aas_schema(fields: str) -> std.json.Value {
+    let r = AgentShape { text: "{${fields}}", at: 0 }
+    shape_type(mut r, "").0
+}
+
+/// What is wrong with an answer that was made of `schema`, or "".
+priv fn aas_told(schema: std.json.Value, shown: Result<std.json.Value, AgentError>) -> str {
+    match shown {
+        .Ok(value) => agt_misfit(schema, value, "answer"),
+        .Err(e) => "${e.code}: ${e.message}",
+    }
+}
+
+test "agent answers: the record of every tool writes what its schema promises, full, lean and empty" {
+    let bad: Vec<str> = []
+    let ran: u64 = 0
+    for spec in agent_catalogue() {
+        let own = agent_answer_fields(spec.path)
+        if own.is_empty() || AAS_BY_HAND.to_vec().contains(spec.path) { continue }
+        let schema = aas_schema(own)
+        for kind in AAS_KINDS {
+            let sent = aas_value(schema, "", kind)
+            std.r#test.assert_eq("${spec.path}, the ${kind} answer that was made", agt_misfit(schema, sent, "sent"), "")
+            let why = aas_told(schema, (try aas_answer(spec.path, sent)))
+            if !why.is_empty() { agent_problem(mut bad, spec.path, "${kind}: ${why}") }
+        }
+        ran += 1
+    }
+    agent_none("answers against their schemas", bad)
+    std.r#test.assert_eq("the records of ${ran} tools were read, at least 131", ran >= 131, true)
+}
+
+test "agent answers: a row that goes out without its nulls fits its schema" {
+    let bad: Vec<str> = []
+    for row in AAS_LEAN_ROWS {
+        let schema = aas_schema(agent_answer_fields(row.0)).get("properties")?.get(row.1)?.get("items")?
+        for kind in AAS_KINDS {
+            let why = aas_told(schema, (try aas_lean_row(row.0, aas_value(schema, "", kind))))
+            if !why.is_empty() { agent_problem(mut bad, row.0, "${kind} row: ${why}") }
+        }
+    }
+    agent_none("rows against their schemas", bad)
+}
+
+test "agent answers: receipts fit the schema of a change" {
+    let change = agent_answer_schema(agent_spec("outputs.group", "", .Operator, "stream", true)).0
+    let plain = agent_annotate("outputs.group", gxt_server(), 7, agent_receipt("agent-1", "key-1", .None, [], .None))?
+    std.r#test.assert_eq("a receipt", agt_misfit(change, plain, "receipt"), "")
+    let group = agent_annotate("outputs.group", gxt_server(), 7, agent_receipt("agent-1", "key-1", .Some(7), [ogx_row(1), ogx_row(2)], .None))?
+    std.r#test.assert_eq("a receipt with a frame and two outputs", agt_misfit(change, group, "receipt"), "")
+    let keys = agent_answer_schema(agent_spec("keys.set", "", .Viewer, "edit", true)).0
+    std.r#test.assert_eq("the receipt of a key", agt_misfit(keys, agent_key_receipt("key-1", "v2"), "receipt"), "")
+}
+
+@derive(std.Json)
+priv struct AasLeft { kept: u32, @std.Json(omit_empty: true) size: Option<u32> = .None }
+
+@derive(std.Json)
+priv struct AasNull { kept: u32, size: Option<u32> = .None }
+
+test "agent answers: the check names a field that is left out, one that is null and one that nobody declared" {
+    let promised = aas_schema("kept:int, size:int?")
+    let maybe = aas_schema("kept:int, size?:int")
+    let silent = aas_schema("kept:int")
+    std.r#test.assert_eq("left out", aas_told(promised, (try aas_lap<AasLeft>(aas_value(promised, "", .Lean)))), "answer.size is missing")
+    std.r#test.assert_eq("null", aas_told(maybe, (try aas_lap<AasNull>(aas_value(maybe, "", .Lean)))), "answer.size is null, not \"integer\"")
+    std.r#test.assert_eq("not declared", aas_told(silent, (try aas_lap<AasNull>(aas_value(silent, "", .Lean)))), "answer.size is not described")
+    std.r#test.assert_eq("as declared", aas_told(maybe, (try aas_lap<AasLeft>(aas_value(maybe, "", .Lean)))), "")
+    assert aas_told(aas_schema("kept:text"), (try aas_lap<AasLeft>(aas_value(aas_schema("kept:text"), "", .Full)))).starts_with("not_read: ")
+}

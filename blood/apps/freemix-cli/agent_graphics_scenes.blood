@@ -83,7 +83,8 @@ priv struct GxLayers {
     total: u32
     next: Option<u32>
     layers: Vec<GxLayer>
-    @std.Json(omit_empty: true) reference: Option<freemix.types.SceneReference>
+    /// Null when positions are pixels of the scene as it is.
+    reference: Option<freemix.types.SceneReference>
 }
 
 @derive(std.Json)

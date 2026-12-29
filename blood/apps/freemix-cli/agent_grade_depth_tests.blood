@@ -78,4 +78,10 @@ test "grade scopes: agents ask for a wiped still and read the picture and four s
     let text = reply.data.encode()
     assert reply.revision == 9 && text.contains(std.enc.base64_str(png, .Standard)) && text.contains("\"luma\":[0,0,0,0,0,77,0") && text.contains("\"side\":\"saved\"")
     assert text.len() < AGENT_OUTPUT_BYTES / 2
+    // Without keyframes `keyed` is null. With them it holds what they give in this picture.
+    std.r#test.assert_eq("without keyframes, by its schema", agt_shown("grades.preview", reply.data) == text && text.contains("\"keyed\":null"), true)
+    picture.head.keyed = .Some(picture.head.values)
+    let moving = au_preview_data(args, picture)?
+    std.r#test.assert_eq("with keyframes, by its schema", agt_shown("grades.preview", moving) == moving.encode(), true)
+    assert agent_int(moving.get("keyed")?, "contrast")? == 1_000
 }
