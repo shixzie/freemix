@@ -9,6 +9,10 @@ Debian 12, Ubuntu 24.04 and Arch. On Ubuntu 22.04 and AlmaLinux 9 the programs s
 the FFmpeg of Ubuntu 22.04 is too old. FreeMix does not run on Alpine or another system
 with musl.
 
+The virtual microphone needs this version or a newer one on PipeWire 1.0.5 (Ubuntu 24.04);
+before, it was silent there. It was tried with PipeWire 1.4.2 (Debian 13) on x86-64 and
+arm64, and on arm64 with 0.3.65 (Debian 12) and 1.0.5, both only with a small picture.
+
 ## Package
 
     apt install ./freemix.deb            # Debian, Ubuntu; brings FFmpeg and the time zones
@@ -35,6 +39,11 @@ Fedora's own `ffmpeg-free` lacks H.264 encoding with x264, which every recording
 stream needs. Install `ffmpeg` from RPM Fusion (`dnf swap ffmpeg-free ffmpeg
 --allowerasing`). Ubuntu's Chromium is a snap, which FreeMix cannot use for web pages;
 install the `.deb` file of Google Chrome from google.com/chrome. The snap can stay.
+
+No package holds `freemix-fx-host`, the helper for visual effects, so far. Built from the
+sources, it needs `libegl1` (Fedora: `mesa-libEGL`), and for FFGL plug-ins also `libglew2.2`
+(Fedora: `libGLEW`), which the package only suggests. ISF shaders do without the second.
+Debian forky and Ubuntu 26.10 have only `libglew2.3`, with which FFGL plug-ins do not work yet.
 
 ## Archive
 
@@ -201,6 +210,19 @@ Every program looks for FreeMix's other programs in its own folder, and for data
 `--browser-helper` comes first. `FREEMIX_LOCALE_DIR`, with an absolute path, is
 used only if the installation has no such data. The current folder and `PATH` are never
 searched for them. FFmpeg and other programs of the system come from `PATH`.
+
+## Displays
+
+Program or another picture can fill a display of an X11 desktop: add
+`--display-output display=index:0,source=program` to the options. No package is needed
+for it. freemixd must be told which desktop, by `DISPLAY` and `XAUTHORITY`, and be allowed
+to read the file that `XAUTHORITY` names. The system service has neither. Start freemixd
+from a terminal of that desktop, or use the service of your own session, after
+
+    systemctl --user import-environment DISPLAY XAUTHORITY
+
+Without them freemixd refuses to start and names the reason. With
+`--display-presenter-if-available` it starts anyway, without the displays.
 
 ## Web pages and memory
 

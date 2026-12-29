@@ -1,0 +1,28 @@
+namespace freemix.api
+
+test "ControlApi transition: a named input goes out as one command with the revision and the key of the request" {
+    let caller = test_caller()
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Http.Client { base: "http://local" }
+            let take = ApiTransitionRequest { kind: "vertical_slide", duration_ms: .Some(417), input: .Some(3), expected_revision: .Some(22), idempotency_key: .Some("one") }
+            AuthorityProbe.set_snapshot(api_snapshot(22))
+            let ack = client.switch_transition(take, Option<str>.Some("Bearer test-token"))?
+            let sent = AuthorityProbe.commands()
+            assert ack.accepted && sent.len() == 1 && sent[0].id == ack.id && sent[0].expected_revision == .Some(22)
+            assert sent[0].payload == .TakeInput { input: api_id(3), kind: .Some(.VerticalSlide), duration_frames: 13 }
+            // The show has changed: the authority refuses the one command, and no part of it is sent again.
+            AuthorityProbe.set_snapshot(api_snapshot(23))
+            AuthorityProbe.set_reject(.Some("revision_conflict"))
+            assert transition_status(take) == 409
+            let after = AuthorityProbe.commands()
+            assert after.len() == 2 && after[1] == sent[0]
+            // No input 0, no cut, and a Stinger only takes what is on Preview.
+            for bad in [ApiTransitionRequest { input: .Some(0) }, ApiTransitionRequest { kind: "cut", input: .Some(3) },
+                ApiTransitionRequest { kind: "stinger_4", input: .Some(3), expected_revision: .Some(23) }] {
+                assert transition_status(bad) == 400
+            }
+            assert AuthorityProbe.commands().len() == 2
+        }
+    }
+}

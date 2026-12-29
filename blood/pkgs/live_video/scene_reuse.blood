@@ -394,7 +394,7 @@ priv fn title_facts(mut facts: SceneFacts, cache: Cache, show: freemix.engine.Sh
     let scene = show.titles[t].runtime.scene.clone()
     let readings = if freemix.engine.has_production_clock(show, scene) { freemix.engine.bind_production_clocks(show, mut scene, show.utc_ms) } else { "" }
     let phase = playback.animation_phase()
-    let moment = scene.moment(playback.scene_time_ms, phase, .Some(playback.phase_elapsed_ms))
+    let moment = scene.moment(playback.scene_time_ms, phase, .Some(playback.phase_elapsed_ms), playback.parts)
     facts.list.push(.Title { scene: move scene, moment: move moment, readings: move readings, assets: cache.asset_revision })
     true
 }

@@ -61,7 +61,7 @@ pub fn relay_page_text(page: freemix.protocol.RelayDeskMessage) -> str {
     for n in page.nodes {
         let words: Vec<str> = []
         for s in n.sources { words.push(s.token()) }
-        out.push("paired ${n.node} ${n.code} ${std.text.join(words, ",")} ${if n.online { "online offers=${n.offers}" } else { "offline" }}")
+        out.push("paired ${n.node} ${n.code} ${std.text.join(words, ",")} ${if n.online { "online offers=${n.offers}" } else if n.other_version == .Some(true) { "offline other_version=true" } else { "offline" }}")
         if !n.name.is_empty() { out.push(" name=${remote_clean(n.name)}") }
         out.push("\n")
     }

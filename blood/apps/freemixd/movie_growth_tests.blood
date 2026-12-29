@@ -4,7 +4,7 @@ priv fn first_recorded_picture(handle: u64)
     needs { freemix.live_source.Sources, std.sys.Clock, std.sys.Stdio, std.test.Asserts }
     fails { freemix.live_source.SourceError } {
     // An idle poll returns immediately between growth measurements.
-    let until = std.sys.Clock.now() + 10_000_000_000
+    let until = std.sys.Clock.now() + 120_000_000_000
     while std.sys.Clock.now() < until {
         freemix.live_source.Sources.poll(10)
         let block = freemix.live_source.Sources.read(handle, 1_600)?

@@ -1,0 +1,245 @@
+namespace freemix.presenter
+
+// The task that owns the connection to the X11 server.
+
+/// A server that says nothing for that long is lost.
+priv const X11_ANSWER_NS: u64 = 5_000_000_000
+priv const X11_SECOND_NS: u64 = 1_000_000_000
+/// A window that another program closes opens again at once, but not more often than this.
+priv const X11_REOPEN_NS: u64 = 100_000_000
+/// The same words are not said more often than this.
+priv const X11_SAY_NS: u64 = 10_000_000_000
+
+/// What one output has here: its shared memory, and the picture as its window shows it.
+priv struct X11Hand {
+    map: freemix.devices.PipewireMap
+    offered: bool = false
+    raster: Vec<u8> = []
+    raised: u64 = 0
+    /// What the server had answered by then.
+    answered: u64 = 0
+    opened: u64 = 0
+    /// Of the pictures that the server has drawn, those that the board knows of.
+    counted: u64 = 0
+}
+
+/// What the log has heard about the server.
+priv struct X11Tale {
+    /// This connection has listed the monitors; any one has.
+    up: bool = false
+    ever: bool = false
+    lost: Option<X11Trouble> = .None
+    at: u64 = 0
+    closed_at: [u64; 2] = [0u64; 2]
+    vast: Option<freemix.io.X11Rect> = .None
+}
+
+/// Serves the outputs until `X11Desk.finish`, and looks for the server again after a loss: a desktop that starts anew
+/// has the same monitors.
+pub fn x11_stage_worker(seat: X11Seat)
+    needs { X11Desk, freemix.devices.PipewireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let tale = X11Tale {}
+    let known: Vec<freemix.io.X11Known> = []
+    let patience = X11_ANSWER_NS
+    let hurried = 0u64
+    while !X11Desk.finished() {
+        tale.up = false
+        let ended = try x11_session(seat, patience, mut tale, mut known)
+        let now = std.sys.Clock.now()
+        patience = X11_ANSWER_NS
+        if ended is .Err(why) {
+            // The server may be well and only have ended this one client: try once at once, before the outputs are
+            // given up. It has a second for its answer.
+            if why == .NoServer && tale.up && now >= hurried + X11_SECOND_NS {
+                hurried = now
+                patience = X11_SECOND_NS
+                x11_say_lost(mut tale, why)
+                continue
+            }
+            X11Desk.report(.Down(why))
+            x11_say_lost(mut tale, why)
+        }
+        // Not on the bell: each picture of the show rings it.
+        for _ in 0..20 { if !X11Desk.finished() { std.sys.Clock.sleep(std.time.millis(50)) } }
+    }
+}
+
+// Not at the start: there the daemon says it, and may refuse to go on.
+priv fn x11_say_lost(mut tale: X11Tale, why: X11Trouble) needs { std.sys.Stdio } {
+    if !tale.ever || tale.lost == .Some(why) { return }
+    tale.lost = .Some(why)
+    let words = if why == .NoServer { "the X11 server ended the connection" } else { why.message() }
+    std.sys.Stdio.eprintln("freemixd: the display outputs are lost: ${words}")
+}
+
+// A server that comes and goes all the time does not fill the log.
+priv fn x11_say_back(mut tale: X11Tale, now: u64) needs { std.sys.Stdio } {
+    if tale.lost.is_none() || now < tale.at + X11_SAY_NS { return }
+    tale.lost = .None
+    tale.at = now
+    std.sys.Stdio.eprintln("freemixd: the display outputs are back")
+}
+
+priv fn x11_trouble(f: freemix.io.X11Fault) -> X11Trouble {
+    match f { .Refused => .Refused, .Unsupported | .Gone => .Unsupported, .Malformed | .Oversized => .Broken }
+}
+
+priv fn x11_session(seat: X11Seat, patience: u64, mut tale: X11Tale, mut known: Vec<freemix.io.X11Known>)
+    needs { X11Desk, freemix.devices.PipewireSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { X11Trouble } {
+    let raw = freemix.devices.pipewire_dial(seat.path) catch { _ => fail X11Trouble.NoServer }
+    let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail X11Trouble.NoServer } }
+    let hands: [X11Hand; 2] = [X11Hand { map: freemix.devices.pipewire_unmapped() }, X11Hand { map: freemix.devices.pipewire_unmapped() }]
+    let c = freemix.io.x11_display(seat.screen, freemix.devices.x11_permission_in(seat.authority, seat.display))
+    c.known = known.clone()
+    // The windows, the memory and the wish to stay awake end with the connection.
+    let ended = try x11_serve(port, patience, mut c, mut hands, mut tale)
+    known = c.known.clone()
+    for fd in c.fds { freemix.devices.pipewire_close(fd) }
+    for i in 0..2 { hands[i].map.close() }
+    port.shut()
+    if ended is .Err(why) { fail why }
+}
+
+priv fn x11_serve(port: freemix.devices.PipewirePort, patience: u64, mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], mut tale: X11Tale)
+    needs { X11Desk, freemix.devices.PipewireSys, std.sys.Clock, std.sys.Stdio } fails { X11Trouble } {
+    let bell = X11Desk.bell()
+    // When the server last did something, and what it had done by then.
+    let heard = std.sys.Clock.now()
+    let answers = 0u64
+    let checked = heard
+    while !X11Desk.finished() {
+        let now = std.sys.Clock.now()
+        if c.stage == .Ready {
+            x11_obey(mut c, mut hands, now)?
+            if now >= checked + X11_SECOND_NS { checked = now; c.check(); x11_say_back(mut tale, now) }
+        }
+        let sent = x11_send(port, mut c)?
+        if sent || !c.waiting() || c.answers != answers {
+            heard = now
+            answers = c.answers
+        } else if now > heard + (if tale.up { X11_ANSWER_NS } else { patience }) { fail X11Trouble.NoAnswer }
+        let rows = [freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 },
+            freemix.devices.PipewireWait { fd: bell }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, if bell < 0 { 5 } else { 250 }) catch { _ => fail X11Trouble.Broken }
+        if rows[1].readable { let _ = freemix.devices.pipewire_signals(bell) }
+        if rows[0].readable || rows[0].closed { x11_hear(port, mut c, mut hands, mut tale, now)? }
+    }
+}
+
+priv fn x11_hear(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], mut tale: X11Tale, now: u64)
+    needs { X11Desk, freemix.devices.PipewireSys, std.sys.Stdio } fails { X11Trouble } {
+    let fds: Vec<i32> = []
+    let got = try port.receive(mut c.inbox, mut fds)
+    for left in fds { freemix.devices.pipewire_close(left) }
+    // What came before the end counts: a refusal has its reason in it.
+    c.advance() catch { f => fail x11_trouble(f) }
+    for i in 0..2 {
+        if c.drawn[i] != hands[i].counted {
+            X11Desk.confirm(i, c.drawn[i] - hands[i].counted)
+            hands[i].counted = c.drawn[i]
+        }
+        if c.closed[i] {
+            c.closed[i] = false
+            if tale.closed_at[i] == 0 || now >= tale.closed_at[i] + X11_SAY_NS {
+                tale.closed_at[i] = now
+                std.sys.Stdio.eprintln("freemixd: another program closed the window of display output ${i + 1}; it opens again")
+            }
+        }
+    }
+    if got is .Err(e) && e != .Blocked { fail X11Trouble.NoServer }
+    if c.fresh {
+        c.fresh = false
+        if c.vast != tale.vast {
+            tale.vast = c.vast
+            if c.vast is .Some(r) { std.sys.Stdio.eprintln("freemixd: a monitor of ${r.width}x${r.height} is larger than a display output can be") }
+        }
+        X11Desk.report(.Up(c.displays.clone()))
+        tale.up = true
+        tale.ever = true
+        x11_say_back(mut tale, now)
+    }
+}
+
+/// Sends until the server's buffer is full. True if anything left.
+priv fn x11_send(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Display) -> bool
+    needs { freemix.devices.PipewireSys } fails { X11Trouble } {
+    let some = false
+    loop {
+        c.fill() catch { f => fail x11_trouble(f) }
+        if c.outbox.is_empty() { return some }
+        let n = port.send(c.outbox, c.fds) catch {
+            freemix.devices.PipewireSysError.Blocked => return some,
+            _ => fail X11Trouble.NoServer,
+        }
+        for fd in c.fds { freemix.devices.pipewire_close(fd) }
+        c.fds.clear()
+        c.outbox.consume(n)
+        some = true
+        continue
+    }
+}
+
+// One turn of orders: black first, then the windows, then the pictures.
+priv fn x11_obey(mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], now: u64)
+    needs { X11Desk, freemix.devices.PipewireSys } fails { X11Trouble } {
+    let orders = X11Desk.orders([!c.busy(0), !c.busy(1)])
+    for i in 0..2 {
+        // Before it moves: a picture for one display is never seen on another. A new window is black by itself.
+        if orders.blanks[i] { c.clear(i) }
+        // A display that is gone takes its window with it at once: what is left of the desktop may have moved below it.
+        let wanted: Option<freemix.io.X11Rect> = .None
+        for d in c.displays {
+            if orders.targets[i] == .Some(d.id.clone()) {
+                wanted = .Some(freemix.io.X11Rect { x: d.x, y: d.y, width: d.current_mode.width, height: d.current_mode.height })
+            }
+        }
+        let before = c.window(i)
+        let same = before is .Some(old) && wanted is .Some(next) && next.width == old.width && next.height == old.height
+        if !same {
+            hands[i].map.close()
+            hands[i].offered = false
+        }
+        match wanted {
+            .Some(rect) => {
+                if before.is_none() {
+                    if now < hands[i].opened + X11_REOPEN_NS { continue }
+                    hands[i].opened = now
+                }
+                c.place(i, rect) catch { f => fail x11_trouble(f) }
+            },
+            .None => c.remove(i),
+        }
+        // At most once a second: a menu above it is gone by then, and a second program that insists does not flicker.
+        // And only if the server has answered since: a silent one would seem alive for as long as its buffer takes these.
+        if c.covered(i) && now >= hands[i].raised + X11_SECOND_NS && c.answers != hands[i].answered {
+            hands[i].raised = now
+            hands[i].answered = c.answers
+            c.raise(i)
+        }
+        let .Some(size) = c.window(i) else { continue }
+        if !hands[i].offered && c.shares(i) && !c.busy(i) { x11_offer(mut c, mut hands[i], i, size)? }
+        if orders.pictures[i].take() is .Some(picture) { x11_show(mut c, mut hands[i], i, size, move picture) }
+    }
+}
+
+// Without memory to share, the requests carry the pictures.
+priv fn x11_offer(mut c: freemix.io.X11Display, mut hand: X11Hand, output: u64, size: freemix.io.X11Rect)
+    needs { freemix.devices.PipewireSys } fails { X11Trouble } {
+    hand.offered = true
+    let bytes = size.width * size.height * 4
+    let fd = freemix.devices.pipewire_memory(bytes) catch { _ => return }
+    hand.map = freemix.devices.pipewire_map(fd, 0, bytes, true) catch { _ => { freemix.devices.pipewire_close(fd); return } }
+    let asked = try c.share(output, fd)
+    if asked != .Ok(true) { freemix.devices.pipewire_close(fd) }
+    if asked is .Err(f) { fail x11_trouble(f) }
+}
+
+priv fn x11_show(mut c: freemix.io.X11Display, mut hand: X11Hand, output: u64, size: freemix.io.X11Rect, move picture: X11Picture)
+    needs { X11Desk, freemix.devices.PipewireSys } {
+    if hand.raster.is_empty() { hand.raster = c.reclaim(output) }
+    let good = x11_raster(picture.frame, picture.scaling, size.width, size.height, mut hand.raster)
+    X11Desk.done(output, move picture.frame.data)
+    if !good { return }
+    if c.attached(output) && hand.map.write(0, hand.raster) { c.draw_shared(output) }
+    else { c.draw(output, std.mem.take(mut hand.raster)) }
+}

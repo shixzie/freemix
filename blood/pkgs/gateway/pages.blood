@@ -121,8 +121,9 @@ priv fn marked_start_page(ca: bool, es: bool) -> http.Response {
     protect(document(200, es, heading, "", body), false).with_header("Referrer-Policy", "no-referrer")
 }
 
-priv fn problem(status: u16, es: bool, back: str = "/", everyone: bool = false) -> http.Response {
-    let msg = match status {
+/// `said`, when there is one, names what to correct and stands for the status.
+priv fn problem(status: u16, es: bool, back: str = "/", everyone: bool = false, said: str = "") -> http.Response {
+    let msg = if !said.is_empty() { said.clone() } else { match status {
         401 => tr(es, "Check your token or sign in again.", "Comprueba tu token o vuelve a iniciar sesión."),
         403 => tr(es, "Access denied. Check your role and reload the page.", "Acceso denegado. Verifica tu rol y recarga la página."),
         410 => tr(es, "This pairing code was used or has expired. Ask for a new one.", "Este código de emparejamiento ya se usó o ha caducado. Pide uno nuevo."),
@@ -130,7 +131,7 @@ priv fn problem(status: u16, es: bool, back: str = "/", everyone: bool = false) 
         409 => tr(es, "State conflict. Refresh and check the preview or output settings.", "Conflicto de estado. Actualiza y comprueba la vista previa o la configuración de salida."),
         503 => tr(es, "Service unavailable. Try again later.", "Servicio no disponible. Inténtalo más tarde."),
         _ => tr(es, "Request rejected. Check your selection.", "Solicitud rechazada. Comprueba tu selección."),
-    }
+    } }
     document(status, es, msg, "", "<main class='narrow'><b>FreeMix / ${status}</b><div role='alert'><h1>${msg}</h1></div><a href='${esc(url(back, es, false))}'>${title(back, es)}</a></main>")
 }
 

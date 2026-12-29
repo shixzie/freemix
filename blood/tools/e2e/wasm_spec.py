@@ -1,5 +1,5 @@
 """The converter behind wasm_spec.sh: .wast files to one line per check, deflated, as Blood source."""
-import base64, json, lzma, pathlib, subprocess, sys, urllib.parse, urllib.request, zlib
+import base64, json, lzma, pathlib, subprocess, sys, urllib.parse, zlib
 
 # The 1.0 files stand in where the 2.0 ones build every module around reference types.
 V1 = ["globals", "call_indirect", "select", "br_table", "func_ptrs", "imports"]
@@ -22,11 +22,9 @@ def value(v):
     return LETTER[v["type"]] + format(int(text), "x")
 
 
-def convert(work, tag, name):
+def convert(work, suite, tag, name):
     source = work / f"{name}.wast"
-    repository = "bulk-memory-operations" if tag == "master" else "spec"
-    url = f"https://raw.githubusercontent.com/WebAssembly/{repository}/{tag}/test/core/{name}.wast"
-    source.write_bytes(urllib.request.urlopen(url, timeout=60).read())
+    source.write_bytes((suite / tag / f"{name}.wast").read_bytes())
     out = work / f"{name}.json"
     done = subprocess.run(["wast2json", source.name, "-o", out.name], cwd=work, capture_output=True, text=True)
     if done.returncode:
@@ -98,8 +96,8 @@ def unpack():
 
 
 def main():
-    work = pathlib.Path(sys.argv[1])
-    texts = [convert(work, tag, name) for tag, names in (("wg-1.0", V1), ("wg-2.0", V2), ("master", BULK)) for name in names]
+    work, suite = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+    texts = [convert(work, suite, tag, name) for tag, names in (("wg-1.0", V1), ("wg-2.0", V2), ("master", BULK)) for name in names]
     packed = base64.b85encode(lzma.compress("\0".join(t for t in texts if t).encode(), preset=9 | lzma.PRESET_EXTREME)).decode()
     # The sandbox shows only the last few hundred lines, and only the start of a long one.
     print("BEGIN", *[packed[i : i + 500] for i in range(0, len(packed), 500)], "END", sep="\n")

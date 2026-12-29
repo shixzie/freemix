@@ -1,0 +1,17 @@
+namespace freemix.ui
+
+test "overlay: what Studio sends for its keys and its console leaves a channel the transition that it is set up with" {
+    let model = t_studio_ready()
+    model.overlay_panel.channels[0].desired.transition = .Wipe
+    model.overlay_panel.channels[0].desired.duration_frames = 12
+    let channel = freemix.protocol.WireOverlayChannelId { number: 1 }
+    let source = input_from_u64(3)
+    let taken = update(model.clone(), StudioMsg.OverlayTake { channel: 1, source })
+    // More than one frame would be a new length, and a fade on a channel that is set to cut.
+    assert emit(taken)[0] == freemix.protocol.CommandPayload.SetOverlay { channel, source: .Some(wire_input(source)), active: true, duration_frames: 1 }
+    model.overlay_panel.channels[0].desired.active = true
+    model.overlay_panel.channels[0].desired.source = .Some(wire_input(source))
+    model.overlay_panel.channels[0].realized = model.overlay_panel.channels[0].desired.clone()
+    let off = update(model, StudioMsg.OverlayOff { channel: 1 })
+    assert !off.refused && emit(off)[0] is .SetOverlay { active, duration_frames, .. } && !active && duration_frames == 1
+}

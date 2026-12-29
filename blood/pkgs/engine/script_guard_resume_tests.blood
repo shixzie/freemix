@@ -1,0 +1,64 @@
+namespace freemix.engine
+
+/// The saved row of `source`, stopped at its first `wait` on frame 11.
+priv fn srg_saved(source: str) -> (ShowState, freemix.model.Project) {
+    let (show, grants) = sr_wait(source, 11)
+    let project = sr_saved(show, grants, ScriptHeld {}, 11)
+    assert project.script_resume.len() == 1
+    (show, project)
+}
+
+test "script resume: a run that asked whether an action worked is held after a restart and goes on" {
+    let sources: [str] = [
+        // The cheapest there are: one instruction sets the variable, or two.
+        "let ok = try cut\nwait 5\npreview 4\n",
+        "let ok = try cut 3\nwait 5\npreview 4\n",
+        // Refused, for the fade is still going on.
+        "transition fade, 9, 3\nlet ok = try cut 4\nif not ok\nmute 1\nwait 5\nunmute 1\nend\n",
+        // In a branch, in both loops, and beside a plain value.
+        "if program == 1\nlet ok = try mute 1\nelse\nlet other = try mute 2\nend\nwait 5\nunmute 1\n",
+        "repeat 2\nlet ok = try mute 1\nwait 5\nend\n",
+        "let n = 0\nwhile n < 2\nlet n = n + 1\nlet ok = try mute n\nwait 5\nend\n",
+        // One name set twice: by two answers, by a value and an answer, and the other way round.
+        "let ok = try mute 1\nlet ok = try mute 2\nwait 5\nunmute 1\n",
+        "let ok = 7\nlet ok = try mute 1\nwait 5\nunmute 1\n",
+        "let ok = try mute 1\nlet ok = 7\nwait 5\nunmute ok - 6\n",
+        // Two names, set by two actions.
+        "let a = try mute 1\nlet b = try mute 2\nwait 5\nif a and b\nunmute 1\nend\n",
+    ]
+    for source in sources {
+        let (show, project) = srg_saved(source)
+        let held = hold_saved_scripts(project, "t")
+        assert held.refused.is_empty() && held.rows.len() == 1
+        let live = sr_restarted(show)
+        let rights = ScriptGrants {}
+        let started = start_held_run(mut live, mut rights, held.rows[0], 20, false, freemix.script.CapabilitySet.full())
+        assert started.is_ok()
+        let run = live.script_runs[0].run
+        let next = sp_part(live, rights, run, live.script_runs[0].due_frame)
+        assert !(next.next is .Fault { .. })
+    }
+}
+
+test "script resume: an answer that no action of the script can have given is refused" {
+    let (_, good) = srg_saved("let ok = try mute 1\nlet n = 1\nwait 5\nunmute 1\n")
+    assert sr_issue(good) == "held"
+    let row = good.script_resume[0].clone()
+    assert row.actions == 1 && row.instructions == 6 && row.variables.len() == 2
+    let answer = row.variables[0].clone()
+    let value = row.variables[1].clone()
+    assert answer.name == "ok" && value.name == "n"
+    let forged: Vec<freemix.model.ScriptResume> = []
+    // A number for an answer, an answer without an action, a name that nothing sets, and one instruction too few.
+    let number = freemix.model.ScriptResumeVariable { name: "ok", value: .Number { value: 1 } }
+    let stranger = freemix.model.ScriptResumeVariable { name: "evil", value: .Flag { value: true } }
+    forged.push(freemix.model.ScriptResume { variables: [number, value.clone()], ..row.clone() })
+    forged.push(freemix.model.ScriptResume { actions: 0, ..row.clone() })
+    forged.push(freemix.model.ScriptResume { variables: [stranger, value.clone()], ..row.clone() })
+    forged.push(freemix.model.ScriptResume { instructions: 4, ..row.clone() })
+    for bad in forged {
+        let project = good.clone()
+        project.script_resume = [bad.clone()]
+        assert sr_issue(project) == "script_state_invalid"
+    }
+}

@@ -47,11 +47,21 @@ priv fn replay_dir_id(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { 
 /// Check before creating even the lock file. If only the catalog disk
 /// vanished, creating an empty library would erase the remaining disks'
 /// protection. An interrupted first mount has no media to protect yet.
-priv fn camera_contents(dir: str, catalog: bool) needs { std.sys.Fs } fails { ReplayIoError } {
+/// The store owns `lock` and `media` there and touches nothing else, so what
+/// a file system or a person left beside them is only named.
+priv fn camera_contents(dir: str, catalog: bool) -> Vec<str> needs { std.sys.Fs } fails { ReplayIoError } {
     let contents = std.sys.Fs.list(dir) catch { e => fail io_error("list camera directory", e) }
+    let strays: Vec<str> = []
     for file in contents {
         if file.name == "lock" && file.kind == .File { continue }
-        if file.name != "media" || file.kind != .Dir { bad_config("use a dedicated replay camera directory")? }
+        if file.name == "lock" || (file.name == "media" && file.kind != .Dir) { bad_config("use a dedicated replay camera directory")? }
+        if file.name == "replay.json" || freemix.replay.library_generation(file.name).is_some() {
+            bad_config("a replay camera directory cannot hold a replay catalog")?
+        }
+        if file.name != "media" {
+            strays.push(file.name.clone())
+            continue
+        }
         if !catalog {
             let files = std.sys.Fs.list("${dir}/media") catch { e => fail io_error("list camera media", e) }
             if (files.any { item => item.name != CAMERA_OWNER }) {
@@ -59,12 +69,26 @@ priv fn camera_contents(dir: str, catalog: bool) needs { std.sys.Fs } fails { Re
             }
         }
     }
+    move strays
+}
+
+/// One line for the log, however much there is.
+priv fn stray_text(camera: freemix.replay.CameraId, names: Vec<str>) -> str {
+    let text = "input ${camera.input()}:"
+    for i in 0..std.num.min<u64>(names.len(), 3) {
+        let name = std.text.Builder.new()
+        for c in names[i].chars() { let _ = name.push_scalar(if c < 32 || c == 127 { 63 } else { c }) }
+        text = "${text}${if i == 0 { " " } else { ", " }}${name.to_str()}"
+    }
+    if names.len() > 3 { "${text} and ${names.len() - 3} more" } else { text }
 }
 
 /// Never create a camera root: a disconnected disk must not redirect a
 /// recording into the empty mount point on the system volume.
-priv fn prepare_replay_dirs(c: ReplayStoreConfig) needs { std.sys.Fs } fails { ReplayIoError } {
+/// Returns what else lies in the camera directories.
+priv fn prepare_replay_dirs(c: ReplayStoreConfig) -> Vec<str> needs { std.sys.Fs } fails { ReplayIoError } {
     check_replay_config(c)?
+    let strays: Vec<str> = []
     let catalog = c.camera_dirs.is_empty() || (std.sys.Fs.exists(state_path(c)) catch { e => fail io_error("check replay catalog", e) })
     let ids: Vec<std.sys.FileId> = []
     for row in c.camera_dirs {
@@ -72,12 +96,14 @@ priv fn prepare_replay_dirs(c: ReplayStoreConfig) needs { std.sys.Fs } fails { R
         if ids.contains(id) || (try std.sys.Fs.resolve(row.dir)) != .Ok(row.dir.clone()) {
             bad_config("camera storage directories must resolve to distinct local paths")?
         }
-        camera_contents(row.dir, catalog)?
+        let names = camera_contents(row.dir, catalog)?
+        if !names.is_empty() { strays.push(stray_text(row.camera, names)) }
         ids.push(id)
     }
     if (try std.sys.Fs.make_dir_all(c.dir)) is .Err(e) { fail io_error("create replay directory", e) }
     let camera = std.sys.Fs.exists("${c.dir}/media/${CAMERA_OWNER}") catch { e => fail io_error("check replay directory", e) }
     if camera || ids.contains(replay_dir_id(c.dir)?) { bad_config("a replay camera directory cannot hold a replay catalog")? }
+    move strays
 }
 
 /// One owner for the catalog and all its disks. Acquire without waiting
@@ -90,7 +116,7 @@ pub fn ReplayLocks.release(move locks: ReplayLocks) needs { std.sys.Fs } {
 }
 
 pub fn lock_replay_store(c: ReplayStoreConfig) -> ReplayLocks needs { std.sys.Fs } fails { ReplayIoError } {
-    prepare_replay_dirs(c)?
+    let _ = prepare_replay_dirs(c)?
     let dirs = c.camera_dirs.map { row => row.dir.clone() }
     dirs.push(c.dir.clone())
     dirs.sort()
@@ -113,6 +139,12 @@ priv struct MediaRoot {
     camera: u64
     path: str
     identity: std.sys.FileId
+    /// This camera's media could not be flushed. Until that works again it has jobs of its own, and no save
+    /// depends on them.
+    failing: bool = false
+    /// Somebody else looks at this folder and tells what is wrong with it, see `ReplayStore.keep_apart`.
+    apart: bool = false
+    trouble: Option<ReplayIoError> = .None
 }
 
 priv fn root_index(roots: Vec<MediaRoot>, camera: u64) -> u64 {
@@ -125,12 +157,51 @@ priv fn check_media_dir(path: str, identity: std.sys.FileId) needs { std.sys.Fs 
 }
 
 priv fn verify_folder(s: ReplayStore, folder: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.roots[folder].apart {
+        if s.roots[folder].trouble is .Some(e) { fail e.clone() }
+        return
+    }
     if s.roots.len() > 1 { check_media_dir(s.roots[folder].path, s.roots[folder].identity)? }
 }
 
-priv fn verify_folders(s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
-    if s.roots.len() <= 1 { return }
-    for root in s.roots { check_media_dir(root.path, root.identity)? }
+/// Cameras' folders that are not there now, or are others. The default folder is
+/// never one of them: the library is beside it, and all cameras need that.
+priv fn lost_folders(s: ReplayStore) -> Vec<u64> needs { std.sys.Fs } {
+    let lost: Vec<u64> = []
+    for i in 1..s.roots.len() { if (try verify_folder(s, i)).is_err() { lost.push(i) } }
+    move lost
+}
+
+pub fn ReplayStore.has_own_disk(s: ReplayStore, camera: freemix.replay.CameraId) -> bool { root_index(s.roots, camera.value) > 0 }
+
+/// How a camera's own folder answers when it is looked at.
+@derive(Copy, Eq, Show)
+pub enum CameraFolder {
+    Here
+    /// Gone, exchanged, or no folder any more.
+    Gone
+    /// The look did not come back in time.
+    Hangs
+}
+
+pub fn ReplayStore.camera_folder(s: ReplayStore, camera: freemix.replay.CameraId) -> CameraFolder needs { std.sys.Fs } {
+    let folder = root_index(s.roots, camera.value)
+    if folder == 0 { return .Here }
+    match (try verify_folder(s, folder)) {
+        .Ok(_) => .Here,
+        .Err(e) => if e.is_late() { .Hangs } else { .Gone },
+    }
+}
+
+/// The file system that holds a camera's media, and that of the library and all cameras without a folder of their own.
+/// Folders on the same one fill up together.
+pub fn ReplayStore.volume_of(s: ReplayStore, camera: freemix.replay.CameraId) -> u64 { s.roots[root_index(s.roots, camera.value)].identity.dev }
+pub fn ReplayStore.main_volume(s: ReplayStore) -> u64 { s.roots[0].identity.dev }
+
+/// The camera has a disk of its own, and that is gone or was exchanged.
+pub fn ReplayStore.camera_disk_lost(s: ReplayStore, camera: freemix.replay.CameraId) -> bool needs { std.sys.Fs } {
+    let folder = root_index(s.roots, camera.value)
+    folder > 0 && (try verify_folder(s, folder)).is_err()
 }
 
 priv fn camera_key(row: ReplayCameraDir) -> str {
@@ -158,7 +229,7 @@ priv fn check_root_grants(c: ReplayStoreConfig, catalog: freemix.replay.RollingS
 /// A crash during initialization can leave the empty media directory.
 /// Never claim a nonempty one or make a missing grant on the system disk.
 priv fn prepare_camera_media(dir: str, media: str) needs { std.sys.Fs } fails { ReplayIoError } {
-    camera_contents(dir, false)?
+    let _ = camera_contents(dir, false)?
     if (try std.sys.Fs.create_dir(media)) is .Err(e) && e.kind != .Exists { fail io_error("create camera media directory", e) }
     if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err(e) { fail io_error("flush camera directory", e) }
 }

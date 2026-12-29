@@ -9,8 +9,8 @@ test "pipe: fixed canvas bounds, sequence, both inputs and declines" {
     assert pipe_bytes(Canvas { width: 3840, height: 2160 })? == 33_177_600
     assert (try pipe_bytes(Canvas { width: 4294967295, height: 4294967295 })).is_err()
     let a = Vec.zeroed_u8(24)
-    let b = Vec.zeroed_u8(24)
-    b[23] = 77
+    let b = Vec.zeroed_u8(4)
+    b[3] = 77
     let tag = pipe_tag()
     let p = Overlay { x: 1, y: 0, opacity: 4000, smooth: false }
     let head = pipe_command(c, tag, p, a, b)?
@@ -21,8 +21,9 @@ test "pipe: fixed canvas bounds, sequence, both inputs and declines" {
     assert (try pipe_unpack(c, head, 9)).is_err()
     assert (try pipe_unpack(c, head[..199], 8)).is_err()
     assert (try pipe_command(c, tag, p, a[..23], b)).is_err()
+    assert (try pipe_command(c, tag, p, a, a)).is_err()
     assert (try pipe_inputs(c, head, b, a)).is_err()
-    assert (try pipe_inputs(c, head, a, b[..23])).is_err()
+    assert (try pipe_inputs(c, head, a, b[..3])).is_err()
     for i in [38u64, 176, 183, 184, 199] {
         let bad = head.clone()
         bad[i] = bad[i] ^ 1

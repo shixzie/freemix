@@ -1,0 +1,74 @@
+namespace freemix.protocol
+
+// The safe-area guides that a project draws for its operators (SW-014), on the
+// wire and in words. One selection stands for all of them. A picture that goes
+// out clean or is recorded never carries them.
+
+pub const MAX_GUIDE_BOXES: u64 = 8
+/// The whole width or height of the picture, in hundredths of a percent.
+pub const GUIDE_WHOLE: u32 = 10_000
+
+/// A box in hundredths of a percent of the picture, from its top left corner.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProjectGuideBox {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct ProjectGuides {
+    pub action: bool = false
+    pub title: bool = false
+    pub center_4_3: bool = false
+    pub center_16_9: bool = false
+    pub center_9_16: bool = false
+    pub custom: Vec<ProjectGuideBox> = []
+}
+
+priv fn bad_guides(why: str) -> WireError { WireError.InvalidField { field: "project_guides", value: why.clone() } }
+
+/// Not empty, and inside the picture.
+pub fn ProjectGuideBox.is_valid(row: ProjectGuideBox) -> bool {
+    row.x < GUIDE_WHOLE && row.y < GUIDE_WHOLE && row.width > 0 && row.height > 0 &&
+        row.width <= GUIDE_WHOLE - row.x && row.height <= GUIDE_WHOLE - row.y
+}
+
+pub fn ProjectGuides.validate(guides: ProjectGuides) fails { WireError } {
+    let count = guides.custom.len()
+    if count > MAX_GUIDE_BOXES { fail WireError.TooManyItems { field: "project_guides", count, maximum: MAX_GUIDE_BOXES } }
+    for i in 0..count {
+        if !guides.custom[i].is_valid() { fail bad_guides("box ${i + 1}") }
+        for j in 0..i { if guides.custom[j] == guides.custom[i] { fail bad_guides("box ${i + 1} repeats box ${j + 1}") } }
+    }
+}
+
+/// `2550` is `25.5`.
+priv fn guide_percent(value: u32) -> str {
+    let (whole, part) = (value / 100, value % 100)
+    if part == 0 { return "${whole}" }
+    if part % 10 == 0 { return "${whole}.${part / 10}" }
+    "${whole}.${part / 10}${part % 10}"
+}
+
+/// The words that also set the guides: `action`, `title`, `4:3`, `16:9`,
+/// `9:16`, and `box:X,Y,WIDTH,HEIGHT` in percent. Nothing drawn has no words.
+pub fn ProjectGuides.words(guides: ProjectGuides) -> Vec<str> {
+    let out: Vec<str> = []
+    if guides.action { out.push("action") }
+    if guides.title { out.push("title") }
+    if guides.center_4_3 { out.push("4:3") }
+    if guides.center_16_9 { out.push("16:9") }
+    if guides.center_9_16 { out.push("9:16") }
+    for row in guides.custom {
+        out.push("box:${guide_percent(row.x)},${guide_percent(row.y)},${guide_percent(row.width)},${guide_percent(row.height)}")
+    }
+    out
+}
+
+/// The same on one line, `none` without any.
+pub fn ProjectGuides.line(guides: ProjectGuides) -> str {
+    let words = guides.words()
+    if words.is_empty() { "none" } else { std.text.join(words, " ") }
+}

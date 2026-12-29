@@ -1,5 +1,8 @@
 namespace freemix.live_video
 
+// One frame at this rate is a millisecond.
+priv const TITLE_TEST_MS: freemix.types.FrameRate = freemix.types.FrameRate { num: 1_000, den: 1 }
+
 priv fn timed_tag() -> freemix.titles.TitleRuntime fails { freemix.titles.InstantiateError } {
     let tag = animated_tag()?
     let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Time", 64, 54, freemix.titles.COLOR_TRANSPARENT)
@@ -31,12 +34,12 @@ test "Off restarts only keyframes; clocks and ticker keep scene time on fresh an
     // a clock second halfway through the fade, within the same crawl pixel.
     for at in [1800u64, 1900, 2499, 2500] {
         tag.take_air()
-        let _ = tag.advance(at)
+        let _ = tag.advance_frames(at, TITLE_TEST_MS)
         let held = freemix.titles.render_scene_at(tag.scene, at, .Hold)?
         tag.off_air()
         let first = title_picture(mut cache, c, tag.scene, tag.playback)?
         assert first == held
-        let _ = tag.advance(500)
+        let _ = tag.advance_frames(500, TITLE_TEST_MS)
         let half = title_picture(mut cache, c, tag.scene, tag.playback)?
         let expected = freemix.titles.render_scene_at(tag.scene, at + 500, .Hold)?
         let alpha = half.data[(10 * 64 + 10) * 4 + 3]
@@ -45,7 +48,7 @@ test "Off restarts only keyframes; clocks and ticker keep scene time on fresh an
         for i in start..half.data.len() { assert half.data[i] == expected.data[i] }
         assert half.pts_ns == expected.pts_ns
         let hits = cache.titles.hits
-        let _ = tag.advance(1)
+        let _ = tag.advance_frames(1, TITLE_TEST_MS)
         // At 501ms the last two takes have the same clock and crawl pixel.
         // A hit must still carry the new scene timestamp.
         let next = title_picture(mut cache, c, tag.scene, tag.playback)?
@@ -64,7 +67,7 @@ test "precomposed title facts distinguish identical outro positions with differe
     show.inputs[2].source = .Title
     let tag = timed_tag()?
     tag.take_air()
-    let _ = tag.advance(1800)
+    let _ = tag.advance_frames(1800, TITLE_TEST_MS)
     tag.off_air()
     show.titles.push(freemix.engine.ShowTitle { input: id, runtime: tag, template_id: 1, on_air_channel: .None })
     let empty = SceneFacts { design: owned_canvas(64, 54).design, rate: show.frame_rate, clip_local: false, luts: [], tables: 0 }

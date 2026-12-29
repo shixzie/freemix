@@ -77,7 +77,6 @@ test "ControlApi Stinger: unavailable or unguarded takes cannot select Preview o
             AuthorityProbe.set_snapshot(show)
             assert transition_status(ApiTransitionRequest { kind: "stinger_4" }) == 400
             assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(1), expected_revision: .Some(7) }) == 400
-            assert transition_status(ApiTransitionRequest { kind: "fade", input: .Some(1), expected_revision: .Some(7) }) == 400
             assert transition_status(ApiTransitionRequest { kind: "stinger_4", duration_ms: .Some(250), expected_revision: .Some(7) }) == 409
             assert transition_status(ApiTransitionRequest { kind: "stinger_4", expected_revision: .Some(6) }) == 409
             assert transition_status(ApiTransitionRequest { kind: "stinger_4", expected_revision: .Some(8), idempotency_key: .Some("future") }) == 409

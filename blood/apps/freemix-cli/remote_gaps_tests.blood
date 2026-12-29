@@ -1,0 +1,43 @@
+namespace freemix_cli_main
+
+priv fn rt_gaps(dropped: u64, gaps: freemix.protocol.RecordingGaps) -> freemix.protocol.RecorderStatusSample {
+    freemix.protocol.RecorderStatusSample {
+        recorder: freemix.protocol.WireRecorderSlot { value: 1 }, realized: .Recording, elapsed_ms: 5, failure: .None, free_bytes: .None, remaining_seconds: .None,
+        dropped_frames: dropped, gaps: .Some(gaps),
+    }
+}
+
+test "recording gaps: the status line keeps the wire's count and tells repeated pictures from skipped ones after it" {
+    let calm = remote_recorder_text(rt_gaps(3, freemix.protocol.RecordingGaps { repeated: 3, silent: 1, missing: 0 }))
+    assert calm == "state=recording elapsed_ms=5 dropped=3 repeated=3 silent=1"
+    let all = remote_recorder_text(rt_gaps(13, freemix.protocol.RecordingGaps { repeated: 3, silent: 1, missing: 50, cut_by: .Some(freemix.protocol.OutputFailure.new(.FellBehind)) }))
+    assert all == "state=recording elapsed_ms=5 dropped=13 skipped=10 unconfirmed=40 missing=50 cut_by=fell_behind repeated=3 silent=1"
+}
+
+test "recording gaps: the status line tells pictures of a failed file, and why" {
+    let text = remote_recorder_text(rt_gaps(0, freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 40, cut_by: .Some(freemix.protocol.OutputFailure.new(.FellBehind)) }))
+    assert text.contains(" unconfirmed=40") && text.contains(" cut_by=fell_behind")
+}
+
+test "recording gaps: an agent reads what is skipped, unconfirmed and repeated apart, and why" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(freemix.engine.ShowState.demo(), 5, server.engine_identity())
+    let sample = rt_gaps(13, freemix.protocol.RecordingGaps { repeated: 3, silent: 1, missing: 50, cut_by: .Some(freemix.protocol.OutputFailure.new(.FellBehind)) })
+    assert sample.is_valid()
+    let row = agent_output_data(s, RemoteReports { live_lan: .None, recorders: [sample], streams: [], seen: true })?.get("recorders")?.at(0)?
+    for (field, value) in [("dropped", "13"), ("missing", "50"), ("skipped", "10"), ("unconfirmed", "40"), ("cutBy", "fell_behind"), ("repeated", "3"), ("silent", "1")] {
+        assert agent_text(row, field)? == value
+        assert agent_answer_fields("outputs.get").contains("${field}:")
+    }
+}
+
+test "recording gaps: a line without them is the one that scripts have read before" {
+    let sample = freemix.protocol.RecorderStatusSample {
+        recorder: freemix.protocol.WireRecorderSlot { value: 1 }, realized: .Recording, elapsed_ms: 61_000, failure: .None,
+        free_bytes: .Some(1_000_000), remaining_seconds: .Some(90), dropped_frames: 7,
+        take: .Some(freemix.protocol.RecordingTake { number: 2, opened: true, synced_ms: 60_000, unsynced_ms: 400, lost_frames: 3 }),
+    }
+    assert remote_recorder_text(sample) == "state=recording elapsed_ms=61000 take=2 synced_ms=60000 unsynced_ms=400 disk_lost=3 dropped=7 free_bytes=1000000 remaining_seconds=90"
+    sample.dropped_frames = 0
+    assert remote_recorder_text(sample) == "state=recording elapsed_ms=61000 take=2 synced_ms=60000 unsynced_ms=400 disk_lost=3 free_bytes=1000000 remaining_seconds=90"
+}

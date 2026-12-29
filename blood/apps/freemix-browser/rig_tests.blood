@@ -1,0 +1,15 @@
+namespace freemix_browser
+
+test "browser helper: memory is weighed the same whatever size the kernel's pages have" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/7")?
+        std.sys.Fs.make_dir_all("/proc/8")?
+        // Pages of 16 KiB, as on a Raspberry Pi 5: 300 MiB of its own and 100 MiB shared, then 50 MiB and the same 100 MiB.
+        std.sys.Fs.write_atomic("/proc/7/statm", b"90000 25600 6400 1 0 5 0\n")?
+        std.sys.Fs.write_atomic("/proc/7/status", b"Name:\tchrome\nVmRSS:\t  409600 kB\nRssAnon:\t  307200 kB\nRssFile:\t   81920 kB\nRssShmem:\t   20480 kB\nThreads:\t9\n")?
+        std.sys.Fs.write_atomic("/proc/8/statm", b"90000 9600 6400 1 0 5 0\n")?
+        std.sys.Fs.write_atomic("/proc/8/status", b"Name:\tchrome\nVmRSS:\t  153600 kB\nRssAnon:\t   51200 kB\nRssFile:\t   81920 kB\nRssShmem:\t   20480 kB\nThreads:\t9\n")?
+        assert rig_weigh([7u64], freemix.browser.ChromiumPlan { memory_mib: 399 }) && !rig_weigh([7u64], freemix.browser.ChromiumPlan { memory_mib: 400 })
+        assert rig_weigh([7u64, 8], freemix.browser.ChromiumPlan { memory_mib: 449 }) && !rig_weigh([7u64, 8, 9], freemix.browser.ChromiumPlan { memory_mib: 450 })
+    }
+}

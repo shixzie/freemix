@@ -1,0 +1,30 @@
+namespace freemix.model
+
+priv fn crm_ticker(right: bool, roll: Option<SavedDesignRoll>) -> SavedDesignKind {
+    .Ticker { field: TitleFieldId { value: 1 }, right, speed: 90, gap_px: 7, starts_at_ms: 3, roll }
+}
+
+test "credit roll: a saved ticker of before keeps its bytes, and a roll adds one member" {
+    let old = "{\"Ticker\":{\"field\":{\"value\":1},\"right\":true,\"speed\":90,\"gap_px\":7,\"starts_at_ms\":3}}"
+    let kind = std.json.decode<SavedDesignKind>(old)?
+    assert kind == crm_ticker(true, .None) && std.json.encode(kind) == old
+    let once = std.json.encode(crm_ticker(false, .Some(SavedDesignRoll { once: true })))
+    assert once == "{\"Ticker\":{\"field\":{\"value\":1},\"right\":false,\"speed\":90,\"gap_px\":7,\"starts_at_ms\":3,\"roll\":{\"once\":true}}}"
+    assert std.json.decode<SavedDesignKind>(once)? == crm_ticker(false, .Some(SavedDesignRoll { once: true }))
+}
+
+test "credit roll: a saved roll cannot also move to the right, and its text keeps the limit" {
+    let design = tdm_design()
+    design.elements.push(tdm_element(9, crm_ticker(false, .Some(SavedDesignRoll {}))))
+    assert tdm_ok(design)
+    design.elements[design.elements.len() - 1].kind = crm_ticker(true, .Some(SavedDesignRoll {}))
+    assert !tdm_ok(design)
+    design.elements[design.elements.len() - 1].kind = crm_ticker(false, .Some(SavedDesignRoll {}))
+    let text = std.bytes.Bytes.new()
+    for _ in 0..MAX_TITLE_TEXT_CHARS { text.push_byte('a') }
+    let full = text.to_str()?
+    design.fields[0].value = .Text { text: full.clone() }
+    assert tdm_ok(design)
+    design.fields[0].value = .Text { text: "${full}a" }
+    assert !tdm_ok(design)
+}

@@ -14,15 +14,11 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Fram
     settle_script_step(mut core, mut tick)
     if core.journal_busy() || core.script_step.is_some() { hold_script_work(mut core, mut tick, 0) }
     let runs = freemix.engine.authority_show_view(core.engine).script_runs.len()
-    let tick_frame = core.now_frame
     if runs == 0 && core.script_grants.rows.is_empty() && tick.script_work.is_empty() { return }
     // A run that nobody submitted has an operator's rights, like a trigger.
     let automatic = caller_script_capabilities(input_trigger_caller())
-    if !tick.script_work.is_empty() || runs != core.script_grants.rows.len() {
-        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), true, automatic)
-        core.script_modules.prune(core.script_grants)
-        core.script_log.follow(core.script_grants, tick_frame)
-    }
+    if !tick.script_work.is_empty() || runs != core.script_grants.rows.len() { follow_script_runs(mut core, true, automatic, "") }
+    if !save_script_failures(mut core, mut tick) { hold_script_work(mut core, mut tick, 0) }
     if tick.script_work.is_empty() { return }
     // Keep the original grants available to the pending project projection.
     // Otherwise an append by one run could silently erase every other wait.
@@ -30,17 +26,21 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Fram
     let work = freemix.engine.script_work_order(freemix.engine.authority_show_view(core.engine), tick.script_work)
     for i in 0..work.len() {
         let .Some(step) = begin_script_step(mut core, mut grants, work[i], i) else { continue }
-        let intent = Submission {
-            id: step.id.clone(), idempotency_key: step.id.clone(), expected_revision: .Some(step.revision),
-            origin: .ScriptClock(step.audit.clone()), actor: .Some(.Automation(.Script(step.part.script))),
-        }
-        let now = core.now_ms
-        let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> =
-            try submit_plan(mut core, intent, step.plan, now)
+        let result = send_script_step(mut core, step)
         if result is .Err(.Pending) {
-            core.script_step = .Some(step)
             tick.script_work = work.clone()
-            hold_script_work(mut core, mut tick, i + 1)
+            if core.in_flight(step.id) {
+                core.script_step = .Some(step)
+                hold_script_work(mut core, mut tick, i + 1)
+            } else if step.part.next is .Fault { .. } {
+                // The disk has to be checked first. The failure waits in the grant and is sent on the next frame.
+                hold_script_work(mut core, mut tick, i + 1)
+            } else {
+                // The disk has to be checked first. The part was not taken and no landing will come: it is due again
+                // as it was, and this is none of its attempts.
+                core.engine.runtime_update { mut s => freemix.engine.restore_script_run(mut s, step.before) }
+                hold_script_work(mut core, mut tick, i)
+            }
             break
         }
         finish_script_step(mut core, mut grants, step, result, mut tick)
@@ -49,6 +49,77 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Fram
     core.script_grants = move grants
     core.script_modules.prune(core.script_grants)
     tick.script_work.clear()
+}
+
+/// Brings the grants and the log up to the runs that the show has now. `by` asked for what changed them.
+pub fn follow_script_runs(mut core: ControlCore, public_only: bool, allowed: freemix.script.CapabilitySet, by: str) {
+    let frame = core.now_frame
+    let failed: Vec<freemix.engine.ScriptPart> = []
+    for grant in core.script_grants.rows {
+        if freemix.engine.authority_show_view(core.engine).script_run_index(grant.run) is .Some(at) {
+            // The show itself ended it: what the part did when it was planned was refused when the disk had it.
+            if grant.failure.is_none() && freemix.engine.authority_show_view(core.engine).script_runs[at].fault is .Some(detail) {
+                failed.push(freemix.engine.ScriptPart { run: grant.run, script: grant.script, frame, actions: [], next: .Fault { detail: detail.clone() } })
+            }
+        } else if grant.failure is .Some(part) {
+            // It failed before it was stopped, edited or started again. Whether that was saved no longer matters.
+            failed.push(part.clone())
+        }
+    }
+    tell_script_failures(mut core, failed)
+    core.script_grants.capture(freemix.engine.authority_show_view(core.engine), public_only, allowed)
+    core.script_log.follow(core.script_grants, frame, by)
+    core.script_modules.prune(core.script_grants)
+}
+
+priv fn tell_script_failures(mut core: ControlCore, failed: Vec<freemix.engine.ScriptPart>) {
+    for part in failed {
+        core.script_log.part(part)
+        core.script_grants.forget(part.run)
+    }
+}
+
+/// The daemon is stopping and no frame comes any more: the log gets the failures that still wait for the journal.
+pub fn ControlCore.tell_last_failures(mut core: ControlCore) {
+    let failed: Vec<freemix.engine.ScriptPart> = []
+    for grant in core.script_grants.rows { if grant.failure is .Some(part) { failed.push(part.clone()) } }
+    tell_script_failures(mut core, failed)
+}
+
+/// Sends the failures that are due as they are. False if the disk has not answered, so that nothing else can be sent.
+priv fn save_script_failures(mut core: ControlCore, mut tick: freemix.engine.FrameTick) -> bool
+    needs { freemix.persistence.ProjectPersistence } {
+    if core.journal_busy() || core.script_step.is_some() { return false }
+    let due: Vec<freemix.engine.ScriptPart> = []
+    for grant in core.script_grants.rows {
+        if due.len() >= freemix.engine.MAX_SCRIPT_PARTS_PER_FRAME { break }
+        if grant.failure is .Some(part) && grant.failure_due <= core.now_frame { due.push(part.clone()) }
+    }
+    for i in 0..due.len() {
+        let .Some(at) = freemix.engine.authority_show_view(core.engine).script_run_index(due[i].run) else { continue }
+        let before = freemix.engine.authority_show_view(core.engine).script_runs[at].clone()
+        let part = due[i].clone()
+        let step = script_step(core, move part, move before)
+        let result = send_script_step(mut core, step)
+        if result is .Err(.Pending) {
+            if core.in_flight(step.id) { core.script_step = .Some(step) }
+            return false
+        }
+        let grants = core.script_grants.clone()
+        finish_script_step(mut core, mut grants, step, result, mut tick)
+        core.script_grants = move grants
+    }
+    true
+}
+
+priv fn send_script_step(mut core: ControlCore, step: ScriptStep) -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+    needs { freemix.persistence.ProjectPersistence } {
+    let intent = Submission {
+        id: step.id.clone(), idempotency_key: step.id.clone(), expected_revision: .Some(step.revision),
+        origin: .ScriptClock(step.audit.clone()), actor: .Some(.Automation(.Script(step.part.script))),
+    }
+    let now = core.now_ms
+    try submit_plan(mut core, intent, step.plan, now)
 }
 
 /// The part whose append was under way when the last frame ended.
@@ -120,15 +191,25 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
         .Gone => return .None,
     }
     core.engine.runtime_update { mut s => freemix.engine.settle_script_run(mut s, part) }
+    if part.next is .Fault { .. } {
+        grants.keep_failure(part)
+        core.script_modules.settle(part.run, .None)
+    }
+    .Some(script_step(core, move part, move before))
+}
+
+/// The submission of `part` as things are now.
+priv fn script_step(core: ControlCore, move part: freemix.engine.ScriptPart, move before: freemix.engine.ShowScriptRun) -> ScriptStep {
+    let frame = core.now_frame
     let revision = core.revision()
     let outcome = match part.next { .Done => "done", .Wait { .. } => "wait", .Fault { .. } => "fault" }
     let denied = if part.denied is .Some(needed) { ",\"denied\":\"${needed.word()}\"" } else { "" }
-    .Some(ScriptStep {
+    ScriptStep {
         id: automation_key(.Script(part.script), "${revision}-${frame}-${part.run}"), revision,
         plan: ControlCommandPlan { commands: [.RunScriptActions { run: part.run, actions: part.actions.clone(), frame }] },
         audit: "{\"script_clock\":${part.run},\"script\":${part.script},\"frame\":${frame},\"actions\":${part.actions.len()},\"outcome\":\"${outcome}\"${denied}}",
         part, before,
-    })
+    }
 }
 
 /// Settles the run by what the authority said, so the show is exactly what
@@ -136,33 +217,37 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
 pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.ScriptGrants, step: ScriptStep,
     result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, mut tick: freemix.engine.FrameTick) {
     let run = step.part.run
-    let frame = step.part.frame
+    // The answer may have taken many frames. The next attempt is counted from now.
+    let frame = core.now_frame
+    let failed = step.part.next is .Fault { .. }
+    // The run was stopped, edited or started again before this frame, and the log told then that it had failed.
+    if failed && grants.index(run).is_none() { return }
     let again = match result {
         .Ok(.Accepted { .. }) => {
-            grants.used += step.part.actions.len()
-            if step.part.handled.is_some() { grants.used += 1 }
-            core.script_modules.settle(run, step.part.module)
-            core.script_log.part(step.part)
-            match step.part.next {
-                .Wait { .. } => if grants.index(run) is .Some(i) { grants.rows[i].attempts = 0 },
-                .Fault { .. } => grants.forget(run),
-                .Done => {
-                    core.engine.runtime_update { mut s => freemix.engine.drop_script_run(mut s, run) }
-                    grants.forget(run)
-                },
-            }
+            land_script_part(mut core, mut grants, step.part)
             return
         },
         .Ok(.Rejected { code, retryable, .. }) => retryable || code == "conflict" || code == "resource_exhausted",
         .Err(_) => true,
     }
+    tick.diagnostics.push(.RefusedWork { frame, detail: "script run ${run} could not be saved" })
+    if failed {
+        retry_script_failure(mut core, mut grants, step.part, again)
+        return
+    }
     core.engine.runtime_update { mut s => freemix.engine.restore_script_run(mut s, step.before) }
+    if freemix.engine.authority_show_view(core.engine).script_run_index(run).is_none() {
+        // Somebody stopped it before the disk answered.
+        grants.forget(run)
+        core.script_log.follow(grants, frame)
+        return
+    }
     let due: Option<u64> = .None
     if grants.index(run) is .Some(i) && !grants.rows[i].refused {
         grants.rows[i].attempts += 1
         let attempts = grants.rows[i].attempts
         if again && attempts < MAX_SCRIPT_ATTEMPTS {
-            due = .Some(frame.saturating_add(if attempts <= 4 { 1u64 } else { 25u64 }))
+            due = .Some(frame.saturating_add(script_retry_wait(attempts)))
         } else {
             // The next frame saves and reports the fault.
             grants.rows[i].refused = true
@@ -180,8 +265,62 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
         core.script_log.part(lost)
         grants.forget(run)
     }
-    tick.diagnostics.push(.RefusedWork { frame, detail: "script run ${run} could not be saved" })
 }
+
+/// After a part that was saved.
+priv fn land_script_part(mut core: ControlCore, mut grants: freemix.engine.ScriptGrants, part: freemix.engine.ScriptPart) {
+    let run = part.run
+    grants.used += part.actions.len()
+    if part.handled.is_some() { grants.used += 1 }
+    let ended: Option<str> = .None
+    if !(part.next is .Fault { .. }) && freemix.engine.authority_show_view(core.engine).script_run_index(run) is .Some(at) {
+        ended = freemix.engine.authority_show_view(core.engine).script_runs[at].fault.clone()
+    }
+    if ended is .Some(detail) {
+        // The show moved on while the disk was busy and refused the whole part as it landed. Nothing of it was
+        // done, and the row stays to say so.
+        core.script_modules.settle(run, .None)
+        // A command that came before this frame has told it already.
+        if grants.index(run).is_some() {
+            let lost = part.clone()
+            lost.next = .Fault { detail: detail.clone() }
+            lost.handled = .None
+            core.script_log.part(lost)
+            grants.forget(run)
+        }
+        return
+    }
+    core.script_modules.settle(run, part.module)
+    core.script_log.part(part)
+    match part.next {
+        .Wait { .. } => if grants.index(run) is .Some(i) { grants.rows[i].attempts = 0 },
+        .Fault { .. } => grants.forget(run),
+        .Done => {
+            core.engine.runtime_update { mut s => freemix.engine.drop_script_run(mut s, run) }
+            grants.forget(run)
+        },
+    }
+}
+
+/// After a failure that was not saved. The run stays as it is, over. The same failure is saved later, or only told.
+priv fn retry_script_failure(mut core: ControlCore, mut grants: freemix.engine.ScriptGrants, part: freemix.engine.ScriptPart, again: bool) {
+    let frame = core.now_frame
+    let there = freemix.engine.authority_show_view(core.engine).script_run_index(part.run).is_some()
+    if grants.index(part.run) is .Some(i) {
+        grants.rows[i].attempts += 1
+        let attempts = grants.rows[i].attempts
+        if there && again && attempts < MAX_SCRIPT_ATTEMPTS {
+            grants.rows[i].failure_due = frame.saturating_add(script_retry_wait(attempts))
+            core.script_log.note(part.run, part.script, frame, "retry", "its failure could not be saved")
+            return
+        }
+    }
+    core.script_log.part(part)
+    grants.forget(part.run)
+}
+
+/// Frames until the next attempt: a disk that hiccups is asked again at once, a full one is left alone for a while.
+priv fn script_retry_wait(attempts: u64) -> u64 { if attempts <= 4 { 1u64 } else { 25u64 } }
 
 priv fn script_wire_failure(token: str) -> freemix.protocol.ScriptFailureKind {
     freemix.protocol.ScriptFailureKind.from_token(token) ?? .Runtime

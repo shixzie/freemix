@@ -1,5 +1,10 @@
 namespace freemix.gateway
 
+/// The answer to a change that the show did not confirm says to look first.
+priv fn sure_or_not(move res: http.Response, path: str, form: str, es: bool, deck: bool) -> http.Response {
+    if path == "/action" && res.status == 503 { unsure(es, origin_page(form, deck)) } else { move res }
+}
+
 /// For a change without an answer in time, which may still be carried out. `problem(503)` would ask for a repeat.
 priv fn unsure(es: bool, back: str) -> http.Response {
     let msg = tr(es, "The show did not confirm this. Look before you repeat it.", "La producción no lo confirmó. Mira antes de repetirlo.")

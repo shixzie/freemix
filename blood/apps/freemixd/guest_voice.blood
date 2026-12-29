@@ -1,0 +1,73 @@
+namespace freemixd_main
+
+// The one queue of a guest's voice in the show (RC-002, AU-004).
+//
+//   MediaLinks --all that came--> TalkPath.voice --one tick--> begin_talkback
+//
+// A guest's sound comes unevenly and in the time of the guest's own clock. So
+// 120 ms of it wait here beside the tick that is being played, and the queue's
+// drift loop reads them a little faster or slower and keeps them at that. They
+// must wait in one place: a buffer before this one that gives out exact ticks
+// hides the drift until it is empty or full.
+//
+// So a stall of the network of 90 ms is hardly ever heard. One of 150 ms or more
+// breaks the voice more often than the older buffer did, which the clocks could
+// push to 300 ms, but for a shorter time. 200 ms would win both, and every guest
+// would answer that much later all the time.
+//
+// What waits here has left `MediaLinks`, which drops its own when a permission
+// ends. It goes in the same tick in every case: `adopt_talk_path` and
+// `begin_talkback` replace the queue when the permission ended in between,
+// `begin_talkback` ends the paths of guests who left, `end_guest_voices` those
+// of connections that ended, and `close_talkback` all of them.
+
+/// `hold` is what the guest's connection asks for, whatever the show's rate is.
+/// Without one, `base` stays as it is: another transport smooths its own sound.
+priv fn guest_voice_queue(base: freemix.audio.SourceSyncConfig, hold: u64) -> freemix.audio.SourceSyncState fails { MediaError } {
+    if hold == 0 { return output_side(base)? }
+    let config = base
+    config.target_fill_frames = hold
+    config.max_fill_frames = freemix.guest.media_voice_most(hold)
+    config.capacity_frames = config.max_fill_frames
+    let voice = output_side(config)?
+    // It is always read a little beside its samples, and a voice needs its treble.
+    voice.read_curved()
+    move voice
+}
+
+/// What a link asks for has to be there after a tick took its part, or a show
+/// at 24 would have 42 ms less left for a network that stalls than it seems.
+priv fn guest_voice_hold(t: Talkback, link: u64) -> u64 { if link == 0 { 0 } else { link + talk_tick_frames(t.config) } }
+
+/// Sound that comes in larger pieces, or a slower show, needs more. What waits stays.
+priv fn hold_guest_voice(mut path: TalkPath, hold: u64) {
+    if hold == 0 || hold == path.hold { return }
+    if (try path.voice.hold_fill(hold, freemix.guest.media_voice_most(hold))).is_ok() { path.hold = hold }
+}
+
+/// `before` are the connections of the last tick. One that is gone takes its
+/// voice along now, although the guest may still have a seat and a line: the
+/// input then has no speaker, and what its strips hold is forgotten as well.
+priv fn end_guest_voices(mut t: Talkback, before: [(u64, u64)]) {
+    for (guest, generation) in before {
+        if t.linked.contains((guest, generation)) { continue }
+        t.paths.retain { p => p.guest != guest || p.generation != generation }
+    }
+}
+
+/// Whom the producer hears, with the term of each: the line that carries them
+/// may hold 200 ms, and only voices on an input are in `withdraw_guest_voices`.
+/// When one of the last tick may no longer be heard, all that waits there goes,
+/// because it is one mix. To stop listening is no end of a permission.
+priv fn settle_talk_ears(mut t: Talkback, move now: Vec<(u64, u64, u64)>) {
+    let gone = false
+    for (guest, generation, term) in t.ears {
+        if !(t.paths.any { p => p.guest == guest && p.generation == generation && p.term == term && p.audio_in }) { gone = true }
+    }
+    t.ears = move now
+    if !gone { return }
+    if t.seat.take() is .Some(seat) {
+        trim_talk_out(mut seat.out, 0)
+        t.seat = .Some(move seat)
+    }
+}

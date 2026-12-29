@@ -1,0 +1,43 @@
+namespace freemix.routing
+
+test "fade settings: the words make the commands, and the list tells every output in the same words" {
+    let id = freemix.protocol.WireOutputId { value: 5_000_000_000 }
+    let rows: Vec<(str, freemix.protocol.FadeToBlackSettingsCommand)> = [
+        ("black output 5000000000 off", .Output { output: id, affected: false }), ("black output 5000000000 on", .Output { output: id, affected: true }),
+        ("black length 5000000000 3600", .OutputDuration { output: id, duration_frames: .Some(3_600) }),
+        ("black length 5000000000 follow", .OutputDuration { output: id, duration_frames: .None }), ("black curve smooth", .Curve { curve: .Smoothstep })]
+    for (line, want) in rows {
+        let action = parse(std.text.split_whitespace(line))?
+        assert action.payload() == .Some(.FadeToBlackSettings { operation: want }) && action.role() == .Graphics
+    }
+    let list = parse(["black", "list"])?
+    assert list == .FadeSettings && list.payload().is_none() && list.role() == .Viewer
+    let settings = freemix.protocol.FadeToBlackSettings { excluded_outputs: [id], curve: .EaseInOut,
+        output_durations: [freemix.protocol.FadeToBlackOutputDuration { output: freemix.protocol.WireOutputId { value: 1 }, duration_frames: 45 }] }
+    let routes = [fade_route(1, 1, .Program)]
+    assert fade_settings_text([(1, "Studio"), (5_000_000_000, "Lobby")], routes, settings) ==
+        "curve=ease\noutput 1 on length=45 picture=program Studio\noutput 5000000000 off length=follow picture=none Lobby\n"
+}
+
+priv fn fade_route(slot: u8, output: u64, source: freemix.protocol.WireLogicalOutputSource) -> freemix.protocol.WireLogicalOutputConfig {
+    freemix.protocol.WireLogicalOutputConfig { slot: freemix.protocol.WireLogicalOutputSlot { number: slot },
+        output: freemix.protocol.WireOutputId { value: output }, source: source.clone(), overlays: .All, audio: .Master }
+}
+
+test "fade settings: only an output that shows Program is said to fade its picture with it" {
+    let cells: Vec<freemix.protocol.WireLogicalOutputCell> = [.Program]
+    let rows: Vec<(freemix.protocol.WireLogicalOutputSource, str)> = [(.Program, "program"), (.Mix(1), "program"), (.Mix(3), "mix:3"),
+        (.MultiView(cells), "cells"), (.Preview, "none"), (.Input(freemix.protocol.WireInputId { value: 4 }), "none")]
+    for (source, want) in rows {
+        assert fade_picture([fade_route(1, 9, .Program), fade_route(2, 2, source)], 2) == want
+    }
+    assert fade_picture([fade_route(1, 9, .Program)], 2) == "none"
+}
+
+test "fade settings: a bad output, length, curve or word is refused in words" {
+    for (line, why) in [("black length 1 0", "1 to 3600 frames"), ("black length 1 3601", "1 to 3600 frames"), ("black curve bounce", "linear, ease or smooth"),
+        ("black output 0 on", "output ID"), ("black output 1 maybe", "on to fade"), ("black", "black list"), ("black output 1", "black list"), ("black list 1", "black list")] {
+        let .Err(error) = try parse(std.text.split_whitespace(line)) else { assert false; return }
+        assert error.message.contains(why)
+    }
+}

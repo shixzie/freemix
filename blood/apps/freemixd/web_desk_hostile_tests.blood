@@ -118,6 +118,11 @@ test "hostile: only an operator's page writes to guests, once for a press, no fa
             let look = freemix.protocol.GuestLobbyAction.Status { after: freemix.protocol.GUEST_CHAT_NEWEST }
             assert wdh_ask(mut core, media, .Operator, look) is .Page(.GuestLobby(m)) && m.reply is .Status { status } && (status.chat.rows.any { r => r.body == .Some("Ready") })
             assert wdh_ask(mut core, media, .Viewer, look) is .Denied
+            // A save folds the journal into its receipts. They still say who wrote, and to whom.
+            let _ = freemix.control.save_control_project(mut core)?
+            let folded = std.bytes.to_str(std.sys.Fs.read(freemix.persistence.journal_path("chat.freemix"))?) ?? ""
+            assert !folded.contains("Mutation") && folded.contains("guest say result peer-${operator.principal_id}-")
+            assert folded.contains("\"guest_say_${ana.guest.value}-") && folded.contains("\"guest_say_group_1-") && !folded.contains("onerror")
         } } }
     } }
 }

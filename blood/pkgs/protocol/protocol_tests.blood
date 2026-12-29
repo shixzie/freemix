@@ -1446,10 +1446,6 @@ test "domain token vocabularies and validators hold" {
     assert WireLayerCrop { x: 0, y: 0, width: 100, height: 100 }.fits_source()
     assert WireLayerCrop { x: 16_000, y: 0, width: 1_000, height: 100 }.fits_source() == false
 
-    let guides = WireSafeAreaGuides {
-        guides: [.Action, .Title, .Ratio169, .CustomRect { x: 5, y: 5, width: 90, height: 90 }],
-    }
-    assert guides.is_valid()
     assert TransitionFavoriteEffect.token(.Mix(.Fade)) == "fade"
     assert TransitionFavoriteEffect.token(.Stinger(WireStingerSlotId { number: 2 })) == "stinger_2"
     assert TransitionFavoriteEffect.from_token("stinger_2") is .Some(_)

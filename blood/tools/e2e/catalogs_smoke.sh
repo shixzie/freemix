@@ -4,6 +4,7 @@ set -eu
 V="$FM_BIN/freemix-verify"
 D="$FM_WORK/lang"
 fail() { echo "FAIL: $*"; exit 1; }
+. tools/e2e/present.sh
 
 "$V" catalogs export "$D" .. || fail "export"
 "$V" catalogs export "$FM_WORK/again" .. >/dev/null
@@ -11,15 +12,16 @@ cmp "$D/es.po" "$FM_WORK/again/es.po" || fail "two exports differ"
 "$V" catalogs check "$D" .. || fail "the exported files do not pass the check"
 
 # GNU gettext must take every file too, and find the same messages in each.
-command -v msgfmt >/dev/null 2>&1 || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gettext; } >"$FM_WORK/apt.log" 2>&1 || fail "cannot install gettext"
-for file in "$D/en.po" "$D/es.po" locale/*.po; do
-    msgfmt --check --check-format --statistics -o /dev/null "$file" 2>"$FM_WORK/gettext" || { cat "$FM_WORK/gettext"; fail "msgfmt refuses $file"; }
-    echo "ok: msgfmt takes $(basename "$file"): $(tail -1 "$FM_WORK/gettext")"
-done
-# A key with an empty translation is still missing.
-msgcmp "$D/en.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "en.po misses messages of the template"; }
-msgcmp "$D/es.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "es.po misses messages of the template"; }
-echo "ok: msgcmp finds every message of the template in en.po and es.po"
+if command -v msgfmt >/dev/null 2>&1; then
+    for file in "$D/en.po" "$D/es.po" locale/*.po; do
+        msgfmt --check --check-format --statistics -o /dev/null "$file" 2>"$FM_WORK/gettext" || { cat "$FM_WORK/gettext"; fail "msgfmt refuses $file"; }
+        echo "ok: msgfmt takes $(basename "$file"): $(tail -1 "$FM_WORK/gettext")"
+    done
+    # A key with an empty translation is still missing.
+    msgcmp "$D/en.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "en.po misses messages of the template"; }
+    msgcmp "$D/es.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "es.po misses messages of the template"; }
+    echo "ok: msgcmp finds every message of the template in en.po and es.po"
+fi
 
 # The files that come with FreeMix pass FreeMix's own check, and cover the pages and the command line.
 "$V" catalogs check locale .. >"$FM_WORK/own" 2>&1 || { head -5 "$FM_WORK/own"; fail "locale/ does not pass the check"; }
@@ -40,4 +42,5 @@ mv "$D/es.new" "$D/es.po"
 if "$V" catalogs check "$D" .. >/dev/null 2>"$FM_WORK/why"; then fail "wrong values pass the check"; fi
 grep -q 'the values differ: expected' "$FM_WORK/why" || fail "the reason is missing"
 echo "ok: wrong values are refused: $(head -1 "$FM_WORK/why")"
+command -v msgfmt >/dev/null 2>&1 || lacks_packages gettext
 echo "PASS catalogs_smoke"

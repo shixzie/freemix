@@ -16,7 +16,7 @@ priv fn inventory(file: Pinned, room: Room) -> Option<str> {
         .Isf { shader } => {
             let role = match shader.images { 0 => "source", 1 => "effect", _ => "mixer" }
             freemix.effects.FxInfo { format: "ISF", name: std.path.file_name(file.path) ?? "", id: "", version: "2", role,
-                uniforms: shader.plan.inputs.clone() }
+                uniforms: shader.plan.inputs.clone(), ignored: shader.plan.ignored.clone() }
         }
     }
     let text = std.json.encode(info)

@@ -52,3 +52,17 @@ test "vmix PTZ positions: a stale selection cannot recall an edited alias and St
         assert sent.command == .Stop { input: vp_wire(1) } && sent.expected_revision.is_none() && sent.deadline_ms.is_none()
     } } }
 }
+
+test "vmix PTZ positions: a camera that cannot confirm its rest keeps and recalls a position once its orders were sent" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        vp_prepare()?
+        Gear.mute_camera()
+        let presets = freemix.api.VmixPresets.new()
+        let before = freemix.ingress.Authority.snapshot()?
+        assert vp_as(vp_caller(2, .Graphics), "Function=PTZCreateVirtualInput&Input=1", "add", mut presets).is_none()
+        let after = freemix.ingress.Authority.snapshot()?
+        assert after.inputs.len() == before.inputs.len() + 1
+        assert vp_as(vp_caller(3, .Operator), "Function=PTZMoveToVirtualInputPosition&Input=${after.inputs.len()}", "go", mut presets).is_none()
+        assert Gear.camera_order() is .Some(order) && order.command is .Place { pan, tilt, .. } && pan == 7 && tilt == 8
+    } } }
+}

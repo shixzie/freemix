@@ -1,0 +1,52 @@
+namespace freemix.animation
+
+test "scene curves: a scene file keeps every curve with a name as one key and reads it back" {
+    for i in 0..12u64 {
+        for c in 0..=KEY_CURVES_SAVED {
+            let curve = KEY_CURVES[c]
+            let track = KeyTrack { target: 1, channel: KEY_CHANNELS[i], keys: [KeyPoint { time: 0, value: 10, curve }, KeyPoint { time: 60, value: 200 }] }
+            assert track.plain(.Scene) == track
+            let doc = KeyDoc { kind: .Scene, tracks: [track] }
+            let .Scene(saved) = doc.write()? else { assert false; return }
+            assert saved.tracks[0].keyframes.len() == 2 && saved.tracks[0].keyframes[1].easing.is_none()
+            let named = saved.tracks[0].keyframes[0].easing.clone()
+            assert (curve == .Linear && named.is_none()) || named == .Some(curve.name())
+            assert KeyDoc.read(.Scene(saved))? == doc
+        }
+    }
+    let wrong = SavedSceneKey { frame: 0, value: 1, easing: .Some("BounceOut") }
+    let saved = SavedSceneKeys { tracks: [SavedSceneTrack { layer: SavedKeyId { value: 1 }, property: "x", keyframes: [wrong] }] }
+    assert (try KeyDoc.read(.Scene(saved))) is .Err(.UnknownName)
+}
+
+test "scene curves: a saved curve is the same key in every session, and is changed as a curve" {
+    let s = dt_open()
+    s.select([dt_mark(1, .X, 0)])
+    assert s.set_curve(.CubicInOut)
+    s.save()
+    let .Some(out) = s.next_save() else { assert false; return }
+    let other = KeyDoc.read(out.saved)?
+    assert other.tracks[0].keys == [dt_key(0, 0, .CubicInOut), dt_key(10, 100), dt_key(20, 200)].to_vec()
+    s.answer(.Accepted { token: out.token, revision: 6 })
+    s.sync(dt_source(6, out.saved), "")
+    assert !s.is_dirty() && !s.conflict && s.step_back() && s.is_dirty()
+}
+
+test "scene curves: the preview stops an overshoot at the sizes a layer can have" {
+    let t = dt_target(1)
+    let doc = KeyDoc { kind: .Scene }
+    for channel in [KeyChannel.Width, KeyChannel.Height, KeyChannel.Scale] {
+        doc.set(1, channel, dt_key(0, 0, .BackIn))?
+        doc.set(1, channel, dt_key(60, 400))?
+    }
+    for time in 0..=60u64 {
+        let pose = doc.pose(t, (1920, 1080), time.to_f64())
+        assert pose.width >= 0.0 && pose.height >= 0.0
+    }
+    // Width and scale would both be below zero here, and their product above it.
+    assert doc.pose(t, (1920, 1080), 20.0).width == 0.0
+    let wide = KeyDoc { kind: .Scene }
+    wide.set(1, .Width, dt_key(0, 0, .BackOut))?
+    wide.set(1, .Width, dt_key(60, 16_384))?
+    assert wide.pose(t, (1920, 1080), 30.0).width == 16_384.0
+}

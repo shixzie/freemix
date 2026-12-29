@@ -11,7 +11,7 @@ priv struct KeyDraft { name: str = "", enabled: bool = true, key: str = "", scop
 priv enum ActionMode { Keep, Steps, Cue, Script }
 
 @derive(Copy, Eq, Show)
-priv enum StepKind { Cut, Take, Fade, Overlay, Title, Play, Pause, Restart, Seek, Script }
+priv enum StepKind { Cut, Take, Fade, Overlay, Title, Play, Pause, Restart, Seek, Script, Preview, OverlayOff, ToBlack, FromBlack }
 
 @derive(Copy, Eq, Show)
 priv enum CueKind { Go, Stop, Back, Skip, Reset }
@@ -218,12 +218,12 @@ priv fn check_step_input(s: KeymapSource, target: freemix.protocol.WireInputTarg
     match target { .Input(id) => s.inputs.any { row => row.id == id.value }, _ => true }
 }
 
-priv fn step_needs_target(kind: StepKind) -> bool { kind != .Cut && kind != .Script }
+priv fn step_needs_target(kind: StepKind) -> bool { !(kind is .Cut | .Script | .OverlayOff | .ToBlack | .FromBlack) }
 
 /// What the number field means for a step, or empty text when it is unused.
 priv fn step_number_help(kind: StepKind) -> str {
     match kind {
-        .Fade => "Frames, 1 to 3600", .Overlay => "Channel, 1 to 8", .Title => "Title field number", .Seek => "Frame",
+        .Fade | .ToBlack | .FromBlack => "Frames, 1 to 3600", .Overlay | .OverlayOff => "Channel, 1 to 8", .Title => "Title field number", .Seek => "Frame",
         .Script => "Script number", _ => "",
     }
 }
@@ -266,13 +266,22 @@ priv fn plan_step(s: KeymapSource, a: ActionDraft) -> Result<freemix.protocol.Wi
             .Some(script) => .Ok(.RunScript { script }),
             .None => .Err("Enter the script number, 1 or more."),
         },
+        .Preview => .Ok(.Preview { input: target }),
+        .OverlayOff => match whole(a.number, 1, 8) {
+            .Some(number) => .Ok(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() } }),
+            .None => .Err("Enter the overlay channel, 1 to 8."),
+        },
+        .ToBlack | .FromBlack => match whole(a.number, 1, 3_600) {
+            .Some(frames) => .Ok(.FadeToBlack { active: a.kind == .ToBlack, duration_frames: frames.to_u32() }),
+            .None => .Err("Enter the fade length, 1 to 3600 frames."),
+        },
     }
 }
 
 priv fn step_input(step: freemix.protocol.WireCueAction) -> Option<freemix.protocol.WireInputTarget> {
     match step {
         .Take { input, .. } => input.clone(),
-        .OverlayOn { input, .. } | .TitleText { input, .. } | .Media { input, .. } => .Some(input.clone()),
+        .OverlayOn { input, .. } | .TitleText { input, .. } | .Media { input, .. } | .Preview { input } => .Some(input.clone()),
         _ => .None,
     }
 }
@@ -499,6 +508,9 @@ priv fn step_text(s: KeymapSource, step: freemix.protocol.WireCueAction) -> str 
         },
         .Visual { control: p } => "Visual ${p.scene}/${p.layer}/${p.key}/${p.index} = ${designer_decimal(p.millionths, 6)}",
         .RunScript { script } => "Script ${script}",
+        .Preview { .. } => "Select ${target} on Preview",
+        .OverlayOff { channel } => "Overlay ${channel.number} off",
+        .FadeToBlack { active, duration_frames } => if active { "Fade to black in ${duration_frames}" } else { "Fade from black in ${duration_frames}" },
         _ => "Other step",
     }
 }

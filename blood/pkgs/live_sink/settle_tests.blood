@@ -1,0 +1,28 @@
+namespace freemix.live_sink
+
+/// A writer that ends between the first look at it and the second.
+priv layer SettleMoment: RecordDesk needs { RecordDesk } {
+    let looks: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn look(id: u64) -> RecordView {
+        let n = looks.with { mut n =>
+            n += 1
+            n
+        }
+        if n == 1 { RecordView { open: true, frames: 9, waiting_frames: 1 } } else { RecordView { open: true, ended: true, whole: true, frames: 10 } }
+    }
+    ..
+}
+
+test "recorder: a writer that ends while the show looks at it leaves a whole recording" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Volume.Unavailable } { provide { RecordDesk.Live } { provide { SettleMoment } {
+        let spec = rd_spec("/rec/take.mp4")
+        let s = bl_sink(30, 1, 3)
+        s.accepted = 10
+        s.feed = .Some(record_feed(RecordDesk.begin(spec, RecordPlan {}), spec))
+        settle_record(mut s, 0)
+        settle_record(mut s, 0)
+        assert s.ended && s.failure is .None && s.committed_frames == 10
+        RecordDesk.close()
+    } } }
+}

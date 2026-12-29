@@ -195,20 +195,34 @@ test "counters: GPU load follows the busiest reporting card, including zero and 
     }
 }
 
+/// Ticks of `USER_HZ` that this thread has had so far.
+priv fn own_ticks() -> Option<u64> needs { CounterFiles } {
+    let .Some(text) = CounterFiles.read("/proc/thread-self/stat", 4_096) else { return .None }
+    if parse_task(text) is .Some(task) { .Some(task.ticks) } else { .None }
+}
+
 test "counters: this machine's own files are read, container included" {
     if std.os.target() is .Linux {
         provide { std.sys.Host, std.os.Libc } { provide { CounterFiles.Linux } {
             let s = HostSampler.new(std.os.cpu_count(), current_thread())
-            let _ = s.sample(std.sys.Clock.now(), ["/tmp"])
+            let first = std.sys.Clock.now()
+            let _ = s.sample(first, ["/tmp"])
+            // Busy until the kernel has counted 40 more ticks for this thread, however long that takes beside other programs.
+            let .Some(used) = own_ticks() else { return assert false }
             let spin: u64 = 1
-            let until = std.sys.Clock.now() + 400_000_000
-            while std.sys.Clock.now() < until { for i in 0..10_000 { spin = (spin * 31 + i) % 1_000_003 } }
+            while (own_ticks() ?? std.u64.MAX) < used + 40 { for i in 0..10_000 { spin = (spin * 31 + i) % 1_000_003 } }
             let began = std.sys.Clock.now()
             let r = s.sample(began, ["/tmp"])
             let cost = std.sys.Clock.now() - began
             std.sys.Stdio.eprintln("COUNTERS cost_us=${cost / 1_000} spin=${spin} ${std.json.encode(r)}")
-            // This very thread was busy for the whole window.
-            assert (r.show_thread_permille.get() ?? 0) > 500 && (r.process_permille.get() ?? 0) > 0 && (r.system_permille.get() ?? 0) > 0
+            // The window has those 40 ticks and what the samples themselves took. The process has them too, and the kernel
+            // rounds its sum on its own.
+            let share = core_share(0, 40, began - first).get() ?? 0
+            let shared = (core_share(0, 36, began - first).get() ?? 0) / std.num.max<u64>(std.os.cpu_count(), 1)
+            assert share > 0 && (r.show_thread_permille.get() ?? 0) >= share
+            assert r.process_permille.is_known() && (r.process_permille.get() ?? 0) >= std.num.min<u64>(shared, 1_000)
+            // Other programs can only raise what the whole machine did.
+            assert (r.system_permille.get() ?? 0) > 0
             assert (r.resident_bytes.get() ?? 0) > 1_000_000 && (r.proportional_bytes.get() ?? 0) > 100_000
             assert (r.memory_total.get() ?? 0) > (r.memory_available.get() ?? std.u64.MAX)
             assert (r.container_bytes.get() ?? 0) > 1_000_000 && r.out_of_memory_kills.is_known()
@@ -218,6 +232,12 @@ test "counters: this machine's own files are read, container included" {
             assert (r.interfaces.any { i => i.name == "lo" && i.received_bits.is_known() }) && r.retransmits_per_second.is_known()
             if r.gpu_permille is .Value(n) { assert n <= 1_000 && n % 10 == 0 }
             assert r.children == 0 && r.children_permille == .Value(0)
+            // Other programs can only make a sample later, so the quickest of five is what it costs.
+            for _ in 0..4 {
+                let start = std.sys.Clock.now()
+                let _ = s.sample(start, ["/tmp"])
+                cost = std.num.min(cost, std.sys.Clock.now() - start)
+            }
             assert cost < 100_000_000
         } }
     }

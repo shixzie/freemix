@@ -16,6 +16,10 @@ pub struct CaptureReport {
     pub resyncs: u64 = 0
     pub trimmed_samples: u64 = 0
     pub concealed_samples: u64 = 0
+    /// Pictures shown before their sound, which is too far behind to wait for,
+    /// and how far ahead the last one was.
+    pub pictures_early: u64 = 0
+    pub picture_lead_ms: u64 = 0
     pub frames: u64 = 0
     pub losses: u64 = 0
     pub recoveries: u64 = 0

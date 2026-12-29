@@ -389,6 +389,7 @@ priv fn note_payload(mut b: EditorBatch, payload: freemix.protocol.EventPayload)
         .TitleChanged { change, .. } => b.titles.push(.Fields { change: change.clone() }),
         .ShortcutChanged { change, .. } => { if !(change is .Fired { .. }) { b.shortcuts = true } }
         .LiveLanChanged { .. } | .MultiviewChanged { .. } | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. }
+            | .FadeToBlackSettingsChanged { .. } | .ProjectGuidesChanged { .. }
             | .SecondaryMixChanged { .. } | .StingerSlotsChanged { .. } | .ScriptChanged { .. } | .ScriptRemoved { .. }
             | .ReelChanged { .. } | .ReelRemoved { .. } => { b.edited = true }
         .CueChanged { status: .Some(row), frame } => b.cues.push(.Status { status: row.clone(), frame })
@@ -412,7 +413,8 @@ priv fn reducer_follows(payload: freemix.protocol.EventPayload) -> bool {
             | .ShortcutChanged { .. } | .DesiredSwitcher { .. } | .OverlayChanged { .. } | .InputAudioChanged { .. }
             | .RecordingChanged { .. } | .StreamChanged { .. } | .LiveLanChanged { .. } | .MultiviewChanged { .. }
             | .SecondaryMixChanged { .. } | .SecondaryMixLive { .. } | .StingerSlotsChanged { .. } | .PlaylistChanged { .. }
-            | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. } | .EditLockChanged { .. } => true,
+            | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. } | .EditLockChanged { .. } | .FadeToBlackSettingsChanged { .. }
+            | .ProjectGuidesChanged { .. } => true,
         _ => false,
     }
 }

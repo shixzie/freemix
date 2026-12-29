@@ -132,7 +132,6 @@ priv fn prepare_one(request: InputRequest) -> PreparedInput
             .Title { title: move loaded, assets: move assets }
         },
         .Device { stable_key, capture } => {
-            if capture.scan != .Progressive { fail input_error(id, "capture requires progressive video") }
             let device = probe_input(id, .Camera, stable_key)?
             let mic: Option<freemix.devices.Device> = .None
             if capture.audio_device is .Some(key) {

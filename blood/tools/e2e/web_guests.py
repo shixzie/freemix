@@ -1,5 +1,5 @@
 """The Guests page as an operator uses it. Every step is checked at the lobby itself."""
-import http.client, json, os, secrets, ssl, threading, time
+import http.client, itertools, json, os, secrets, ssl, threading, time
 import web_axe, web_cdp, web_daemon
 from web_cdp import Failed, check, story, wait
 
@@ -157,28 +157,60 @@ def run(browser, held):
         page.type(body)
         page.key("Enter")
     heard = lambda g: [m["body"] for m in g.chat]
+    # Every ten seconds the daemon folds the journal and keeps only the receipts, which have to say whom a message went to.
+    # It is read while the messages go too, for the words that no reading may have.
+    logs = []
+    def journal():
+        with open(os.path.join(show.bundle, "journal", "journal.log")) as f:
+            log = f.read()
+        if log not in logs[-1:]:
+            logs.append(log)
+        return log
     write("guest-%d" % ana.id, markup)
-    wait("Ana reads it", 10, lambda: heard(ana) == [markup])
+    wait("Ana reads it", 10, lambda: journal() and heard(ana) == [markup])
     wait("the page shows it", 10, lambda: "on in ten" in text("#chat"))
     check("as text, for Ana alone", markup in text("#chat") and not page.run("window.__bad||document.querySelectorAll('#chat img').length") and not heard(bo), text("#chat"))
-    wait("the field is empty again", 5, lambda: page.run("document.querySelector('%s input').value" % say) == "")
+    # The journal has to be on the disk first. The page asks for about ten seconds, thirty if no answer comes at all.
+    def answered(name, good):
+        try:
+            wait(name, 30, lambda: journal() and page.run(good))
+        except Failed as why:
+            raise Failed("%s; the page says %r" % (why, page.run("document.getElementById('say').textContent")))
+    answered("the field is empty again", "document.querySelector('%s input').value===''" % say)
     write("everyone", "Stand by")
     wait("both read it", 10, lambda: heard(ana)[-1:] == ["Stand by"] and heard(bo) == ["Stand by"])
+    # One message at a time: while this one has no answer the page takes no other.
+    answered("the field is empty after the one to everyone", "document.querySelector('%s input').value===''" % say)
     bo.act({"Say": {"to": {"Guest": {"guest": 1}}, "body": "Ready <b>now</b>"}})
     wait("Bo's answer is on the page, newest first", 10, lambda: "Ready <b>now</b>" in text("#chat p"))
     field = "document.querySelector('%s input').value" % say
     lines = 0
     while lines < 9:
         write("everyone", "line %d" % lines)
-        wait("an answer to line %d" % lines, 10, lambda: page.run("%s===''||document.getElementById('say').textContent.startsWith('Too many')" % field))
+        answered("an answer to line %d" % lines, "%s===''||document.getElementById('say').textContent.startsWith('Too many')" % field)
         if page.run(field):
             break
         lines += 1
     check("too many messages in ten seconds are refused, and the refused one stays in the field", lines < 6 and page.run(field) == "line %d" % lines, "after %d" % lines)
     wait("those that went out arrived, and no other", 10, lambda: heard(ana)[2:] == ["line %d" % n for n in range(lines)])
-    with open(os.path.join(show.bundle, "journal", "journal.log")) as f:
-        log = f.read()
-    check("the journal has the operator and whom they wrote to, not the words", "guest_say_%d" % ana.id in log and "guest_say_group_1" in log and "on in ten" not in log)
+    # The last reading comes after a fold that took both messages: until then their records stand there whole. The daemon
+    # folds together with an order, once ten seconds have gone, so there have to be orders.
+    names = itertools.count(1)
+    def folded():
+        show.ask("rename 2 Side %d" % next(names))
+        end = time.monotonic() + 1
+        while "Mutation" in journal():
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.05)
+        return True
+    wait("the journal is folded", 40, folded)
+    last = logs[-1]
+    words = ["guest_say_%d" % ana.id, "guest_say_group_1"]
+    told = "read %d states; %s; in the last one: %s; it begins with sequence %s" % (len(logs), {w: sum(w in log for log in logs) for w in words},
+        {w: w in last for w in words}, last[9:200].partition('"sequence":')[2].partition(",")[0])
+    check("the journal has the operator and whom they wrote to", all(w in last for w in words) and "guest say result peer-" in last, told)
+    check("the journal never has the words", not any("on in ten" in log or "Stand by" in log for log in logs), told)
     check("speaking is left to the intercom", page.run("!!document.querySelector('#desk a[href^=\"/listen\"]')") and "On no intercom channel" in text(at(ana)))
 
     press(ana, "guest-hold")

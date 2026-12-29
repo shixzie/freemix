@@ -1,5 +1,8 @@
 namespace freemix.engine
 
+// One frame at this rate is a millisecond.
+priv const TITLE_TEST_MS: freemix.types.FrameRate = freemix.types.FrameRate { num: 1_000, den: 1 }
+
 priv fn sa_track(element: u64, keys: Vec<(u64, i64)>) -> freemix.titles.AnimationTrack {
     freemix.titles.AnimationTrack { element: freemix.titles.ElementId.new(element), property: .OffsetX,
         keyframes: keys.map { k => freemix.titles.Keyframe.new(k.0, k.1, .CubicOut) } }
@@ -145,7 +148,7 @@ test "saved animation: copies go their own way and removal forgets the edits" {
 
 test "saved animation: an edit on air keeps the playhead and a shorter intro ends" {
     let show = ok(sa_show(), .TitleTake { input: input6(), channel: 1 }).show
-    show.titles[0].runtime.advance(300)
+    show.titles[0].runtime.advance_frames(300, TITLE_TEST_MS)
     let longer = ok(show, sa_put(.Some(sa_motion(800, [])))).show
     assert longer.titles[0].runtime.playback.state == .In && longer.titles[0].runtime.playback.phase_elapsed_ms == 300
     assert longer.titles[0].on_air_channel == .Some(1)

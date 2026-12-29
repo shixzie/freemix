@@ -1,0 +1,99 @@
+namespace freemixd_main
+
+/// A child that never sends anything. It writes down what it was started with and what it was told.
+priv layer DgChild(said: std.sync.Mutex<str>): freemix.process.Processes {
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        said.with { mut s => { for a in spec.args { s.push("arg ${a}\n") } } }
+        1
+    }
+    fn read(_id: u64, _port: freemix.process.ProcPort, mut _into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { .Blocked }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        freemix.process.ProcStatus {
+            id, pid: 1, phase: .Running, stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {}
+    fn write(_id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        said.with { mut s => { s.push(text) } }
+        .Moved { bytes: bytes.len() }
+    }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.ProcReady {}
+    }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        freemix.process.StderrTail { bytes: [], dropped: 0 }
+    }
+    fn release(_id: u64) fails { freemix.process.ProcError } {}
+    fn abort(_id: u64) fails { freemix.process.ProcError } {}
+}
+
+priv fn dg_project() -> freemix.model.Project fails { BootError } {
+    let p = iso_project()?
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://cam.test/a" } }
+    p
+}
+
+priv fn dg_gate() -> StreamGate { StreamGate { raw: 3, port: 4000, secret: GATE_KEY.clone() } }
+
+/// A desk whose copies may start, as the daemon makes it.
+priv fn direct_gated(p: freemix.model.Project, launch: DirectLaunch) -> DirectDesk fails { MediaError } {
+    let desk = plan_direct(p, iso_config(p), launch, IsoReserved {})?
+    gate_direct(mut desk, dg_gate())?
+    move desk
+}
+
+/// From the checked launch to what the copier reads. Gives the fault of the recording.
+priv fn dg_story(p: freemix.model.Project, show: freemix.engine.ShowState, said: std.sync.Mutex<str>, gated: bool) -> Option<str>
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume } fails { MediaError } {
+    let desk = if gated { direct_gated(p, direct_launch(p))? } else { plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})? }
+    provide { DgChild(said) } {
+        bind_direct(mut desk, show, p)
+        let _ = pump_direct(mut desk, 0)
+        let _ = pump_direct(mut desk, 1)
+    }
+    desk.rows[0].fault.clone()
+}
+
+test "hostile: a direct recording is told to open its camera at the gate, and never hears of the camera" {
+    let p = dg_project()?
+    let show = freemix.engine.from_project(p)?
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        let said: std.sync.Mutex<str> = std.sync.Mutex.new("")
+        let ended = try dg_story(p, show, said, true)
+        let heard = std.sync.Mutex.into_inner(move said)
+        assert ended? is .None
+        assert heard.contains("file 'rtsp://127.0.0.1:4000/${GATE_KEY}${std.enc.hex_str(std.bytes.of_str("cam.test:554").view_of())}/a'\n")
+        assert heard.contains("filter_src") && !heard.contains("cam.test")
+        for line in std.text.split(heard, "\n") { if line.starts_with("arg ") { assert !line.contains("4000") && !line.contains(GATE_KEY) } }
+    }
+}
+
+test "hostile: a direct recording that nobody led to the gate starts no FFmpeg" {
+    let p = dg_project()?
+    let show = freemix.engine.from_project(p)?
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        let said: std.sync.Mutex<str> = std.sync.Mutex.new("")
+        let ended = try dg_story(p, show, said, false)
+        let heard = std.sync.Mutex.into_inner(move said)
+        assert ended? == .Some("copier_start") && heard.is_empty()
+    }
+}
+
+test "direct recording: a camera is not opened without the gate, and what cannot name another server needs none" {
+    let p = dg_project()?
+    let desk = plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?
+    for (url, needs_gate) in [("rtsp://cam.test/a", true), ("rtsps://cam.test/a", true), ("rtmp://cam.test/a/b", false), ("rtmps://cam.test/a/b", false), ("srt://cam.test:9000", false)] {
+        desk.rows[0].plan.from.url = url.clone()
+        desk.rows[0].plan.from.way = .None
+        let shut = try gate_direct(mut desk, StreamGate {})
+        assert shut.is_err() == needs_gate
+        if shut is .Err(e) { assert e.message.contains("gate") && !e.message.contains("cam.test") }
+        gate_direct(mut desk, dg_gate())?
+        assert desk.rows[0].plan.from.way.is_some() == needs_gate
+        desk.rows[0].plan.from.check()?
+    }
+}

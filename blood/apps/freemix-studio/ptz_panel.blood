@@ -108,7 +108,7 @@ priv fn camera_mark(s: DeckSession, input: u64, now: u64) -> Option<CameraMark> 
     if !camera_control(s) || !camera_current(s, now) || !s.ptz.fresh || s.sent.is_some() || s.ptz.motion.is_some() { return .None }
     let .Some(page) = s.ptz.page else { return .None }
     let .Some(c) = camera_row(s, input) else { return .None }
-    if page.closing || c.state != .Ready || c.held || !c.resting || c.settled != .Some(true) { return .None }
+    if page.closing || c.state != .Ready || c.held || c.settled != .Some(true) { return .None }
     .Some(CameraMark { target: c.target(page.run), at: c.position? })
 }
 
@@ -131,7 +131,7 @@ priv fn camera_press(mut s: DeckSession, action: freemix.routing.PtzBoardAction,
         .Err(_) => return deck_say(mut s, .Warn, "Camera or preset unavailable"),
     }
     let input = cmd.input().value
-    if !(page.cameras.any { c => c.input.value == input && c.resting && !c.held }) {
+    if !(page.cameras.any { c => c.input.value == input && c.idle() && !c.held }) {
         return deck_say(mut s, .Warn, "Wait for the camera to rest or press Stop.")
     }
     let revision = page.revision
@@ -216,7 +216,7 @@ priv fn camera_response(mut s: DeckSession, frame: freemix.client.InboundFrame, 
     if s.ptz.motion is .Some(m) {
         if page.closing || !(page.cameras.any { c => c.input.value == m.input && c.state == .Ready }) {
             camera_stop(mut s, m.input, now)
-        } else if s.sent.is_none() && (page.cameras.any { c => c.input.value == m.input && !c.yours && (c.resting || c.held) }) {
+        } else if s.sent.is_none() && (page.cameras.any { c => c.input.value == m.input && !c.yours && (c.idle() || c.held) }) {
             s.ptz.motion = .None
         }
     }

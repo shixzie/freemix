@@ -1,0 +1,23 @@
+namespace freemix.titles
+
+test "hidden elements: a hidden one leaves the picture and still masks another" {
+    // Box 2 covers the left half of box 1 and is its mask.
+    let template = mk_title([ElementMask.element(ElementId.new(2))])
+    template.elements.push(mk_box(2, Bounds.new(10, 10, 10, 20), COLOR_RED))
+    let scene = template.instantiate(TitleId.new(1))?
+    let both = render_scene_at(scene, 0, .Hold)?
+    assert mk_row(both, 15, 12, 13) == [255] && mk_row(both, 15, 25, 26) == [0] && rgba_at(both, 12, 15).g == 0
+    // Without box 2 the white half below it is seen, and nothing of the other half.
+    scene.hidden = [ElementId.new(2)]
+    let rest = render_scene_at(scene, 0, .Hold)?
+    assert rgba_at(rest, 12, 15).g == 255 && mk_row(rest, 15, 25, 26) == [0]
+    scene.hidden = [ElementId.new(1), ElementId.new(2)]
+    let none = render_scene_at(scene, 0, .Hold)?
+    assert mk_row(none, 15, 12, 13) == [0] && mk_row(none, 15, 25, 26) == [0]
+    assert (scene.elements.all { e => e.visible && !scene.draws(e) })
+    scene.hidden = []
+    assert render_scene_at(scene, 0, .Hold)?.data == both.data
+    // A design that hides it itself is not shown by a feed.
+    scene.elements[0].visible = false
+    assert !scene.draws(scene.elements[0])
+}

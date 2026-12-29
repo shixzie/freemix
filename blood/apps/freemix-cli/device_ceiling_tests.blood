@@ -1,0 +1,20 @@
+namespace freemix_cli_main
+
+test "output-ceiling: the headphones and the output patch take a level and off, and never a number" {
+    for (word, kind) in [("headphones", freemix.protocol.OutputCeilingKind.Headphones), ("patch", .Patch)] {
+        let target = freemix.protocol.OutputCeilingTarget { kind }
+        assert ceiling_edit([word.clone(), "-2.5"])? == CeilingEdit { target, change: .Limit { millidb: -2_500 } }
+        assert parse_mixer(["mixer", "ceiling", word.clone(), "off"])? == .Run(.Ceiling { target, change: .Off })
+        assert CEILING_OUTPUTS.contains("|${word}")
+        for bad in ["${word}:1", "${word}:0"] { assert (try ceiling_edit([bad.clone(), "-1"])).is_err() }
+        assert (try ceiling_edit([word.clone(), "follow"])).is_err()
+        let args = std.json.Value.parse("{\"output\":\"${word}\",\"ceiling_millidb\":-3000}")?
+        assert agent_audio_plan("mixer.ceiling_set", args, "x")? is .Change(.Mixer { operation: set }) && set == .Ceiling { target, change: .Limit { millidb: -3_000 } }
+        let one = std.json.Value.parse("{\"output\":\"${word}\",\"number\":\"1\"}")?
+        assert (try agent_audio_plan("mixer.ceiling_off", one, "x")).is_err()
+        let read = agent_audio_ceilings(.Some([freemix.protocol.OutputCeilingState { target, millidb: .Some(-3_000) }].to_vec()))
+        assert read.len() == 6 && (read.any { row => row.output == word && row.number.is_none() && row.ceiling_millidb == .Some(-3_000) })
+    }
+    let unknown = std.json.Value.parse("{\"output\":\"speakers\"}")?
+    assert (try agent_audio_plan("mixer.ceiling_off", unknown, "x")).is_err()
+}

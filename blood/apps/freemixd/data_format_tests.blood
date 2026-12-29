@@ -1,0 +1,57 @@
+namespace freemixd_main
+
+// The format and date steps from the words of the launch file to what a title is given.
+
+priv const DFT_SOURCE: str = "\"push\":{\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"format\":\"csv\""
+
+priv fn dft_fields(rule: str) -> str { "[{\"field\":1,\"column\":\"cell\",\"kind\":\"text\",\"fallback\":\"TBC\",\"rule\":{${rule}}}]" }
+
+/// What the title gets from `cell`, and the word for its fault.
+priv fn dft_shown(rule: str, cell: str) -> str {
+    let .Ok(launch) = dlt_plan(DFT_SOURCE, dft_fields(rule)) else { return "refused" }
+    let provider = freemix.data.DataProvider.new(launch.grants.clone(), 0)
+    if (try provider.link(launch.links[0].spec)).is_err() { return "no link" }
+    let table = "cell,other\n\"${cell}\",1\n"
+    if (try provider.push("s", FEED_TOKEN, 1, std.bytes.of_str(table).view_of(), 0)).is_err() { return "no push" }
+    let batches = provider.take_batches(0, 1)
+    if batches.is_empty() { return "nothing" }
+    let .Text(text) = batches[0].updates[0].value.clone() else { return "no text" }
+    let problems = provider.summary(0).links[0].problems.clone()
+    if problems.is_empty() { text } else { "${text} (${problems[0].status})" }
+}
+
+test "data feeds: format and date rules of the launch file reach the title" {
+    let rows = [
+        ("\"format\":{\"decimals\":2,\"thousands\":\",\"}", "1234567.005", "1,234,567.01"),
+        ("\"format\":{\"decimals\":1,\"thousands\":\".\",\"point\":\",\"},\"suffix\":\" %\"", "-1234.25", "-1.234,3 %"),
+        ("\"format\":{}", "2.5", "3"),
+        // Beside a format the scale rounds halves away from zero, unless it says otherwise.
+        ("\"number\":{\"divide\":100},\"format\":{\"decimals\":1}", "1245", "12.5"),
+        ("\"number\":{\"divide\":100,\"rounding\":\"truncate\"},\"format\":{\"decimals\":1}", "1249", "12.4"),
+        ("\"number\":{\"divide\":100,\"rounding\":\"reject\"},\"format\":{\"decimals\":1}", "1249", "TBC (fallback_fraction)"),
+        ("\"format\":{\"decimals\":2}", "n/a", "TBC (fallback_not_number)"),
+        ("\"date\":{\"pattern\":\"%d.%m.%Y %H:%M\",\"utc_offset\":\"+01:00\"}", "2026-12-28T20:15:00Z", "28.12.2026 21:15"),
+        // A value without an offset is shown as written, unless the file says whose time it is.
+        ("\"date\":{\"pattern\":\"%H:%M\",\"utc_offset\":\"+01:00\"}", "2026-12-28 20:15:00", "20:15"),
+        ("\"date\":{\"pattern\":\"%H:%M\",\"utc_offset\":\"+01:00\",\"source_offset\":\"Z\"}", "2026-12-28 20:15:00", "21:15"),
+        ("\"date\":{\"pattern\":\"%A %e %B\",\"language\":\"es\"}", "2026-12-28", "lunes 28 diciembre"),
+        ("\"date\":{\"pattern\":\"%H:%M:%S\",\"input\":\"seconds\"}", "1798488900", "20:15:00"),
+        ("\"date\":{\"pattern\":\"%d.%m.%Y\"}", "28/12/2026", "TBC (fallback_not_date)"),
+        ("\"date\":{\"pattern\":\"%d.%m.%Y\"}", "1798488900", "TBC (fallback_not_date)"),
+    ]
+    for (rule, cell, want) in rows { std.test.assert_eq("${rule} of ${cell}", dft_shown(rule, cell), want) }
+}
+
+test "data feeds: format and date rules that cannot be right are refused at launch" {
+    for rule in ["\"format\":{\"decimals\":7}", "\"format\":{\"thousands\":\",\",\"point\":\",\"}", "\"format\":{\"thousands\":\", \"}", "\"format\":{\"point\":\"\"}", "\"format\":{\"point\":\"·\"}",
+        "\"format\":{},\"case\":\"upper\"", "\"format\":{},\"date\":{\"pattern\":\"%d\"}", "\"date\":{\"pattern\":\"DD.MM.YYYY\"}", "\"date\":{\"pattern\":\"%Q\"}",
+        "\"date\":{\"pattern\":\"%d\",\"utc_offset\":\"CET\"}", "\"date\":{\"pattern\":\"%d\",\"source_offset\":\"1\"}", "\"date\":{\"pattern\":\"%d\",\"input\":\"auto\"}",
+        "\"date\":{\"pattern\":\"%d\",\"language\":\"de\"}", "\"number\":{\"rounding\":\"up\"},\"format\":{}"] {
+        std.test.assert_eq(rule, dlt_problem(DFT_SOURCE, dft_fields(rule)), "title FeedTitleProblem.Rule")
+    }
+    for rule in ["\"format\":{\"decimals\":-1}", "\"format\":{\"locale\":\"de\"}", "\"date\":{}", "\"date\":{\"pattern\":\"%d\",\"zone\":\"Europe/Madrid\"}"] {
+        std.test.assert_eq(rule, dlt_problem(DFT_SOURCE, dft_fields(rule)), "file FeedManifestError.Invalid")
+    }
+    let number = std.text.replace(dft_fields("\"format\":{}"), "\"kind\":\"text\",\"fallback\":\"TBC\"", "\"kind\":\"number\"")
+    assert dlt_problem(DFT_SOURCE, number) == "title FeedTitleProblem.Rule"
+}

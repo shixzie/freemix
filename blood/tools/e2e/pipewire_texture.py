@@ -131,6 +131,20 @@ def judge_loss(frames, retried=None):
     raise AssertionError("expected the configured black slate through a connection attempt")
 
 
+def judge_still(frames, picture, earlier, least):
+    """A source that sent `picture` once and is silent since: only what was there before may precede it."""
+    count = 0
+    for frame in frames:
+        check(len(frame) == SIZE, ("torn frame", len(frame)))
+        if frame == picture:
+            count += 1
+        else:
+            check(not count, ("a silent source lost its picture after", count, "slate" if frame == SLATE else "another picture"))
+            check(frame in earlier, "a picture that nobody sent")
+    check(count >= least, ("too few pictures of a silent source", count))
+    return count
+
+
 def self_test():
     """Landmarks from direct two-pass convolution, including the subpixel seams."""
     scaled = half_card(7)
@@ -166,6 +180,14 @@ def self_test():
         except AssertionError:
             continue
         raise AssertionError("a wrong picture or short slate passed during a rename")
+    check(judge_still([EMPTY, SLATE] + [original] * 9, original, (EMPTY, SLATE), 9) == 9, "still count")
+    for bad in ([original] * 9 + [SLATE], [original] * 8, [card(WIDTH, HEIGHT, 0, 1)] + [original] * 9,
+                [original] * 9 + [EMPTY] + [original] * 9, [original[:-1]] * 9):
+        try:
+            judge_still(bad, original, (EMPTY, SLATE), 9)
+        except AssertionError:
+            continue
+        raise AssertionError("a lost, short, foreign, blinking or torn still picture passed")
     print("PASS synthetic RGBA judge, including bad streams")
 
 
@@ -239,6 +261,29 @@ def producer(stack, root, name, phase):
     ])
 
 
+class Still:
+    """Sends only the pictures it is told to, like a desktop that sends on change. Its node stays in between."""
+    def __init__(self, stack, root, name):
+        self.name = name
+        with (root / "texture-still.log").open("wb") as log:
+            self.peer = subprocess.Popen(["gst-launch-1.0", "-q", "fdsrc", "fd=0", "!", "rawvideoparse", f"width={WIDTH}", f"height={HEIGHT}",
+                "format=rgba", f"framerate={RATE}/1", "!", "pipewiresink", "mode=provide", "sync=false",
+                f"stream-properties=p,media.type=Video,media.class=Video/Source,node.name={name},node.description={SOURCE}"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+        stack.callback(close_peer, self.peer)
+
+    def send(self, picture):
+        self.peer.stdin.write(picture)
+        self.peer.stdin.flush()
+
+    def linked(self):
+        """Whether a reader is connected: before that a picture goes nowhere."""
+        rows = json.loads(subprocess.check_output(["pw-dump"], timeout=4))
+        infos = [(row, row.get("info") or {}) for row in rows]
+        ours = {row["id"] for row, info in infos if row["type"].endswith(":Node") and (info.get("props") or {}).get("node.name") == self.name}
+        return any(row["type"].endswith(":Link") and info.get("output-node-id") in ours and info.get("state") == "active" for row, info in infos)
+
+
 class Consumer:
     """Always drain whole frames. Retain a bounded tail while the CLI polls."""
     def __init__(self, stack, root, label):
@@ -307,6 +352,39 @@ def prepare(root):
     return str(bundle), camera["id"]["value"]
 
 
+def silent_source(stack, root, desktop, d, camera, reader):
+    """One picture and then silence for longer than every limit of the helper and the daemon."""
+    one, two, three = (card(WIDTH, HEIGHT, 0, step) for step in (2, 5, 8))
+    still = Still(stack, root, SOURCE)
+    still.send(card(WIDTH, HEIGHT, 0, 0))  # GStreamer makes the node with the first picture, which may go nowhere.
+    until("still producer", lambda: discovered(desktop, SOURCE))
+    until("link of the still producer", still.linked, 20)
+    still.send(one)
+    began = card(WIDTH, HEIGHT, 0, 0)
+    until("first still picture", lambda: one in reader.read(1), 8)
+    before = input_port(d)
+    count = judge_still(reader.read(12), one, (EMPTY, SLATE, began), 100)
+    after = input_port(d)
+    check(after["state"] == "running" and after["retries"] == before["retries"], ("a silent source was restarted", before, after))
+    print("PASS a silent source keeps its picture and its connection for 12 s", count, "pictures")
+    still.send(two)
+    until("second still picture", lambda: two in reader.read(1), 4)
+    judge_still(reader.read(3), two, (one,), 30)
+    d.agent("inputs.pause", {"input": str(camera), "paused": True}, "edit")
+    time.sleep(0.5)
+    still.send(three)
+    judge_still(reader.read(2), two, (two,), 20)
+    d.agent("inputs.pause", {"input": str(camera), "paused": False}, "edit")
+    until("the picture sent during the pause", lambda: three in reader.read(1), 4)
+    judge_still(reader.read(2), three, (two,), 20)
+    print("PASS a resumed input shows the picture that a silent source sent during the pause")
+    crash(still.peer)
+    gone = time.monotonic()
+    until("slate after the still producer went", lambda: SLATE in reader.read(0.2), 3)
+    print("PASS a still source whose node goes is lost in %.1f s" % (time.monotonic() - gone))
+    until("removal of the still producer", lambda: all(r["name"] != SOURCE for r in desktop_nodes(desktop)))
+
+
 def exercise():
     from data_daemon import BIN, Run, Daemon
     root = Path(os.environ["FM_WORK"]).resolve()
@@ -365,6 +443,10 @@ def exercise():
         after = counters(d)
         check(after[0] > before[0] + RATE and after[1:] == before[1:], ("show frame, late, skipped", before, after))
         print("PASS no skipped or late frames across both peer crashes", after[0] - before[0], "show frames")
+        crash(source)
+        until("replacement removal", lambda: all(r["name"] != SOURCE for r in desktop_nodes(desktop)))
+        judge_loss(frame for frame in reopened.read(15) if frame not in expected(1))
+        silent_source(stack, root, desktop, d, camera, reopened)
         d.stop()
         until("output withdrawal", lambda: all(r["name"] != OUTPUT for r in desktop_nodes(desktop)), 5)
 

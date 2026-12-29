@@ -123,18 +123,48 @@ priv fn script_state_to_save(run: ShowScriptRun, waiting: freemix.script.Suspens
     }
 }
 
-priv fn script_assigned_names(statements: [freemix.script.Statement], mut names: Vec<str>) {
+/// The names that a script sets, by the statement that does it.
+priv struct ScriptNames {
+    /// `let NAME = EXPR`
+    values: Vec<str> = []
+    /// `let NAME = try VERB ...`
+    answers: Vec<str> = []
+}
+
+priv fn script_assigned_names(statements: [freemix.script.Statement], mut names: ScriptNames) {
     for statement in statements {
         match statement.kind {
-            .Let { name, .. } => names.push(name.clone()),
+            .Let { name, .. } => names.values.push(name.clone()),
+            .Action { answer, .. } => if answer is .Some(name) { names.answers.push(name.clone()) },
             .If { arms, otherwise } => {
                 for arm in arms { script_assigned_names(arm.2, mut names) }
                 script_assigned_names(otherwise, mut names)
             },
             .Repeat { body, .. } | .While { body, .. } => script_assigned_names(body, mut names),
-            _ => {},
+            .Stop | .Wait { .. } => {},
         }
     }
+}
+
+/// The least number of instructions that set the variables of `row`, beside
+/// the one that every action takes. None if the script cannot have set them.
+priv fn script_names_cost(statements: [freemix.script.Statement], row: freemix.model.ScriptResume) -> Option<u64> {
+    let names = ScriptNames {}
+    script_assigned_names(statements, mut names)
+    let cost: u64 = 0
+    let answered: u64 = 0
+    for variable in row.variables {
+        let valued = names.values.contains(variable.name)
+        if !names.answers.contains(variable.name) {
+            if !valued { return .None }
+            cost += 2
+        } else if !valued {
+            // Only an action's answer: true or false, and that action is one of those counted.
+            if !(variable.value is .Flag { .. }) { return .None }
+            answered += 1
+        }
+    }
+    if answered > row.actions.to_u64() { .None } else { .Some(cost) }
 }
 
 /// Where the source writes a number, the saved state must agree with it: a
@@ -171,12 +201,10 @@ pub fn check_script_resume(row: freemix.model.ScriptResume, source: str, rate: f
     if (try freemix.model.validate_script_resume([row.clone()])).is_err() ||
         !program.accepts(state, freemix.script.script_limits(rate)) ||
         !script_path_agrees(program.statements, row.path, row.wait) { return .Err(.InvalidState) }
-    let names: Vec<str> = []
-    script_assigned_names(program.statements, mut names)
-    for variable in row.variables { if !names.contains(variable.name) { return .Err(.InvalidState) } }
-    // The least it takes to get here: two instructions for each `wait` and
-    // each variable, one for each action, and one frame for each `wait`.
-    let least = 2 * (row.waits.to_u64() + row.variables.len()) + row.actions.to_u64()
+    let .Some(setting) = script_names_cost(program.statements, row) else { return .Err(.InvalidState) }
+    // The least it takes to get here: two instructions for each `wait`, one
+    // for each action, what set the variables, and one frame for each `wait`.
+    let least = 2 * row.waits.to_u64() + row.actions.to_u64() + setting
     if row.instructions.to_u64() < least ||
         row.wait_total.to_u64() + 1 < row.wait.to_u64() + row.waits.to_u64() { return .Err(.InvalidState) }
     .Ok(program)

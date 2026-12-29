@@ -42,7 +42,8 @@ pub service PtzDesk default PtzDesk.Off {
     /// Stops every camera and refuses further motion. Then poll until `settled`,
     /// for a limited time, and `close`.
     fn halt(now_ms: u64)
-    /// Every camera that was ever contacted has confirmed that it rests.
+    /// Every camera that was ever contacted has confirmed that it rests or,
+    /// if it cannot, has had the time that a slow motor needs.
     fn settled() -> bool
     /// Sends one last stop to each camera that has not confirmed one.
     fn close(now_ms: u64)

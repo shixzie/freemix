@@ -255,6 +255,10 @@ source("pgmiss", 34, SCORE, postgres=pg("feedm", "DBMISS", False, "SELECT home, 
 # A name for this machine itself, and an address that the server's certificate does not name.
 source("rebind", 35, SCORE, postgres=dict(pg("feedr", "DBREB", True, GAME), host="away.example.test"))
 source("unnamed", 36, SCORE, postgres=dict(pg("feedu", "DBUNN", True, GAME), host=os.environ["LAN_ADDR"]))
+source("rules", 37, [("points", "text"), ("start", "text")], file={"root": FILES, "path": "rules.csv"}, format="csv", interval_ms=200)
+titles[-1]["fields"][0].update(fallback="TBC", rule={"format": {"decimals": 2, "thousands": ".", "point": ","}})
+titles[-1]["fields"][1].update(fallback="TBC", rule={"date": {"pattern": "%d.%m.%Y %H:%M", "utc_offset": "+01:00"}})
+titles[-1]["elements"] = [{"element": 4, "column": "live", "off_word": "no"}]
 source("logo", 33, [("name", "text"), ("logo", "image")], file={"root": FILES, "path": "logos.csv"}, format="csv", interval_ms=200, pictures={"hosts": ["cdn.example.test"], "folder": FILES})
 
 
@@ -276,6 +280,7 @@ sqlite("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE game(id INTE
 os.replace(workbook(12), os.path.join(FILES, "teams.xlsx"))
 subprocess.run(["soffice", "-env:UserInstallation=file://" + SHARED + "/office", "--headless", "--convert-to", "ods", "--outdir", FILES, os.path.join(FILES, "teams.xlsx")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 open(os.path.join(FILES, "logos.csv"), "w").write("name,logo\nAna,https://cdn.example.test/ana.png\nBo,bo.png\nCy,https://127.0.0.1/ana.png\n")
+open(os.path.join(FILES, "rules.csv"), "w").write("points,start,live\n1234.565,2026-12-28T23:30:00Z,yes\n")
 open(os.path.join(FILES, "bo.png"), "wb").write(png(90))
 irc, lines, ws = Irc(), Stream(7001), Stream(7002, True)
 
@@ -356,7 +361,7 @@ def order(name, change):
 
 
 try:
-    wait("^ready 26", why="the probe did not start")
+    wait("^ready 27", why="the probe did not start")
 
     # ---- HTTPS
     shows(11, '1="Águilas" 2=1$', why="JSON"); shows(12, '1="Reds & Co" 2=3$', why="XML"); shows(13, '1="Owls, North" 2=4$', why="CSV")
@@ -434,6 +439,12 @@ try:
     shows(27, "2=13$", before); expect(not re.search("fault=parse", "\n".join(l for _, l in events[before:] if " xlsx " in l)), "a half-written workbook was parsed")
     passed("workbooks: openpyxl's .xlsx by sheet place and LibreOffice's .ods by name; one written slowly in place is read when whole")
 
+    # ---- rules
+    def game(live): open(os.path.join(FILES, "rules.csv"), "w").write("points,start,live\n1234.565,2026-12-28T23:30:00Z,%s\n" % live)
+    ruled = '1="1.234,57" 2="29.12.2026 00:30" hidden='
+    shows(37, ruled + "$"); game("No"); shows(37, ruled + "4,$"); before = mark(); game("yes"); shows(37, ruled + "$", before)
+    passed("rules: a number with separators, a date in another time zone, and an element that a row hides and shows")
+
     # ---- chat and streams
     irc.joined("fmplain"); irc.joined("fmsealed"); before = mark(); irc.say("Hola \x02mundo\x02 \x0304rojo"); shows(29, '1="caster" 2="Hola mundo rojo"', before); shows(30, '1="caster" 2="Hola mundo rojo"', before)
     time.sleep(12); before = mark(); irc.say("Still here"); shows(29, "Still here", before); shows(30, "Still here", before)
@@ -457,7 +468,7 @@ try:
     expect(seen["ready"] and seen["rows"] == 2 and [f["value"] for f in seen["fields"]] == ["Second", "77"] and [f["shown"] for f in seen["fields"]] == ["Águilas", "2"], "preview: %r" % seen)
     expect('1="Second"' not in last("^title 11 "), "the preview changed the title"); before = mark(); order("m-json", {"Row": {"row": 1}}); shows(11, '1="Second" 2=77$', before)
     passed("desk: a preview shows the row beside what is on air and changes nothing; selecting the row then does")
-    rows = diagnostics(); expect(len(rows) == 26 and rows["pgmiss"]["detail"]["fault"] == "sql_42p01" and rows["pgbad"]["detail"]["fault"] == "login_refused" and rows["push"]["detail"]["refused_pushes"] >= 1, "diagnostics")
+    rows = diagnostics(); expect(len(rows) == 27 and rows["pgmiss"]["detail"]["fault"] == "sql_42p01" and rows["pgbad"]["detail"]["fault"] == "login_refused" and rows["push"]["detail"]["refused_pushes"] >= 1, "diagnostics")
     before_reads = rows["xlsx"]["detail"]["reads"]; kind, _ = order("m-xlsx", "Refresh"); expect(kind == "Taken", "refresh: " + kind); time.sleep(1)
     expect(diagnostics()["xlsx"]["detail"]["reads"] > before_reads, "the refresh read nothing")
     passed("desk: every source tells its state and reason, and a refresh is taken")

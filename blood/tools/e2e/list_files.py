@@ -1,5 +1,5 @@
 """The case of list_files.sh."""
-import json, os, shutil, signal, subprocess, sys
+import atexit, json, os, shutil, signal, subprocess, sys, time
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -37,6 +37,7 @@ def names(text):
 
 
 build()
+atexit.register(lambda: [x.p.kill() for x in show.DAEMONS if x.p.poll() is None])
 d = show.Daemon()
 say = lambda r: (r.stderr or r.stdout).strip()[:200]
 windows = "#EXTM3U\r\n#EXTINF:2,Café – Zoë\r\nCafé Zoë.mp4\r\nNacht\\Über uns.mp4\r\n50 off (1).mp4\r\n"
@@ -68,6 +69,29 @@ for name, text in {"drive.m3u": b"C:\\Clips\\a.mp4\r\n", "share.m3u": b"\\\\nas\
         f.write(b"a.mp4\n" + text)
     r = d.cli("list", "import", str(LIST), WORK + "/" + name, "folder=show")
     check("%s, which names what the project cannot have, is refused whole" % name, r.returncode != 0 and names(project()) == before, say(r))
+# Types that other programs write. Each is chosen, opened by the reader and measured.
+sound = ["-f", "lavfi", "-i", "sine=f=440:r=48000:d=6"]
+types = {"Windows.wmv": ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=6", *sound, "-c:v", "wmv2", "-c:a", "wmav2"], "Mac.aiff": [*sound, "-c:a", "pcm_s24be"]}
+for name, words in types.items():
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *words, BUNDLE + "/assets/show/" + name], check=True)
+with open(WORK + "/types.m3u", "w") as f:
+    f.write("".join(name + "\n" for name in types))
+r = d.cli("list", "import", str(LIST), WORK + "/types.m3u", "folder=show")
+if check("a WMV and an AIFF go into the list", r.returncode == 0, say(r) if r.returncode else ""):
+    first = len(want) + 1
+    want += ["show/" + name for name in types]
+    sheet = lambda: json.loads(d.cli("list", "show", str(LIST), "--json").stdout)
+    for at, name in enumerate(types):
+        until, seen = time.time() + 20, {}
+        r = d.cli("list", "select", str(LIST), str(sheet()["rows"][first - 1 + at]["item"]))
+        check("%s is chosen" % name, r.returncode == 0, say(r) if r.returncode else "")
+        while time.time() < until:
+            seen = sheet()
+            row = seen["rows"][first - 1 + at]
+            if row.get("played_ms") and seen["ready"] and seen["active"] == row["item"]:
+                break
+            time.sleep(0.2)
+        check("%s is measured and has a reader" % name, seen["ready"] and seen["active"] == row["item"] and abs((row.get("played_ms") or 0) - 6000) <= 150, (row, seen["ready"], seen["active"]))
 d.p.send_signal(signal.SIGTERM)
 d.p.wait(30)
 with open(BUNDLE + "/project.json") as f:

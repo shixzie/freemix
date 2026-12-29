@@ -1,0 +1,35 @@
+namespace freemix_studio_main
+
+priv fn pgp_box(x: u32, y: u32, width: u32, height: u32) -> freemix.protocol.ProjectGuideBox { freemix.protocol.ProjectGuideBox { x, y, width, height } }
+
+test "project guides panel: the controls describe a selection, and bad boxes say why in both languages" {
+    let want = freemix.protocol.ProjectGuides { title: true, center_9_16: true, custom: [pgp_box(2_500, 2_000, 5_000, 6_050), pgp_box(0, 0, 100, 100)] }
+    let on = [false, true, false, false, true]
+    assert guide_boxes_text(want) == "25,20,50,60.5 0,0,1,1"
+    assert guides_typed(on, guide_boxes_text(want)) == .Ok(want)
+    assert guides_typed([false, false, false, false, false], "  ") == .Ok(freemix.protocol.ProjectGuides {})
+    for (text, en, es) in [("1,2,3", "in percent", "porcentaje"), ("0,0,101,1", "inside the picture", "dentro de la imagen"), ("?", "in percent", "porcentaje"),
+        ("0,0,5,5 0,0,5,5", "twice", "repetido"), ("0,0,1,1 0,0,2,2 0,0,3,3 0,0,4,4 0,0,5,5 0,0,6,6 0,0,7,7 0,0,8,8 0,0,9,9", "At most 8", "Ocho")] {
+        let .Err(why) = guides_typed(on, text) else { assert false; return }
+        assert why.en.contains(en) && why.es.contains(es)
+    }
+}
+
+test "project guides panel: the controls follow the show until the operator changes them" {
+    let old = freemix.protocol.ProjectGuides { title: true }
+    let new = freemix.protocol.ProjectGuides { action: true }
+    let mine = freemix.protocol.ProjectGuides { center_4_3: true }
+    assert guides_reload(.None, .Some(mine.clone()), old)
+    assert guides_reload(.Some(old.clone()), .Some(old.clone()), new)
+    // The own edit has arrived.
+    assert guides_reload(.Some(old.clone()), .Some(new.clone()), new)
+    assert !guides_reload(.Some(old.clone()), .Some(mine.clone()), new) && !guides_reload(.Some(old.clone()), .None, new)
+    assert !guides_reload(.Some(old.clone()), .Some(mine.clone()), old)
+    assert guides_hint(.Some(old.clone()), .Ok(mine.clone()), new).en.contains("another session")
+    assert guides_hint(.Some(old.clone()), .Ok(mine.clone()), old).es == "Sin aplicar."
+    assert guides_hint(.Some(old.clone()), .Ok(old.clone()), old).en.contains("never")
+}
+
+test "project guides panel: the note about an edit reads in Spanish" {
+    assert wall_note("Project guides: accepted at revision 9", .Es) == "Guías del proyecto: aceptado en la revisión 9"
+}

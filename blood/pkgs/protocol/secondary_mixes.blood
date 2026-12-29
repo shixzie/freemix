@@ -88,6 +88,8 @@ pub struct StingerStatus {
     pub audio_policy: StingerAudioPolicy
     pub missing_media_fallback: StingerMissingMediaFallback
     pub readiness: StingerReadiness
+    /// Only of a preloaded slot that is not ready, and only from a host that has media.
+    @std.Json(omit_empty: true) pub clip: Option<StingerClip> = .None
 }
 
 /// Why a Stinger cannot be used. No console may silently fire the fallback.
@@ -300,7 +302,8 @@ priv fn validate_stinger_list(slots: [StingerStatus]) fails { WireError } {
     let previous = 0u8
     for row in slots {
         if row.slot.number <= previous || row.slot.number > 8 || row.media_input.value == 0 ||
-            row.cut_point_frames > 3600 || (!row.preload && row.readiness != .NotRequested) {
+            row.cut_point_frames > 3600 || (!row.preload && row.readiness != .NotRequested) ||
+            (row.clip.is_some() && (!row.preload || row.readiness == .Ready)) {
             fail WireError.InvalidField { field: "stingers", value: "invalid slot or media input" }
         }
         previous = row.slot.number
@@ -330,12 +333,13 @@ priv fn validate_stinger_refs(states: [WireSecondaryMixState], slots: [StingerSt
     }
 }
 
-/// Only readiness can change outside a durable Stinger configuration edit.
+/// Only readiness and the clip can change outside a durable Stinger configuration edit.
 pub fn MixStatusMessage.same_slots(m: MixStatusMessage, prior: [StingerStatus]) -> bool {
     if m.stingers.len() != prior.len() { return false }
     for i in 0..prior.len() {
         let expected = prior[i]
         expected.readiness = m.stingers[i].readiness
+        expected.clip = m.stingers[i].clip
         if expected != m.stingers[i] { return false }
     }
     true

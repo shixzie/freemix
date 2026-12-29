@@ -1,0 +1,73 @@
+namespace freemix.audio
+
+/// `hz` in a source of `rate`, a quarter of full scale.
+priv fn curve_tone(from: u64, n: u64, hz: f64, rate: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in from..from + n { out.push((std.f64.sin(6.283_185_307_179_586 * hz * i.to_f64() / rate) * 0.25).to_f32()) }
+    out
+}
+
+/// The power of a tone that a source at `rate` gives, read at 48 kHz, against
+/// that of the tone itself. 1 is no loss.
+priv fn curve_power(curved: bool, hz: f64, rate: u64) -> f64 fails { AudioMixError } {
+    let c = source_sync_default_config(rate, 48_000)
+    let s = SourceSyncState.new(c, 1)?
+    if curved { s.read_curved() }
+    let block = Vec.filled(480, 0.0f32)
+    let made = 0u64
+    let sum = 0.0f64
+    let count = 0.0f64
+    for i in 0..200u64 {
+        let due = (i + 4) * 480 * rate / 48_000
+        let _ = s.push_block(curve_tone(made, due - made, hz, rate.to_f64()))
+        made = due
+        let report = s.pull_block(mut block[0..480])
+        assert !report.underrun
+        // The first blocks rise from silence.
+        if i < 4 { continue }
+        for v in block { sum += v.to_f64() * v.to_f64(); count += 1.0 }
+    }
+    sum / count * 32.0
+}
+
+test "sync curve: four points keep the treble that a straight line takes" {
+    // A source at 44.1 kHz is read at every place between two samples. By
+    // calculation 10 kHz keeps 0.72 of its power on straight lines, 0.92 on
+    // curves, and 3 kHz 0.97 and all of it.
+    let (straight, curved) = (curve_power(false, 10_000.0, 44_100)?, curve_power(true, 10_000.0, 44_100)?)
+    assert straight > 0.69 && straight < 0.74
+    assert curved > 0.90 && curved < 0.94
+    assert curve_power(true, 3_000.0, 44_100)? > 0.99
+}
+
+test "sync curve: a queue that is read in step gives the very samples, and one that is not falls short as often as before" {
+    let c = source_sync_default_config(48_000, 48_000)
+    let plain = SourceSyncState.new(c, 1)?
+    let curved = SourceSyncState.new(c, 1)?
+    curved.read_curved()
+    let a = Vec.filled(480, 0.0f32)
+    let b = Vec.filled(480, 0.0f32)
+    let made = 0u64
+    let differs = false
+    for i in 0..600u64 {
+        // Exactly the fill it aims at, then 4 frames a block too few.
+        let n: u64 = if i == 0 { 1_024 } else if i <= 100 { 480 } else { 476 }
+        let sound = curve_tone(made, n, 5_000.0, 48_000.0)
+        made += n
+        let _ = plain.push_block(sound)
+        let _ = curved.push_block(sound)
+        let _ = plain.pull_block(mut a[0..480])
+        let _ = curved.pull_block(mut b[0..480])
+        if i <= 100 { assert a == b } else if a != b { differs = true }
+        assert plain.fill_frames() == curved.fill_frames()
+    }
+    let (x, y) = (plain.telemetry(), curved.telemetry())
+    assert differs && x.underruns > 0 && x.underruns == y.underruns && x.stretched_pulls == y.stretched_pulls
+}
+
+test "sync curve: a curve stays within full scale and passes through its samples" {
+    assert curve_between(-1.0, 1.0, 1.0, -1.0, 0.5) == 1.0 && curve_between(1.0, -1.0, -1.0, 1.0, 0.5) == -1.0
+    assert curve_between(0.1, 0.2, 0.4, 0.3, 0.0) == 0.2 && std.f32.abs(curve_between(0.1, 0.2, 0.4, 0.3, 1.0) - 0.4) < 0.000_001
+    // A steady level stays one.
+    assert curve_between(0.25, 0.25, 0.25, 0.25, 0.37) == 0.25
+}

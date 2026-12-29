@@ -106,7 +106,7 @@ priv fn edit_result(p: Port) -> Option<Edit> { p.edits.try_recv().ok() }
 
 priv fn release_claim(move claim: std.sync.Atomic<bool>) { let _ = std.sync.Atomic.into_inner(move claim) }
 
-pub layer Effects.Live(count: u64): Effects needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } {
+pub layer Effects.Live(count: u64): Effects needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } {
     let ports: Vec<Port> = ports_for(count)
     let claimed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     defer release_claim(move claimed)

@@ -162,14 +162,15 @@ test "reader retire: SRT waits two seconds for a blocked child, then reconnects,
         srt_pump(mut r, mut dead, 1, 0)
         assert SrtStage.count() == 1
         WardBook.stick(true)
-        srt_pump(mut r, mut dead, 1, 10_001)
+        // Ten seconds without media, and three more because it may have been calling.
+        srt_pump(mut r, mut dead, 1, 13_001)
         assert dead == [1u64] && r.child is .None && r.life.retries == 1 && r.life.state() == "reconnecting"
-        for now in [10_101u64, 11_000, 12_000] {
+        for now in [13_101u64, 14_000, 15_000] {
             reader_reap(mut dead)
             srt_pump(mut r, mut dead, 1, now)
             assert SrtStage.count() == 1
         }
-        srt_pump(mut r, mut dead, 1, 12_001)
+        srt_pump(mut r, mut dead, 1, 15_001)
         assert SrtStage.count() == 2 && dead == [1u64] && r.child == .Some(2) && r.life.retries == 1
         assert WardBook.look().aborts.is_empty()
     } }
@@ -305,7 +306,7 @@ test "reader retire: all children of a table share one half second and get equal
         let desk = prepare_srt(launch, show, p, .Some(srt_native(p)), 0)?
         // Two connections lost to children that hang, and a third one running.
         WardBook.stick(true)
-        for now in [0u64, 10_001, 12_001, 22_002, 24_002] { SrtFeeds.pump_once(now) }
+        for now in [0u64, 13_001, 15_001, 28_002, 30_002] { SrtFeeds.pump_once(now) }
         assert SrtStage.count() == 3 && WardBook.look().stops == [1u64, 2]
         let before = WardBook.look()
         assert !stop_srt(mut desk) && desk.feeds.is_empty()

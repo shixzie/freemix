@@ -1,0 +1,53 @@
+namespace freemix.live_replay
+
+// What a refusal of a reel edit offers instead has to work. Reels as in reel_edit_tests.blood.
+
+priv fn way_clip(clip: freemix.protocol.ReelClip, id: u64) -> freemix.protocol.ReelClip { freemix.protocol.ReelClip { id: .Some(id), ..clip } }
+
+priv fn way_names(refusal: str) -> bool { refusal.contains("Highlights page") && refusal.contains("id=N") }
+
+test "reel guard: an edit that is refused because clips look alike is made once they are named" {
+    let row = guard_clip(4, 1, 2)
+    // Different sound.
+    let reel = guard_reel(1, [way_clip(guard_clip(4, 1), 1), way_clip(guard_clip(4, 1, 5), 2)])?
+    reel.timeline.clips[1].program_audio = false
+    let reels = [reel].to_vec()
+    let why = guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [guard_clip(4, 1, 5), guard_clip(4, 1)])
+    assert why.contains("different sound settings") && way_names(why)
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [way_clip(guard_clip(4, 1, 5), 2), way_clip(guard_clip(4, 1), 1)]) == ""
+    assert !reels[0].timeline.clips[0].program_audio && reels[0].timeline.clips[1].program_audio
+
+    // A silent clip that is there twice now.
+    let silent = guard_reel(1, [way_clip(row, 1)])?
+    silent.timeline.clips[0].program_audio = false
+    reels = [silent].to_vec()
+    why = guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [row, row])
+    assert why.contains("sound off") && way_names(why)
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [way_clip(row, 1), row]) == ""
+    assert !reels[0].timeline.clips[0].program_audio && reels[0].timeline.clips[1].program_audio
+
+    // Trims finer than a frame.
+    let fine = guard_reel(1, [way_clip(row, 1), way_clip(row, 2)])?
+    fine.timeline.clips[0].trim_in_nanos = 250_000_000
+    fine.timeline.clips[1].trim_in_nanos = 270_000_000
+    reels = [fine].to_vec()
+    why = guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [row])
+    assert why.contains("finer than a frame") && way_names(why)
+    assert guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", [way_clip(row, 2)]) == ""
+    assert reels[0].timeline.clips.len() == 1 && reels[0].timeline.clips[0].trim_in_nanos == 270_000_000
+}
+
+test "reel guard: a reel whose fades have another frame rate can be changed clip by clip, or made anew" {
+    let clips = [way_clip(guard_clip(4, 1), 1), way_clip(guard_clip(5, 1), 2)].to_vec()
+    let reel = guard_reel(1, clips)?
+    reel.timeline.frame_rate = freemix.replay.ReelFrameRate { numerator: 25, denominator: 1 }
+    reel.timeline.fade_in_frames = 3
+    let reels = [reel.clone()].to_vec()
+    // Here the IDs do not help, so the refusal does not speak of them.
+    let why = guard_apply(mut reels, 1, guard_base(reels[0].clone()), "x", clips)
+    assert why.contains("another frame rate") && why.contains("one clip at a time") && !way_names(why)
+    let edit = freemix.protocol.ReelClipEdit { reel: 1, clip: .Id { id: 2 }, change: .Sound { on: false } }
+    let next = clip_edited(reel, edit, GUARD_RATE)?
+    assert !next.clips[1].program_audio && next.fade_in_frames == 3 && next.frame_rate == reel.timeline.frame_rate
+    assert guard_apply(mut reels, 2, .New, "New", [guard_clip(4, 1), guard_clip(5, 1)]) == ""
+}

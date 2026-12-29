@@ -1,0 +1,32 @@
+namespace freemix.api
+
+priv service SlowProbe { fn payloads() -> Vec<freemix.protocol.CommandPayload> }
+
+/// Takes every command, and its disk never finishes one.
+priv layer SlowAuthority: freemix.ingress.Authority, SlowProbe {
+    let taken: std.sync.Mutex<Vec<freemix.protocol.CommandPayload>> = std.sync.Mutex.new([])
+    fn payloads() -> Vec<freemix.protocol.CommandPayload> { taken.with { t => t.clone() } }
+    fn submit(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        taken.with { mut t => t.push(cmd.payload.clone()) }
+        fail freemix.ingress.AuthorityError.Pending
+    }
+    fn handshake(_caller: freemix.ingress.CallerContext, _req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Pending }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { api_snapshot(7) }
+    fn events_page(_after_revision: u64, _max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        fail freemix.ingress.AuthorityError.Pending
+    }
+}
+
+test "vmix take: a function whose first answer is unknown has not stopped half way, and only a direct cut keeps Preview" {
+    provide { std.sys.Random.Live, SlowAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for query in ["Cut&Input=3", "ActiveInput&Input=3"] {
+            let said = http.call(http.Method.Get, "/api?Function=${query}", "Authorization: Bearer test-token")
+            assert response_body(said) != "OK"
+        }
+        let cut = freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .None, duration_frames: 0 }
+        let direct = freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .None, duration_frames: 0, keep_preview: true }
+        assert SlowProbe.payloads() == [cut, direct].to_vec()
+    }
+}

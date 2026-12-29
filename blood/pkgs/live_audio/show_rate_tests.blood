@@ -1,0 +1,12 @@
+namespace freemix.live_audio
+
+test "show rate: the mixer takes every rate at which a show runs, and its lowest whole rate is the show's" {
+    let show = freemix.engine.ShowState.demo()
+    for num in [1u64, 5, 10, 11, 12, 13, 24, 120, 240] {
+        show.frame_rate = freemix.types.FrameRate { num, den: 1 }
+        let made = try LiveAudio.new(freemix.model.Project {}, show)
+        if show.frame_rate.runs_a_show() { assert made.is_ok() } else { assert made is .Err(.Rate) }
+    }
+    show.frame_rate = freemix.types.FPS_2398
+    assert (try LiveAudio.new(freemix.model.Project {}, show)).is_ok()
+}

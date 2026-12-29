@@ -1,0 +1,32 @@
+namespace freemix.ui
+
+// An alert rule whose counter this machine does not measure. The rule is listed and can be edited like any other, for
+// the station's file may move to a machine that measures it.
+
+/// The one counter that a rule is judged by. None for a rule that the show itself answers.
+priv fn station_rule_metric(rule: freemix.protocol.HealthAlertRule) -> Option<str> {
+    match rule {
+        .CpuSaturated => .Some("cpu.system"),
+        .GpuSaturated => .Some("gpu.busy"),
+        .MemoryHigh => .Some("memory.used"),
+        .DiskFilling => .Some("disk.full_in"),
+        _ => .None,
+    }
+}
+
+/// That the chosen rule cannot start because nothing measures its counter, and why, or "". A counter that only waits
+/// for its next sample, or a disk that is not filling up, is no such case. Several disks need only one reading.
+pub fn station_unmeasured(s: StationState, data: StationData) -> GuideText {
+    let .Some(metric) = station_rule_metric(s.rule) else { return station_none() }
+    let .Some(page) = data.page else { return station_none() }
+    let lacking = ""
+    for row in page.rows {
+        if row.metric != metric { continue }
+        let reason = row.missing ?? ""
+        if reason.is_empty() || reason == "first_sample" || reason == "steady" { return station_none() }
+        lacking = reason.clone()
+    }
+    if lacking.is_empty() { return station_none() }
+    let why = station_missing(lacking)
+    guide_text("It cannot start. Reading: ${why.en}.", "No puede empezar. Medida: ${why.es}.")
+}

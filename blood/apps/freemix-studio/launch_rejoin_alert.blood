@@ -46,11 +46,12 @@ pub layer RejoinChoice.Mac(es: bool): RejoinChoice needs { OutputKit, StudioWord
     }
 }
 
-priv fn rejoin_alert(title: str, detail: str, buttons: Vec<str>) -> i64 needs { OutputKit, StudioWords, RejoinAlertKit } {
+/// `spoken`: the detail is in the operator's language already and holds words that no one may translate.
+priv fn rejoin_alert(title: str, detail: str, buttons: Vec<str>, spoken: bool = false) -> i64 needs { OutputKit, StudioWords, RejoinAlertKit } {
     if std.os.target() is .MacOs {
         let alert = OutputKit.autorelease(RejoinAlertKit.create(OutputKit.alloc(RejoinAlertKit.alert_class())))
         RejoinAlertKit.title(alert, words(title))
-        RejoinAlertKit.detail(alert, words(detail))
+        RejoinAlertKit.detail(alert, if spoken { given(detail) } else { words(detail) })
         for name in buttons { let _ = RejoinAlertKit.button(alert, words(name)) }
         RejoinAlertKit.run(alert) - 1_000
     } else { -1 }

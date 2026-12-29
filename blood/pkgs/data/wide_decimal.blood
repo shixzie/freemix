@@ -1,0 +1,88 @@
+namespace freemix.data
+
+// Numbers that databases and JSON give with more digits than a `DataDecimal`
+// holds, or with an exponent.
+
+/// Longer texts are not read. A database can print this many digits of one number.
+priv const WIDE_DECIMAL_MAX_BYTES: u64 = 1_024
+priv const WIDE_DECIMAL_MAX_SIZE: u64 = 9_223_372_036_854_775_807
+/// Digits may be left out only behind this many decimals: one more than a rule
+/// can show.
+priv const WIDE_DECIMAL_MIN_SCALE: i64 = 7
+
+/// Reads `-?digits(.digits)?`, and `e+7` or `E-7` behind it if `exponents`. At
+/// least 18 digits count, and at most 18 decimals. Where a later one is not
+/// zero, the answer still lies on the same side of every half and every whole
+/// number as the text, so it can be rounded once more.
+priv fn wide_decimal(text: str, exponents: bool) -> DataDecimal fails { DecimalError } {
+    let n = text.len()
+    if n > WIDE_DECIMAL_MAX_BYTES { fail DecimalError.OutOfRange }
+    let pos: u64 = 0
+    let negative = n > 0 && std.text.byte(text, 0) == '-'
+    if negative { pos = 1 }
+    let size: u64 = 0
+    let scale: i64 = 0
+    let whole: u64 = 0
+    let decimals: u64 = 0
+    let point = false
+    let full = false
+    let lost = false
+    while pos < n {
+        let b = std.text.byte(text, pos)
+        if b == '.' && !point && whole > 0 { point = true }
+        else if is_digit_byte(b) {
+            let digit = (b - '0').to_u64()
+            if point { decimals += 1 } else { whole += 1 }
+            if !full && size <= (WIDE_DECIMAL_MAX_SIZE - digit) / 10 {
+                size = size * 10 + digit
+                if point { scale += 1 }
+            } else {
+                full = true
+                if digit != 0 { lost = true }
+                if !point { scale -= 1 }
+            }
+        } else { break }
+        pos += 1
+    }
+    if whole == 0 || (point && decimals == 0) { fail DecimalError.Invalid }
+    if exponents && pos < n && (std.text.byte(text, pos) == 'e' || std.text.byte(text, pos) == 'E') {
+        pos += 1
+        let down = pos < n && std.text.byte(text, pos) == '-'
+        if pos < n && (down || std.text.byte(text, pos) == '+') { pos += 1 }
+        let start = pos
+        let power: i64 = 0
+        while pos < n && is_digit_byte(std.text.byte(text, pos)) {
+            if power < 10_000 { power = power * 10 + (std.text.byte(text, pos) - '0').to_i64() }
+            pos += 1
+        }
+        if pos == start { fail DecimalError.Invalid }
+        scale = if down { scale + power } else { scale - power }
+    }
+    if pos != n { fail DecimalError.Invalid }
+    if size == 0 { return DataDecimal.zero() }
+    while scale < 0 {
+        if size > WIDE_DECIMAL_MAX_SIZE / 10 { fail DecimalError.OutOfRange }
+        size *= 10
+        scale += 1
+    }
+    while scale > DECIMAL_MAX_SCALE.to_i64() {
+        if size % 10 != 0 { lost = true }
+        size /= 10
+        // Nothing but zeroes is left to drop.
+        scale = if size == 0 { DECIMAL_MAX_SCALE.to_i64() } else { scale - 1 }
+    }
+    if lost {
+        if scale < WIDE_DECIMAL_MIN_SCALE { fail DecimalError.OutOfRange }
+        // A last digit of 0 or 5 would read as exactly a whole or a half.
+        if size % 5 == 0 { size += 1 }
+    }
+    let coefficient = size.to_i64()
+    DataDecimal.new(if negative { -coefficient } else { coefficient }, scale.to_u32())?
+}
+
+/// A cell of a database or of JSON, whose shortest text can have an exponent.
+priv fn float_decimal(value: f64) -> DataDecimal fails { DecimalError } {
+    let text = "${value}"
+    if (try DataDecimal.parse(text)) is .Ok(exact) { return exact }
+    wide_decimal(text, true)?
+}

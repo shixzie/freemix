@@ -1,0 +1,166 @@
+namespace freemix.engine
+
+priv fn fs_out(n: u64) -> freemix.types.OutputId { freemix.switcher.output(n) }
+
+priv fn fs_show() -> ShowState {
+    let show = ShowState.demo()
+    show.outputs = [ShowOutput { id: fs_out(7) }, ShowOutput { id: fs_out(8) }]
+    show
+}
+
+priv fn fs_run(show: ShowState, frames: u64) -> ShowState {
+    let next = show.clone()
+    for _ in 0..frames {
+        let frame = next.current_frame + 1
+        next = tick_frame(next, EngineRuntime.new(), frame, frame * 33).show
+    }
+    next
+}
+
+priv fn fs_main(show: ShowState) -> freemix.switcher.FadeToBlackController { show.switcher.mixes[0].fade_to_black }
+priv fn fs_at(show: ShowState, n: u64) -> u32 { show.output_fade(fs_out(n), fs_main(show)).position }
+
+priv fn fs_why(show: ShowState, command: EngineCommand) -> (str, str) {
+    let out = refused(show, command)
+    let .Some(why) = out.rejection else { return ("", "") }
+    (why.fields[0].code.clone(), why.message.clone())
+}
+
+test "fade settings: an output is left out, gets its own length and curve, and each is taken back" {
+    let show = fs_show()
+    let out = ok(show, .SetFadeToBlackOutput { output: fs_out(8), affected: false })
+    assert out.events == [EngineEvent.FadeToBlackSettingsChanged]
+    out = ok(out.show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(12) })
+    assert out.events == [EngineEvent.FadeToBlackSettingsChanged]
+    out = ok(out.show, .SetFadeToBlackCurve { curve: .EaseInOut })
+    let set = out.show
+    assert saved_fade_exclusions(set) == [fs_out(8)]
+    assert saved_fade_durations(set) == [freemix.model.FadeToBlackDuration { output: fs_out(7), frames: 12 }]
+    assert set.switcher.fade_to_black_curve_kind() == .EaseInOut
+
+    let back = set.clone()
+    for _ in 0..3 { back = ok(back, .Undo { expected_edit: .None }).show }
+    assert back.outputs == show.outputs && back.switcher.fade_to_black_curve_kind() == .Linear
+    for _ in 0..3 { back = ok(back, .Redo { expected_edit: .None }).show }
+    assert back.outputs == set.outputs && back.switcher.fade_to_black_curve_kind() == .EaseInOut
+
+    // Another length is taken back to the one before, not to none.
+    let longer = ok(set, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(90) }).show
+    assert ok(longer, .Undo { expected_edit: .None }).show.outputs[0].fade_duration == .Some(12)
+}
+
+test "fade settings: what is already so changes nothing and keeps the redo steps" {
+    let show = ok(fs_show(), .SetFadeToBlackOutput { output: fs_out(7), affected: false }).show
+    show = ok(show, .Undo { expected_edit: .None }).show
+    for command in [EngineCommand.SetFadeToBlackOutput { output: fs_out(7), affected: true },
+        .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .None }, .SetFadeToBlackCurve { curve: .Linear }] {
+        let out = ok(show, command.clone())
+        assert out.events.is_empty() && out.show.history.redo.len() == 1 && out.show.history.undo.is_empty()
+    }
+}
+
+test "fade settings: an unknown output, a length out of range and the padlock are refused in words" {
+    let show = fs_show()
+    let (code, text) = fs_why(show, .SetFadeToBlackOutput { output: fs_out(9), affected: false })
+    assert code == "unknown_output" && text.contains("output 9 is not part of this show")
+    let (other, _) = fs_why(show, .SetFadeToBlackOutputDuration { output: fs_out(9), duration_frames: .Some(5) })
+    assert other == "unknown_output"
+    for n in [0u32, 3_601] {
+        let (bad, words) = fs_why(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(n) })
+        assert bad == "invalid_fade_duration" && words == "a fade to black takes 1 to 3600 frames"
+    }
+    for n in [1u32, 3_600] { let _ = ok(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(n) }) }
+    show.project_locked = true
+    for command in [EngineCommand.SetFadeToBlackOutput { output: fs_out(7), affected: false },
+        .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(5) }, .SetFadeToBlackCurve { curve: .Smoothstep }] {
+        let _ = refused(show, command.clone())
+    }
+}
+
+test "fade settings: a running fade keeps its length and curve, and the next one takes the new ones" {
+    let show = ok(fs_show(), .SetFadeToBlack { active: true, duration_frames: 10 }).show
+    show = fs_run(show, 4)
+    let plain = show.clone()
+    show = ok(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(4) }).show
+    show = ok(show, .SetFadeToBlackCurve { curve: .Smoothstep }).show
+    for _ in 0..6 {
+        assert fs_at(show, 7) == fs_at(plain, 7) && fs_at(show, 8) == fs_at(plain, 8)
+        show = fs_run(show, 1)
+        plain = fs_run(plain, 1)
+    }
+    assert fs_at(show, 7) == freemix.switcher.FADE_TO_BLACK_DENOMINATOR && fs_main(show).automatic.is_none()
+    show = ok(show, .SetFadeToBlack { active: false, duration_frames: 10 }).show
+    let run = show.outputs[0].fade.automatic
+    assert run is .Some(m) && m.duration_frames == 4 && m.curve == 2
+    show = fs_run(show, 4)
+    assert fs_at(show, 7) == 0 && fs_at(show, 8) > 0
+}
+
+test "fade settings: an output that gets or gives up its own length in black stays black" {
+    let black = freemix.switcher.FADE_TO_BLACK_DENOMINATOR
+    let show = ok(fs_show(), .SetFadeToBlack { active: true, duration_frames: 2 }).show
+    show = fs_run(show, 2)
+    show = ok(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(30) }).show
+    assert fs_at(show, 7) == black
+    show = ok(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .None }).show
+    assert fs_at(show, 7) == black && !show.outputs[0].fade_rejoins
+}
+
+test "fade settings: an output that gives up its length in a fade runs on without a jump and then follows Main" {
+    let show = ok(fs_show(), .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(20) }).show
+    show = ok(show, .SetFadeToBlack { active: true, duration_frames: 4 }).show
+    show = fs_run(show, 5)
+    let kept = show.clone()
+    show = ok(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .None }).show
+    assert saved_fade_durations(show).is_empty() && show.outputs[0].fade_rejoins
+    for _ in 0..15 {
+        assert fs_at(show, 7) == fs_at(kept, 7)
+        show = fs_run(show, 1)
+        kept = fs_run(kept, 1)
+    }
+    assert !show.outputs[0].fade_rejoins && show.outputs[0].fade == fs_main(show)
+
+    // Turned round on the way, it takes the length of the press as Main does.
+    let turned = ok(kept, .SetFadeToBlack { active: false, duration_frames: 4 }).show
+    turned = fs_run(turned, 2)
+    turned = ok(turned, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .None }).show
+    turned = ok(turned, .SetFadeToBlack { active: true, duration_frames: 6 }).show
+    assert turned.outputs[0].fade.automatic is .Some(m) && m.duration_frames == 6
+    turned = fs_run(turned, 6)
+    assert !turned.outputs[0].fade_rejoins && fs_at(turned, 7) == fs_main(turned).position
+}
+
+test "fade settings: after a late frame Main and an output with the same length of its own are still together" {
+    let show = ok(fs_show(), .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .Some(6) }).show
+    show = ok(show, .SetFadeToBlack { active: true, duration_frames: 6 }).show
+    for frame in [1u64, 2, 9, 10, 30, 31, 32, 33] {
+        show = tick_frame(show, EngineRuntime.new(), frame, frame * 33).show
+        assert fs_at(show, 7) == fs_main(show).position && fs_main(show).position > 0
+    }
+    assert fs_main(show).automatic.is_none() && show.outputs[0].fade == fs_main(show)
+}
+
+test "fade settings: no order of edits, presses and frames makes an output jump, and all come to rest together" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let show = fs_show()
+        for _ in 0..40 {
+            let before = fs_at(show, 7)
+            match t.uint_span(0, 3) {
+                0 => {
+                    let n = t.uint_span(0, 9).to_u32()
+                    show = ok(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: if n == 0 { .None } else { .Some(n) } }).show
+                    assert fs_at(show, 7) == before
+                }
+                1 => {
+                    show = ok(show, .SetFadeToBlack { active: t.uint_span(0, 1) == 1, duration_frames: t.uint_span(1, 9).to_u32() }).show
+                    assert fs_at(show, 7) == before
+                }
+                _ => show = fs_run(show, 1),
+            }
+            assert show.outputs[0].fade_duration.is_none() || !show.outputs[0].fade_rejoins
+        }
+        show = ok(show, .SetFadeToBlackOutputDuration { output: fs_out(7), duration_frames: .None }).show
+        show = fs_run(show, 10)
+        assert !show.outputs[0].fade_rejoins && fs_at(show, 7) == fs_main(show).position && fs_main(show).automatic.is_none()
+    }
+}

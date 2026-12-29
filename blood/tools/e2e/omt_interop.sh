@@ -1,9 +1,9 @@
 #!/bin/sh
 # FreeMix's OMT hub against OMT's own code, libomtnet with libvmx, both built
-# from GitHub at fixed commits by omt_lib.sh. Real sockets on loopback, both ways.
+# from GitHub at fixed commits by tools/ci/peers.sh. Real sockets on loopback, both ways.
 # Everything runs in a network namespace of its own, since libomtnet listens on
 # every address: nothing outside this script can see it.
-# Needs root, freemix-omt-probe in $FM_BIN, and the network to fetch and build.
+# Needs root, freemix-omt-probe in $FM_BIN, and what omt_lib.sh needs.
 . tools/e2e/omt_lib.sh
 if [ "${1:-}" != inside ]; then
     [ -x "$FM_BIN/freemix-omt-probe" ] || omt_fail "freemix-omt-probe is not built"

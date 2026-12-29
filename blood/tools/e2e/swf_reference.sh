@@ -2,15 +2,15 @@
 # Makes Flash movies with swfc (swftools) and swfmill, two programs that share no code with FreeMix or each other, and
 # compares the title that FreeMix makes of each with what the Flash player Ruffle draws in a headless Chromium. (swfrender of
 # swftools is no judge: it paints fills over lines, ignores color transforms and misplaces gradients that are scaled.)
-# Needs the built freemix-svg-probe, python3, chromium and a Debian amd64 root shell with FFmpeg: both makers are long gone from
+# Needs the built freemix-svg-probe, python3, chromium and a Debian amd64 system with FFmpeg: both makers are long gone from
 # Debian, so their last packages come from archive.debian.org. They and Ruffle from npm are checked by digest.
 . tools/e2e/lib.sh
 need_x86 "swftools and swfmill come as Debian's last amd64 packages"
 need_binary freemix-svg-probe
 need python3 ffmpeg chromium curl dpkg-deb sha256sum
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 dejavu=/usr/share/fonts/truetype/dejavu
-{ apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fonts-dejavu-core libgif7 libfreetype6 \
-    libjpeg62-turbo libmp3lame0 libxslt1.1 libxml2 libpng16-16t64; } >"$FM_WORK/apt.log" 2>&1 || fail "libraries could not be installed: $(tail -1 "$FM_WORK/apt.log")"
+want_packages fonts-dejavu-core libgif7 libfreetype6 libjpeg62-turbo libmp3lame0 libxslt1.1 libxml2 libpng16-16t64
 old="$FM_WORK/old"
 mkdir -p "$old/deb" "$FM_WORK/swf"
 fetch() {

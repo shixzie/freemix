@@ -1,5 +1,31 @@
 namespace freemix.gateway
 
+test "web inputs: an input that is away says why, in words for a person and in both languages" {
+    let row = "{\"id\":3,\"name\":\"Gate\",\"category\":\"\",\"color_label\":\"\",\"paused\":false,\"closed\":false,\"offline\":null,\"preparing\":false,\"movie\":false}"
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[${row}],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    let who = freemix.api.ApiWhoAmI { kind: "session", principal_id: 2, session_id: 2, role: "viewer" }
+    for (reason, english, spanish) in [
+        ("login_refused", "The source's server refuses the login.", "El servidor de la fuente rechaza las credenciales.")
+        ("certificate_untrusted", "The certificate of the source's server is not trusted.", "El certificado del servidor de la fuente no es de confianza.")
+        ("network_unavailable", "The source cannot be reached over the network.", "No se puede llegar a la fuente por la red.")
+        ("source_missing", "The source was not found.", "No se ha encontrado la fuente.")
+        ("unsupported", "The source's format is not supported.", "El formato de la fuente no es compatible.")
+        ("tool_unavailable", "The server lacks a media tool that this source needs.", "Al servidor le falta una herramienta multimedia que esta fuente necesita.")
+        ("device_unavailable", "The device is not connected or cannot be opened.", "El dispositivo no está conectado o no se puede abrir.")
+    ] {
+        state.inputs[0].offline = .Some(reason.clone())
+        for (es, words) in [(false, english.clone()), (true, spanish.clone())] {
+            let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+            assert mix_read(dashboard(ctx, state, who, .None), es).contains("<p>${words}</p>")
+        }
+    }
+    // A word from a newer server is no text for a page.
+    state.inputs[0].offline = .Some("<b>new_reason</b>")
+    let ctx = Context { path: "/inputs", es: false, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+    assert !mix_text(dashboard(ctx, state, who, .None)).contains("new_reason")
+}
+
 test "web inputs: graphics adds, replaces and closes; undo takes it back; an operator may not" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {

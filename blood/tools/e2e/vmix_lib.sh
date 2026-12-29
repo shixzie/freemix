@@ -11,15 +11,15 @@ REF="$FM_WORK/ref"
 
 fail() { echo "FAIL $1"; exit 1; }
 
-# install_tools COMMAND...: what is missing, from the packages of this system.
+. tools/e2e/present.sh
+# install_tools COMMAND...: they must be here. It installs nothing any more.
 install_tools() {
     missing=""
     for tool in "$@"; do command -v "$tool" >/dev/null || missing="$missing $tool"; done
     [ -n "$missing" ] || return 0
     packages=$(printf '%s\n' $missing | sed 's/^xz$/xz-utils/; s/^ffprobe$/ffmpeg/; s/^ps$/procps/' | sort -u)
     # shellcheck disable=SC2086
-    { apt-get -o DPkg::Lock::Timeout=180 update -qq && apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends $packages ca-certificates; } \
-        >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; fail "installing$missing"; }
+    lacks_packages $packages
 }
 
 # Leaves the fixed Node in PATH.
@@ -34,16 +34,9 @@ install_node() {
 
 # Leaves the module in $REF/module/dist and its Node in PATH.
 install_companion() {
+    want_peer companion ok-$MODULE
     install_node
     mkdir -p "$REF/module"
-    curl -fsSL -m 120 "https://codeload.github.com/bitfocus/companion-module-studiocoast-vmix/tar.gz/$MODULE" -o "$REF/module.tgz" || fail "fetching the Companion module"
-    tar -xzf "$REF/module.tgz" -C "$REF/module" --strip-components=1
-    # Its own versions, without its test tools, and without running anything of theirs.
-    (cd "$REF/module" && rm -f yarn.lock && node -e '
-        const p = JSON.parse(require("fs").readFileSync("package.json"))
-        const pin = { "@companion-module/base": "2.1.3", "@distdev/vmix-utils": "1.3.1", "companion-module-utils": "0.4.0", lodash: "4.18.1", xml2js: "0.6.2" }
-        require("fs").writeFileSync("package.json", JSON.stringify({ name: p.name, version: p.version, type: p.type, private: true, dependencies: { ...pin, typescript: "5.8.3" } }))
-    ' && npm install --ignore-scripts --no-audit --no-fund --before=2026-12-20 && { node node_modules/typescript/bin/tsc -p tsconfig.build.json --noCheck || [ -f dist/tcp.js ]; }) \
-        >"$FM_WORK/npm.log" 2>&1 || { tail -20 "$FM_WORK/npm.log"; fail "building the Companion module"; }
+    cp -R "$FM_PEERS/companion/module/." "$REF/module/"
     echo "clients: Python $(python3 -c 'import platform; print(platform.python_version())') standard library; Companion vMix module $(node -p "require('$REF/module/package.json').version") at $MODULE under Node $(node -v)"
 }

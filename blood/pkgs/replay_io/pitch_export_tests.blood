@@ -122,10 +122,12 @@ test "pitch export: real time stays sample exact, also where one recording was c
     let one = pcm_reel([PcmClip { camera: 3, from_ms: 200, to_ms: 1700 }], 30, 1)?
     let two = pcm_reel([PcmClip { camera: 3, from_ms: 200, to_ms: 1200 }, PcmClip { camera: 3, from_ms: 1200, to_ms: 1700 }], 30, 1)?
     let whole = pcm_render(one, pcm_policy())?
-    for i in 0..whole.len() / 2 { assert whole[2 * i] == pcm(3, 9_600 + i.to_i64()) }
+    let end = whole.len() / 2
+    for i in SOUND_EDGE..end - SOUND_EDGE { assert whole[2 * i] == pcm(3, 9_600 + i.to_i64()) }
+    assert std.f32.abs(whole[0]) < 0.0001 && std.f32.abs(whole[2 * end - 2]) < 0.0001
     assert pcm_render(two, pcm_policy())? == whole
     let back = pcm_render(pcm_reel([PcmClip { camera: 3, reverse: true }], 30, 1)?, pcm_policy())?
-    for i in 0..48_000 { assert back[2 * i] == pcm(3, 47_999 - i.to_i64()) }
+    for i in SOUND_EDGE..48_000 - SOUND_EDGE { assert back[2 * i] == pcm(3, 47_999 - i.to_i64()) }
 }
 
 test "pitch export: a cut blends for 20 ms, moves nothing and is the same every time" {
@@ -161,10 +163,11 @@ test "pitch export: dissolves, fades, gain and silent clips keep their exact lev
     let start = reel_sample(reel, reel.clips[2].output_start)
     let sound = reel_sample(reel, reel.clips[3].output_start)
     for i in start..sound { assert out[2 * i] == 0.0 }
-    // No voice was left to blend with, so the last clip starts exactly.
-    for i in 0..9_600 { assert out[2 * (sound + i)] == pcm(2, i.to_i64()) }
+    // No voice was left to blend with, so the last clip comes up by itself, on its own samples.
+    assert std.f32.abs(out[2 * sound]) < 0.0001
+    for i in SOUND_EDGE..9_600 { assert out[2 * (sound + i)] == pcm(2, i.to_i64()) }
     let last = reel_sample(reel, reel.total_frames - 1)
-    for i in 0..1_600 { assert std.f32.abs(out[2 * (last + i)] - pcm(2, 46_400 + i.to_i64()) * 0.1) < 0.00001 }
+    for i in 0..1_600 - SOUND_EDGE { assert std.f32.abs(out[2 * (last + i)] - pcm(2, 46_400 + i.to_i64()) * 0.1) < 0.00001 }
     policy.gain_milli_db = -20_000
     let quiet = pcm_render(reel, policy)?
     for i in 0..out.len() { assert std.f32.abs(quiet[i] - out[i] * 0.1) < 0.00001 }

@@ -62,8 +62,9 @@ priv struct ToolFacts { version: str, encoders: Vec<str>, found: Vec<str> }
 
 priv fn tool_facts(caps: freemix.live_sink.SinkCaps) -> str {
     let encoders: Vec<str> = []
-    for e in [freemix.live_sink.SinkEncoder.X264, .VideoToolbox, .X265, .HevcVideoToolbox, .Ffv1, .DnxhrHq, .Mpeg2Yuv422] {
-        if caps.has_encoder(e) { encoders.push(e.name()) }
+    for e in [freemix.live_sink.SinkEncoder.X264, .VideoToolbox, .X265, .HevcVideoToolbox, .Ffv1, .Ffv1Yuv422, .DnxhrHq, .Mpeg2Yuv422, .Prores, .DnxhrHqx] {
+        // One encoder can make several of them.
+        if caps.has_encoder(e) && !encoders.contains(e.name()) { encoders.push(e.name()) }
     }
     for trial in caps.hardware {
         let name = trial.acceleration.encoder_name(trial.codec)
@@ -72,6 +73,7 @@ priv fn tool_facts(caps: freemix.live_sink.SinkCaps) -> str {
     let found: Vec<str> = []
     for (name, has) in [("aac", caps.aac), ("files", caps.files), ("segments", caps.segments), ("hls", caps.hls), ("rtmp", caps.rtmp), ("rtmps", caps.rtmps),
         ("srt", caps.srt), ("private_options", caps.private_options), ("scaling", caps.scaling), ("audio_tracks", caps.audio_tracks), ("ac3", caps.ac3),
+        ("ffv1-422", caps.ffv1_422), ("dnxhr-hq", caps.dnxhr_hq), ("dnxhr-hqx", caps.dnxhr_hqx), ("mov", caps.mov),
         ("x264_ten", caps.x264_ten), ("x265_ten", caps.x265_ten)] { if has { found.push(name.clone()) } }
     std.json.encode(ToolFacts { version: caps.version.clone(), encoders, found })
 }

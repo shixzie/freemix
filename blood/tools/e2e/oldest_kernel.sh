@@ -2,7 +2,7 @@
 # Boots the oldest Linux and the oldest processor that FreeMix promises, in QEMU without hardware help, with the
 # oldest C library, from the release that package_linux.sh made: every program starts, doctor runs, and a daemon
 # with simulated media answers. Then a processor without AVX2, where `start` must refuse in words.
-# Needs the network, for the kernel of Ubuntu 20.04, an image and QEMU. Slow: every instruction is emulated.
+# tools/ci/peers.sh fetches the kernel of Ubuntu 20.04 and the system. Needs QEMU. Slow: every instruction is emulated.
 . tools/e2e/lib.sh
 need_x86 "it boots an x86-64 kernel and processor with this machine's programs inside"
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
@@ -10,35 +10,21 @@ OUT="${FM_RELEASE:-$FM_BIN/../release}"
 [ "$(id -u)" = 0 ] || fail "needs root"
 umask 022
 if ! command -v qemu-system-x86_64 >/dev/null || ! command -v cpio >/dev/null || [ ! -x /bin/busybox ]; then
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq --no-install-recommends qemu-system-x86 cpio busybox-static >/dev/null 2>&1 || fail "cannot install qemu-system-x86, cpio and busybox-static"
+    lacks_packages qemu-system-x86 cpio busybox-static
 fi
-need qemu-system-x86_64 cpio python3 dpkg-deb gzip curl
+need qemu-system-x86_64 cpio python3 dpkg-deb gzip
 [ -x /bin/busybox ] || fail "needs busybox"
 KERNEL=$(sed -n 's/^pub const OLDEST_KERNEL: (u64, u64) = (\([0-9]*\), \([0-9]*\))/\1.\2/p' pkgs/install/release.blood)
 [ "$KERNEL" = 5.4 ] || fail "this script boots Linux 5.4, but FreeMix promises '$KERNEL'"
 
-base=http://archive.ubuntu.com/ubuntu
-curl -fsS "$base/dists/focal/main/binary-amd64/Packages.gz" | gzip -dc >"$FM_WORK/index" || fail "the package list of Ubuntu 20.04"
-python3 - "$FM_WORK/index" >"$FM_WORK/which" <<'P' || fail "no 5.4 kernel in Ubuntu 20.04"
-import re, sys
-for block in open(sys.argv[1], encoding="utf-8").read().split("\n\n"):
-    f = dict(re.findall(r"^([A-Za-z0-9-]+): (.*)$", block, re.M))
-    if re.fullmatch(r"linux-image-5\.4\.0-\d+-generic", f.get("Package", "")):
-        print(f["Filename"], f["SHA256"])
-        break
-else:
-    sys.exit(1)
-P
-read -r file sum <"$FM_WORK/which"
-curl -fsS "$base/$file" -o "$FM_WORK/kernel.deb" || fail "$base/$file"
-echo "$sum  $FM_WORK/kernel.deb" | sha256sum --quiet -c - || fail "the kernel has another SHA-256"
+want_peer old-kernel system.tar
+cp "$FM_PEERS/old-kernel/kernel.deb" "$FM_WORK/kernel.deb"
 mkdir "$FM_WORK/kernel" "$FM_WORK/root"
 dpkg-deb -x "$FM_WORK/kernel.deb" "$FM_WORK/kernel"
 image=$(find "$FM_WORK/kernel/boot" -name 'vmlinuz-*' | head -1)
 [ -n "$image" ] || fail "no kernel in the package"
 
-python3 -B tools/e2e/pull_image.py docker.io/library/almalinux:9 "$FM_WORK/root" || fail "the image with the oldest C library"
+tar -xpf "$FM_PEERS/old-kernel/system.tar" -C "$FM_WORK/root" || fail "the system with the oldest C library"
 rm -rf "$FM_WORK/root/usr/share/locale" "$FM_WORK/root/usr/lib/locale" "$FM_WORK/root/usr/lib64/python3.9" "$FM_WORK/root/var/lib/rpm"
 mkdir -p "$FM_WORK/root/opt" "$FM_WORK/root/proc" "$FM_WORK/root/sys" "$FM_WORK/root/dev"
 tar -xJf "$OUT/freemix-linux.tar.xz" -C "$FM_WORK/root/opt"

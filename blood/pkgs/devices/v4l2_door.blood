@@ -15,11 +15,16 @@ pub service V4l2Door {
     fn close(fd: i32)
 }
 
+/// `root` is for tests: the folder that stands in the place of `/`.
+priv fn v4l2_open(path: str, root: str = "") -> i32 needs { LinuxDeviceSys } fails { std.os.Errno } {
+    // Never follow a link in place of an explicitly numbered camera node.
+    let way = std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    if path.starts_with("/dev/video") { linux_node_open("${root}${path}", way)? } else { linux_device_open("${root}${path}", way)? }
+}
+
 pub layer V4l2Door.Kernel: V4l2Door needs { LinuxDeviceSys } {
     fn open(path: str) -> i32 fails { std.os.Errno } {
-        // O_RDWR, O_NONBLOCK and O_CLOEXEC. Never follow a link in
-        // place of an explicitly numbered camera node.
-        linux_device_open(path, if path.starts_with("/dev/video") { 0x000a_0802 } else { 0x0008_0802 })?
+        v4l2_open(path)?
     }
     fn ask(fd: i32, request: u64, mut body: [u8]) fails { std.os.Errno } {
         // An interrupted motor write has an unknown outcome. Retrying

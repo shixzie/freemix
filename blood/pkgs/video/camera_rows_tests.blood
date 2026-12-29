@@ -1,6 +1,6 @@
 namespace freemix.video
 
-/// The picture by `yuv_to_rgb` alone, one pixel at a time.
+/// The picture by `yuv_to_rgb` alone, one pixel at a time. An odd column lies between two chroma samples.
 priv fn rows_reference(data: [u8], layout: CameraLayout, w: u64, h: u64, stride: u64, matrix: ColorMatrix, range: ColorRange, bgra: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     for y in 0..h { for x in 0..w {
@@ -9,7 +9,9 @@ priv fn rows_reference(data: [u8], layout: CameraLayout, w: u64, h: u64, stride:
             .Yuyv => (y * stride + x * 2, y * stride + x / 2 * 4 + 1, y * stride + x / 2 * 4 + 3),
             .Uyvy => (y * stride + x * 2 + 1, y * stride + x / 2 * 4, y * stride + x / 2 * 4 + 2),
         }
-        let c = yuv_to_rgb(Yuv8 { y: data[l], u: data[u], v: data[v] }, matrix, range)
+        let next = if x % 2 == 0 || x / 2 + 1 == (w + 1) / 2 { 0u64 } else if layout == .Nv12 { 2 } else { 4 }
+        let (cb, cr) = ((data[u].to_u32() + data[u + next].to_u32() + 1) / 2, (data[v].to_u32() + data[v + next].to_u32() + 1) / 2)
+        let c = yuv_to_rgb(Yuv8 { y: data[l], u: cb.to_u8(), v: cr.to_u8() }, matrix, range)
         if bgra { out.push_bytes([c.b, c.g, c.r, 255u8]) } else { out.push_bytes([c.r, c.g, c.b, 255u8]) }
     } }
     out
@@ -44,15 +46,15 @@ test "camera rows: every layout, matrix, range, size and stride equals the scala
 }
 
 test "camera rows: every luma with every chroma pair of a coarse grid, in all four codings" {
-    // 16 pixels wide so that nothing falls to the scalar end of a row.
+    // 18 pixels wide, so that 16 of them are done in lanes.
     let data: Vec<u8> = []
     let rows = 0u64
     for u in 0..52u64 { for v in 0..52u64 { for y in 0..16u64 {
-        for i in 0..8u64 { data.push_bytes([((y * 16 + i * 2) % 256).to_u8(), (u * 5).to_u8(), ((y * 16 + i * 2 + 1) % 256).to_u8(), (v * 5).to_u8()]) }
+        for i in 0..9u64 { data.push_bytes([((y * 16 + i * 2) % 256).to_u8(), (u * 5).to_u8(), ((y * 16 + i * 2 + 1) % 256).to_u8(), (v * 5).to_u8()]) }
         rows += 1
     } } }
     for matrix in [ColorMatrix.Bt601, .Bt709] { for range in [ColorRange.Limited, .Full] {
-        assert camera_to_rgba(data, .Yuyv, 16, rows, 32, matrix, range)? == rows_reference(data, .Yuyv, 16, rows, 32, matrix, range, false)
+        assert camera_to_rgba(data, .Yuyv, 18, rows, 36, matrix, range)? == rows_reference(data, .Yuyv, 18, rows, 36, matrix, range, false)
     } }
 }
 
@@ -75,5 +77,24 @@ test "camera rows: swapping and opaque pixels in place touch nothing else" (seed
             let from = if whole && swap && i % 4 == 0 { i + 2 } else if whole && swap && i % 4 == 2 { i - 2 } else { i }
             assert got[i] == (if whole && opaque && i % 4 == 3 { 255u8 } else { data[from] })
         }
+    } }
+}
+
+test "camera rows: a colour edge written left-sited comes back where it was, in lanes and at the end of a row" {
+    // Blue, then red from column `edge` on; an even one has a sample of its own.
+    for w in [16u64, 64] { for edge in [8u64, 9, 12, 13] {
+        let at = w - 16 + edge
+        let shown: Vec<u8> = []
+        for _ in 0..2 { for x in 0..w { if x < at { shown.push_bytes([0u8, 0, 255, 255]) } else { shown.push_bytes([255u8, 0, 0, 255]) } } }
+        let nv12 = rgba8_to_nv12(shown, w.to_u32(), 2, freemix.types.BT709_LIMITED, .Left)?
+        let back = nv12_to_rgba8(nv12, w.to_u32(), 2, freemix.types.BT709_LIMITED)?
+        assert back == nv12_to_rgba8_scalar(nv12, w.to_u32(), 2, freemix.types.BT709_LIMITED)?
+        // How many pixels late the edge is: red less blue that is missing around it.
+        let missing = 0i64
+        for x in at - 4..at + 3 {
+            missing += shown[x * 4].to_i64() - shown[x * 4 + 2].to_i64() - back[x * 4].to_i64() + back[x * 4 + 2].to_i64()
+        }
+        // A twentieth of a pixel is what clamping and rounding cost.
+        assert missing.abs() <= 510 / 10
     } }
 }

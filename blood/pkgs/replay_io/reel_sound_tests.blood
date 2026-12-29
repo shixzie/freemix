@@ -1,0 +1,13 @@
+namespace freemix.replay_io
+
+test "reel sound: a clip plays another camera of its event in real time, slowed and reversed" {
+    for (num, den, reverse) in [(1u64, 1u64, false), (1, 2, false), (1, 1, true)] {
+        let reel = pcm_reel([PcmClip { num, den, reverse, from_ms: 100, to_ms: 1300 }, PcmClip { from_ms: 100, to_ms: 1300 }], 30, 1)?
+        reel.clips[0].sound_angle = .Some(freemix.replay.CameraId { value: 2 })
+        let out = pcm_render(reel, pcm_policy())?
+        assert pcm_share(out, 4_800, 19_200, 1000.0) > 0.97 && pcm_share(out, 4_800, 19_200, 440.0) < 0.02
+        // The next clip has its angle's own sound.
+        let second = reel_sample(reel, reel.clips[1].output_start) + 4_800
+        assert pcm_share(out, second, 19_200, 440.0) > 0.97
+    }
+}

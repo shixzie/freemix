@@ -57,6 +57,8 @@ pub struct RelayDeskNode {
     @std.Json(omit_empty: true) pub name: str = ""
     /// Sources that it offers now.
     pub offers: u32 = 0
+    /// Turned away: it speaks another version of the relay protocol.
+    @std.Json(omit_empty: true) pub other_version: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)

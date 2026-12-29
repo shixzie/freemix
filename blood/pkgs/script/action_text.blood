@@ -63,7 +63,6 @@ pub fn ScriptAction.source(action: ScriptAction) -> str {
             .Reset => "clock ${action_quoted(name)}, \"reset\"",
             .Set(ns) => "clock ${action_quoted(name)}, \"set\", ${ns}",
             .Adjust(ns) => "clock ${action_quoted(name)}, \"adjust\", ${ns}",
-            .SetPreset(ns) => "clock ${action_quoted(name)}, \"preset\", ${ns}",
         },
     }
 }

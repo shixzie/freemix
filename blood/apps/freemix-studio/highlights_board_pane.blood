@@ -59,7 +59,7 @@ priv fn build_highlights_pane(root: Ref, picks: Ref) -> HighlightsPane needs { O
         hb_button(mut b, root, picks, tag, x + 84.0, 397.0, 48.0)
         hb_button(mut b, root, picks, tag + 1, x + 130.0, 397.0, 48.0)
     }
-    let line2: Vec<(i64, f64, f64)> = [(HB_ANGLE, 15.0, 130.0), (HB_SLOWER, 143.0, 110.0), (HB_FASTER, 251.0, 110.0), (HB_REVERSE, 359.0, 110.0)]
+    let line2: Vec<(i64, f64, f64)> = [(HB_ANGLE, 15.0, 130.0), (HB_SLOWER, 143.0, 110.0), (HB_FASTER, 251.0, 110.0), (HB_REVERSE, 359.0, 110.0), (HB_SOUND, 467.0, 140.0)]
     for (tag, x, w) in line2 { hb_button(mut b, root, picks, tag, x, 430.0, w) }
     let line3: Vec<(i64, f64, f64)> = [(HB_SAVE, 15.0, 100.0), (HB_UNDO, 113.0, 96.0), (HB_REDO, 207.0, 96.0), (HB_DISCARD, 301.0, 104.0), (HB_KEEP, 403.0, 110.0)]
     for (tag, x, w) in line3 { hb_button(mut b, root, picks, tag, x, 462.0, w) }

@@ -81,3 +81,22 @@ test "svg layer: refused files leave the show as it was" {
         assert load_session(p)?.revision == 0
     }
 }
+
+test "title imports: none of the three takes the number of an input that was removed" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        let p = psd_rig()?
+        std.sys.Fs.write_atomic("/art/Logo.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>")?
+        std.sys.Fs.write_atomic("/art/Old.xaml", std.bytes.of_str(ARCHIVED_FIXTURE))?
+        let next: u64 = 5
+        for args in [["svg-import", p.clone(), "/art/Logo.svg"].to_vec(), ["psd-import", p.clone(), "/art/Lower Third.psd"].to_vec(), ["archived-import", p.clone(), "/art/Old.xaml"].to_vec(),
+            ["svg-import", p.clone(), "/art/Logo.svg"].to_vec()] {
+            let out = run_cli(args)
+            assert out.stderr == "" && out.stdout.contains("input id=${next} ")
+            // The newest input goes, and its number with it.
+            let session = load_session(p)?
+            let gone = apply_engine_command(p, session, .Catalogue { edit: .Remove { inputs: [input_id(next)] } }, 0, "remove")?
+            assert gone.show.inputs.len() == 4 && load_session(p)?.project.inputs.len() == 4
+            next += 1
+        }
+    }
+}

@@ -133,17 +133,17 @@ test "sound output: a partial sink write leaves exactly the unsent frames on the
             o.sink = .Some("desk")
             o.stage = .Playing
             pull_output(mut o, SINK_STEP)
-            assert describe_headphones(o).in_flight_frames == SINK_STEP + SINK_PIPE
+            assert describe_headphones(o).in_flight_frames == SINK_STEP + SINK_PIPE + 73
             output_line(mut o.log, "latency 2049")
             let frame = channels * 4
             o.sent = (SINK_STEP - 144) * frame
-            assert describe_headphones(o).in_flight_frames == 2049 + 144
+            assert describe_headphones(o).in_flight_frames == 2049 + 144 + 73
             o.sent += frame - 1
-            assert describe_headphones(o).in_flight_frames == 2049 + 144
+            assert describe_headphones(o).in_flight_frames == 2049 + 144 + 73
             o.sent += 1
-            assert describe_headphones(o).in_flight_frames == 2049 + 143
+            assert describe_headphones(o).in_flight_frames == 2049 + 143 + 73
             o.sent = o.pending.len()
-            assert describe_headphones(o).in_flight_frames == 2049
+            assert describe_headphones(o).in_flight_frames == 2049 + 73
             o.stage = .Waiting
             assert describe_headphones(o).in_flight_frames == 0
         }

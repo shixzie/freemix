@@ -1,0 +1,19 @@
+namespace freemix.guest
+
+/// What a guest said since the host last asked, and how much of it the host
+/// has to hold back so that uneven arrival is not heard. The host's own queue
+/// does that, because only the place that holds the sound can see that the
+/// guest's clock is not the show's.
+pub struct MediaHeard {
+    pub samples: Vec<f32> = []
+    /// Samples to hold. 0 without a connection that may be heard.
+    pub hold: u64 = 0
+}
+
+/// The most that may wait where `hold` is held. Beyond it the oldest goes, back
+/// down to `hold`, so that a delay does not stay.
+pub fn media_voice_most(hold: u64) -> u64 { std.num.max<u64>(hold * 2, 14_400) }
+
+priv fn media_heard(mut row: MediaRow) -> MediaHeard {
+    MediaHeard { samples: std.mem.replace(mut row.voice, []), hold: media_voice_target(row) }
+}

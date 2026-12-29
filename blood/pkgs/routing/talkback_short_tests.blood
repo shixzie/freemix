@@ -1,0 +1,10 @@
+namespace freemix.routing
+
+test "talkback board: a guest whose voice had holes says how many, and one without says nothing" {
+    let status = rt_status(false, 1)
+    assert !talk_board_text(status).contains("voice_underruns")
+    status.lines[0].voice_underruns = .Some(0)
+    assert !talk_board_text(status).contains("voice_underruns")
+    status.lines[0].voice_underruns = .Some(7)
+    assert talk_board_text(status).contains(" delay=40ms voice_underruns=7 echo=")
+}

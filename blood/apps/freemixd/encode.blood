@@ -27,6 +27,10 @@ priv fn output_failed(mut d: Destination, fault: str, now_ms: u64, code: freemix
         if d.alternate is .Some(_) { d.status.backup = !d.status.backup }
         d.status.state = "waiting_to_reconnect"
     } else {
+        // A recording that gives up with no file open lacks this tick, and those before it that no file got: a wait for the
+        // next file, or ticks that the show skipped. One whose file is still open is counted by that file.
+        let end = d.tick + 1
+        if d.status.desired { note_open_hole(mut d, end) }
         d.latched = true
         d.status.state = "failed"
     }
@@ -80,7 +84,10 @@ priv fn file_state(mut d: Destination, st: freemix.live_sink.SinkStatus) {
 priv fn note_opened(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs { freemix.live_sink.Sinks } {
     if !d.recorder { return }
     d.newest = .Some(handle)
-    if (try freemix.live_sink.Sinks.status(handle)) is .Ok(st) { file_state(mut d, st) }
+    if (try freemix.live_sink.Sinks.status(handle)) is .Ok(st) {
+        file_state(mut d, st)
+        note_pipe(mut d, st)
+    }
 }
 
 priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
@@ -161,7 +168,11 @@ priv fn TakeDisk.count(mut disk: TakeDisk, st: freemix.live_sink.SinkStatus) {
 priv fn note_disk(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64) {
     if !d.recorder { return }
     if st.ended { remember_file_end(mut d, st) }
-    if d.take != take { return }
+    if d.take != take {
+        // A take counts only its files that had ended when the next began.
+        if st.ended { remember_losses(mut d, EarlierTakes { disk_lost: st.lost_frames }) }
+        return
+    }
     if d.newest == .Some(st.handle) { file_state(mut d, st) }
     d.take_disk.count(st)
     if st.ended { d.finished_disk.count(st) }
@@ -330,7 +341,11 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
     d.starts = starts
     // A real restart subsumes any retry asked for in the same frame.
     take_retry(mut d, desired && !restart, show)
-    if restart { finish_segment(mut d, now_ms) }
+    let tick = d.tick
+    if restart {
+        note_open_hole(mut d, tick)
+        finish_segment(mut d, now_ms)
+    }
     if d.status.desired != desired || restart {
         d.status.desired = desired
         d.attempts = 0
@@ -349,7 +364,10 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
             d.latched = false
             d.status.fault = .None
             d.status.failure = .None
-        } else { finish_segment(mut d, now_ms) }
+        } else {
+            note_open_hole(mut d, tick)
+            finish_segment(mut d, now_ms)
+        }
     }
     if desired && d.segment_frames > 0 && d.segment_count >= d.segment_frames {
         finish_segment(mut d, now_ms)
@@ -751,6 +769,9 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
             // Stopped before its first frame, an output has lost nothing.
             let untried = slot.status.generation == 0 && slot.status.fault is .None
             if slot.status.desired && slot.handle is .None && !untried { ok = false }
+            // The last tick was shown and is part of the hole.
+            let end = slot.tick + 1
+            if slot.status.desired { note_open_hole(mut slot, end) }
             slot.status.desired = false
             finish_segment(mut slot, start)
         }

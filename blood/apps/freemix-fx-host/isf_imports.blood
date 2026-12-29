@@ -34,7 +34,7 @@ priv fn imported_image(gl: Gl, entry: freemix.effects.IsfImport, files: [Pinned]
 priv fn shader_images(gl: Gl, mut sh: Shader, mut s: Scratch, files: [Pinned]) needs { FxSys, std.sys.Fs } fails { Stuck } {
     let left = freemix.effects.MAX_ISF_IMAGE_PIXELS
     for entry in sh.plan.imports {
-        let unit = sh.images + sh.plan.passes.len() - 1 + sh.imported.len()
+        let unit = sh.images + sh.named + sh.imported.len()
         if unit >= 16 { fail Stuck { what: "too many ISF samplers" } }
         let loc = FxSys.gl_location(sh.c.location, sh.program, s.text(entry.name)?)
         FxSys.gl_int(sh.c.integer, loc, unit.to_i32())

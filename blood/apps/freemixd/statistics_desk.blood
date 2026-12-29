@@ -20,6 +20,7 @@ pub struct ShowFacts {
     pub motion: Option<MotionFacts> = .None
     pub visuals: Vec<freemix.protocol.StatisticsRow> = []
     pub texture: Vec<freemix.protocol.StatisticsRow> = []
+    pub lighting: Vec<freemix.protocol.StatisticsRow> = []
     /// How well each input that delivers pictures keeps up.
     pub inputs: Vec<freemix.daemon_statistics.InputPace> = []
     /// Web pages: the input, how often a fault made it start again, and the word of the last one.
@@ -30,8 +31,12 @@ pub struct ShowFacts {
     pub costs: Vec<freemix.daemon_statistics.PictureCost> = []
     /// Each granted sound output: its name, underruns, and gaps if its player tells them.
     pub sounds: Vec<(str, u64, Option<u64>)> = []
+    /// Holes at the speakers of capture nodes and in the producer's microphone.
+    pub shortages: Vec<freemix.protocol.StatisticsRow> = []
     /// Running source clocks at the last health measurement.
     pub corrections: Vec<freemix.protocol.StatisticsRow> = []
+    /// With a control surface: presses, and pulls of a T-bar, that came to nothing.
+    pub surface: Option<(u64, u64)> = .None
 }
 
 /// Callers who get one answer and hold the show while the project's disk is slow.
@@ -118,9 +123,14 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
     /// Whether a file for a vMix client can be taken now. `None` without a folder.
     fn takes_file(native_still: bool) -> Option<bool>
     fn keep_file(move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str>
+    /// The answer that is known before anything is drawn: that of an earlier request, or why no file is taken now.
     fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>>
 
     // For the workers.
+    /// Where files go, once after each request for one. So a disk that hangs is not even asked while nobody wants a file.
+    fn file_folder() -> Option<str>
+    /// What the disk of that folder has free. `None` leaves the last answer.
+    fn file_space(free: Option<u64>)
     fn closed() -> bool
     fn measure()
     fn errand() -> bool
@@ -152,6 +162,8 @@ pub layer StatisticsDesk.Off: StatisticsDesk {
     fn takes_file(native_still: bool) -> Option<bool> { .None }
     fn keep_file(move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str> { .Err("no file folder") }
     fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>> { .None }
+    fn file_folder() -> Option<str> { .None }
+    fn file_space(free: Option<u64>) {}
     fn closed() -> bool { true }
     fn unsaid() -> (Vec<str>, u64) { ([], 0) }
     fn measure() {}
@@ -204,6 +216,10 @@ priv const SUPPORT_KEEP_NS: u64 = 600_000_000_000
 
 priv struct FinishedBundle { id: u64, bytes: Option<Vec<u8>>, sha256: str, message: str, at_ns: u64 }
 
+/// Files taken, and the bytes that the worker wrote for them.
+@derive(Copy)
+priv struct StationUse { files: u64 = 0, bytes: u64 = 0 }
+
 priv struct DeskBoard {
     began_ns: u64
     pacer: freemix.daemon_statistics.ShowPacer
@@ -236,9 +252,19 @@ priv struct DeskBoard {
     done: Option<FinishedBundle> = .None
     /// One at a time: a picture is large.
     file: Option<StationFile> = .None
+    /// Whether that is a still of the operator.
+    file_still: bool = false
     /// Retry keys of the last files, each with its name.
     kept: Vec<(str, str, u64)> = []
     files_gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
+    limits: StationLimits = StationLimits {}
+    /// Since the start.
+    for_clients: StationUse = StationUse {}
+    for_stills: StationUse = StationUse {}
+    /// Somebody wants a file, or one was written.
+    look_at_disk: bool = false
+    /// The last answer about the disk of the folder; `None` before the first.
+    file_free: Option<u64> = .None
     closed: bool = false
 }
 
@@ -255,10 +281,24 @@ priv fn file_answer(b: DeskBoard, order: freemix.server.KeptFile) -> Option<Resu
     .None
 }
 
+/// Why no file is taken now. A line for the log of durations makes no new file, and that log has a limit of its own.
+priv fn file_refusal(b: DeskBoard, line: bool, still: bool) -> Option<str> {
+    if b.file_free is .Some(free) && free < SPACE_FLOOR { return .Some("the disk of the folder for files has less than ${SPACE_FLOOR / 1_048_576} MiB free") }
+    if line { return .None }
+    let used = if still { b.for_stills } else { b.for_clients }
+    let what = if still { "stills" } else { "files" }
+    let again = "Restart the daemon to write more"
+    if used.files >= b.limits.files { return .Some("this start of the daemon has written ${b.limits.files} ${what}, which is its limit. ${again}") }
+    if used.bytes >= b.limits.bytes { return .Some("this start of the daemon has written ${b.limits.bytes / 1_048_576} MiB of ${what}, which is its limit. ${again}") }
+    .None
+}
+
 /// Check again under the queue lock: another file could have displaced a receipt while the picture was drawn.
 priv fn queue_file(mut b: DeskBoard, move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str> {
     if file_answer(b, order) is .Some(answer) { return answer.clone() }
     if b.file.is_some() { return .Err("the last file is still being written") }
+    let line = file.body is .Line(_)
+    if file_refusal(b, line, order.native_still) is .Some(why) { return .Err(why) }
     if order.retry_key is .Some(key) {
         // The 64 keys are shared by all callers, so an eviction counts for everyone.
         if b.kept.len() >= MAX_KEPT_KEYS {
@@ -268,6 +308,8 @@ priv fn queue_file(mut b: DeskBoard, move file: StationFile, order: freemix.serv
         let request = if order.caller is .Some(caller) { caller.request } else { 0u64 }
         b.kept.push((key.clone(), still_target(order.name, order.body), request))
     }
+    if !line { if order.native_still { b.for_stills.files += 1 } else { b.for_clients.files += 1 } }
+    b.file_still = order.native_still
     b.file = .Some(move file)
     .Ok(())
 }
@@ -277,8 +319,8 @@ priv struct SamplerState {
     meter: freemix.daemon_statistics.CapacityMeter = freemix.daemon_statistics.CapacityMeter.new()
 }
 
-priv fn desk_board(run: u64) -> std.sync.Mutex<DeskBoard> needs { std.sys.Clock } {
-    std.sync.Mutex.new(DeskBoard { began_ns: std.sys.Clock.now(), pacer: freemix.daemon_statistics.ShowPacer.new(16_666_667), run })
+priv fn desk_board(run: u64, launch: AlertLaunch) -> std.sync.Mutex<DeskBoard> needs { std.sys.Clock } {
+    std.sync.Mutex.new(DeskBoard { began_ns: std.sys.Clock.now(), pacer: freemix.daemon_statistics.ShowPacer.new(16_666_667), run, limits: launch.file_limits })
 }
 priv fn sampler_state() -> std.sync.Mutex<SamplerState> needs { std.os.Libc } { std.sync.Mutex.new(SamplerState { host: freemix.daemon_statistics.HostSampler.new(std.os.cpu_count()) }) }
 
@@ -289,11 +331,11 @@ priv fn stat_row(metric: str, unit: str, gauge: freemix.daemon_statistics.Gauge,
 }
 
 /// An interface name is chosen by whoever set up the machine.
-priv fn plain_subject(text: str, spaces: bool = false) -> str {
+priv fn plain_subject(text: str, spaces: bool = false, most: u64 = freemix.protocol.MAX_STATISTICS_SUBJECT) -> str {
     let out = ""
     for i in 0..text.len() {
         let b = text.byte(i)
-        if (b > 32 || (spaces && b == 32)) && b < 127 && out.len() < 32 { out.push(text[i..i + 1].clone()) }
+        if (b > 32 || (spaces && b == 32)) && b < 127 && out.len() < most { out.push(text[i..i + 1].clone()) }
     }
     out
 }
@@ -341,6 +383,10 @@ priv fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.d
     if facts.timecode is .Some((free, jumps)) {
         out.push(stat_row("timecode.running_free", "seconds", .Value(free)))
         out.push(stat_row("timecode.jumps", "count", .Value(jumps)))
+    }
+    if facts.surface is .Some((presses, pulls)) {
+        out.push(stat_row("surface.dropped_presses", "count", .Value(presses)))
+        out.push(stat_row("surface.dropped_pulls", "count", .Value(pulls)))
     }
     // Under pressure omit whole volume groups before sound pairs and troubled pages.
     let host_limit = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(priority)
@@ -450,16 +496,17 @@ priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daem
     if facts.returns is .Some(r) { last += 1 + 2 * r.steps.len() }
     if facts.scenes.is_some() { last += 6 }
     if facts.motion.is_some() { last += 5 }
-    last += facts.visuals.len() + facts.texture.len()
+    last += facts.visuals.len() + facts.texture.len() + facts.lighting.len()
     let pages = std.num.min<u64>(facts.pages.len(), PAGE_ROOM)
     let troubled = 0u64
     for (_, again, fault) in facts.pages {
         if again > 0 || fault.is_some() { troubled += 1 }
         if troubled >= PAGE_ROOM { break }
     }
-    let sound = 2 * facts.sounds.len() + facts.corrections.len()
+    let sound = 2 * facts.sounds.len() + facts.shortages.len() + facts.corrections.len()
     let rows = statistics_rows(host, show, facts, answers, sound + pages + last, sound + troubled)
     sound_rows(facts.sounds, mut rows)
+    for row in facts.shortages { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
     for row in facts.corrections {
         if rows.len() >= freemix.protocol.MAX_STATISTICS_ROWS { break }
         rows.push(row.clone())
@@ -471,6 +518,7 @@ priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daem
     if facts.scenes is .Some(s) { scene_rows(s, mut rows) }
     if facts.motion is .Some(m) { motion_rows(m, mut rows) }
     for row in facts.visuals { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
+    for row in facts.lighting { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
     if rows.len() + facts.texture.len() <= freemix.protocol.MAX_STATISTICS_ROWS {
         for row in facts.texture { rows.push(row.clone()) }
     }
@@ -521,7 +569,7 @@ priv fn alert_body(run: u64, notice: freemix.protocol.HealthNotification, wall_m
 
 pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): StatisticsDesk
     needs { freemix.daemon_statistics.CounterFiles, AlertSender, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
-    let board: std.sync.Mutex<DeskBoard> = desk_board(run)
+    let board: std.sync.Mutex<DeskBoard> = desk_board(run, launch)
     /// Used by one worker only; never locked together with the board.
     let sampler: std.sync.Mutex<SamplerState> = sampler_state()
 
@@ -655,13 +703,31 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
     }
 
     fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>> {
-        board.with { b => file_answer(b, order) }
+        let (known, refusal) = board.with { mut b =>
+            b.look_at_disk = true
+            (file_answer(b, order), file_refusal(b, order.body is .Line { .. }, order.native_still))
+        }
+        if known.is_some() { return known }
+        // The picture is drawn with the show held. Not for a file that is refused anyway.
+        let .Some(why) = refusal else { return .None }
+        .Some(.Err(why))
     }
 
     fn keep_file(move file: StationFile, order: freemix.server.KeptFile) -> Result<(), str> {
         if launch.files.is_none() { return .Err("no file folder") }
         board.with { mut b => queue_file(mut b, move file, order) }
     }
+
+    fn file_folder() -> Option<str> {
+        let asked = board.with { mut b =>
+            let was = b.look_at_disk
+            b.look_at_disk = false
+            was
+        }
+        if asked { launch.files.clone() } else { .None }
+    }
+
+    fn file_space(free: Option<u64>) { if free.is_some() { board.with { mut b => b.file_free = free } } }
 
     fn closed() -> bool { board.with { b => b.closed } }
 
@@ -713,13 +779,22 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn errand() -> bool {
         let now = std.sys.Clock.now()
-        let (unsaved, job, message, file) = board.with { mut b =>
+        let (unsaved, job, message, file, still, full) = board.with { mut b =>
             if b.done is .Some(old) && now.saturating_sub(old.at_ns) > SUPPORT_KEEP_NS { b.done = .None }
-            (b.unsaved.take(), b.job.take(), b.outbox.take(now / 1_000_000), b.file.take())
+            (b.unsaved.take(), b.job.take(), b.outbox.take(now / 1_000_000), b.file.take(), b.file_still, b.file_free is .Some(free) && free < SPACE_FLOOR)
         }
         let busy = unsaved.is_some() || job.is_some() || message.is_some() || file.is_some()
-        if file is .Some(kept) && launch.files is .Some(folder) {
-            if !write_station_file(folder, move kept, std.sys.Clock.wall()) { std.sys.Stdio.eprintln("freemixd: a file could not be written to the folder of --vmix-files") }
+        // The first request finds nobody who has looked at the disk: that is done since.
+        if file.is_some() && full {
+            std.sys.Stdio.eprintln("freemixd: a file was not written: its disk has less than ${SPACE_FLOOR / 1_048_576} MiB free")
+        } else if file is .Some(kept) && launch.files is .Some(folder) {
+            match write_station_file(folder, move kept, std.sys.Clock.wall()) {
+                .Some(bytes) => board.with { mut b =>
+                    b.look_at_disk = true
+                    if still { b.for_stills.bytes = b.for_stills.bytes.saturating_add(bytes) } else { b.for_clients.bytes = b.for_clients.bytes.saturating_add(bytes) }
+                },
+                .None => std.sys.Stdio.eprintln("freemixd: a file could not be written to the folder of --vmix-files"),
+            }
         }
         // An alert that comes and goes writes the file every few seconds at most, and once more at the end.
         let alerts: Option<Vec<freemix.protocol.PastAlert>> = board.with { mut b =>
@@ -773,8 +848,18 @@ pub fn statistics_worker() needs { StatisticsDesk, std.sys.Clock } {
     }
 }
 
-pub fn errand_worker() needs { StatisticsDesk, std.sys.Clock } {
-    while !StatisticsDesk.closed() { if !StatisticsDesk.errand() { std.sys.Clock.sleep(std.time.millis(100)) } }
+/// Asks how much room the disk of the folder for files has, around a request for a file and at no other time: a network
+/// folder that has gone can hold the question for good, and this worker also sends the alerts. The show never asks; it
+/// goes by the last answer.
+priv fn look_at_file_space() needs { StatisticsDesk, freemix.live_sink.Volume } {
+    if StatisticsDesk.file_folder() is .Some(folder) { StatisticsDesk.file_space(freemix.live_sink.Volume.available(folder)) }
+}
+
+pub fn errand_worker() needs { StatisticsDesk, std.sys.Clock, freemix.live_sink.Volume } {
+    while !StatisticsDesk.closed() {
+        look_at_file_space()
+        if !StatisticsDesk.errand() { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
     // One last try for the alert that may explain why the show ended.
     let _ = StatisticsDesk.errand()
 }

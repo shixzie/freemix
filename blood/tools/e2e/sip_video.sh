@@ -6,8 +6,7 @@ for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $nam
 web_install ffmpeg ffmpeg
 web_install baresip baresip-core
 web_install gcc gcc libc6-dev
-[ -e /usr/lib/baresip/modules/avformat.so ] || apt-get install -y -q baresip-ffmpeg >/dev/null 2>&1 || true
-[ -e /usr/lib/baresip/modules/avformat.so ] || { echo "FAIL baresip-ffmpeg is not there"; exit 1; }
+[ -e /usr/lib/baresip/modules/avformat.so ] || lacks_packages baresip-ffmpeg
 export PYTHONPATH=tools/e2e
 root="$FM_WORK"
 n=1

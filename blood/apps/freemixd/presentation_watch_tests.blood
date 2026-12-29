@@ -113,6 +113,11 @@ test "presentation input: a new version keeps the page and the operator's times,
         let .Some(slide) = dw_slide(live, core, .None) else { return assert false }
         assert slide.current == 1 && slide.count == 3 && slide.title == "Page 2" && slide.notes == "Say\n2 " && slide.next == "Page 3" && slide.notice.is_empty()
         assert dw_slide(live, core, .Some(2)) is .Some(last) && last.current == 1 && last.title == "Page 3" && last.next.is_empty()
+        // Whoever presents sees that a script's turn was lost, until a page turns again.
+        live.images.turner.lost = [40]
+        assert dw_slide(live, core, .None) is .Some(warned) && warned.notice == freemix.protocol.PAGE_TURN_DROPPED
+        assert turn_page(mut live.images, input, .Goto(1)).is_some()
+        assert dw_slide(live, core, .None) is .Some(calm) && calm.notice.is_empty()
         assert answer_page(live, core, page_caller(.Operator), dw_ask(.Some(3))).is_err()
         assert answer_page(live, core, page_caller(.Viewer), dw_ask(.None)).is_err()
         assert answer_page(live, core, page_caller(.Operator), dw_ask(.None, 1)).is_err()

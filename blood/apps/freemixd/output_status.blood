@@ -139,3 +139,22 @@ priv fn failure_for(reason: freemix.live_sink.SinkFailure) -> freemix.protocol.O
     if reason is .Exited { exit: .Code { code: value } } { failure.exit_status = .Some(value.to_i32()) }
     failure
 }
+
+/// What the log says of an output when the daemon ends. The counts are those since the launch, over every take;
+/// only what still waits for the disk is about the last one.
+priv fn closing_lines(d: DestinationStatus) -> Vec<str> {
+    let out: Vec<str> = []
+    let who = "freemixd: ${d.kind} ${d.id}"
+    let before = d.earlier_takes ?? EarlierTakes {}
+    if d.fault is .Some(why) { out.push("${who}: ${why}") }
+    if d.kind == "recorder" && d.accepted > 0 { out.push("${who}: ${d.accepted - d.cut} frames recorded") }
+    let slow = before.disk_lost + (if d.recording is .Some(take) { take.lost_frames } else { 0 })
+    if slow > 0 { out.push("${who}: the disk was too slow for ${slow} frames; the files lack them and keep their time") }
+    if d.recording is .Some(take) && take.unsynced_ms > 0 {
+        out.push("${who}: ${take.synced_ms} ms are on the disk, ${take.unsynced_ms} ms are not; the next launch mends the files")
+    }
+    let repeated = before.repeated + d.repeated
+    let lost = before.dropped + d.dropped + d.cut
+    if repeated + lost > 0 { out.push("${who}: could not keep up: ${repeated} pictures repeated, ${before.silent + d.silent} of them silent, ${lost} ticks lost") }
+    out
+}

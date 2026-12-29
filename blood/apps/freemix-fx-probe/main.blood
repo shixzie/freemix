@@ -150,6 +150,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
         }
     }
+    if args.len() >= 6 && args[1] == "--look" {
+        return provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } {
+            provide { freemix.process.Processes.Posix } { look(args) }
+        }
+    }
     if args.len() != 1 && !(args.len() == 4 && args[1] == "--approved") { return 2 }
     let pattern = Pattern.Swap
     let grant: Option<freemix.effects.FxGrant> = .None

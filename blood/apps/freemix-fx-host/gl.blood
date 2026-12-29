@@ -19,11 +19,14 @@ pub struct Gl {
 
 /// Opens OpenGL 4.1 core without a window, and starts the GLEW that plug-ins on Linux share.
 priv fn open_gl(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
-    try { open_gl_here(for_ffgl)? } catch { Stuck { what, .. } => fail Stuck { what: "no OpenGL 4.1: ${what}", code: 25 } }
+    try { open_gl_here(for_ffgl)? } catch { Stuck { what, .. } => {
+        // A library that is missing is told as that. Whoever installs it has OpenGL.
+        fail Stuck { what: if freemix.effects.faulty_library(what).is_some() { what.clone() } else { "no OpenGL 4.1: ${what}" }, code: 25 }
+    } }
 }
 
 priv fn open_gl_here(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
-    let egl = load("libEGL.so.1")?
+    let egl = system_library(freemix.effects.FX_EGL)?
     let s = Scratch { at: memory(SCRATCH_BYTES)? }
     defer FxSys.fx_free(s.at)
     // EGL_PLATFORM_SURFACELESS_MESA.
@@ -51,7 +54,7 @@ priv fn open_gl_here(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader 
         f.push(at)
     }
     if for_ffgl {
-        let glew = load("libGLEW.so.2.2")?
+        let glew = system_library(freemix.effects.FX_GLEW)?
         // It answers 4, "no GLX display", without a window system, and has found every function all the same.
         let _ = FxSys.gl_plain(symbol(glew, "glewInit")?)
     }

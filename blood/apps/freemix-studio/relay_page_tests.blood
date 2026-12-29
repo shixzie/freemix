@@ -158,3 +158,11 @@ test "relay desk: Studio's page has a tag, title, help and reason in both langua
     assert guide_menu_title(es, "Capture Nodes", 0) != "Capture Nodes"
     assert t_options(["--project", "a.freemix", "--capture-nodes"].to_vec())?.page == .Nodes
 }
+
+test "relay desk: Studio says which paired node has another version" {
+    let old = rpt_node("edit", RPT_ONE)
+    old.other_version = .Some(true)
+    let lines = relay_page_lines(RelayPageData { online: true, nodes: [old, rpt_node("wide", RPT_TWO)] }, 4)
+    assert lines[0].en.contains("OTHER VERSION, update FreeMix on it") && lines[0].es.contains("OTRA VERSIÓN")
+    assert lines[1].en.contains("offline") && !lines[1].en.contains("VERSION")
+}

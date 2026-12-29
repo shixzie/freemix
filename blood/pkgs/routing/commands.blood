@@ -17,6 +17,10 @@ pub enum Action {
     Bank(freemix.protocol.BankCommand)
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
+    FadeSettings
+    FadeSetting(freemix.protocol.FadeToBlackSettingsCommand)
+    Guides
+    SetGuides(freemix.protocol.ProjectGuides)
 }
 
 @derive(Eq, Show)
@@ -32,13 +36,15 @@ pub fn Action.payload(action: Action) -> Option<freemix.protocol.CommandPayload>
         .Inputs(operation) => .Some(.Inputs { operation: operation.clone() }),
         .Shortcut(operation) => .Some(.Shortcut { operation: operation.clone() }),
         .Playlist(operation) => .Some(.Playlist { operation: operation.clone() }),
-        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts => .None,
+        .FadeSetting(operation) => .Some(.FadeToBlackSettings { operation: operation.clone() }),
+        .SetGuides(guides) => .Some(.SetProjectGuides { guides: guides.clone() }),
+        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings | .Guides => .None,
     }
 }
 
 pub fn Action.role(action: Action) -> freemix.protocol.Role {
     match action {
-        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts => .Viewer,
+        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings | .Guides => .Viewer,
         .Shortcut(.Invoke { .. }) => .Operator,
         .Playlist(.Set { .. } | .Times { .. }) => .Graphics,
         .Playlist(_) => .Operator,
@@ -55,13 +61,24 @@ pub const ROUTE_USAGE: str = "route list | clear <1-4> | set <1-4> <output-id> <
 
 priv fn problem(message: str) -> Usage { Usage { message: message.clone() } }
 
+/// The commands other than `display` and `route`, each with a file of its own.
+priv fn parse_own_grammar(words: [str]) -> Option<Action> fails { Usage } {
+    if words.is_empty() { return .None }
+    match words[0] {
+        "input" => .Some(parse_input(words)?),
+        "shortcut" => .Some(parse_shortcut(words)?),
+        "playlist" => .Some(parse_playlist(words)?),
+        "black" => .Some(parse_fade_settings(words)?),
+        "guides" => .Some(parse_guides(words)?),
+        "mix" | "stinger" => .Some(parse_bank(words)?),
+        _ => .None,
+    }
+}
+
 /// Parse a console or CLI command including the command word.
 /// Errors omit the arguments, which may contain private selectors.
 pub fn parse(words: [str]) -> Action fails { Usage } {
-    if !words.is_empty() && words[0] == "input" { return parse_input(words)? }
-    if !words.is_empty() && words[0] == "shortcut" { return parse_shortcut(words)? }
-    if !words.is_empty() && words[0] == "playlist" { return parse_playlist(words)? }
-    if !words.is_empty() && (words[0] == "mix" || words[0] == "stinger") { return parse_bank(words)? }
+    if parse_own_grammar(words)? is .Some(action) { return action }
     if words.len() < 2 {
         if words.len() == 1 && words[0] == "display" { fail problem(DISPLAY_USAGE) }
         fail problem(ROUTE_USAGE)

@@ -19,6 +19,7 @@ priv fn prepare_grid_read(mut pool: StingerPool, show: freemix.engine.ShowState,
         let cost = clip.report.frames * clip.frame_bytes
         if (try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes + cost)).is_err() {
             clip.grid_blocked = .Some(.Capacity)
+            wait_for_room(mut clip, cost)
             return
         }
         match (try open_stinger(show, feeds, mut clip)) {
@@ -30,6 +31,7 @@ priv fn prepare_grid_read(mut pool: StingerPool, show: freemix.engine.ShowState,
             .Err(error) => {
                 let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
                 clip.grid_blocked = .Some(if error == .Capacity { .Capacity } else { .Unavailable })
+                if error == .Capacity { wait_for_room(mut clip, cost) }
             },
         }
         return
@@ -47,6 +49,8 @@ priv fn release_grid_bytes(mut clip: StingerLoad, mut bytes: u64, count: u64) ne
 
 priv fn withdraw_grid_read(mut clip: StingerLoad, mut bytes: u64) needs { freemix.live_source.Sources } {
     clip.grid_blocked = .None
+    clip.needs = 0
+    clip.shared = 0
     if clip.reader.is_none() { return }
     close_clip_reader(mut clip)
     clip.frames = []

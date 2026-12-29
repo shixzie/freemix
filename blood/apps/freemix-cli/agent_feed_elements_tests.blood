@@ -1,0 +1,39 @@
+namespace freemix_cli_main
+
+test "data feeds: an agent maps elements and reads what a feed hides" {
+    let head = "{\"run\":\"9\",\"mapping\":\"lower\",\"source\":\"scores\",\"input\":\"7\",\"row\":0,\"fields\":[{\"field\":\"1\",\"column\":\"name\",\"kind\":\"text\"}],\"elements\":"
+    let want = freemix.protocol.FeedDeskBind { id: "lower", source: "scores", input: freemix.protocol.WireInputId { value: 7 }, row: .Some(0)
+        fields: [freemix.protocol.FeedDeskBindField { field: 1, column: "name", kind: "text" }]
+        elements: [freemix.protocol.FeedElementRule { element: 4, column: "live" }, freemix.protocol.FeedElementRule { element: 5, column: "status", hide_when: "on", off_word: .Some("no") }] }
+    assert apt_ask("data.map", "${head}[{\"element\":\"4\",\"column\":\"live\"},{\"element\":\"5\",\"column\":\"status\",\"hide_when\":\"on\",\"off_word\":\"no\"}]}") == apt_feed_ask(.Bind { run: 9, mapping: want })
+    for bad in ["{\"element\":\"4\"}", "{\"element\":4.5,\"column\":\"live\"}", "{\"element\":\"4\",\"column\":\"live\",\"when\":\"on\"}"] {
+        std.test.assert_eq(bad, apt_refused("data.map", "${head}[${bad}]}").starts_with("invalid_argument:elements[0]: "), true)
+    }
+    assert apt_refused("data.map", "${head}[{\"element\":\"4\",\"column\":\"live\",\"hide_when\":\"never\"}]}").starts_with("invalid_argument:")
+    let preview = freemix.protocol.FeedDeskPreview { mapping: "lower", asked: .None, ready: true, row: .Some(3), rows: 9, stale: false, writes: true, more_fields: 0, fields: []
+        elements: [freemix.protocol.FeedDeskElement { element: 4, name: "Badge", status: "mapped", hides: .Some(true), hidden: false }] }
+    let got = apt_read("data.preview", "{\"mapping\":\"lower\"}", apt_feeds(.Preview { preview }))
+    assert got.contains("\"elements\":[{\"element\":\"4\",\"name\":\"Badge\",\"status\":\"mapped\",\"hides\":true,\"hidden\":false}]")
+}
+
+test "data feeds: a design read by an agent names the mapping that hides an element, and can be sent back" {
+    let ink = freemix.protocol.WireDesignColor { red: 1, green: 2, blue: 3, alpha: 4 }
+    let shape: freemix.protocol.WireDesignKind = .Shape { shape: .Ellipse, fill: ink, stroke: ink, stroke_width: 1, radius: 2 }
+    let rows = [adt_element(1, shape), adt_element(2, shape)].to_vec()
+    let page = adt_json(adt_read("designs.elements", "{'title':'3','at':'7'}", adt_design(.Elements { offset: 0, rows: rows.clone(), hidden: [2], hidden_by: .Some("scores") })))
+    let first = page.get("rows")?.at(0)?.encode()
+    let second = page.get("rows")?.at(1)?.encode()
+    assert !first.contains("hiddenBy") && second.contains("\"visible\":true") && second.contains("\"hiddenBy\":\"scores\"")
+    let .Some(.TitleDesign { operation: .Edit { edits, .. } }) = adt_change("designs.putElement", "{'title':'3','definition':${second}}") else { return assert false }
+    assert edits == [freemix.protocol.WireDesignEdit.PutElement { element: rows[1].clone() }].to_vec()
+}
+
+test "data feeds: an agent reads which mapped elements the title has lost" {
+    let row = apt_mapping()
+    let .Some(old) = row.detail.clone() else { return assert false }
+    let detail = old.clone()
+    detail.problems.push(freemix.protocol.FeedDeskProblem { field: 0, status: "missing", element: .Some(5) })
+    row.detail = .Some(detail)
+    let got = apt_read("data.mappings", "{}", apt_feeds(.Mappings { start: 0, total: 1, rows: [row] }))
+    assert got.contains("\"problems\":[{\"field\":\"2\",\"status\":\"coercion\"},{\"field\":\"0\",\"status\":\"missing\",\"element\":\"5\"}]")
+}

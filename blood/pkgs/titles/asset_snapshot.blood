@@ -24,6 +24,18 @@ const MAX_SNAPSHOT_MARKS: u64 = 32
 struct SceneText {
     style: TextStyle
     text: str
+    /// Set for a credit roll: only the lines in its box are drawn.
+    roll: Option<RollBox> = .None
+}
+
+/// A credit roll and the size of its box.
+@derive(Copy)
+struct RollBox {
+    spec: TickerSpec
+    /// How far it has come.
+    px: u64
+    width: u64
+    height: u64
 }
 
 /// Counts down the lookups that remain.
@@ -118,12 +130,12 @@ struct SceneNeeds {
     images: Vec<str>
 }
 
-/// Every element as often as it is drawn: once if it is visible, and once more
-/// for each visible element it masks.
+/// Every element as often as it is drawn: once if it is shown, and once more
+/// for each shown element it masks.
 fn drawn_elements(scene: TitleScene) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..scene.elements.len() {
-        if !scene.elements[i].visible { continue }
+        if !scene.draws(scene.elements[i]) { continue }
         out.push(i)
         for mask in scene.elements[i].masks {
             let .Some(id) = mask.matte() else { continue }
@@ -133,6 +145,10 @@ fn drawn_elements(scene: TitleScene) -> Vec<u64> {
     out
 }
 
+fn roll_box(spec: TickerSpec, px: u64, rect: DrawRect) -> Option<RollBox> {
+    if spec.direction.rolls() { .Some(RollBox { spec, px, width: rect.width.to_u64(), height: rect.height.to_u64() }) } else { .None }
+}
+
 fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> SceneNeeds fails { TitleSnapshotError } {
     let texts: Vec<SceneText> = []
     let images: Vec<str> = []
@@ -140,9 +156,10 @@ fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> Scen
     for i in drawn_elements(scene) {
         let element = scene.elements[i]
         if element.opacity == 0 { continue }
-        let pose = sample_pose(scene.animation, element.id, i, options.phase_elapsed_ms ?? options.time_ms, options.phase)
+        let pose = options.pose(scene, i)
         if pose.opacity <= 0.0 || pose.scale <= 0.0 { continue }
         let text = ""
+        let roll: Option<RollBox> = .None
         match element.kind {
             .Shape { .. } | .Drawing { .. } => continue,
             .Image { field, .. } => {
@@ -167,11 +184,14 @@ fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> Scen
             },
             .Clock { spec } => text = evaluate_clock(spec, options.time_ms),
             .ProductionClock { spec } => text = evaluate_production_clock(spec, options.time_ms),
-            .Ticker { spec } => text = scene.value_text(spec.field) ?? "",
+            .Ticker { spec } => {
+                text = scene.value_text(spec.field) ?? ""
+                roll = roll_box(spec, scene.ticker_px(element.id, spec, options.time_ms, options.parts), scaled_rect(element.bounds, pose))
+            },
         }
         bytes += text.len() + 1
         if bytes > max_text { fail TitleSnapshotError.TooMuchText }
-        texts.push(SceneText { text: move text, style: scaled_style(element.style.clone(), pose.scale) })
+        texts.push(SceneText { text: move text, style: scaled_style(element.style.clone(), pose.scale), roll })
     }
     SceneNeeds { texts: move texts, images: move images }
 }
@@ -297,9 +317,33 @@ fn TitleFont.raster_work(font: TitleFont, glyph: u64, metrics: TextMetrics) -> (
     (once + std.f64.min(crossed, 1_000_000_000_000.0).to_u64() + box, box)
 }
 
-/// Pixels one step of shaping is worth. A ticker is shaped twice per frame, so
-/// every text is counted twice.
+/// Pixels one step of shaping is worth.
 const SHAPE_STEP_WORK: u64 = 8
+
+/// How often a text may be laid out again before it is drawn: a roll once, to
+/// find its lines, and a text that is fitted at every size between.
+fn layout_count(item: SceneText) -> u64 {
+    if item.roll.is_some() { return 1 }
+    let least = item.style.auto_fit_min_px
+    if least > 0 && item.style.size_px > least { (item.style.size_px - least).to_u64() } else { 0 }
+}
+
+/// The glyphs that are drawn: of a roll only those on the lines that touch its
+/// box. What hangs out of the lines is left out, which would need the glyphs.
+fn drawn_glyphs(assets: TitleAssets, shaped: ShapedText, metrics: TextMetrics, box: Option<RollBox>) -> Vec<ShapedGlyph> {
+    let .Some(roll) = box else { return shaped.glyphs.clone() }
+    let laid = layout_shaped(shaped, size_glyphs(assets, shaped.glyphs, metrics), metrics, roll.width, 0)
+    let (below, _) = roll_place(roll.spec, roll.px, roll.height, RollText { height: laid.height_px })
+    // The renderer looks this far beyond the box for glyphs that reach into it.
+    let reach = metrics.glyph_reach()
+    let out: Vec<ShapedGlyph> = []
+    let y = below
+    for line in laid.lines {
+        if y >= 0 - reach && y <= roll.height.to_i64() + reach { for g in line.glyphs { out.push(shaped.glyphs[g.source]) } }
+        y += laid.line_height_px.to_i64()
+    }
+    move out
+}
 
 /// An estimate of the work that depends on the assets: source pixels, kerning,
 /// substitution, fitting, and glyph outlines. It stops soon after `limit`, so asking is bounded too.
@@ -312,7 +356,7 @@ pub fn TitleAssets.draw_work(
     let work: u64 = 0
     let canvas = PixelBox { x0: 0, y0: 0, x1: scene.width.to_i64(), y1: scene.height.to_i64() }
     for i in 0..scene.elements.len() {
-        if !scene.elements[i].visible || scene.elements[i].masks.is_empty() { continue }
+        if !scene.draws(scene.elements[i]) || scene.elements[i].masks.is_empty() { continue }
         if place_element(scene, i, options) is .Some(placed) { work = work.saturating_add(mask_work(scene, placed, canvas)) }
         if work > limit { return work }
     }
@@ -333,6 +377,7 @@ pub fn TitleAssets.draw_work(
         tables = std.num.max(tables, slot.face.kern_pairs.len())
     }
     for item in needs.texts {
+        let layouts = layout_count(item)
         let style = item.style
         work = work.saturating_add((item.text.len() + style.ellipsis.len()).saturating_mul(tables * 4))
         if work > limit { return work }
@@ -345,11 +390,7 @@ pub fn TitleAssets.draw_work(
             return limit.saturating_add(1)
         }
         work = work.saturating_add(shaped.work * SHAPE_STEP_WORK)
-        if style.auto_fit_min_px > 0 && style.size_px > style.auto_fit_min_px {
-            // Fitting may lay the text out again at every size between.
-            let sizes = (style.size_px - style.auto_fit_min_px).to_u64()
-            work = work.saturating_add(sizes * shaped.glyphs.len() * 4)
-        }
+        work = work.saturating_add(layouts * shaped.glyphs.len() * 4)
         if work > limit { return work }
         let passes: u64 = 2
         if style.outline is .Some(outline) {
@@ -357,7 +398,7 @@ pub fn TitleAssets.draw_work(
             passes += across * across / 4
         }
         let boxes: Map<u64, u64> = Map.new()
-        for g in shaped.glyphs {
+        for g in drawn_glyphs(assets, shaped, metrics, item.roll) {
             if g.kind != .Ink || g.face == BUILTIN_FACE { continue }
             let key = g.face * 0x200000 + g.glyph
             let each: u64 = 0

@@ -51,7 +51,12 @@ pub fn Fmp4Framer.next(mut s: Fmp4Framer) -> Option<Fmp4Unit> fails { RecError }
     let .Some(b) = fmp4_extent(s.buffer[a..], tags.1)? else { return .None }
     let n = a + b
     if first && n > MAX_FMP4_BOX_BYTES { fail RecError.TooLarge { what: "initialization segment" } }
-    if n > s.buffer.len() { return .None }
+    if n > s.buffer.len() {
+        // The rest of it comes in small pieces. Room for all of them once, or a fragment of tens of megabytes is
+        // copied again each time the buffer grows. Both sizes are within their limits by now.
+        s.buffer.reserve(n - s.buffer.len())
+        return .None
+    }
     let scan = scan_fmp4(s.buffer[0..n])
     if scan.error is .Some(detail) { fail RecError.Corrupt { offset: 0, detail: detail.clone() } }
     let frames = 0u64

@@ -323,6 +323,7 @@ priv fn relay_page_lines(d: RelayPageData, room: u64) -> Vec<freemix.ui.GuideTex
             let kinds = relay_page_kinds(n.sources)
             let called = if n.name.is_empty() || n.name == n.node { "" } else { " “${feed_page_plain(n.name)}”" }
             out.push(if n.online { freemix.ui.guide_text("${title.en} · ONLINE${called}, offers ${n.offers} · may send ${kinds.en}", "${title.es} · EN LÍNEA${called}, ofrece ${n.offers} · puede enviar ${kinds.es}") }
+                else if n.other_version == .Some(true) { freemix.ui.guide_text("${title.en} · OTHER VERSION, update FreeMix on it · may send ${kinds.en}", "${title.es} · OTRA VERSIÓN, actualice FreeMix en él · puede enviar ${kinds.es}") }
                 else { freemix.ui.guide_text("${title.en} · offline · may send ${kinds.en}", "${title.es} · desconectado · puede enviar ${kinds.es}") })
         } else { out.push(title) }
     }

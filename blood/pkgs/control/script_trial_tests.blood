@@ -136,16 +136,43 @@ test "script trials: the slowest scripts tried at once leave the frame its time"
             caller.session_id = 900 + i
             let _ = answer_script_trial(mut core, caller, 1, freemix.protocol.ScriptTrialRequest {})
         }
-        let times: Vec<u64> = []
-        for frame in 1..=300u64 {
-            let from = std.perf.now_ns()
+        // Counted, not timed: a frame gives one trial one slice of its 200,000 instructions, however many there are.
+        // What that costs a real show is judged by script_try_daemon.sh.
+        let turns: Vec<u64> = []
+        for frame in 1..=40u64 {
+            let before = core.script_trials.rows.map { row => (row.number, row.trial.fuel) }
             let _ = tick_control_in_place(mut core, frame, frame * 33)
-            times.push(std.perf.now_ns() - from)
+            let moved: Vec<u64> = []
+            for row in core.script_trials.rows {
+                for old in before {
+                    if old.0 != row.number || old.1 == row.trial.fuel { continue }
+                    // A call of the host counts as well, and may be the last thing in a slice.
+                    assert row.trial.fuel - old.1 <= 201_000
+                    moved.push(row.number)
+                }
+            }
+            assert moved.len() == 1
+            turns.push(moved[0])
         }
-        times.sort()
-        assert times[times.len() / 2] < 4_000_000 && core.revision() == 1
-        // Each had its turns.
-        assert core.script_trials.rows.all { row => row.trial.fuel > 0 }
+        // Each has its turn, and then the first one again.
+        for i in 0..turns.len() {
+            for k in 1..4u64 { if i >= k { assert turns[i] != turns[i - k] } }
+        }
+        assert core.revision() == 1 && core.script_trials.rows.len() == 4
+    }
+    // A long wait is played a few frames at a time as well.
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_do(mut core, .Admin, "a", sw_set(1, "wait 250\ncut 3\n"))? == "accepted"
+        let _ = answer_script_trial(mut core, pc_caller(.Admin), 1, freemix.protocol.ScriptTrialRequest {})
+        let was: u64 = 0
+        for frame in 1..=40u64 {
+            let _ = tick_control_in_place(mut core, frame, frame * 33)
+            let now = core.script_trials.rows[0].trial.frames
+            assert now - was <= 16
+            was = now
+        }
+        assert was == 250 && core.script_trials.rows[0].trial.end == .Some(freemix.engine.ScriptTrialEnd.Done)
     }
 }
 

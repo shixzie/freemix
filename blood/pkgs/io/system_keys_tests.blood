@@ -79,7 +79,67 @@ test "keymap: an X11 press fires once with any lock, and a held key says that it
     c.inbox.push_bytes(skt_press(2, 9, 1600, 4))
     c.inbox.push_bytes(skt_press(2, 8, 1700, 5))
     c.advance()?
-    assert c.events == [SystemKeyEvent.Press { key: 0, repeated: false }, .Press { key: 0, repeated: true }, .Press { key: 0, repeated: false }].to_vec()
+    assert c.events == [SystemKeyEvent.Press { key: 0, repeated: false }, .Press { key: 0, repeated: true }, .Release(0), .Press { key: 0, repeated: false }].to_vec()
+}
+
+/// What the server says is down.
+priv fn skt_down(sequence: u16, codes: [u8]) -> Vec<u8> {
+    let b = x11t_reply(0, sequence, [], Vec.filled(8, 0u8))
+    for code in codes { b[8 + code.to_u64() / 8] = b[8 + code.to_u64() / 8] | (1u8 << (code % 8)) }
+    b
+}
+
+test "keymap: an X11 key that goes up is told once it is sure that it does not repeat" {
+    let c = skt_asking()?
+    c.inbox.push_bytes(x11t_reply(0, 11, [], []))
+    c.advance()?
+    c.events.clear()
+    c.outbox.clear()
+    assert !c.holding()
+    c.quiet()
+    assert c.outbox.is_empty()
+    c.inbox.push_bytes(skt_press(2, 9, 1000, 4))
+    c.inbox.push_bytes(skt_press(3, 9, 1500, 4))
+    c.advance()?
+    assert c.events == [SystemKeyEvent.Press { key: 0, repeated: false }].to_vec() && c.holding()
+    // Its press of the same moment came in the next packet.
+    c.inbox.push_bytes(skt_press(2, 9, 1500, 4))
+    c.advance()?
+    c.events.clear()
+    c.inbox.push_bytes(skt_press(3, 9, 1540, 4))
+    c.advance()?
+    assert c.events.is_empty()
+    c.quiet()
+    assert c.events == [SystemKeyEvent.Release(0)].to_vec() && !c.holding() && c.outbox.is_empty()
+}
+
+test "keymap: the second of two held X11 keys is asked for, because the server does not tell its release" {
+    let c = skt_asking()?
+    c.inbox.push_bytes(x11t_reply(0, 11, [], []))
+    c.advance()?
+    c.events.clear()
+    c.outbox.clear()
+    c.inbox.push_bytes(skt_press(2, 9, 1000, 4))
+    c.inbox.push_bytes(skt_press(2, 8, 1100, 4))
+    c.inbox.push_bytes(skt_press(3, 9, 1200, 4))
+    c.advance()?
+    c.events.clear()
+    c.quiet()
+    assert c.events == [SystemKeyEvent.Release(0)].to_vec() && c.outbox.len() == 4 && c.outbox[0] == 44
+    // One question at a time.
+    c.outbox.clear()
+    c.quiet()
+    assert c.outbox.is_empty()
+    c.inbox.push_bytes(skt_down(12, [8, 10]))
+    c.advance()?
+    c.quiet()
+    assert c.events.len() == 1 && c.holding() && c.outbox[0] == 44
+    c.outbox.clear()
+    c.inbox.push_bytes(skt_down(13, [10]))
+    c.advance()?
+    assert c.events == [SystemKeyEvent.Release(0), .Release(1)].to_vec() && !c.holding()
+    c.quiet()
+    assert c.outbox.is_empty()
 }
 
 test "keymap: another keyboard layout asks for the keys again, and one without the key says so" {
@@ -88,6 +148,8 @@ test "keymap: another keyboard layout asks for the keys again, and one without t
     c.advance()?
     c.events.clear()
     c.outbox.clear()
+    // One is held meanwhile, and its release would mean nothing afterwards.
+    c.inbox.push_bytes(skt_press(2, 9, 1000, 4))
     let changed: Vec<u8> = Vec.filled(32, 0u8)
     changed[0] = 34
     changed[4] = 1
@@ -99,7 +161,7 @@ test "keymap: another keyboard layout asks for the keys again, and one without t
     c.advance()?
     c.inbox.push_bytes(x11t_reply(0, 19, [], []))
     c.advance()?
-    assert c.events == [SystemKeyEvent.Absent(0), .Granted(1), .Ready].to_vec()
+    assert c.events == [SystemKeyEvent.Press { key: 0, repeated: false }, .Release(0), .Absent(0), .Granted(1), .Ready].to_vec()
 }
 
 test "hostile: an X11 server that answers nonsense ends the key helper and nothing else" {
@@ -163,8 +225,8 @@ priv fn skt_bound(ids: [str], code: u32 = 0) -> Vec<u8> {
         [.Uint(code), dbus_options([("shortcuts", "a(sa{sv})", .List { signature: "(sa{sv})", rows })])])
 }
 
-priv fn skt_active(id: str, session: str = "/s/1", sender: str = ":1.5") -> Vec<u8> {
-    skt_signal("org.freedesktop.portal.GlobalShortcuts", "Activated", "/org/freedesktop/portal/desktop", "osta{sv}",
+priv fn skt_active(id: str, session: str = "/s/1", sender: str = ":1.5", member: str = "Activated") -> Vec<u8> {
+    skt_signal("org.freedesktop.portal.GlobalShortcuts", member, "/org/freedesktop/portal/desktop", "osta{sv}",
         [.Path(session.clone()), .Text(id.clone()), .Long(5), dbus_options([])], sender)
 }
 
@@ -187,8 +249,12 @@ test "keymap: the portal is asked with the keys and their meaning, and its press
     c.inbox.bytes.push_bytes(skt_active("key-1", "/s/1", ":1.66"))
     c.inbox.bytes.push_bytes(skt_active("key-1", "/s/2"))
     c.inbox.bytes.push_bytes(skt_active("key-7"))
+    c.inbox.bytes.push_bytes(skt_active("key-1", "/s/2", ":1.5", "Deactivated"))
     c.advance()?
     assert c.events == [SystemKeyEvent.Press { key: 1, repeated: false }].to_vec()
+    c.inbox.bytes.push_bytes(skt_active("key-1", "/s/1", ":1.5", "Deactivated"))
+    c.advance()?
+    assert c.events[1] == .Release(1) && c.events.len() == 2
 }
 
 test "keymap: a desktop without system-wide keys, a No and an ended session are told apart" {

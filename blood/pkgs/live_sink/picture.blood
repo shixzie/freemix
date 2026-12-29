@@ -7,21 +7,22 @@ priv const PICTURE_MAX_SAMPLES: u64 = 35_651_584
 priv const PICTURE_MAX_SHRINK: u64 = 16
 
 @derive(Copy, Eq, Show)
-pub enum SinkCodec { H264, Hevc, Ffv1, Ffv1Yuv422, DnxhrHq, Mpeg2Yuv422 }
+pub enum SinkCodec { H264, Hevc, Ffv1, Ffv1Yuv422, DnxhrHq, Mpeg2Yuv422, ProresLt, Prores, ProresHq, DnxhrHqx }
 
 pub fn SinkCodec.token(c: SinkCodec) -> str {
     match c {
         .H264 => "h264", .Hevc => "hevc", .Ffv1 => "ffv1", .Ffv1Yuv422 => "ffv1-422", .DnxhrHq => "dnxhr-hq", .Mpeg2Yuv422 => "mpeg2-422",
+        .ProresLt => "prores-lt", .Prores => "prores", .ProresHq => "prores-hq", .DnxhrHqx => "dnxhr-hqx",
     }
 }
 
 pub fn SinkCodec.from_token(text: str) -> Option<SinkCodec> {
-    for c in [SinkCodec.H264, .Hevc, .Ffv1, .Ffv1Yuv422, .DnxhrHq, .Mpeg2Yuv422] { if c.token() == text { return .Some(c) } }
+    for c in [SinkCodec.H264, .Hevc, .Ffv1, .Ffv1Yuv422, .DnxhrHq, .Mpeg2Yuv422, .ProresLt, .Prores, .ProresHq, .DnxhrHqx] { if c.token() == text { return .Some(c) } }
     .None
 }
 
-/// Intra-frame 4:2:2 with PCM, made directly from the mixer's RGB.
-pub fn SinkCodec.editing(c: SinkCodec) -> bool { c is .Ffv1Yuv422 | .DnxhrHq | .Mpeg2Yuv422 }
+/// Intra-frame 4:2:2 with PCM, made directly from the mixer's picture.
+pub fn SinkCodec.editing(c: SinkCodec) -> bool { c is .Ffv1Yuv422 | .DnxhrHq | .Mpeg2Yuv422 || c.ten_bits() }
 
 /// Each picture stands alone and the codec sets the rate.
 pub fn SinkCodec.intra(c: SinkCodec) -> bool { c == .Ffv1 || c.editing() }
@@ -63,6 +64,7 @@ pub fn SinkEncoder.codec(e: SinkEncoder) -> SinkCodec {
     match e {
         .X264 | .VideoToolbox => .H264, .X265 | .HevcVideoToolbox => .Hevc, .Ffv1 => .Ffv1,
         .Ffv1Yuv422 => .Ffv1Yuv422, .DnxhrHq => .DnxhrHq, .Mpeg2Yuv422 => .Mpeg2Yuv422,
+        .ProresLt => .ProresLt, .Prores => .Prores, .ProresHq => .ProresHq, .DnxhrHqx => .DnxhrHqx,
     }
 }
 
@@ -74,8 +76,9 @@ pub fn SinkEncoder.name(e: SinkEncoder) -> str {
         .X265 => "libx265"
         .HevcVideoToolbox => "hevc_videotoolbox"
         .Ffv1 | .Ffv1Yuv422 => "ffv1"
-        .DnxhrHq => "dnxhd"
+        .DnxhrHq | .DnxhrHqx => "dnxhd"
         .Mpeg2Yuv422 => "mpeg2video"
+        .ProresLt | .Prores | .ProresHq => "prores_ks"
     }
 }
 
@@ -89,6 +92,10 @@ pub fn sink_encoder(codec: SinkCodec, video_toolbox: bool) -> SinkEncoder {
         .Ffv1Yuv422 => .Ffv1Yuv422
         .DnxhrHq => .DnxhrHq
         .Mpeg2Yuv422 => .Mpeg2Yuv422
+        .ProresLt => .ProresLt
+        .Prores => .Prores
+        .ProresHq => .ProresHq
+        .DnxhrHqx => .DnxhrHqx
     }
 }
 
@@ -102,6 +109,8 @@ pub fn SinkCaps.has_encoder(caps: SinkCaps, e: SinkEncoder) -> bool {
         .Ffv1Yuv422 => caps.ffv1_422
         .DnxhrHq => caps.dnxhr_hq
         .Mpeg2Yuv422 => caps.mpeg2_422
+        .ProresLt | .Prores | .ProresHq => caps.prores
+        .DnxhrHqx => caps.dnxhr_hqx
     }
 }
 
@@ -165,20 +174,19 @@ priv fn check_mpeg2(spec: SinkSpec) fails { SinkError } {
 
 priv fn check_editing(spec: SinkSpec) fails { SinkError } {
     let codec = spec.encoder.codec()
-    if !(spec.target is .File { container: .Mkv, .. } | .Segments { container: .Mkv, .. }) {
-        bad("${codec.token()} is offered only for .mkv recordings")?
-    }
-    if resized(spec) || spec.deep.is_some() { bad("${codec.token()} requires 8 bits at the size of the show")? }
+    if resized(spec) && codec.ten_bits() { bad("${codec.token()} is recorded at the size of the show")? }
+    if resized(spec) || (spec.deep.is_some() && !codec.ten_bits()) { bad("${codec.token()} requires 8 bits at the size of the show")? }
     if !codec.editing() { return }
     if spec.tracks is .Some(t) && t.codec != .Pcm24 { bad("4:2:2 recordings require PCM audio tracks")? }
     if codec == .Mpeg2Yuv422 { check_mpeg2(spec)? }
-    if codec == .DnxhrHq && (spec.width < 256 || spec.height < 120) { bad("DNxHR HQ requires at least 256x120")? }
+    if codec is .DnxhrHq | .DnxhrHqx && (spec.width < 256 || spec.height < 120) { bad("DNxHR requires at least 256x120")? }
 }
 
 priv fn check_picture(spec: SinkSpec) fails { SinkError } {
     if spec.encoder.codec() == .Hevc && !(spec.target is .File { .. } | .Segments { .. }) {
         bad("HEVC is offered only for recordings")?
     }
+    check_edit_container(spec)?
     if spec.encoder.codec().intra() { check_editing(spec)? }
     let .Some(p) = spec.picture else { return }
     between(p.width, 64, 8192, "encoded width")?
@@ -193,14 +201,23 @@ priv fn check_picture(spec: SinkSpec) fails { SinkError } {
 
 priv const PICTURE_COLOR: str = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 
+/// Where the encoded chroma lies: on the even columns, as H.264, HEVC, MPEG-2 and DNxHR take it when a stream
+/// does not say, and in 4:2:0 midway between two lines. FFmpeg's scaler would put it in the middle of its
+/// pixels, half a column to the right. These options are in every FFmpeg from 5.1 on; `out_chroma_loc` came
+/// with 7.1.
+priv fn chroma_place(spec: SinkSpec) -> str {
+    if spec.encoder.codec().editing() { "out_h_chr_pos=0" } else { "out_h_chr_pos=0:out_v_chr_pos=128" }
+}
+
 /// Cropping comes first and happens in RGB, where every pixel can be a border.
 /// One scaler then makes the size and the chosen chroma in a single step from
 /// full-resolution colour; its filter widens with the reduction, so fine
 /// detail is averaged instead of skipped. Bars are added last, sharp and black.
+/// In the show's own size only the chroma is filtered: 1, 2, 1 across and, in 4:2:0, 1, 1 down, like the 10-bit writer.
 priv fn picture_filter(spec: SinkSpec) -> str {
     if spec.encoder == .Ffv1 { return "format=bgr0,setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr" }
     if spec.deep is .Some(deep) { return deep_filter(spec, deep) }
-    if !resized(spec) { return "scale=out_color_matrix=bt709:out_range=tv,format=${coded_format(spec)},${PICTURE_COLOR}" }
+    if !resized(spec) { return "scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=tv:${chroma_place(spec)},format=${coded_format(spec)},${PICTURE_COLOR}" }
     let (w, h) = spec.encoded_size()
     let at = spec.placement()
     let out = ""
@@ -208,7 +225,7 @@ priv fn picture_filter(spec: SinkSpec) -> str {
         out.push("crop=${at.crop_width}:${at.crop_height}:${at.crop_x}:${at.crop_y},")
     }
     out.push("scale=w=${at.width}:h=${at.height}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp")
-    out.push(":out_color_matrix=bt709:out_range=tv,format=${coded_format(spec)},")
+    out.push(":out_color_matrix=bt709:out_range=tv:${chroma_place(spec)},format=${coded_format(spec)},")
     if at.width != w || at.height != h { out.push("pad=${w}:${h}:${at.x}:${at.y}:color=black,") }
     out.push("setsar=1,${PICTURE_COLOR}")
     out
@@ -232,9 +249,11 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
     let preset = if spec.quick { "ultrafast" } else { "veryfast" }
     match spec.encoder {
         .X264 => add(mut args, ["-preset", preset, "-sc_threshold", "0", "-threads:v", "${software_threads(spec)}"])
-        // Its own log goes to stderr, where a managed recording reads progress.
+        // Its own log goes to stderr, where a managed recording reads progress. `chromaloc=0` writes that the
+        // chroma is left-sited. x264 leaves the field out when it is 0; a stream without the field means left too.
+        // Hardware encoders are told by `add_output_tags`, and it depends on the encoder whether it writes it.
         .X265 => add(mut args, [
-            "-preset", preset, "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0",
+            "-preset", preset, "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0:chromaloc=0",
         ])
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
         // Every picture stands alone and has checksums, so a damaged file loses only what is damaged.
@@ -251,8 +270,13 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
             add(mut args, ["-profile:v", "0", "-q:v", "2", "-bf", "0", "-threads:v", "${software_threads(spec)}"])
             return
         }
-        .DnxhrHq => {
-            add(mut args, ["-profile:v", "dnxhr_hq", "-threads:v", "${software_threads(spec)}"])
+        .ProresLt | .Prores | .ProresHq => {
+            let profile = if spec.encoder == .ProresLt { "lt" } else if spec.encoder == .ProresHq { "hq" } else { "standard" }
+            add(mut args, ["-profile:v", profile, "-vendor", "apl0", "-threads:v", "${prores_threads(spec)}"])
+            return
+        }
+        .DnxhrHq | .DnxhrHqx => {
+            add(mut args, ["-profile:v", if spec.encoder == .DnxhrHq { "dnxhr_hq" } else { "dnxhr_hqx" }, "-threads:v", "${software_threads(spec)}"])
             return
         }
     }

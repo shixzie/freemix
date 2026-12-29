@@ -100,7 +100,7 @@ priv fn append_held_inputs(target: HeldBundle, source: HeldBundle, request: Appe
             fail WorkflowFailure { fault: failure.fault.clone(), clean: clean && failure.clean }
         },
     }
-    let revision = commit_staged_edit(target, head, key, "project-append", move delta, move batch)?
+    let revision = commit_staged_edit(target, head, key, "project-append", plan.grants.len(), move delta, move batch)?
     AppendedProject { root: target.root.clone(), revision, inputs: incoming.inputs.len(),
         scenes: incoming.scenes.len(), renamed, private_settings, files: plan.grants.len() - reused, bytes, reused }
 }

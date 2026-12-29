@@ -1,0 +1,114 @@
+namespace freemix.control
+
+priv const TIN_ROOT: str = "takes.freemix"
+
+/// 1 on Program, 2 on Preview, input 3 is a replay deck, and the show fades to replays.
+priv fn tin_core() -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    project.inputs[2].kind = .Replay
+    project.replay.transition_kind = .Fade
+    project.replay.transition_frames = 9
+    let core = ControlCore.from_project(pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0), project)?
+    let _ = save_control_project(mut core)?
+    move core
+}
+
+priv fn tin_take(input: u64, kind: Option<freemix.protocol.AutoTransitionKind> = .None, frames: u32 = 0) -> freemix.protocol.CommandPayload {
+    .TakeInput { input: pc_id(input), kind, duration_frames: frames }
+}
+
+priv fn tin_buses(core: ControlCore) -> (u64, u64) {
+    let now = core.snapshot()
+    (now.desired_program.value, now.desired_preview.value)
+}
+
+/// Lets every action pass but one.
+priv layer TinWithout(refused: freemix.auth.Action): freemix.auth.AuthGate {
+    fn authenticate(token: str) -> freemix.auth.Principal fails { freemix.auth.AuthError } { fail freemix.auth.AuthError.InvalidToken }
+    fn authorize(p: freemix.auth.Principal, action: freemix.auth.Action) -> () fails { freemix.auth.AuthError } {
+        if action == refused { fail freemix.auth.AuthError.InvalidToken }
+    }
+}
+
+test "take input: a named source is on Program in one revision, and a replay cuts although the show fades to replays" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let who = pc_caller(.Operator)
+        let _ = aat_commit(mut core, who, "deck", tin_take(3))?
+        assert core.show().switcher.mix(1) is .Some(main) && main.transition.is_none()
+        assert tin_buses(core) == (3, 1) && core.journal_sequence == 1
+        // On Preview already: the same.
+        let _ = aat_commit(mut core, who, "back", tin_take(1))?
+        assert tin_buses(core) == (1, 3)
+        // One batch for each, and a restart has the last one.
+        assert core.events_page(0, 16).batches.len() == 2
+        assert tin_buses(recover_control_core(pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0), TIN_ROOT)?) == (1, 3)
+    }
+}
+
+test "take input: a transition runs to the source, and nothing changes while one runs" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let who = pc_caller(.Operator)
+        let _ = aat_commit(mut core, who, "wipe", tin_take(4, .Some(.Wipe), 12))?
+        assert core.show().switcher.mix(1) is .Some(main) && main.transition.is_some() && main.program == .Input(freemix.types.InputId { value: 4 })
+        let during = core.snapshot()
+        assert control_submit_at(mut core, who, pc_cmd("late", "late-cut", tin_take(2)), 5)? is .Rejected { .. }
+        assert control_submit_at(mut core, who, pc_cmd("late", "late-fade", tin_take(3, .Some(.Fade), 5)), 5)? is .Rejected { .. }
+        assert core.revision() == 1 && core.snapshot() == during
+        // It is going there already.
+        let _ = aat_commit(mut core, who, "again", tin_take(4))?
+        assert core.show().switcher.mix(1) is .Some(still) && still.transition.is_some()
+    }
+}
+
+test "take input: a source on Program already is accepted and moves nothing, and one key takes once" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let who = pc_caller(.Operator)
+        for (key, payload) in [("cut", tin_take(1)), ("fade", tin_take(1, .Some(.Fade), 8))] {
+            let _ = aat_commit(mut core, who, key, payload)?
+            assert tin_buses(core) == (1, 2) && core.show().switcher.mix(1) is .Some(main) && main.transition.is_none()
+        }
+        let first = aat_commit(mut core, who, "once", tin_take(4))?
+        let _ = aat_commit(mut core, who, "other", tin_take(2))?
+        assert control_submit_at(mut core, who, aat_cmd("once", .Some(2), tin_take(4))?, 9)? == first
+        assert core.revision() == 4 && tin_buses(core) == (2, 4)
+        // An input that is not there takes nothing, and Preview keeps its picture.
+        assert control_submit_at(mut core, who, pc_cmd("gone", "gone", tin_take(99)), 10)? is .Rejected { .. }
+        // One revision guards the whole of it.
+        assert control_submit_at(mut core, who, aat_cmd("old", .Some(3), tin_take(1))?, 11)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        assert core.revision() == 4 && tin_buses(core) == (2, 4)
+    }
+}
+
+test "take input: it needs both rights, and without either nothing changes" {
+    provide { AatHost } {
+        let core = tin_core()?
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics] {
+            assert !payload_permitted_for_role(role, tin_take(4))
+            assert control_submit_at(mut core, pc_caller(role), pc_cmd("no", "no", tin_take(4)), 1)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        }
+        assert payload_permitted_for_role(.Operator, tin_take(4))
+        let rows: Vec<(freemix.auth.Action, freemix.protocol.CommandPayload)> = [(.SelectPreview, tin_take(4)), (.Cut, tin_take(4)),
+            (.SelectPreview, tin_take(4, .Some(.Fade), 5)), (.Fade, tin_take(4, .Some(.Fade), 5)), (.AutoTransition, tin_take(4, .Some(.Zoom), 5))]
+        for (missing, payload) in rows {
+            provide { TinWithout(missing) } {
+                assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("half", "half", payload), 2)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+            }
+        }
+        assert core.revision() == 0 && tin_buses(core) == (1, 2)
+    }
+}
+
+test "take input: a padlock on the project or on the input holds it as little as it holds a cut" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let admin = pc_caller(.Admin)
+        let _ = aat_commit(mut core, admin, "input", lock_input(4, true))?
+        let _ = aat_commit(mut core, admin, "all", .SetEditLock { scope: .Project, locked: true })?
+        let _ = aat_commit(mut core, admin, "cut", .Cut)?
+        let _ = aat_commit(mut core, admin, "take", tin_take(4))?
+        assert tin_buses(core) == (4, 2)
+    }
+}

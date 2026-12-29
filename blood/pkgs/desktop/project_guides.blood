@@ -8,14 +8,34 @@ priv enum LayerPhase { Needed, Loading, Draining, Ready }
 priv struct GuideLayer {
     priv phase: LayerPhase = .Needed
     priv due: u64 = 0
+    // The layer in both views. Empty until this project's guides are known.
     priv png: Vec<u8> = []
+    // An answer newer than the status. It names no project, so it is shown only
+    // when a status of the same show has caught up with its revision.
+    priv held: Vec<u8> = []
+    priv revision: u64 = 0
+    // The selection that each of the two draws, in the daemon's words. Empty
+    // when the daemon did not say.
+    priv guides: str = "none"
+    priv held_guides: str = "none"
+    // The last answer was unusable, or it has other guides than the views and is
+    // not confirmed yet. A commit alone says nothing against the layer.
+    priv failed: bool = false
     priv painted: Spots = Spots { preview: no_box(), program: no_box() }
 }
 
-// The daemon can change the project without changing a static picture.
-// Keep an outstanding request in flight until it drains even after a restart.
-priv fn invalidate_layer(mut layer: GuideLayer) {
+// The guides belong to the project, not to one revision: after a commit they are
+// read again, and the last ones stay on the pictures until the answer is here.
+// Another show, a restart or a lost connection takes them away at once, and an
+// outstanding request then drains before the next one.
+priv fn invalidate_layer(mut layer: GuideLayer, same: bool) {
+    if same {
+        if layer.phase == .Ready { layer.phase = .Needed }
+        return
+    }
     layer.phase = if layer.phase is .Loading | .Draining { .Draining } else { .Needed }
+    layer.png = []
+    layer.held = []
 }
 
 priv fn request_layer(mut desk: Desk, jobs: std.sync.Channel<Job>, now: u64) {
@@ -31,31 +51,79 @@ priv fn current_layer(mut desk: Desk, stamp: Option<MonitorStamp>, png: [u8], no
     if desk.layer.phase == .Draining { desk.layer.phase = .Needed; return false }
     if desk.layer.phase != .Loading { return false }
     desk.layer.phase = .Needed
-    if desk.online && desk.status is .Some(status) {
-        if stamp == .Some(MonitorStamp { revision: status.revision }) && valid_png(png) &&
-            dimension(png, 16) <= 320 && dimension(png, 20) <= 320 { return true }
-    }
     desk.layer.due = now + 1_000 * MS
-    false
+    let before = desk.layer.failed
+    desk.layer.failed = true
+    if !desk.online || !valid_png(png) || dimension(png, 16) > 320 || dimension(png, 20) > 320 { return false }
+    let .Some(status) = desk.status else { return false }
+    let .Some(frame) = stamp else { return false }
+    if frame.input.is_some() { return false }
+    // Usable. Other guides than those in the views mean that the project's were
+    // edited, also when a commit has overtaken this answer.
+    desk.layer.failed = before || !std.bytes.eq(png, desk.layer.png.view_of())
+    // Overtaken: nothing is wrong, so ask again soon.
+    desk.layer.due = now + 250 * MS
+    frame.revision >= status.revision
 }
 
-priv fn accept_layer(mut desk: Desk, canvas: Surface, stamp: Option<MonitorStamp>, move png: Vec<u8>, now: u64) needs { AppKit } {
-    if !current_layer(mut desk, stamp, png.view_of(), now) { return }
-    if desk.layer.png != png {
-        for view in canvas.guides {
-            if !install(view, png.view_of()) {
-                desk.layer.png = []
-                desk.layer.due = now + 1_000 * MS
-                return
-            }
-        }
-        desk.layer.png = move png
+priv fn settle_layer(mut desk: Desk, canvas: Surface, now: u64) needs { AppKit } {
+    let .Some(png) = confirmed_layer(mut desk) else { return }
+    for view in canvas.guides {
+        if !install(view, png.view_of()) { refuse_layer(mut desk.layer, now); return }
     }
-    desk.layer.phase = .Ready
+    desk.layer.png = move png
+}
+
+// The views did not take the layer. The next one will hardly fare better, so
+// do not ask for it at the pace of commits.
+priv fn refuse_layer(mut layer: GuideLayer, now: u64) {
+    layer.png = []
+    if layer.phase == .Ready { layer.phase = .Needed }
+    layer.due = now + 1_000 * MS
+}
+
+// Whether the pictures have the guides of the last status. An edit of the
+// guides says no at once, before the new layer is here. Other commits do not:
+// then only an answer can, by failing or by having other guides.
+priv fn layer_confirmed(desk: Desk) -> bool {
+    if desk.layer.png.is_empty() || desk.layer.failed { return false }
+    desk.status is .Some(status) && status.project_guides.line() == desk.layer.guides
+}
+
+// The held layer once a status of this show has reached its revision, and only
+// if it differs from the one in the views.
+priv fn confirmed_layer(mut desk: Desk) -> Option<Vec<u8>> {
+    if desk.layer.held.is_empty() { return .None }
+    let .Some(status) = desk.status else { return .None }
+    if status.revision < desk.layer.revision { return .None }
+    let png = std.mem.take(mut desk.layer.held)
+    desk.layer.failed = false
+    // Two selections can look the same at this size.
+    desk.layer.guides = desk.layer.held_guides.clone()
+    if png == desk.layer.png { return .None }
+    .Some(move png)
+}
+
+priv fn accept_layer(mut desk: Desk, canvas: Surface, stamp: Option<MonitorStamp>, move png: Vec<u8>, now: u64,
+    guides: str = "none") needs { AppKit } {
+    // Under constant commits every answer is newer than the status. Show the
+    // one that waits before this one takes its place.
+    settle_layer(mut desk, canvas, now)
+    if !current_layer(mut desk, stamp, png.view_of(), now) { return }
+    hold_layer(mut desk.layer, stamp, move png, guides)
+    settle_layer(mut desk, canvas, now)
+}
+
+priv fn hold_layer(mut layer: GuideLayer, stamp: Option<MonitorStamp>, move png: Vec<u8>, guides: str = "none") {
+    let .Some(frame) = stamp else { return }
+    layer.held = move png
+    layer.held_guides = guides.clone()
+    layer.revision = frame.revision
+    layer.phase = .Ready
 }
 
 priv fn layer_box(desk: Desk, feed: Feed, program: bool, picture: Rect) -> Rect {
-    if desk.layer.phase != .Ready || !desk.look.project_guides || !guided(desk.look, program) || picture.w == 0.0 { return no_box() }
+    if !desk.look.project_guides || !guided(desk.look, program) || picture.w == 0.0 { return no_box() }
     if feed.png.len() < 33 || desk.layer.png.len() < 33 { return no_box() }
     for offset in [16u64, 20u64] {
         if dimension(feed.png.view_of(), offset) != dimension(desk.layer.png.view_of(), offset) { return no_box() }

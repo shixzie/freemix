@@ -1,0 +1,318 @@
+namespace freemixd_main
+
+// Stingers and clip-grid pads share eight places and one limit of bytes. A Stinger is due at a known moment on
+// air, while a pad can say `Capacity`. So a Stinger that lacks a place or bytes takes them from the pads, from the
+// last pad to the first, and never from a clip that plays or is about to. A clip that finds no room is still read to
+// its end, without keeping it: then it is known how many bytes it needs. It is read again once they are there, and
+// nothing is taken from the pads for a Stinger that would not fit even then.
+// The bytes also count in a second limit, with the queues of all readers, so an input that closes makes room too.
+
+priv fn stinger_room(used: u64) -> u64 { freemix.live_video.STINGER_PICTURE_LIMIT.saturating_sub(used) }
+
+/// Whether a preloaded slot plays this input, itself or through an alias.
+priv fn stinger_uses(show: freemix.engine.ShowState, input: freemix.types.InputId) -> bool {
+    for slot in show.switcher.stingers {
+        if slot.descriptor is .Some(d) && d.preload && freemix.live_video.open_source(show, d.media_input) == .Some(input) { return true }
+    }
+    false
+}
+
+/// Places that are taken or spoken for. A clip that failed or waits for bytes holds none.
+priv fn clip_places(live: MediaState) -> u64 {
+    let count = 0u64
+    for clip in live.stingers.loads { if clip.report.state != "failed" { count += 1 } }
+    for load in live.sting_images.loads { if load.report.state != "failed" { count += 1 } }
+    count
+}
+
+/// Of these, those that a pad may lose its clip to: without movies that are not open yet or are only counted, and without
+/// image sequences whose files are not listed yet.
+priv fn clips_loaded(live: MediaState) -> u64 {
+    let early = 0u64
+    for clip in live.stingers.loads { if clip.report.state == "queued" || clip.counting { early += 1 } }
+    for load in live.sting_images.loads { if load.report.state != "failed" && load.reserved == 0 { early += 1 } }
+    clip_places(live) - early
+}
+
+priv fn refused_for_room(clip: StingerLoad) -> bool { clip.needs > 0 && clip.report.state == "failed" }
+
+/// Says what a refused clip waits for: its own bytes in both limits, and its reader's queue in the second.
+priv fn wait_for_room(mut clip: StingerLoad, needs: u64) {
+    clip.needs = needs
+    clip.shared = if clip.spec is .Some(spec) { needs + freemix.live_source.reader_bytes(spec) } else { 0 }
+}
+
+/// Whether the second limit takes `shared` more bytes once the clips hold `kept`. They hold `held` now.
+priv fn second_limit_takes(held: u64, kept: u64, shared: u64) -> bool needs { freemix.live_source.Sources } {
+    if shared == 0 { return true }
+    let free = (try freemix.live_source.Sources.reserve_stinger_bytes(kept + shared)).is_ok()
+    let _ = try freemix.live_source.Sources.reserve_stinger_bytes(held)
+    free
+}
+
+priv fn reader_free() -> bool needs { freemix.live_source.Sources } {
+    freemix.live_source.Sources.list().len() < freemix.live_source.MAX_SOURCES
+}
+
+/// The first pad that has this clip, counted column by column and from layer 1 up. Clips of no pad come after all others.
+priv fn pad_order(show: freemix.engine.ShowState, input: u64) -> u64 {
+    let first = std.u64.MAX
+    let .Some(grid) = show.clip_grid else { return first }
+    for pad in grid.setup.pads {
+        if pad.input == input { first = std.num.min(first, pad.column * freemix.types.GRID_LAYERS + pad.layer) }
+    }
+    first
+}
+
+/// The first pad whose movie is not staged yet. So after a restart the grid decides which pads have room, and not the order
+/// in which they were bound. During the show a pad never takes room from another, so these can be other pads than before.
+priv fn next_pad_clip(live: MediaState, show: freemix.engine.ShowState) -> Option<freemix.types.InputId> {
+    let .Some(grid) = show.clip_grid else { return .None }
+    let found: Option<freemix.types.InputId> = .None
+    let first = std.u64.MAX
+    for pad in grid.setup.pads {
+        let order = pad.column * freemix.types.GRID_LAYERS + pad.layer
+        let input = freemix.types.InputId { value: pad.input }
+        if order >= first || (live.stingers.loads.any { clip => clip.input == input }) || requested_movie(show, input).is_none() { continue }
+        found = .Some(input)
+        first = order
+    }
+    found
+}
+
+/// Reads a clip again from its beginning. It holds nothing at this point.
+priv fn queue_clip(mut clip: StingerLoad, mut generation: u64, whole: bool) {
+    generation = generation.wrapping_add(1)
+    // What was measured was the whole clip or its head.
+    if clip.whole != whole { clip.measured = 0 }
+    clip.whole = whole
+    clip.needs = 0
+    clip.shared = 0
+    clip.counting = false
+    clip.report = StingerBuffer { input: clip.input.value, generation }
+}
+
+/// Neither a pad nor a take shows this clip on the current frame, and no press that will is on its way to the disk.
+priv fn clip_idle(pool: StingerPool, clip: StingerLoad, show: freemix.engine.ShowState) -> bool {
+    if pool.promised.contains(clip.input.value) { return false }
+    if show.clip_grid is .Some(grid) {
+        for layer in 0..freemix.types.GRID_LAYERS {
+            if grid.at(layer, show.current_frame) is .Some(voice) && voice.input == clip.input.value { return false }
+        }
+    }
+    clip.runs.is_empty() && stinger_positions(show, clip.input, std.num.max(clip.report.frames, 1u64)).is_empty()
+}
+
+/// Bytes that the pads can give back from this clip now. A Stinger that was completed for a pad keeps its head.
+priv fn grid_spare(pool: StingerPool, clip: StingerLoad, show: freemix.engine.ShowState) -> u64 needs { StingerPasses } {
+    if clip.report.bytes == 0 || !clip_idle(pool, clip, show) { return 0 }
+    if !stinger_uses(show, clip.input) { return clip.report.bytes }
+    let head = stinger_head_places(clip.frame_bytes, clip.rate)
+    if clip.report.state != "ready" || clip.head > 0 || clip.report.frames <= head || !StingerPasses.working() { return 0 }
+    (clip.report.frames - head) * clip.frame_bytes
+}
+
+/// Takes one clip away from the pads. A Stinger stays ready, with its first pictures and decoder passes.
+priv fn recall_grid_clip(mut live: MediaState, show: freemix.engine.ShowState, index: u64) needs { freemix.live_source.Sources } {
+    let input = live.stingers.loads[index].input
+    let frames = live.stingers.loads[index].report.frames
+    let one = live.stingers.loads[index].frame_bytes
+    if stinger_uses(show, input) {
+        let head = stinger_head_places(one, live.stingers.loads[index].rate)
+        if !live.video.trim_stinger(input, head) { return }
+        live.stingers.loads[index].head = head
+        live.stingers.loads[index].whole = false
+        release_grid_bytes(mut live.stingers.loads[index], mut live.stingers.bytes, frames - head)
+    } else {
+        // Two channels of f32 for each sample.
+        let needs = std.num.max(frames * one + live.stingers.loads[index].report.samples * 8, live.stingers.loads[index].report.bytes)
+        empty_clip(mut live.stingers, mut live.video, index)
+        live.stingers.loads[index].samples = []
+        wait_for_room(mut live.stingers.loads[index], needs)
+        live.stingers.loads[index].report = StingerBuffer { input: input.value, generation: live.stingers.loads[index].report.generation
+            state: "failed", fault: .Some(std.text.show(freemix.live_source.SourceError.Capacity)) }
+    }
+    live.stingers.recalled = true
+}
+
+/// The last pad's clip that can give bytes back.
+priv fn last_spare(live: MediaState, show: freemix.engine.ShowState) -> Option<u64> needs { StingerPasses } {
+    let found: Option<u64> = .None
+    let last = 0u64
+    for i in 0..live.stingers.loads.len() {
+        let order = pad_order(show, live.stingers.loads[i].input.value)
+        if order < last || grid_spare(live.stingers, live.stingers.loads[i], show) == 0 { continue }
+        found = .Some(i)
+        last = order
+    }
+    found
+}
+
+/// Whether a Stinger that waits for `needs` bytes, and `shared` in the second limit, can have them now. If all that the
+/// pads can give back is not enough, they keep it.
+priv fn free_stinger_bytes(mut live: MediaState, show: freemix.engine.ShowState, needs: u64, shared: u64) -> bool
+    needs { freemix.live_source.Sources, StingerPasses } {
+    if needs > freemix.live_video.STINGER_PICTURE_LIMIT { return false }
+    let held = live.stingers.bytes
+    if stinger_room(held) >= needs && second_limit_takes(held, held, shared) { return true }
+    let spare = 0u64
+    for clip in live.stingers.loads { spare += grid_spare(live.stingers, clip, show) }
+    if spare == 0 || stinger_room(held - spare) < needs || !second_limit_takes(held, held - spare, shared) { return false }
+    for _ in 0..live.stingers.loads.len() {
+        let .Some(i) = last_spare(live, show) else { break }
+        recall_grid_clip(mut live, show, i)
+        let now = live.stingers.bytes
+        if stinger_room(now) >= needs && second_limit_takes(now, now, shared) { return true }
+    }
+    false
+}
+
+/// The last pad's clip that only pads use and that can go: one that is loaded, or before it one that is not even open.
+priv fn spare_place(live: MediaState, show: freemix.engine.ShowState, loaded: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    let last = 0u64
+    for i in 0..live.stingers.loads.len() {
+        let state = live.stingers.loads[i].report.state.clone()
+        if state == "failed" || (state == "queued") == loaded { continue }
+        let order = pad_order(show, live.stingers.loads[i].input.value)
+        if order < last || stinger_uses(show, live.stingers.loads[i].input) || !clip_idle(live.stingers, live.stingers.loads[i], show) { continue }
+        found = .Some(i)
+        last = order
+    }
+    found
+}
+
+/// Whether a Stinger that is read now finds a place at the end.
+priv fn place_free(live: MediaState, show: freemix.engine.ShowState) -> bool {
+    live.video.stinger_count() < freemix.live_video.STINGER_PLACES || spare_place(live, show, true).is_some()
+}
+
+/// Bytes that a movie will hold once it is loaded: measured when it was read before, else from the length its file claims.
+/// 0 if nothing is known. A deep picture is twice as large, which the first read finds out.
+priv fn clip_wants(clip: StingerLoad) -> u64 needs { StingerPasses } {
+    if clip.measured > 0 { return clip.measured }
+    let .Some(spec) = clip.spec else { return 0 }
+    let .Some(canvas) = spec.video else { return 0 }
+    if clip.length == 0 || clip.rate.num == 0 { return 0 }
+    if clip.length > 3600 { return std.u64.MAX }
+    let one = canvas.width * canvas.height * 4
+    let kept = if clip.whole || !StingerPasses.working() { clip.length } else { std.num.min(clip.length, stinger_head_places(one, clip.rate)) }
+    // Two channels of f32 for each sample.
+    kept * one + clip.length * 48_000 * clip.rate.den / clip.rate.num * 8
+}
+
+/// Whether the Stinger whose file has just opened can be kept if all idle pads give way. If not, no pad loses its clip to
+/// it: it is only read to learn how many bytes it takes, as one that finds no room on the way is.
+priv fn stinger_hopeful(live: MediaState, show: freemix.engine.ShowState, index: u64) -> bool needs { freemix.live_source.Sources, StingerPasses } {
+    let wants = clip_wants(live.stingers.loads[index])
+    if wants == 0 { return true }
+    let held = live.stingers.bytes
+    let spare = 0u64
+    for clip in live.stingers.loads { spare += grid_spare(live.stingers, clip, show) }
+    wants <= stinger_room(held - spare) && second_limit_takes(held, held - spare, wants)
+}
+
+/// Takes the places of pads for Stingers. A movie whose file is not open yet takes none that is in use: it may never load.
+/// Nor does an image sequence before its files are listed. It waits for this function then (`sting_image_waits`).
+priv fn make_places(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
+    while clip_places(live) > freemix.live_video.STINGER_PLACES {
+        let spare = spare_place(live, show, false)
+        if spare.is_none() && clips_loaded(live) > freemix.live_video.STINGER_PLACES { spare = spare_place(live, show, true) }
+        let .Some(i) = spare else { break }
+        retire_clip(mut live.stingers, mut live.video, i)
+        live.stingers.recalled = true
+    }
+}
+
+/// Left over from a Stinger slot: the whole clip may fit in place of its head, though not beside it.
+priv fn fits_without_head(pool: StingerPool, clip: StingerLoad, show: freemix.engine.ShowState, room: u64) -> bool {
+    if clip.head == 0 || clip.report.state != "ready" || clip.grid_blocked.is_some() || !clip_idle(pool, clip, show) { return false }
+    clip.report.frames * clip.frame_bytes > room && (clip.report.frames - clip.head) * clip.frame_bytes <= room
+}
+
+/// Whether this refused clip would fit now, with nothing taken from anybody.
+priv fn fits_now(pool: StingerPool, clip: StingerLoad) -> bool needs { freemix.live_source.Sources } {
+    clip.needs <= stinger_room(pool.bytes) && reader_free() && second_limit_takes(pool.bytes, pool.bytes, clip.shared)
+}
+
+/// Reads the pads' refused clips again when their room is there, the first pad first, one at a time and after every Stinger.
+priv fn refill_pads(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
+    let .Some(grid) = show.clip_grid else { return }
+    if (live.stingers.loads.any { clip => clip.report.state == "queued" || clip.reader.is_some() }) ||
+        (live.sting_images.loads.any { load => load.report.state == "queued" || load.report.state == "loading" }) { return }
+    let room = stinger_room(live.stingers.bytes)
+    let place = clip_places(live) < freemix.live_video.STINGER_PLACES
+    let next: Option<u64> = .None
+    let first = std.u64.MAX
+    for i in 0..live.stingers.loads.len() {
+        let input = live.stingers.loads[i].input
+        if !grid.setup.uses(input.value) { continue }
+        if live.stingers.loads[i].grid_blocked == .Some(.Capacity) && fits_now(live.stingers, live.stingers.loads[i]) {
+            live.stingers.loads[i].grid_blocked = .None
+            live.stingers.loads[i].needs = 0
+            live.stingers.loads[i].shared = 0
+        }
+        let order = pad_order(show, input.value)
+        if order >= first || stinger_uses(show, input) { continue }
+        let fits = if refused_for_room(live.stingers.loads[i]) { place && fits_now(live.stingers, live.stingers.loads[i]) }
+            else { fits_without_head(live.stingers, live.stingers.loads[i], show, room) }
+        if !fits { continue }
+        next = .Some(i)
+        first = order
+    }
+    let .Some(i) = next else { return }
+    if live.stingers.loads[i].report.state == "ready" { empty_clip(mut live.stingers, mut live.video, i) }
+    queue_clip(mut live.stingers.loads[i], mut live.stingers.generation, true)
+}
+
+/// Once a frame, after the slots' clips are staged and before the pads'. Reads and writes no file.
+priv fn make_stinger_room(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources, StingerPasses } {
+    make_places(mut live, show)
+    for i in 0..live.stingers.loads.len() {
+        if !stinger_uses(show, live.stingers.loads[i].input) { continue }
+        let refused = refused_for_room(live.stingers.loads[i])
+        let needs = live.stingers.loads[i].needs
+        let shared = live.stingers.loads[i].shared
+        let bound = show.clip_grid is .Some(grid) && grid.setup.uses(live.stingers.loads[i].input.value)
+        // Staged or refused as a pad's clip, before a slot named it too.
+        if live.stingers.loads[i].whole && (refused || live.stingers.loads[i].report.state == "queued") {
+            queue_clip(mut live.stingers.loads[i], mut live.stingers.generation, false)
+        } else if refused && reader_free() && free_stinger_bytes(mut live, show, needs, shared) {
+            queue_clip(mut live.stingers.loads[i], mut live.stingers.generation, false)
+        } else if !bound && live.stingers.loads[i].whole && grid_spare(live.stingers, live.stingers.loads[i], show) > 0 {
+            // Its last pad is gone, so the complete copy goes back to the others.
+            recall_grid_clip(mut live, show, i)
+        }
+    }
+    for i in 0..live.sting_images.loads.len() {
+        let needs = live.sting_images.loads[i].needs
+        let shared = live.sting_images.loads[i].shared
+        if needs == 0 || !place_free(live, show) || !free_stinger_bytes(mut live, show, needs, shared) { continue }
+        live.stingers.generation = live.stingers.generation.wrapping_add(1)
+        live.sting_images.loads[i].needs = 0
+        live.sting_images.loads[i].shared = 0
+        live.sting_images.loads[i].report = StingerBuffer { input: live.sting_images.loads[i].ticket.input.value, generation: live.stingers.generation }
+    }
+    refill_pads(mut live, show)
+}
+
+/// The next clip to read: a Stinger's before a pad's, and the first pad's before the others. None while it would find no place.
+priv fn next_stinger_load(live: MediaState, show: freemix.engine.ShowState) -> Option<u64> {
+    let full = live.video.stinger_count() >= freemix.live_video.STINGER_PLACES
+    let found: Option<u64> = .None
+    let first = std.u64.MAX
+    for i in 0..live.stingers.loads.len() {
+        let input = live.stingers.loads[i].input
+        if live.stingers.loads[i].report.state != "queued" { continue }
+        if (live.inactive_inputs.any { item => item.input == input.value && item.state == "preparing" }) { continue }
+        if stinger_uses(show, input) {
+            if place_free(live, show) { return .Some(i) }
+            continue
+        }
+        let order = pad_order(show, input.value)
+        if full || order >= first { continue }
+        found = .Some(i)
+        first = order
+    }
+    found
+}

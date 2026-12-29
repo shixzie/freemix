@@ -21,7 +21,8 @@ pub enum CueUnavailable {
     Loop { cue: u64 }
     /// No host runs a cue's script inside the cue's own frame yet.
     Script { cue: u64, action: u64 }
-    Page { cue: u64, action: u64 }
+    /// A page step on an input whose pages no reader can turn, such as a document of an older project.
+    NoPages { cue: u64, action: u64 }
     Delay { cue: u64, action: u64 }
 }
 
@@ -29,7 +30,7 @@ pub fn CueUnavailable.token(why: CueUnavailable) -> str {
     match why {
         .InvalidList => "invalid_list", .InvalidCursor => "invalid_cursor", .MissingInput { .. } => "missing_input",
         .MissingStream { .. } => "missing_stream", .MissingCue { .. } => "missing_cue", .Loop { .. } => "cue_loop",
-        .Script { .. } => "script_unsupported", .Page { .. } => "page_unsupported", .Delay { .. } => "invalid_delay",
+        .Script { .. } => "script_unsupported", .NoPages { .. } => "not_a_slideshow", .Delay { .. } => "invalid_delay",
     }
 }
 
@@ -106,7 +107,10 @@ priv fn cue_action_problem(show: ShowState, lists: Vec<freemix.model.CueList>, c
     if saved.input() is .Some(input) && !show.has_input(input) { return .Some(.MissingInput { cue, action, input }) }
     match saved {
         .Script { .. } => .Some(.Script { cue, action }),
-        .Page { .. } => .Some(.Page { cue, action }),
+        .Page { input, .. } => {
+            let .Some(id) = input.fixed() else { return .None }
+            if (show.inputs.any { row => row.id == id && has_pages(row) }) { .None } else { .Some(.NoPages { cue, action }) }
+        },
         .Delay { millis } =>
             if freemix.model.cue_delay_frames(millis, show.frame_rate).is_none() { .Some(.Delay { cue, action }) } else { .None },
         .Stream { target, .. } =>
@@ -329,9 +333,37 @@ pub fn visual_control_command(show: ShowState, p: freemix.types.VisualParameter)
 /// carry no inverse of their own, so keep the ordinary layer history.
 priv fn apply_cue_step(mut show: ShowState, command: EngineCommand, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
+    // An input that waits on Preview already is where the step wants it, as for a take.
+    if command is .SelectPreview { input } && preview_rests_on(show, input) { return check_input_open(show, input) }
     let record = command is .EditSceneLayer { .. }
     let _ = reduce_command(mut show, command, mut events, record)?
     .Ok(())
+}
+
+/// While the mix moves, Preview is still to change, so only a mix at rest counts.
+priv fn preview_rests_on(show: ShowState, input: freemix.types.InputId) -> bool {
+    show.switcher.mix(1) is .Some(main) && main.is_idle() && show.current_preview() == .Some(input)
+}
+
+/// Makes `input` what the target Preview means in `show`, a copy that only binds targets. It asks nothing of the
+/// switcher: the copy does not follow the takes, so a refusal by it would say nothing about the show.
+priv fn bind_preview(mut show: ShowState, input: freemix.types.InputId) {
+    for i in 0..show.switcher.mixes.len() {
+        if show.switcher.mixes[i].number == 1 { show.switcher.mixes[i].preview = .Some(.Input(input)) }
+    }
+}
+
+/// For the rest of a run Preview is the input that one of its steps selected.
+priv fn cue_rebind_preview(mut show: ShowState, list: u64, input: freemix.types.InputId) {
+    let .Some(at) = show.cue_list_index(list) else { return }
+    let .Some(bound) = show.cues[at].targets.clone() else { return }
+    show.cues[at].targets = .Some(freemix.model.TargetBindings { preview: .Some(input), ..bound })
+}
+
+/// What the operator's Off button sends. The channel goes with its own
+/// transition, and one that is off already refuses the step.
+priv fn overlay_off_step(channel: u8) -> EngineCommand {
+    .OverlayDesk { edit: OverlayDeskEdit { channel, change: .Off { cut: false } } }
 }
 
 /// Maps one saved action to its engine command, or refuses it.
@@ -379,7 +411,11 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
         .AudioGain { input, gain_millidb } => .Ok(.SetStripGain { input: cue_bound(input, targets)?, gain_millidb }),
         .Visual { control: p } => visual_control_command(show, p),
         .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame, public_only }),
-        .Page { .. } | .Script { .. } | .Wait { .. } | .Delay { .. } =>
+        .Page { input, page } => .Ok(.TurnPage { input: cue_bound(input, targets)?, turn: .Goto { page } }),
+        .Preview { input } => .Ok(.SelectPreview { input: cue_bound(input, targets)? }),
+        .OverlayOff { channel } => .Ok(overlay_off_step(channel.to_u8())),
+        .FadeToBlack { active, duration_frames } => .Ok(.SetFadeToBlack { active, duration_frames }),
+        .Script { .. } | .Wait { .. } | .Delay { .. } =>
             .Err(reject_unavailable("action", "action_unsupported", "this cue action has no engine command")),
     }
 }
@@ -432,6 +468,7 @@ priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.Fir
         }
     }
     apply_cue_step(mut run.show, command.clone(), mut run.events)?
+    if command is .SelectPreview { input } { cue_rebind_preview(mut run.show, list, input) }
     run.commands.push(command)
     .Ok(())
 }
@@ -636,6 +673,17 @@ priv fn cue_naming_stream(show: ShowState, id: u64) -> Option<u64> {
         let .Some(saved) = row.saved.clone() else { continue }
         for cue in saved.cues {
             for action in cue.actions { if action is .Stream { target, .. } && target == id { return .Some(row.list) } }
+        }
+    }
+    .None
+}
+
+/// Only a loaded list can name one: no edit adds a script step to a cue.
+priv fn cue_naming_script(show: ShowState, id: u64) -> Option<u64> {
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        for cue in saved.cues {
+            for action in cue.actions { if action is .Script { script } && script == id { return .Some(row.list) } }
         }
     }
     .None

@@ -122,10 +122,17 @@ pub fn Clock.set_meter(mut c: Clock, meter: Meter) fails { Error } {
     c.meter = meter
 }
 
-/// This moment is a beat: the nearest one.
-pub fn Clock.beat_is_now(mut c: Clock, now_ns: u64) fails { Error } {
+/// This moment is a beat: the nearest one. With `age_ns` the moment was that
+/// long before `now_ns` (below zero, it comes after), and the music has gone on
+/// from its beat since, at `milli_bpm` if that is given.
+pub fn Clock.beat_is_now(mut c: Clock, now_ns: u64, age_ns: i64 = 0, milli_bpm: Option<i64> = .None) fails { Error } {
+    let next = milli_bpm ?? c.milli_bpm
+    if !valid_tempo(next) { fail Error.Tempo }
     c.turn(now_ns)?
-    c.jump(near(c.from, BEAT) * BEAT)
+    // Which beat it was is a question to the tempo that was heard then.
+    let beat = std.num.max<i64>(near(c.from - beats_of(age_ns, c.rate), BEAT), 0) * BEAT
+    if milli_bpm.is_some() { c.set_tempo(next, now_ns)? }
+    c.jump(beat + beats_of(age_ns, c.rate))
 }
 
 /// Follows another clock. A small difference is closed within about a beat by

@@ -1,0 +1,32 @@
+namespace freemix.live_video
+
+test "stinger room: a trimmed clip keeps its length and first pictures, holds the last one and takes pages again" {
+    let cache = Cache.new()
+    let show = test_show()
+    let id = freemix.switcher.input(3)
+    let c = Canvas { width: 8, height: 4, design: freemix.model.Project {}.settings.video.dims, rate: show.frame_rate, frame: 0 }
+    let shades: Vec<freemix.types.RawVideo> = []
+    for n in 0..6u8 { shades.push(solid(c, n, 0, 0, 90)) }
+    assert !cache.trim_stinger(id, 2) && cache.stinger_count() == 0
+    assert cache.install_stinger(id, move shades) && cache.stinger_count() == 1
+    for head in [0u64, 6, 7] { assert !cache.trim_stinger(id, head) }
+    assert cache.stinger_ordinal(id, 5) == .Some(5)
+    assert cache.trim_stinger(id, 2) && cache.stinger_count() == 1
+    assert cache.stingers[0].bytes == 2 * 8 * 4 * 4 && cache.stingers[0].total == 6
+    for (at, shown) in [(0u64, 0u64), (1, 1), (2, 1), (9, 1)] { assert cache.stinger_ordinal(id, at) == .Some(shown) }
+    // Only a whole clip can be trimmed, and a paged one is never a movie of the grid.
+    assert !cache.trim_stinger(id, 1)
+    assert cache.page_stinger(id, 1, 5, solid(c, 5, 0, 0, 90)) && !cache.page_stinger(id, 1, 6, solid(c, 6, 0, 0, 90))
+    assert cache.stinger_ordinal(id, 9) == .Some(5) && stinger_tags(cache, id, 5)[0].0 == 5
+}
+
+test "stinger room: the ninth clip waits for a place" {
+    let cache = Cache.new()
+    let show = test_show()
+    let c = Canvas { width: 8, height: 4, design: freemix.model.Project {}.settings.video.dims, rate: show.frame_rate, frame: 0 }
+    for n in 1..=STINGER_PLACES { assert cache.install_stinger(freemix.types.InputId { value: n }, [solid(c, 1, 0, 0, 90)].to_vec()) }
+    let next = freemix.types.InputId { value: 9 }
+    assert cache.stinger_count() == STINGER_PLACES && !cache.install_stinger(next, [solid(c, 1, 0, 0, 90)].to_vec())
+    cache.drop_stinger(freemix.types.InputId { value: 4 })
+    assert cache.install_stinger(next, [solid(c, 1, 0, 0, 90)].to_vec()) && cache.stinger_count() == STINGER_PLACES
+}

@@ -1,0 +1,33 @@
+namespace freemixd_main
+
+// Elements that a data feed hid are shown again once nothing can hide them any
+// more: the rule, the mapping or the launch file is gone, or the mapping ended.
+// One on hold, one still loading and one whose source fails keep them.
+
+/// The first title with elements that no mapping in `held` answers for, its generation, and those elements.
+priv fn unheld_elements(show: freemix.engine.ShowState, held: [(freemix.types.InputId, Vec<u64>)]) -> Option<(freemix.types.InputId, u64, Vec<u64>)> {
+    if show.project_locked { return .None }
+    for row in show.inputs {
+        // A locked title waits. One that is closed or still loading has no picture to change.
+        if row.locked || row.lifecycle.closed || show.title_index(row.id).is_none() { continue }
+        let .Some(.Title { title }) = row.saved_kind else { continue }
+        let left = title.hidden.clone()
+        for (input, elements) in held { if input == row.id { left = left.filter { id => !elements.contains(id) } } }
+        if !left.is_empty() { return .Some((row.id, row.generation, left)) }
+    }
+    .None
+}
+
+priv fn feeds_hide_nothing(show: freemix.engine.ShowState) -> bool {
+    !(show.inputs.any { row => row.saved_kind is .Some(.Title { title }) && !title.hidden.is_empty() })
+}
+
+/// One title for each frame. It also runs in a launch without feeds, or what an earlier launch hid would stay hidden.
+priv fn release_elements(mut core: freemix.control.ControlCore, held: HeldFeeds) -> u64 needs { DataFeeds, freemix.persistence.ProjectPersistence } {
+    // A write under way is settled first.
+    if held.data.is_some() || held.social.is_some() || core.journal_busy() { return 0 }
+    if feeds_hide_nothing(freemix.engine.authority_show_view(core.engine)) { return 0 }
+    let found = unheld_elements(freemix.engine.authority_show_view(core.engine), DataFeeds.hides())
+    let .Some((input, generation, elements)) = found else { return 0 }
+    if freemix.control.release_feed_elements(mut core, input, generation, elements).is_some() { 1 } else { 0 }
+}

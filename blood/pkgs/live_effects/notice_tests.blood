@@ -1,0 +1,63 @@
+namespace freemix.live_effects
+
+test "live effects: a compile error is told in full, on one line, with its place" {
+    let mesa = "0:7(9): warning: `tint' used uninitialized\n0:31(14): error: no function with name 'missingInk'\n0:40(2): error: second\n"
+    assert refusal(mesa) == "ISF compile error at 0:31: no function with name 'missingInk'"
+    assert refusal("0(31) : error C1503: undefined variable \"missingInk\"") == "ISF compile error at 0:31: undefined variable \"missingInk\""
+    assert refusal("ERROR: 0:31: 'missingInk' : undeclared") == "ISF compile error at 0:31"
+    assert refusal("1:4(2): error: syntax error, unexpected '}'") ==
+        "ISF compile error at 1:4 of the vertex shader: syntax error, unexpected '}'"
+    assert refusal("error: fragment shader input `place' has no matching output in the previous stage\n") ==
+        "ISF shaders do not fit together: fragment shader input `place' has no matching output in the previous stage"
+    assert refusal("ISF line 9: DEFAULT above MAX") == "ISF line 9: DEFAULT above MAX"
+}
+
+test "live effects: neither a path nor a control character nor endless text reaches a notice" {
+    assert refusal("0:3(1): error: cannot open /shows/demo/private.glsl") == "ISF compile error at 0:3"
+    assert refusal("0:3(1): error: cannot open C:\\shows") == "ISF compile error at 0:3"
+    assert refusal("ISF line 4: unknown dimension input ../a") == "ISF line 4: unsupported shader or control"
+    assert refusal("0:3(1): error: a\tb\u{1b}[31m") == "ISF compile error at 0:3: ab[31m"
+    let long = "0:3(1): error: "
+    for _ in 0..100 { long.push("word ") }
+    assert refusal(long).len() <= 200
+}
+
+test "shader edits: the log has the helper's own words by line, and unused header fields once a file" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 2_000, [0])
+        assert workers[0].log.is_empty()
+        rt_save("wash.fs", "second, with missingInk")?
+        rt_run(ports, mut workers, mut survey, 5_000, [0])
+        assert workers[0].log == ["visual effect wash.fs: 0:12(3): error: missingInk"]
+        rt_save("wash.fs", "third, with more fields")?
+        rt_run(ports, mut workers, mut survey, 5_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && workers[0].log.len() == 2
+        assert workers[0].log[1] == "visual effect wash.fs: header fields without effect here: KEYWORDS (line 2)"
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: a vertex shader that appears beside the approved file, changes or goes is an edit" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        for text in ["corner", "corners"] {
+            rt_save("wash.vs", text)?
+            rt_run(ports, mut workers, mut survey, 2_000, [0])
+            assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        }
+        std.sys.Fs.remove("/show/wash.vs")?
+        rt_run(ports, mut workers, mut survey, 2_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && RtScript.starts() == 4
+        assert drain(mut workers)
+    } } }
+}

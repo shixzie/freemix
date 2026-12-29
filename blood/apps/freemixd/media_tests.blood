@@ -87,6 +87,7 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         let layer = server.call(monitor_request(GUIDES_PATH))
                         assert layer.status == 200 && layer.header("X-FreeMix-Revision") == .Some("0")
                         assert layer.header("Content-Type") == .Some("image/png") && layer.header("X-FreeMix-Input").is_none()
+                        assert layer.header("X-FreeMix-Guides") == .Some("title")
                         let guide = image.decode(layer.body, image.Caps.default())?
                         assert guide.w == decoded.w && guide.h == decoded.h
                         assert guide.pixels[3] == 0 && guide.pixels[4 * (90 * 320 + 16) + 3] == 255

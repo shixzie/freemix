@@ -64,6 +64,8 @@ priv struct HapPlan {
     format: HapFormat, alpha: WebmAlpha, frames: u64, channels: u64, sample_rate: u64
     copy_video: bool
     maximum_bytes: u64
+    /// Of a picture that does not name its own. The textures are RGB, so nothing can correct them later.
+    matrix: Option<freemix.types.MatrixCoefficients>
 }
 
 priv fn hap_text(obj: std.json.Value, key: str) -> str {
@@ -150,6 +152,9 @@ priv fn hap_plan(t: HapTrack, wanted: HapFormat) -> HapPlan fails { HapFault } {
     let video = freemix.codec.validate_video_stream(freemix.codec.DEFAULT_LIMITS, stream) catch { _ => fail HapFault.Unsupported }
     if video.width % 4 != 0 || video.height % 4 != 0 || video.height > 2160 { fail HapFault.Unsupported }
     let rate = hap_rate(t)?
+    let tags = freemix.video.DeepTags { pixel: video.pixel_format.clone(), height: video.height
+        space: stream.color_space ?? "", transfer: stream.color_transfer ?? "", primaries: stream.color_primaries ?? "" }
+    let matrix = missing_matrix(sized_tags(tags, video.width))
     let format = hap_kind(wanted, t.alpha != .None || freemix.codec.source_has_alpha(video.pixel_format), native)?
     // Fixed-size uncompressed texture blocks, a second of audio headroom
     // for packet tails and space for sample tables and MOV headers.
@@ -158,7 +163,7 @@ priv fn hap_plan(t: HapTrack, wanted: HapFormat) -> HapPlan fails { HapFault } {
     let maximum_bytes = t.frames * (texture + 1024) + audio + 1024 * 1024
     if maximum_bytes > HAP_MAX_BYTES { fail HapFault.Capacity }
     HapPlan { width: video.width, height: video.height, rate, format, alpha: t.alpha, frames: t.frames, channels: t.channels,
-        sample_rate: t.sample_rate, copy_video: native == .Some(format), maximum_bytes }
+        sample_rate: t.sample_rate, copy_video: native == .Some(format), maximum_bytes, matrix }
 }
 
 priv fn hap_matches(plan: HapPlan, result: HapTrack) -> bool {

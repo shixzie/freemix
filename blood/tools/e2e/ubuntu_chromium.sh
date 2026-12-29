@@ -3,17 +3,15 @@
 # `chromium-browser` as a person would, and asks `freemix-cli doctor`. It must name the snap and what to install in its
 # place; with that installed, beside the snap, a page must show. FreeMix never starts the snap: snap refuses the closed
 # environment and any user that systemd did not log in.
-# Needs freemix-cli in $FM_BIN, root, /dev/kvm and the network. About six minutes. FM_IMAGE names an image already here.
+# Needs freemix-cli in $FM_BIN, root, /dev/kvm and, with FM_NETWORK=1, the network. It installs only inside that system. About six minutes. FM_IMAGE names an image already here.
 . tools/e2e/lib.sh
 need_x86 "this machine's programs run in an x86-64 guest"
 need_binary freemix-cli
 [ "$(id -u)" = 0 ] || fail "needs root"
 [ -w /dev/kvm ] || { echo "NEEDS /dev/kvm, to boot Ubuntu"; exit 77; }
 umask 022
-if ! command -v qemu-system-x86_64 >/dev/null || ! command -v qemu-img >/dev/null; then
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils >/dev/null 2>&1 || fail "cannot install qemu-system-x86 and qemu-utils"
-fi
+asks_network "Ubuntu's own image, and Chromium inside it"
+command -v qemu-system-x86_64 >/dev/null && command -v qemu-img >/dev/null || lacks_packages qemu-system-x86 qemu-utils
 need curl python3 qemu-system-x86_64 qemu-img
 IMAGE="${FM_IMAGE:-$FM_WORK/noble.img}"
 [ -s "$IMAGE" ] || curl -fsS https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img -o "$IMAGE" || fail "cannot fetch the image of Ubuntu"

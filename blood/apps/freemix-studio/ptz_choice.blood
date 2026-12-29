@@ -1,0 +1,70 @@
+namespace freemix_studio_main
+
+// The camera that the PTZ window drives, and the mark that belongs to it. It
+// is a grant, not a place in the menu: a number that a new daemon run uses
+// again may be another camera. Only the operator moves the window to another
+// one, because the next arrow already drives it.
+
+@derive(Copy)
+priv struct CameraChoice {
+    target: Option<freemix.protocol.PtzTarget> = .None
+    // The daemon no longer grants `target`. The operator chooses again.
+    gone: bool = false
+    mark: Option<CameraMark> = .None
+}
+
+/// The input to drive, or 0 for none.
+priv fn camera_chosen(c: CameraChoice) -> u64 {
+    if c.gone { return 0 }
+    if c.target is .Some(t) { t.input.value } else { 0 }
+}
+
+// A desk that has not seen its show yet reports generation 0.
+priv fn camera_still(held: freemix.protocol.PtzTarget, now: freemix.protocol.PtzTarget) -> bool {
+    camera_same_grant(held, now) || (held.generation == 0 && held.input == now.input && held.run == now.run)
+}
+
+priv fn camera_granted(s: DeckSession, input: u64) -> Option<freemix.protocol.PtzTarget> {
+    let .Some(page) = s.ptz.page else { return .None }
+    let .Some(c) = camera_row(s, input) else { return .None }
+    .Some(c.target(page.run))
+}
+
+/// Follows the session. `picked` is what the menu shows, or 0. Without a page
+/// nothing is known of any camera, so nothing changes until the next one.
+priv fn camera_follow(mut c: CameraChoice, s: DeckSession, picked: u64) {
+    let .Some(page) = s.ptz.page else { return }
+    let held = camera_chosen(c)
+    let wanted = if picked != 0 { picked } else { held }
+    // Only a window that never had a camera takes the first one by itself.
+    if wanted == 0 && !c.gone && !page.cameras.is_empty() { wanted = page.cameras[0].input.value }
+    if wanted == 0 { return }
+    let now = camera_granted(s, wanted)
+    if wanted != held {
+        c = CameraChoice { target: now, gone: now.is_none() }
+        return
+    }
+    if c.target is .Some(before) && now is .Some(after) && camera_still(before, after) { c.target = now }
+    else {
+        c.gone = true
+        c.mark = .None
+    }
+    if camera_return(c.mark, s, wanted).is_none() { c.mark = .None }
+}
+
+/// What the camera menu shows next: its items, the place of the chosen one or
+/// -1, and the camera to drive or 0.
+priv struct CameraMenuPlan { ids: Vec<u64>, at: i64 = -1, input: u64 = 0 }
+
+/// The next menu, from the items it holds now and the place chosen in them.
+/// Filling a menu chooses its first item when the chosen one is missing, so
+/// this comes first and gives the items to fill in.
+priv fn camera_menu_plan(mut c: CameraChoice, s: DeckSession, shown: Vec<u64>, at: i64) -> CameraMenuPlan {
+    let picked: u64 = if at >= 0 && at.to_u64() < shown.len() { shown[at.to_u64()] } else { 0 }
+    camera_follow(mut c, s, picked)
+    let ids: Vec<u64> = []
+    if s.ptz.page is .Some(page) { for camera in page.cameras { ids.push(camera.input.value) } } else { ids = shown.clone() }
+    let out = CameraMenuPlan { ids: move ids, input: camera_chosen(c) }
+    for i in 0..out.ids.len() { if out.input != 0 && out.ids[i] == out.input { out.at = i.to_i64() } }
+    out
+}

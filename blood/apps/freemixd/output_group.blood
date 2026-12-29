@@ -29,6 +29,8 @@ priv fn take_retry(mut d: Destination, desired: bool, show: freemix.engine.ShowS
     if desired && d.latched && !due { return }
     d.retries_seen = freemix.engine.output_retries(show, output)
     if !due { return }
+    let tick = d.tick
+    note_open_hole(mut d, tick)
     d.latched = false
     d.attempts = 0
     d.retry_at = 0

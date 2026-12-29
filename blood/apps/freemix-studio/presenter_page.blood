@@ -308,6 +308,9 @@ priv fn presenter_notes(s: PresenterState, d: PresenterData) -> Vec<freemix.ui.G
 priv fn presenter_hint(s: PresenterState, d: PresenterData) -> freemix.ui.GuideText {
     if !s.note.en.is_empty() { return s.note.clone() }
     if presenter_slide(s, d) is .Some(slide) && !slide.notice.is_empty() {
+        if slide.notice == freemix.protocol.PAGE_TURN_DROPPED {
+            return freemix.ui.guide_text("A page turn of a script, cue or shortcut came too late and was dropped.", "Un cambio de página de un script, cue o atajo llegó demasiado tarde y se descartó.")
+        }
         let why = slides_plain(slide.notice)
         return freemix.ui.guide_text("The changed file is not on air: ${why}", "El archivo cambiado no está al aire: ${why}")
     }

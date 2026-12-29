@@ -30,10 +30,10 @@ priv fn held_feeds_none() -> std.sync.Mutex<HeldFeeds> { std.sync.Mutex.new(Held
 /// even on a failed journal write. The mailbox never holds the show lock.
 priv fn tick_feeds(mut core: freemix.control.ControlCore, mut held: HeldFeeds, now_ms: u64, reserve_social: bool = false) -> u64
     needs { DataFeeds, freemix.persistence.ProjectPersistence } {
-    if !DataFeeds.enabled() { return 0 }
+    let failures = release_elements(mut core, held)
+    if !DataFeeds.enabled() { return failures }
     bind_feed_titles(mut core)
     DataFeeds.tick(now_ms)
-    let failures: u64 = 0
     let limit = if reserve_social { FEED_WRITES_PER_FRAME - 1 } else { FEED_WRITES_PER_FRAME }
     for _ in 0..limit {
         if core.journal_busy() { break }
@@ -42,7 +42,7 @@ priv fn tick_feeds(mut core: freemix.control.ControlCore, mut held: HeldFeeds, n
             FeedOutcome.Detached
         } else {
             let result = freemix.control.submit_feed_fields(mut core, batch.binding.input, batch.binding.generation,
-                batch.id, batch.command)
+                batch.id, batch.command, batch.hidden)
             if core.in_flight(freemix.control.feed_key(core, batch.binding.input, batch.id)) {
                 held.data = .Some(batch)
                 break

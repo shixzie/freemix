@@ -1,0 +1,36 @@
+namespace freemix.live_sink
+
+test "hostile: a direct copy opens a camera at the gate alone, and no argument names the gate" {
+    let way = "rtsp://127.0.0.1:4000/k3y"
+    let source = DirectSource { url: "rtsp://cam.test:8554/live/a", way: .Some(way.clone()) }
+    source.check()?
+    assert direct_script(source) == "ffconcat version 1.0\nfile 'rtsp://127.0.0.1:4000/k3y/live/a'\noption rtsp_transport udp+tcp\noption rtsp_flags prefer_tcp+filter_src\n"
+    for (transport, end) in [(DirectTransport.Tcp, "/live/a'\noption rtsp_transport tcp\n"), (.Udp, "/live/a'\noption rtsp_transport udp\noption rtsp_flags filter_src\n")] {
+        assert direct_script(DirectSource { url: source.url.clone(), transport, way: source.way.clone() }).ends_with(end)
+    }
+    for a in direct_args(source)? { assert !a.contains("k3y") && !a.contains("4000") && !a.contains("cam.test") }
+    assert direct_address(DirectSource { url: "rtsp://cam.test", way: .Some(way.clone()) }) == way
+    assert direct_address(DirectSource { url: "rtsp://cam.test/a" }) == "rtsp://cam.test/a"
+    // Each kind of address has its own kind of way, and most have none.
+    for (url, other) in [("rtsp://cam.test/a", "http://f:k3y@127.0.0.1:1"), ("rtsps://cam.test/a", way.clone()), ("rtmp://cam.test/a", way.clone()),
+        ("srt://cam.test:1", "http://f:k3y@127.0.0.1:1"), ("rtsp://cam.test/a", "rtsp://127.0.0.1:1/a'b"), ("rtsp://cam.test/a", "")] {
+        assert (try DirectSource { url: url.clone(), way: .Some(other.clone()) }.check()).is_err()
+    }
+}
+
+test "hostile: a direct copy over TLS gets the gate in its environment, and may speak to it" {
+    let source = DirectSource { url: "rtsps://cam.test/a", way: .Some("http://f:k3y@127.0.0.1:4000") }
+    source.check()?
+    assert direct_script(source).starts_with("ffconcat version 1.0\nfile 'rtsps://cam.test/a'\noption tls_verify 1\n") && !direct_script(source).contains("k3y")
+    provide { std.sys.Env.Empty } {
+        let child = direct_child("ffmpeg", source)?
+        assert child.env is .Some(lines) && lines.contains("http_proxy=http://f:k3y@127.0.0.1:4000")
+        assert child.args.contains("pipe,rtsps,rtsp,rtp,srtp,udp,tcp,tls,httpproxy")
+        for a in child.args { assert !a.contains("k3y") }
+        // Without a gate, and for an address that names it in the script, nothing is added.
+        for plain in [DirectSource { url: "rtsps://cam.test/a" }, DirectSource { url: "rtsp://cam.test/a", way: .Some("rtsp://127.0.0.1:4000/k3y") }] {
+            let other = direct_child("ffmpeg", plain)?
+            assert other.env is .Some(lines) && !(lines.any { l => l.contains("proxy") }) && !(other.args.any { a => a.contains("httpproxy") })
+        }
+    }
+}

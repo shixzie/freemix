@@ -15,6 +15,7 @@ pub struct ReplaySession {
     failed: bool = false
     media: ReplayMedia = ReplayMedia {}
     vmx: Vec<VmxCamera> = []
+    log_ms: u64 = 0
 }
 
 priv struct PendingAction {
@@ -54,6 +55,13 @@ priv fn deck_ids(show: freemix.engine.ShowState) -> Vec<freemix.protocol.WireInp
         if row.source is .Replay { ids.push(freemix.protocol.WireInputId { value: row.id.value }) }
     }
     ids
+}
+
+/// New faults in words for the host's log, at most once a second. The status has only their number.
+pub fn ReplaySession.take_faults(mut s: ReplaySession, now_ms: u64) -> Vec<str> needs { ReplayDesk } {
+    if now_ms < s.log_ms { return [] }
+    s.log_ms = now_ms.saturating_add(1_000)
+    ReplayDesk.take_faults()
 }
 
 /// A disabled recording has an explicit empty selection. Merely granting a

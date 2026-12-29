@@ -19,7 +19,7 @@ test "GPU command bounds and layout are checked before reading shared pictures" 
     assert canvas(0, 1) is .None && canvas(3841, 2160) is .None
     let .Some(c) = canvas(65, 37) else { fail freemix.picture_ring.RingFailure.Invalid { detail: "canvas" } }
     let a = freemix.picture_ring.Placed { form: c.source(), offset: 0 }
-    let b = freemix.picture_ring.Placed { form: c.source(), offset: c.room().output }
+    let b = freemix.picture_ring.Placed { form: c.inset(), offset: c.room().output }
     let order = freemix.picture_ring.Order {
         tag: freemix.picture_ring.Tag { request: 1, frame: 23, layer: 4, generation: 5 }, slot: 0, fresh: true,
         pictures: [a, b], answer: freemix.picture_ring.Placed { form: c.output(), offset: 0 }
@@ -28,6 +28,11 @@ test "GPU command bounds and layout are checked before reading shared pictures" 
     let bytes = command(order, p)
     let (decoded, work) = unpack(c, bytes)?
     assert decoded == order && work == .Some(p)
+    // An inset as large as the canvas is not what the renderer hands over.
+    let whole = order.clone()
+    whole.pictures[1].form = c.source()
+    let (_, refused) = unpack(c, command(whole, p))?
+    assert refused is .None
     assert std.bytes.load_u32_le(bytes, COMMAND_BYTES - 4) == 2
     for mode in [0u8, 1, 3, 4, 255] {
         let changed = bytes.clone()

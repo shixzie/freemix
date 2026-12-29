@@ -1,0 +1,20 @@
+namespace freemix_fx_host
+
+test "effects: a link in the place of the approved file is refused as the link that it is, never followed" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.Unsafe } { provide { FxSys } {
+        let tmp = std.test.TempDir.with_prefix("fmpin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let (real, link) = ("${dir}/glow.fs", "${dir}/link.fs")
+        std.sys.Fs.write_atomic(real, b"void main() {}")?
+        std.sys.Fs.symlink(real, link)?
+        let .Some(mark) = freemix.effects.effect_mark(std.sys.Fs.lstat(real)?) else { return assert false }
+        let want = freemix.confine.Confinement { profile: .Effects }
+        assert (try pin_selected(real, mark, mut want)).is_ok() && want.keep.len() == 1
+        // Followed, it would carry the mark of the approved file, and only its path would tell it apart.
+        let got = try pin_selected(link, mark, mut want)
+        assert got is .Err(Stuck { what, .. }) && what == "the selected file no longer matches its approval"
+        assert want.keep.len() == 1 && want.shown.len() == 1
+    } }
+}

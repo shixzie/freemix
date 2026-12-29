@@ -1,0 +1,97 @@
+namespace freemix_vmix_probe
+
+// `SetFader` while somebody else ends or takes over the T-bar that it moves.
+
+/// Program, Preview and where the main mix's T-bar stands, or -1.
+priv fn vf_look() -> (u64, u64, i64) needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    let show = freemix.ingress.Authority.snapshot()?
+    let at: i64 = if show.desired_manual_transition is .Active { state } { state.position.basis_points.to_i64() } else { -1 }
+    (show.desired_program.value, show.desired_preview.value, at)
+}
+
+/// An operator somewhere else.
+priv fn vf_other(id: str, operation: freemix.protocol.BankCommand) -> bool needs { freemix.ingress.Authority } {
+    let command = freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .None, deadline_ms: .None, payload: .Bank { operation: operation.clone() } }
+    (try freemix.ingress.Authority.submit(vp_caller(9, .Admin), command)) is .Ok(.Accepted { .. })
+}
+
+/// Whether the controller was told that its value was carried out.
+priv fn vf_pull(value: u64, now_ms: u64, mut presets: freemix.api.VmixPresets) -> bool needs { freemix.api.VmixHost } {
+    vp_also(vp_caller(3, .Operator), .None, "Function=SetFader&Value=${value}", "pull-${now_ms}-${value}", mut presets, now_ms) is .None
+}
+
+priv fn vf_said() -> u64 needs { Gear } {
+    let said: u64 = 0
+    for line in Gear.orders() { if line == freemix.api.VMIX_PULL_WORDS { said += 1 } }
+    said
+}
+
+test "vmix compat: when somebody else finishes the T-bar, the rest of a controller's pull changes nothing, and the log says so once" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let presets = freemix.api.VmixPresets.new()
+        let (program, preview, none) = vf_look()?
+        assert none == -1 && vf_pull(100, 1_000, mut presets) && vf_look()? == (program, preview, 3_921) && vf_said() == 0
+        assert vf_other("finish", .SecondaryMixCommitTBar { number }) && vf_look()? == (preview, program, -1)
+        let revision = freemix.ingress.Authority.snapshot()?.revision
+        // Each value begins the ten seconds anew up to the first end. The end does not cut back, nor does it when it is sent again.
+        for (value, now) in [(200u64, 1_100u64), (254, 11_099), (255, 21_098), (255, 21_150), (255, 31_090)] {
+            assert vf_pull(value, now, mut presets) && vf_look()? == (preview, program, -1)
+        }
+        assert freemix.ingress.Authority.snapshot()?.revision == revision && vf_said() == 1
+        // From its end on the controller counts again, as it does after an end of its own.
+        assert vf_pull(128, 31_097, mut presets) && vf_look()? == (preview, program, 5_019)
+        assert vf_pull(255, 31_300, mut presets) && vf_look()? == (program, preview, -1)
+        assert vf_pull(254, 31_400, mut presets) && vf_look()? == (program, preview, 9_960)
+        assert vf_pull(0, 31_500, mut presets) && vf_look()? == (program, preview, -1) && vf_said() == 1
+    } } }
+}
+
+test "vmix compat: after somebody else's Cancel a controller moves neither the old T-bar nor another one before it comes to an end" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let presets = freemix.api.VmixPresets.new()
+        let (program, preview, _) = vf_look()?
+        assert vf_pull(100, 1_000, mut presets) && vf_other("cancel-1", .SecondaryMixCancelTBar { number })
+        assert vf_pull(200, 1_100, mut presets) && vf_look()? == (program, preview, -1)
+        // Also one with the same effect and pictures as before.
+        assert vf_other("start-1", .SecondaryMixStartTBar { number, kind: .Fade })
+        assert vf_pull(210, 1_200, mut presets) && vf_look()? == (program, preview, 0)
+        // Nor does the end cancel it, sent once or twice.
+        for now in [1_300u64, 1_350] { assert vf_pull(0, now, mut presets) && vf_look()? == (program, preview, 0) && vf_said() == 1 }
+        // It has been at its end, so now it may move what is held, whoever began it.
+        assert vf_pull(100, 1_400, mut presets) && vf_look()? == (program, preview, 3_921)
+        // Another effect took the place between two values.
+        assert vf_other("cancel-2", .SecondaryMixCancelTBar { number }) && vf_other("start-2", .SecondaryMixStartTBar { number, kind: .Wipe })
+        assert vf_pull(255, 1_500, mut presets) && vf_look()? == (program, preview, 0) && vf_said() == 2
+        assert vf_pull(0, 1_600, mut presets) && vf_look()? == (program, preview, -1)
+        assert vf_pull(255, 1_700, mut presets) && vf_look()? == (preview, program, -1)
+    } } }
+}
+
+test "vmix compat: a value counts again ten seconds after the last one, and one that was refused is not remembered" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let presets = freemix.api.VmixPresets.new()
+        let (program, preview, _) = vf_look()?
+        assert vp_as(vp_caller(2, .Graphics), "Function=SetFader&Value=100", "graphics", mut presets).is_some() && presets.pull is .None
+        assert vf_pull(128, 1_000, mut presets) && vf_other("cancel", .SecondaryMixCancelTBar { number })
+        assert vf_pull(128, 10_999, mut presets) && vf_look()? == (program, preview, -1)
+        assert vf_pull(128, 20_999, mut presets) && vf_look()? == (program, preview, 5_019)
+        // A hand may rest as long as it likes on a T-bar that nobody has touched.
+        assert vf_pull(200, 90_000, mut presets) && vf_look()? == (program, preview, 7_843) && vf_said() == 1
+    } } }
+}
+
+test "vmix compat: a button that always sends 255 takes again ten seconds after its first ignored press, however often it is pressed" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let presets = freemix.api.VmixPresets.new()
+        let (program, preview, _) = vf_look()?
+        assert vf_pull(100, 1_000, mut presets) && vf_other("finish", .SecondaryMixCommitTBar { number })
+        for now in [1_100u64, 4_100, 7_100, 11_099] { assert vf_pull(255, now, mut presets) && vf_look()? == (preview, program, -1) }
+        assert vf_pull(255, 11_100, mut presets) && vf_look()? == (program, preview, -1)
+        assert vf_pull(255, 14_100, mut presets) && vf_look()? == (preview, program, -1) && vf_said() == 1
+    } } }
+}

@@ -80,7 +80,7 @@ test "recorder format: a lossless recording is whole RGB, in Matroska, in the si
 test "recorder format: an unchanged size keeps the arguments of a plain one" {
     let plain = sink_args(pic_spec(.None, .X264), .None)?
     assert pic_after(plain, "-vf") ==
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        "scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=tv:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     let words = std.text.join(plain, " ")
     assert words.contains("-c:v libx264 -preset veryfast -sc_threshold 0 -threads:v 4 -profile:v high -b:v 6000k -maxrate:v 6000k -bufsize:v 12000k -g 60 ")
     assert words.contains("-s 1920x1080 ") && !words.contains("-tag:v")
@@ -89,7 +89,7 @@ test "recorder format: an unchanged size keeps the arguments of a plain one" {
 
 test "recorder format: resized arguments scale once from the source and tag HEVC" {
     let tail = "setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-    let scaler = "flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+    let scaler = "flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp:out_color_matrix=bt709:out_range=tv:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p"
     let square = pic_spec(.Some(SinkPicture { width: 1080, height: 1080 }), .X265)
     let args = sink_args(square, .None)?
     assert pic_after(args, "-video_size") == "1920x1080" && pic_after(args, "-s") == "1080x1080"

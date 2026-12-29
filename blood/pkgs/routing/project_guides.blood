@@ -1,0 +1,68 @@
+namespace freemix.routing
+
+// The project's safe-area guides in words (SW-014).
+
+pub const GUIDES_USAGE: str = "guides list | set none | set <action|title|4:3|16:9|9:16|box:X,Y,WIDTH,HEIGHT>..."
+
+priv fn parse_guides(words: [str]) -> Action fails { Usage } {
+    if words.len() == 2 && words[1] == "list" { return .Guides }
+    if words.len() < 3 || words[1] != "set" { fail problem(GUIDES_USAGE) }
+    if words.len() == 3 && words[2] == "none" { return .SetGuides(freemix.protocol.ProjectGuides {}) }
+    .SetGuides(read_guides(words[2..words.len()])?)
+}
+
+/// Every guide in its own word, as `ProjectGuides.words` writes them. None at
+/// all is a selection too.
+pub fn read_guides(words: [str]) -> freemix.protocol.ProjectGuides fails { Usage } {
+    let guides = freemix.protocol.ProjectGuides {}
+    let seen: Vec<str> = []
+    for word in words {
+        if seen.contains(word) { fail problem("each guide is named once") }
+        seen.push(word.clone())
+        match word {
+            "action" => guides.action = true,
+            "title" => guides.title = true,
+            "4:3" => guides.center_4_3 = true,
+            "16:9" => guides.center_16_9 = true,
+            "9:16" => guides.center_9_16 = true,
+            _ => {
+                if !word.starts_with("box:") { fail problem("a guide is action, title, 4:3, 16:9, 9:16 or box:X,Y,WIDTH,HEIGHT") }
+                let row = read_guide_box(word[4..word.len()])?
+                if guides.custom.contains(row) { fail problem("each guide is named once") }
+                guides.custom.push(row)
+            }
+        }
+    }
+    if guides.custom.len() > freemix.protocol.MAX_GUIDE_BOXES { fail problem("a project has at most ${freemix.protocol.MAX_GUIDE_BOXES} guide boxes") }
+    guides
+}
+
+/// `X,Y,WIDTH,HEIGHT` in percent, each with up to two decimals.
+pub fn read_guide_box(text: str) -> freemix.protocol.ProjectGuideBox fails { Usage } {
+    let parts = text.split(",")
+    if parts.len() != 4 { fail guide_box_problem() }
+    let at: Vec<u32> = []
+    for part in parts { at.push(guide_hundredths(part) ?? fail guide_box_problem()) }
+    let row = freemix.protocol.ProjectGuideBox { x: at[0], y: at[1], width: at[2], height: at[3] }
+    if !row.is_valid() { fail guide_box_problem() }
+    row
+}
+
+priv fn guide_box_problem() -> Usage { problem("a box is X,Y,WIDTH,HEIGHT in percent, inside the picture and with up to two decimals, such as 25,20,50,60.5") }
+
+/// `60.5` is 6050.
+priv fn guide_hundredths(text: str) -> Option<u32> {
+    let at = std.text.find(text, ".") ?? text.len()
+    let digits = text.len() - at
+    // One or two digits after a point, and one to three before it.
+    if at == 0 || at > 3 || digits == 1 || digits > 3 { return .None }
+    let value = 0u32
+    for i in 0..text.len() {
+        if i == at { continue }
+        let b = std.text.byte(text, i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_u32()
+    }
+    if digits == 0 { return .Some(value * 100) }
+    .Some(if digits == 2 { value * 10 } else { value })
+}

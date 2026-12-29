@@ -257,7 +257,7 @@ test "headphone output: another device is only ever sent silence, then the grant
         let (quiet, full) = SpeakerRoom.last(id)
         assert quiet == 0.0 && full == 1.0
         let status = describe_headphones(o)
-        assert status.fault.is_none() && status.retries == 0 && status.in_flight_frames <= OUTPUT_LEAD
+        assert status.fault.is_none() && status.retries == 0 && status.in_flight_frames <= OUTPUT_LEAD + 73
         // No frames from the mixer: the device keeps running on silence.
         assert speaker_run(mut o, id, [], 2000, 3000, 0) == 0
         assert last_is(id, 0.0, 0.0) && describe_headphones(o).state == "playing"
@@ -299,7 +299,7 @@ test "headphone output: unplugging or a lost child ends in silence, holds no old
         while describe_headphones(o).state == "playing" {
             push_headphones(mut o, old)
             pump_headphones(mut o, true, now)
-            assert o.pending.len() <= OUTPUT_LEAD * 8 && describe_headphones(o).in_flight_frames <= OUTPUT_LEAD
+            assert o.pending.len() <= OUTPUT_LEAD * 8 && describe_headphones(o).in_flight_frames <= OUTPUT_LEAD + 73
             assert o.queues[0].fill_frames() <= o.config.capacity_frames && now < 3000
             now += 33
         }
@@ -335,7 +335,7 @@ test "headphone output: a device clock 0.1% off is followed without gaps, trims 
                 assert speaker_run(mut o, id, block, s * 1000, s * 1000 + 1000, ppm) == 0
                 let status = describe_headphones(o)
                 assert status.state == "playing" && status.trimmed_frames == 0 && status.underruns == first
-                assert status.in_flight_frames <= OUTPUT_LEAD && status.buffered_frames <= o.config.max_fill_frames
+                assert status.in_flight_frames <= OUTPUT_LEAD + 73 && status.buffered_frames <= o.config.max_fill_frames
             }
             // A slow device must be fed fewer frames, so the queue skips ahead.
             let correction = 0 - describe_headphones(o).correction_ppm

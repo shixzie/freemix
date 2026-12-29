@@ -21,3 +21,16 @@ test "recording gaps: one take carries distinct losses and refuses inconsistent 
     message.samples[0].gaps = .Some(RecordingGaps { repeated: 0, silent: 0, missing: 0 })
     assert (try encode_server_line(.RecorderStatus(message))) is .Err(.InvalidField { .. })
 }
+
+test "recording gaps: skipped and unconfirmed pictures are told from repeated ones" {
+    let sample = RecorderStatusSample {
+        recorder: WireRecorderSlot { value: 1 }, realized: .Recording, elapsed_ms: 1, failure: .None, free_bytes: .None, remaining_seconds: .None,
+    }
+    assert sample.skipped_frames() == 0 && sample.unconfirmed_frames() == 0
+    sample.dropped_frames = 13
+    sample.gaps = .Some(RecordingGaps { repeated: 3, silent: 1, missing: 50, cut_by: .Some(OutputFailure.new(.FellBehind)) })
+    assert sample.is_valid() && sample.skipped_frames() == 10 && sample.unconfirmed_frames() == 40
+    sample.dropped_frames = 3
+    sample.gaps = .Some(RecordingGaps { repeated: 3, silent: 3, missing: 0 })
+    assert sample.is_valid() && sample.skipped_frames() == 0 && sample.unconfirmed_frames() == 0
+}

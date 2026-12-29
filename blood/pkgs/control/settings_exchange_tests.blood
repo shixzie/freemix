@@ -14,6 +14,8 @@ test "settings exchange: shortcuts read back as the commands that made them" {
         .Take { input: .Some(.Input(id)), effect: .Mix(.Fade), duration_frames: 12 },
         .OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: 3 }, input: .Selected },
         .Media { input: .Preview, operation: .Seek { frame: 40 } }, .RunScript { script: 5 },
+        .Preview { input: .Input(id) }, .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 3 } },
+        .FadeToBlack { active: true, duration_frames: 1 }, .FadeToBlack { active: false, duration_frames: 3_600 },
     ]
     let secret: freemix.protocol.WireCueAction = .TitleText { input: .Program, field: freemix.protocol.WireTitleFieldId { value: 1 }, text: "SECRET" }
     let made: Vec<freemix.protocol.ShortcutCommand> = [

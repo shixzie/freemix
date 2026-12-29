@@ -71,8 +71,8 @@ priv fn abr_tick(mut live: MediaState, mut show: freemix.engine.ShowState, p: fr
 /// process is needed to find it: on a busy machine hundreds of them would take seconds. Never look
 /// for its arguments: tests run side by side, and another one's encoder may have the same.
 priv const ABR_KILL: str = "for p in /proc/[0-9]*; do if [ \"$$p/cwd\" -ef \"$$1\" ]; then kill -9 $${p#/proc/} && echo killed; fi; done; true"
-/// For whatever a slow machine may take its time with, inside the thirty seconds any test has.
-priv const ABR_PATIENCE_NS: u64 = 25_000_000_000
+/// Ends a test whose ladder never comes back. No judgement of speed: a busy machine may take minutes.
+priv const ABR_PATIENCE_NS: u64 = 240_000_000_000
 
 /// Whether every encoder that lives has room. A machine too slow for the show's pace gets a slower
 /// show, so a tick that is missing at the end was lost by the ladder and not by the machine.

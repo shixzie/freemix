@@ -19,8 +19,8 @@ pub const MAX_INPUT_TRIGGER_SIGNALS: u64 = 256
 
 @derive(Copy, Eq, Show)
 pub enum InputTriggerSignal {
-    /// `generation` is the opening of the input that caused it.
-    Hit { rule: u64, input: freemix.types.InputId, generation: u64, frame: u64, depth: u64 }
+    /// `generation` is the opening of the input that caused it, and `cue` the item of a media list.
+    Hit { rule: u64, input: freemix.types.InputId, generation: u64, frame: u64, depth: u64, cue: Option<u64> = .None }
     /// The state that a `while_active` rule waits on has ended.
     Ended { rule: u64 }
     /// The project was replaced. Nothing that is still waiting belongs to it.
@@ -50,6 +50,14 @@ priv struct TriggerClip {
     length: u64
     /// A moving edge is not an end. A settled trim-out can be one.
     complete: bool
+    /// The clip is the active item of a media list. See `input_trigger_list`.
+    list: bool = false
+    /// False while the reader of a list has not said where it is.
+    placed: bool = true
+    /// The cue whose item gave way by itself, for a list.
+    gave_way: Option<u64> = .None
+    /// It ended or gave way, so what was left of it will not come.
+    over: bool = false
 }
 
 @derive(Eq)
@@ -174,12 +182,7 @@ priv fn trigger_clips(show: ShowState) -> Vec<TriggerClip> {
             length: end.saturating_sub(p.trim_in), complete: p.end_is_final(),
         })
     }
-    for slot in show.media_lists {
-        out.push(TriggerClip {
-            input: slot.input, cue: slot.cue_generation, active: slot.playing && !slot.ended, ended: slot.ended,
-            loops: 0, elapsed: 0, length: 0, complete: false,
-        })
-    }
+    for slot in show.media_lists { out.push(trigger_list_clip(slot, show.frame_rate)) }
     out
 }
 
@@ -218,13 +221,15 @@ priv fn trigger_reached(mark: u64, before: TriggerClip, after: TriggerClip, wrap
 
 priv fn trigger_clip_matches(event: freemix.model.InputTriggerEvent, before: TriggerClip, after: TriggerClip, completed: bool) -> bool {
     let wrapped = after.loops != before.loops
+    // The reader of a list says how far it came, and a time from the start that it did not reach was not played.
+    let over = completed && !after.list
     match event {
         .Completed => completed,
-        .PlaybackTime { frames } => trigger_reached(frames.to_u64(), before, after, wrapped, completed),
+        .PlaybackTime { frames } => trigger_reached(frames.to_u64(), before, after, wrapped, over),
         .PlaybackRemaining { frames } => {
             // A clip no longer than this never had more than that left.
             let left = frames.to_u64()
-            before.complete && left < before.length && trigger_reached(before.length - left, before, after, wrapped, completed)
+            before.complete && left < before.length && trigger_reached(before.length - left, before, after, wrapped, completed || after.over)
         },
         _ => false,
     }
@@ -257,14 +262,15 @@ priv fn InputTriggerWatch.report(mut watch: InputTriggerWatch, show: ShowState, 
             if over { watch.push(.Ended { rule: rule.id }) }
         }
         if !trigger_matches(show, rule, fact) || !trigger_gate_open(show, rule) { continue }
-        watch.hit(show, frame, rule)
+        watch.hit(show, frame, rule, if fact is .Clip { before, .. } && before.list { .Some(before.cue) } else { .None })
     }
 }
 
-priv fn InputTriggerWatch.hit(mut watch: InputTriggerWatch, show: ShowState, frame: u64, rule: freemix.model.InputTriggerRule) {
+priv fn InputTriggerWatch.hit(mut watch: InputTriggerWatch, show: ShowState, frame: u64, rule: freemix.model.InputTriggerRule,
+    cue: Option<u64> = .None) {
     let .Some(row) = show.input_index(rule.input) else { return }
     if show.inputs[row].lifecycle.closed { return }
-    watch.push(.Hit { rule: rule.id, input: rule.input, generation: show.inputs[row].generation, frame, depth: watch.depth })
+    watch.push(.Hit { rule: rule.id, input: rule.input, generation: show.inputs[row].generation, frame, depth: watch.depth, cue })
 }
 
 /// Reports every place that an input reached or left since `settle`.
@@ -411,7 +417,20 @@ pub fn InputTriggerWatch.observe_media(mut watch: InputTriggerWatch, show: ShowS
     for i in 0..now.len() {
         let after = now[i]
         let .Some(before) = earlier_clip(watch.clips, i, after.input) else { continue }
-        if before.cue != after.cue || !before.active { continue }
+        if before.list != after.list { continue }
+        if before.cue != after.cue {
+            if after.list && before.active && after.gave_way == .Some(before.cue) {
+                watch.report(show, frame, .Clip { before, after: trigger_list_over(before), completed: false })
+            }
+            continue
+        }
+        if after.list {
+            let (was, seen) = trigger_list_step(before, after)
+            before = was
+            after = seen
+            now[i] = seen
+        }
+        if !before.active { continue }
         if after.ended || after.elapsed > before.elapsed || after.loops != before.loops {
             watch.report(show, frame, .Clip { before, after, completed: after.ended })
         }

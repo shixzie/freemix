@@ -1,0 +1,30 @@
+namespace freemix.control
+
+// Fade to Black's outputs, lengths and curve between the wire and the engine (SW-004).
+
+priv fn fade_settings_plan(operation: freemix.protocol.FadeToBlackSettingsCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try operation.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("fade_to_black_settings", "invalid_fade_settings",
+            "name an output of the project and a length of 1 to ${freemix.protocol.MAX_FADE_TO_BLACK_FRAMES} frames"))
+    }
+    .Ok(ControlCommandPlan { commands: [match operation {
+        .Output { output, affected } => .SetFadeToBlackOutput { output: freemix.types.OutputId { value: output.value }, affected },
+        .OutputDuration { output, duration_frames } =>
+            .SetFadeToBlackOutputDuration { output: freemix.types.OutputId { value: output.value }, duration_frames },
+        .Curve { curve } => .SetFadeToBlackCurve { curve },
+    }] })
+}
+
+priv fn public_fade_settings(show: freemix.engine.ShowState) -> freemix.protocol.FadeToBlackSettings {
+    let excluded = freemix.engine.saved_fade_exclusions(show).map { id => id.value }
+    excluded.sort()
+    let rows = freemix.engine.saved_fade_durations(show).map { row => (row.output.value, row.frames) }
+    rows.sort()
+    freemix.protocol.FadeToBlackSettings {
+        excluded_outputs: excluded.map { value => freemix.protocol.WireOutputId { value } },
+        output_durations: rows.map { row => freemix.protocol.FadeToBlackOutputDuration {
+            output: freemix.protocol.WireOutputId { value: row.0 }, duration_frames: row.1,
+        } },
+        curve: show.switcher.fade_to_black_curve_kind(),
+    }
+}

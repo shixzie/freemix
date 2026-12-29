@@ -74,6 +74,9 @@ priv struct LbData {
     problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
     /// False while a change that is known of has not been read yet.
     current: bool = false
+    /// Not `current`, but only for what the list plays and whether it is on
+    /// air. A press waits in the session until that is read.
+    clock_old: bool = false
     /// Another number after anything that may have changed a list.
     stamp: u64 = 0
     /// Every input of the show, and those that are lists.
@@ -709,7 +712,7 @@ priv fn lb_blocked(s: LbState, data: LbData) -> freemix.ui.GuideText {
     if why.en.is_empty() { why = lb_busy(s) }
     if !why.en.is_empty() { return why }
     if !data.problem.en.is_empty() { return data.problem.clone() }
-    if !data.current || data.focus != s.input { return lb_reading() }
+    if !(data.current || data.clock_old) || data.focus != s.input { return lb_reading() }
     if s.input == 0 { return lb_text("The show has no inputs.", "El proyecto no tiene entradas.") }
     if !(data.inputs.any { row => row.0 == s.input }) { return lb_text("This input is no longer in the show.", "Esta entrada ya no está en el proyecto.") }
     if !data.plain && s.view.is_none() { return lb_reading() }

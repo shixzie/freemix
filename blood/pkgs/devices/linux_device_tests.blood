@@ -1,0 +1,57 @@
+namespace freemix.devices
+
+/// A file at `path` below `root`, or a link to one: what stands in the place of a node.
+priv fn put_node(root: str, path: str, link: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = "${root}/real"
+    std.sys.Fs.write_atomic(real, b"no device")?
+    std.sys.Fs.make_dir_all("${root}/dev")?
+    if link { std.sys.Fs.symlink(real, "${root}${path}")? } else { std.sys.Fs.write_atomic("${root}${path}", b"no device")? }
+}
+
+test "linux devices: a link in the place of a camera node is refused, and the node itself opens" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, LinuxDeviceSys } {
+        let tmp = std.test.TempDir.with_prefix("fmnode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        put_node(root, "/dev/video0", false)?
+        put_node(root, "/dev/video1", true)?
+        put_node(root, "/dev/pictures", true)?
+        assert LinuxDeviceSys.vls_close(v4l2_open("/dev/video0", root)?) == 0
+        // The link is good: a test pipe, which the operator names, may be one.
+        assert LinuxDeviceSys.vls_close(v4l2_open("/dev/pictures", root)?) == 0
+        let got = try v4l2_open("/dev/video1", root)
+        assert got is .Err(std.os.Errno { code }) && code == std.os.ELOOP
+    }
+}
+
+test "linux devices: a link in the place of a GPIO chip is refused, and the chip itself is opened" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, LinuxDeviceSys } {
+        let tmp = std.test.TempDir.with_prefix("fmnode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        put_node(root, "/dev/gpiochip0", false)?
+        put_node(root, "/dev/gpiochip1", true)?
+        assert LinuxDeviceSys.vls_close(gpio_open(0, root)?) == 0
+        let got = try gpio_open(1, root)
+        assert got is .Err(std.os.Errno { code }) && code == std.os.ELOOP
+    }
+}
+
+// The offsets are the same on x86-64 and AArch64: `struct stat` is 144 bytes on one and 128 on the
+// other, with the mode at byte 24 or 16, but `st_size` is at byte 48 on both (<bits/struct_stat.h>).
+test "linux devices: the size of a shared file and the bytes in a pipe are read where this kernel puts them" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.sys.ProcSys, PipewireSys, std.mem.Arena } {
+        let memory = pwt_memory(70_001)
+        defer pipewire_close(memory)
+        let stat: [u64; 32] = [0u64; 32]
+        let _ = PipewireSys.pws_stat(memory, mut stat)?
+        assert stat[6] == 70_001 && std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/fd/${memory}"))?.len == stat[6]
+        let pair: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+        defer { pipewire_close(pair.read); pipewire_close(pair.write) }
+        assert pipewire_waiting(pair.read) == 0 && pipewire_write(pair.write, [1u8, 2, 3, 4, 5])? == 5 && pipewire_waiting(pair.read) == 5
+    }
+}

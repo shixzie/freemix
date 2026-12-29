@@ -1,0 +1,7 @@
+namespace freemixd_main
+
+/// What the vMix listeners and console keys have to say to whoever reads the daemon's log.
+priv layer VmixLog: freemix.server.ProductionHost needs { freemix.server.ProductionHost, std.sys.Stdio } {
+    fn vmix_note(line: str) { std.sys.Stdio.eprintln("freemixd: ${line}") }
+    ..
+}

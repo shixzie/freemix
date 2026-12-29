@@ -696,6 +696,7 @@ pub fn OverlayPanelState.begin_cycle_border(
 /// The protocol payload for an overlay intent, derived from the desired
 /// channel state. Queue cycling keeps its local FIFO and emits SetOverlay
 /// only when taken; transition/position/border cycles are local UI state.
+/// A length of one frame leaves the channel the transition it is set up with.
 pub fn overlay_intent_payload(
     panel: OverlayPanelState,
     intent: OverlayPanelIntent,
@@ -728,25 +729,25 @@ pub fn overlay_intent_payload(
             channel: channel_id,
             source: .Some(wire_input(source)),
             active: true,
-            duration_frames: desired.duration_frames,
+            duration_frames: 1,
         }),
         .UpdateOverlay { source, .. } => Option.Some(freemix.protocol.CommandPayload.SetOverlay {
             channel: channel_id,
             source: .Some(wire_input(source)),
             active: true,
-            duration_frames: desired.duration_frames,
+            duration_frames: 1,
         }),
         .OverlayOff { .. } => Option.Some(freemix.protocol.CommandPayload.SetOverlay {
             channel: channel_id,
             source: desired.source,
             active: false,
-            duration_frames: desired.duration_frames,
+            duration_frames: 1,
         }),
         .TakeNextOverlay { .. } => Option.Some(freemix.protocol.CommandPayload.SetOverlay {
             channel: channel_id,
             source: desired.source,
             active: true,
-            duration_frames: desired.duration_frames,
+            duration_frames: 1,
         }),
         .QueueOverlay { .. }
         | .CycleOverlayTransition { .. }

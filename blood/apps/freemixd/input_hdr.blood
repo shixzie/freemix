@@ -1,0 +1,17 @@
+namespace freemixd_main
+
+priv fn wire_hdr_view(view: Option<freemix.live_source.HdrView>) -> Option<freemix.protocol.InputHdr> {
+    let .Some(v) = view else { return .None }
+    .Some(match v {
+        .Mapped => freemix.protocol.InputHdr.Mapped,
+        .FilterMissing => .FilterMissing,
+        .TableFailed => .TableFailed,
+        .Unsupported => .CodingUnsupported,
+    })
+}
+
+/// What becomes of the HDR pictures of an input. An input that is lost or closed shows none.
+priv fn input_hdr(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputHdr> {
+    for feed in feeds { if feed.input == id && feed.state != "closed" && feed.offline.is_none() && feed.hdr.is_some() { return feed.hdr } }
+    .None
+}

@@ -1,0 +1,24 @@
+namespace freemix.control
+
+/// One press that puts a named source on Program, in one revision. The engine's own `TakeInput` fades a replay input when
+/// the show's replay transition is a fade, and a cut must cut. So it is used only where it does nothing.
+/// The commands of a plan reach the show together. The last one puts back the Preview that stands there at this moment.
+priv fn take_input_plan(input: freemix.protocol.WireInputId, kind: Option<freemix.protocol.AutoTransitionKind>, duration_frames: u32,
+    keep_preview: bool, show: freemix.engine.ShowState) -> Result<ControlCommandPlan, ControlRefusal> {
+    let id = wire_input(input)?
+    if kind is .Some(effect) {
+        return .Ok(ControlCommandPlan { commands: [.TakeWithTransition { input: id, kind: auto_transition_kind(effect), duration_frames }] })
+    }
+    if show.current_program() == .Some(id) { return .Ok(ControlCommandPlan { commands: [.TakeInput { input: id }] }) }
+    let before = show.current_preview()
+    if before == .Some(id) { return .Ok(ControlCommandPlan { commands: [.Cut] }) }
+    if keep_preview && before is .Some(kept) {
+        return .Ok(ControlCommandPlan { commands: [.SelectPreview { input: id }, .Cut, .SelectPreview { input: kept }] })
+    }
+    .Ok(ControlCommandPlan { commands: [.SelectPreview { input: id }, .Cut] })
+}
+
+/// The second right that it needs. The other one is to select Preview, and `authorize_submit` asks for both.
+priv fn take_input_action(kind: Option<freemix.protocol.AutoTransitionKind>) -> freemix.auth.Action {
+    match kind { .None => .Cut, .Some(.Fade) => .Fade, .Some(_) => .AutoTransition }
+}

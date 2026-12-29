@@ -19,7 +19,7 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 55] = [
+priv const MCP_ERROR_CODES: [(str, str); 56] = [
     ("outcome_unknown", "The change may or may not have been made; reason says what kept the daemon from telling, if anything did. receipt_gone: more changes came after it than the daemon keeps receipts for, and it was not made again. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
@@ -74,6 +74,7 @@ priv const MCP_ERROR_CODES: [(str, str); 55] = [
     ("client_gone", "The client stopped reading before the next call was sent."),
     ("unknown_tool", "Use execute or search."),
     ("usage", "A launch option is wrong. Seen only on the command line."),
+    ("project_unreadable", "A file of the project could not be read, so the project was not opened. The operator must check the disk."),
     ("io", "Standard input could not be read. Seen only on the command line."),
 ]
 
@@ -258,7 +259,7 @@ priv fn mcp_grants_text(s: McpSession) -> str {
 }
 
 /// Reasons of replay refusals, one or several to a row, and what helps.
-priv const MCP_REPLAY_REASONS: [(str, str); 36] = [
+priv const MCP_REPLAY_REASONS: [(str, str); 37] = [
     ("marks_missing", "Set the in and the out mark first."),
     ("marks_reversed", "The out mark must be after the in mark. Set it again."),
     ("nothing_recorded", "Not enough is recorded yet. Ask for fewer seconds, or wait."),
@@ -282,6 +283,7 @@ priv const MCP_REPLAY_REASONS: [(str, str); 36] = [
     ("reel_changed", "The reel changed since it was read. Read it again."),
     ("reel_exists", "The reel ID is used. Read reels.list for a free one."),
     ("reel_invalid / trims_leave_nothing / dissolve_too_long / clip_place / last_clip", "The clips do not make a reel; the message says which rule."),
+    ("sound_missing", "An event has no sound of the input that the reel takes it from. Turn that clip's sound off, or choose another with reels.setSound."),
     ("name_taken", "The name is used. Choose another."),
     ("no_match", "No event matches the filter."),
     ("nothing_to_undo / nothing_to_redo", "There is no such change."),
@@ -316,7 +318,7 @@ priv const MCP_LUT_REASONS: [(str, str); 18] = [
     ("lut_limit", "The show has the most LUTs it can. Remove one that no grade uses."),
     ("lut_not_stored", "The project could not keep its copy. The operator must check the disk."),
     ("unknown_asset", "The project has no such file among its assets."),
-    ("checker_failed / checker_too_slow / checker_busy / checker_missing", "The file was not loaded, because the daemon could not check it safely. After checker_busy try again."),
+    ("checker_failed / checker_too_slow / checker_starved / checker_busy / checker_missing", "The file was not loaded, because the daemon could not check it safely. After checker_starved (the computer was too busy) and checker_busy try again."),
 ]
 
 priv fn mcp_errors_text() -> str {

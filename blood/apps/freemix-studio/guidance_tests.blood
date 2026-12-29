@@ -39,7 +39,7 @@ test "operator guidance: every action and field has one complete entry in both l
 
 test "operator guidance: every list of page fields names real entries" {
     let fields = guide_fields()
-    let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_STILL_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
+    let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_STILL_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(), GUIDE_FADE_FIELDS.to_vec(),
         GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(), GUIDE_CLIP_FIELDS.to_vec(),
         GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec(), GUIDE_BROWSER_FIELDS.to_vec(), GUIDE_SCRIPTS_FIELDS.to_vec(), GUIDE_INTERCOM_FIELDS.to_vec(), GUIDE_MONITOR_FIELDS.to_vec(), GUIDE_KEYS_FIELDS.to_vec(), GUIDE_SURFACE_FIELDS.to_vec(), GUIDE_SOURCES_FIELDS.to_vec(), GUIDE_STATION_FIELDS.to_vec(), GUIDE_FEED_FIELDS.to_vec(), GUIDE_RELAY_FIELDS.to_vec(), GUIDE_PRESENTER_FIELDS.to_vec(), CHANNEL_PATCH_FIELDS.to_vec(),
         GUIDE_MIC_FIELDS.to_vec(), GUIDE_SCORE_FIELDS.to_vec(), GUIDE_SCORE_CELLS.to_vec(), SETTINGS_GUIDE_FIELDS.to_vec(), guide_author_field_ids()]

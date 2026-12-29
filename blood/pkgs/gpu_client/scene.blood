@@ -8,9 +8,14 @@ priv fn describe(c: freemix.gpu_job.Canvas, plan: freemix.compositor.RenderPlan,
     if l.translation_x < 0 || l.translation_y < 0 || l.translation_x >= plan.width.to_i64() || l.translation_y >= plan.height.to_i64() || l.opacity_bp > 10_000 { return .None }
     let p = freemix.gpu_job.Overlay { x: l.translation_x.to_u32(), y: l.translation_y.to_u32(), opacity: l.opacity_bp.to_u32(), smooth: evidence && l.sampling == .Bilinear }
     if plan != c.plan(p) { return .None }
-    for f in inputs {
-        if f.format != inputs[0].format || f.format.pixel != .Rgba8 || f.format.scan != .Progressive || f.format.color != freemix.types.BT709_LIMITED ||
-            f.format.dims.width != plan.width || f.format.dims.height != plan.height || f.data.len() != c.source().bytes() { return .None }
+    // The plan does not say how large the pictures are. live_video cuts the inset to the pixels it draws.
+    for i in 0..inputs.len() {
+        let f = inputs[i]
+        let form = if i == 0 { c.source() } else { c.inset() }
+        let format = inputs[0].format
+        format.dims = freemix.types.VideoDimensions { width: form.width.to_u64(), height: form.height.to_u64() }
+        if f.format != format || f.format.pixel != .Rgba8 || f.format.scan != .Progressive || f.format.color != freemix.types.BT709_LIMITED ||
+            f.data.len() != form.bytes() { return .None }
     }
     .Some(p)
 }

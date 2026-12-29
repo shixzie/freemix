@@ -1,0 +1,6 @@
+namespace freemix.protocol
+
+/// `PagedSlide.notice` after the daemon gave up a page turn that a script, a
+/// cue or a shortcut ordered, until a page turns again. The presenter's pages
+/// know it and say it in their own language.
+pub const PAGE_TURN_DROPPED: str = "a page turn came too late and was dropped"

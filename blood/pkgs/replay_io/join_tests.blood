@@ -1,0 +1,163 @@
+namespace freemix.replay_io
+
+// Clips that follow each other in one recording, with trims in whole frames as a highlight reel has them. At
+// 30000/1001 a frame has 1601.6 samples, so the end of one clip and the start of the next are rounded apart.
+
+@derive(Copy)
+priv struct JoinClip { from: u64, frames: u64, num: u64 = 1, den: u64 = 1, reverse: bool = false }
+
+priv fn join_reel(clips: Vec<JoinClip>, num: u64, den: u64) -> freemix.replay.CompiledReel fails { freemix.replay.ReelError } {
+    let reel = freemix.replay.CompiledReel {
+        frame_rate: freemix.replay.ReelFrameRate.new(num, den)?, clips: [], total_frames: 0, fade_in_frames: 0, fade_out_frames: 0
+    }
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let source = freemix.replay.TimelineRange {
+            start_ns: (c.from * den * 1_000_000_000 / num).to_i64(), end_ns: ((c.from + c.frames) * den * 1_000_000_000 / num).to_i64()
+        }
+        let count = (c.frames * c.den + c.num - 1) / c.num
+        reel.clips.push(freemix.replay.CompiledClip {
+            id: freemix.replay.HighlightId { value: i + 1 }, event_id: freemix.replay.EventId { value: 1 }
+            angle: edge_camera(1), source, speed: freemix.replay.ReelSpeed.new(c.num, c.den)?
+            reverse: c.reverse, output_start: reel.total_frames, frame_count: count, transition_in_frames: 0, program_audio: true
+        })
+        reel.total_frames += count
+    }
+    freemix.replay.validate_compiled_reel(reel)?
+    reel
+}
+
+/// 3 kHz, as a whistle has it: a step of one sample is large.
+priv fn join_tone(n: i64) -> f32 { (0.5 * std.f64.sin(std.f64.TAU * (n % 16).to_f64() / 16.0)).to_f32() }
+
+/// A recording of 250 frames of which nothing is decoded. Every store needs a directory of its own.
+priv fn join_store(dir: str, num: u64 = 30_000, den: u64 = 1001) -> ReplayStore needs { std.sys.Fs } fails { ReplayIoError } {
+    let s = mount_replay(small_config(dir, 4))?.store
+    let e = event(1, 0, 1)
+    e.timeline = freemix.replay.TimelineRange { start_ns: 300_000_000, end_ns: 2_300_000_000 }
+    e.angles = [edge_camera(1)]
+    e.preferred_angle = edge_camera(1)
+    s.capture_recorded([freemix.replay.RecordingRef {
+        segment: freemix.replay.SegmentId { value: 0 }, input: 1, session: "20261224-100000-1-1", reel: "CAM1", path: "/iso/cam1.mp4"
+        volume: 1, file: 1, file_high: 0, codec: "avc1", width: 8, height: 8, fps_num: num, fps_den: den
+        zero_ns: 0, zero_timecode: 0, start: 0, end: 250, bytes: 100
+    }], e)?
+    s
+}
+
+/// The left channel of a reel. Every frame is decoded when the export asks for it and not before, as by a decoder
+/// that is only just fast enough. The recording holds `join_tone`, or without `tone` sound that never repeats.
+priv fn join_render(mut s: ReplayStore, reel: freemix.replay.CompiledReel, policy: freemix.replay.AudioPolicy, tone: bool = true) -> Vec<f32>
+    needs { std.sys.Fs } fails { ReplayIoError, freemix.replay.ReelError } {
+    let mix = new_pitch_mix()
+    let part: Vec<f32> = []
+    let out: Vec<f32> = []
+    let left: Vec<f32> = []
+    for n in 0..reel.total_frames {
+        let frame = pcm_frame(reel, n)?
+        let asked = 0u64
+        while decode_needed(s, reel, frame, policy) is .Some(want) {
+            asked += 1
+            assert asked <= 32
+            let .Some((r, k)) = s.recorded_frame_at(want.camera, want.at_ns) else { assert false; return left }
+            let first = sample_at(r.time_at(r.offset_of(k)))
+            let audio: Vec<f32> = []
+            for i in 0..recorded_samples(r, k) {
+                let x = if tone { join_tone(first + i.to_i64()) } else { pcm(3, first + i.to_i64()) }
+                audio.push(x)
+                audio.push(x)
+            }
+            s.deliver(DecodedFrame { segment: r.segment, frame: k, rgba: Vec.filled(256, 90u8), audio }, [])
+        }
+        if policy.variable_speed == .PitchCorrect { render_pitched(s, reel, frame, policy, mut mix, mut part, mut out)? }
+        else { render_audio(s, reel, frame, policy, mut part, mut out)? }
+        for i in 0..out.len() / 2 { left.push(out[2 * i]) }
+    }
+    left
+}
+
+test "reel join: a cut inside one recording has no edge at any rate and speed, and a cut one frame beside it has" {
+    let policy = freemix.replay.AudioPolicy { variable_speed: .Resample, ..pcm_policy() }
+    for (num, den) in [(24_000u64, 1001u64), (25, 1), (30_000, 1001), (30, 1), (50, 1), (60_000, 1001), (60, 1), (120_000, 1001), (240, 1)] {
+        for (sn, sd) in [(1u64, 1u64), (3, 4), (1, 2), (1, 4)] {
+            for from in 30..42u64 {
+                for frames in [30u64, 33, 36] {
+                    let first = JoinClip { from, frames, num: sn, den: sd }
+                    for (next, on) in [(from + frames, true), (from + frames - 1, false), (from + frames + 1, false)] {
+                        let reel = join_reel([first, JoinClip { from: next, frames: 30, num: sn, den: sd }], num, den)?
+                        assert clip_edges(reel, 0, policy).goes_down != on && clip_edges(reel, 1, policy).comes_up != on
+                    }
+                }
+            }
+        }
+    }
+    // 31 frames at 75 percent end inside an output frame, which plays on to its end: the next clip goes back.
+    let part = join_reel([JoinClip { from: 32, frames: 31, num: 3, den: 4 }, JoinClip { from: 63, frames: 30, num: 3, den: 4 }], 30_000, 1001)?
+    assert clip_edges(part, 1, policy).comes_up
+}
+
+test "reel join: a whistle goes on across the cuts of its recording without a hole and without a click" {
+    provide { std.sys.MemFs } {
+        let policy = freemix.replay.AudioPolicy { variable_speed: .Resample, ..pcm_policy() }
+        // The cuts miss by -1, 1, -1 and 0 samples in real time, and by 0, -1, 1 and -2 at 75 percent.
+        for (num, den, begin, lengths) in [(1u64, 1u64, 3u64, [23u64, 24, 16, 15, 30].to_vec()), (3, 4, 20, [15u64, 36, 33, 12, 33].to_vec())] {
+            let clips: Vec<JoinClip> = []
+            let from = begin
+            for frames in lengths {
+                clips.push(JoinClip { from, frames, num, den })
+                from += frames
+            }
+            let reel = join_reel(clips, 30_000, 1001)?
+            let s = join_store("/whistle-${num}")?
+            let out = join_render(mut s, reel, policy)?
+            assert out.len() == reel_sample(reel, reel.total_frames)
+            // How sharply the wave turns: at most 0.077 in the tone itself, at least 0.19 at each cut that misses without the blend.
+            let sharpest = 0.0f64
+            let loudest = 0.0f64
+            for i in SOUND_EDGE..out.len() - SOUND_EDGE {
+                sharpest = std.f64.max(sharpest, std.f64.abs(out[i + 1].to_f64() - 2.0 * out[i].to_f64() + out[i - 1].to_f64()))
+                loudest = std.f64.max(loudest, std.f64.abs(out[i].to_f64()))
+                if i % 64 == 63 {
+                    assert i < SOUND_EDGE + 64 || loudest > 0.4
+                    loudest = 0.0
+                }
+            }
+            assert sharpest < 0.09
+        }
+    }
+}
+
+test "reel join: an export waits for the last samples that a clip plays, also where they lie behind its trim" {
+    provide { std.sys.MemFs } {
+        let run = 0u64
+        for mode in [freemix.replay.VariableSpeedAudio.Resample, .PitchCorrect] {
+            let policy = freemix.replay.AudioPolicy { variable_speed: mode, ..pcm_policy() }
+            // Where a clip begins in the movie decides whether it is a sample longer: here after 1, 3 and 4 frames.
+            for lead in 1..=5u64 {
+                for (num, den, reverse) in [(1u64, 1u64, false), (3, 4, false), (1, 1, true), (3, 4, true)] {
+                    let reel = join_reel([JoinClip { from: 5, frames: lead }, JoinClip { from: 33, frames: 31, num, den, reverse }, JoinClip { from: 120, frames: 3 }], 30_000, 1001)?
+                    run += 1
+                    let s = join_store("/wait-${run}")?
+                    assert join_render(mut s, reel, policy)?.len() == reel_sample(reel, reel.total_frames)
+                }
+            }
+        }
+    }
+}
+
+test "reel join: a clip cut in two sounds exactly like the whole one where a frame is a whole number of samples" {
+    provide { std.sys.MemFs } {
+        let policy = freemix.replay.AudioPolicy { variable_speed: .Resample, ..pcm_policy() }
+        for num in [25u64, 30, 50, 60] {
+            for den in [1u64, 2] {
+                let whole = join_reel([JoinClip { from: 32, frames: 24, den }], num, 1)?
+                let cut = join_reel([JoinClip { from: 32, frames: 11, den }, JoinClip { from: 43, frames: 13, den }], num, 1)?
+                let a = join_store("/whole-${num}-${den}", num, 1)?
+                let b = join_store("/cut-${num}-${den}", num, 1)?
+                let want = join_render(mut a, whole, policy, false)?
+                assert want.len() == 24 * den * 48_000 / num
+                assert join_render(mut b, cut, policy, false)? == want
+            }
+        }
+    }
+}

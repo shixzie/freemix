@@ -1,0 +1,30 @@
+namespace freemix.engine
+
+// The safe-area guides that a project draws for its operators (SW-014). One
+// edit replaces the whole selection, so its undo brings the old one back
+// exactly. Clean outputs and recordings never carry guides.
+
+priv fn guides_issue(guides: freemix.model.SafeAreaGuideSelection) -> str {
+    if guides.custom.len() > freemix.model.MAX_CUSTOM_GUIDES {
+        return "a project has at most ${freemix.model.MAX_CUSTOM_GUIDES} guide boxes of its own"
+    }
+    for i in 0..guides.custom.len() {
+        let row = guides.custom[i]
+        if (try row.validate()).is_err() { return "guide box ${i + 1} is empty or reaches past the edge of the picture" }
+        for j in 0..i { if guides.custom[j] == row { return "guide box ${i + 1} is the same as box ${j + 1}" } }
+    }
+    ""
+}
+
+priv fn apply_project_guides(mut show: ShowState, guides: freemix.model.SafeAreaGuideSelection, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let issue = guides_issue(guides)
+    if !issue.is_empty() { return .Err(reject_invalid("guides", "invalid_guides", issue)) }
+    let next = guides.clone()
+    // This saved bit names no output and draws nothing. No edit changes it.
+    next.outputs = show.safe_area_guides.outputs
+    if next == show.safe_area_guides { return .Ok(()) }
+    show.safe_area_guides = move next
+    events.push(.ProjectGuidesChanged)
+    .Ok(())
+}

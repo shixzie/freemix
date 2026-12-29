@@ -1,0 +1,89 @@
+namespace freemix.live_source
+
+// A Linux camera that went away. Its node is no name for it: after the cable was out, the same camera may come
+// back as another /dev/videoN, and another camera may be given the node it had. So before a camera is opened again
+// it is looked for by its stable key, the place it is plugged in and its name, and only a node that answers to
+// this key is opened. Where a camera has a serial number that has to be the same too, so another unit of the same
+// make in the same socket is not taken for it. The look is a child process at a time and never holds up the show.
+
+/// How often a lost camera is looked for: after 1, 2 and 4 seconds, then every 5.
+priv const CAMERA_BACK_MS: u64 = 1_000
+priv const MOST_CAMERA_BACK_MS: u64 = 5_000
+/// What `v4l2-ctl` may say of one camera and its formats.
+priv const MAX_CAMERA_REPORT: u64 = 262_144
+
+priv struct Search {
+    /// Nodes still to be asked. None until the list of all devices was read.
+    nodes: Option<Vec<str>> = .None
+    found: Option<freemix.devices.Device> = .None
+}
+
+priv fn is_camera(input: Input) -> bool { input is .Device(d) && d.backend == .V4l2 }
+
+/// Whether a lost camera is worth looking for. A camera that never gave a picture and is not allowed to be
+/// opened stays closed. One that did is refused for a moment after its cable is back, until its node has its owner.
+priv fn camera_returns(s: Source, e: SourceError) -> bool { retryable(e) || e == .Denied && s.proven }
+
+priv fn camera_wait(attempts: u64) -> u64 {
+    let ms = CAMERA_BACK_MS
+    for _ in 0..std.num.min<u64>(attempts, 3) { ms = std.num.min<u64>(ms * 2, MOST_CAMERA_BACK_MS) }
+    ms
+}
+
+/// Asks for the list of devices, or for the next node on it.
+priv fn begin_search(mut s: Source, search: Search) needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    let args: Vec<str> = if search.nodes is .Some(nodes) {
+        if nodes.is_empty() { fail SourceError.NotFound }
+        ["--device", nodes[0].clone(), "--all", "--list-formats-ext"]
+    } else { ["--list-devices"] }
+    s.probe = []
+    s.child = .Some(spawn("v4l2-ctl", args, true, false)?)
+    s.stage = .Finding
+}
+
+/// Reads one answer. Its exit code says nothing: `v4l2-ctl` of the common distributions ends with 1 after a
+/// complete list when there is no /dev/video0.
+priv fn pump_search(mut s: Source, child: u64, now: u64) -> bool needs { freemix.process.Processes } fails { SourceError } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    let status = check_child(child)?
+    match read_port(child, .Stdout, mut buf)? {
+        .Blocked => return false,
+        .Moved { bytes } => {
+            s.moved_at = now
+            if s.probe.len() + bytes > MAX_CAMERA_REPORT { fail SourceError.Capacity }
+            s.probe.push_bytes(buf[0..bytes])
+            return true
+        }
+        .Closed => (),
+    }
+    let .Exited { .. } = status.phase else { return false }
+    release_child(child)?
+    s.child = .None
+    let text = std.text.from_utf8_lossy(s.probe.view_of())
+    s.probe = []
+    s.stage = .Waiting { until: now }
+    let .Device(lost) = s.spec.input else { fail SourceError.Process }
+    let .Some(search) = s.search.take() else { fail SourceError.Process }
+    if search.nodes.take() is .Some(asked) {
+        let nodes = move asked
+        let path = nodes.try_remove(0) ?? { fail SourceError.Process }
+        // A node that cannot be read is not this camera.
+        let seen: Option<freemix.devices.Device> = (try freemix.devices.camera_node(path, text)).ok() ?? .None
+        if seen is .Some(d) && d.key == lost.key && d.serial == lost.serial {
+            if search.found.is_some() { fail SourceError.Device(.Ambiguous) }
+            search.found = .Some(d.clone())
+        }
+        if nodes.is_empty() {
+            let .Some(back) = search.found else { fail SourceError.NotFound }
+            s.spec.input = .Device(back)
+            return true
+        }
+        search.nodes = .Some(move nodes)
+    } else {
+        let nodes = freemix.devices.camera_spots(text, lost.key)
+        if nodes.is_empty() { fail SourceError.NotFound }
+        search.nodes = .Some(move nodes)
+    }
+    s.search = .Some(move search)
+    true
+}

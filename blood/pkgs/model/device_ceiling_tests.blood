@@ -1,0 +1,30 @@
+namespace freemix.model
+
+test "device ceilings: a new show holds both sound devices to -1 dBTP, and the file names them exactly" {
+    let p = Project.new(freemix.types.ProjectId { value: 1 }, "New")?
+    p.add_starter_outputs()
+    let text = std.json.encode(p)
+    assert text.contains("\"output_ceilings\":[{\"kind\":\"Stream\",\"millidb\":-1000},{\"kind\":\"Recording\",\"millidb\":-1000},{\"kind\":\"Replay\",\"millidb\":-1000},{\"kind\":\"Headphones\",\"millidb\":-1000},{\"kind\":\"Patch\",\"millidb\":-1000}]")
+    assert std.json.encode(std.json.decode<Project>(text)?) == text
+    assert validate_project(p).is_valid()
+}
+
+test "device ceilings: a project saved before them keeps its bytes and gets no ceiling" {
+    let p = Project.new(freemix.types.ProjectId { value: 1 }, "Old")?
+    p.output_ceilings = [OutputCeiling { kind: .Stream }, OutputCeiling { kind: .Recording }, OutputCeiling { kind: .Replay }].to_vec()
+    let text = std.json.encode(p)
+    let back: Project = std.json.decode<Project>(text)?
+    assert std.json.encode(back) == text && !text.contains("Headphones") && !text.contains("Patch\"")
+    assert back.output_ceilings.len() == 3
+}
+
+test "device ceilings: a row for a device takes no number and no level over full scale" {
+    for kind in ["Headphones", "Patch"] {
+        validate_output_ceilings([std.json.decode<OutputCeiling>("{\"kind\":\"${kind}\",\"millidb\":-20000}")?])?
+        validate_output_ceilings([std.json.decode<OutputCeiling>("{\"kind\":\"${kind}\",\"millidb\":null}")?])?
+        for bad in ["\"number\":1", "\"number\":0", "\"millidb\":1", "\"millidb\":-20001"] {
+            assert (try validate_output_ceilings([std.json.decode<OutputCeiling>("{\"kind\":\"${kind}\",${bad}}")?])).is_err()
+        }
+    }
+    assert (try std.json.decode<OutputCeiling>("{\"kind\":\"Speakers\"}")).is_err()
+}

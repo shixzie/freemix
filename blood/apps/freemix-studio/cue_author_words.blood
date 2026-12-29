@@ -41,7 +41,7 @@ priv fn ca_reason(issue: str) -> freemix.ui.GuideText {
         "not_a_title" => ca_text("A title step needs a title input.", "Un paso de título necesita una entrada de título."),
         "not_media" => ca_text("A media step needs a media file.", "Un paso de medio necesita un archivo de medios."),
         "script_unsupported" => ca_text("A cue cannot run a script.", "Un cue no puede ejecutar un script."),
-        "page_unsupported" => ca_text("A cue cannot turn pages.", "Un cue no puede pasar páginas."),
+        "not_a_slideshow" => ca_text("A page step needs a slideshow.", "Un paso de página necesita una presentación."),
         "invalid_delay" => ca_text("The pause does not fit the show's frame rate.", "La pausa no encaja con la velocidad del proyecto."),
         "too_many" => ca_text("No more fit here.", "Aquí no caben más."),
         "invalid_name" => ca_text("The server does not take this name.", "El servidor no admite este nombre."),
@@ -79,8 +79,15 @@ priv fn ca_kind_text(kind: CaKind) -> freemix.ui.GuideText {
         .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Overlay", "Superposición"), .Mute => ca_text("Mute", "Silenciar"),
         .Visual => ca_text("Visual control", "Control visual"),
         .Gain => ca_text("Gain", "Ganancia"), .Wait => ca_text("Wait, frames", "Esperar, fotogramas"), .Delay => ca_text("Pause, seconds", "Pausa, segundos"),
+        .Preview => ca_text("Select on Preview", "Elegir en Previo"), .OverlayOff => ca_text("Overlay off", "Quitar superposición"),
+        .ToBlack => ca_text("Fade to black", "Fundir a negro"), .FromBlack => ca_text("Fade from black", "Volver del negro"),
         .Cue => ca_text("Fire a cue", "Disparar un cue"), .Kept => ca_text("Cannot run from a cue", "No funciona en un cue"),
     }
+}
+
+/// The name of a step that this page keeps as it is. A page step runs; it just has no form here.
+priv fn ca_kept_text(step: CaStep) -> freemix.ui.GuideText {
+    if step.kept is .Some(.Page { .. }) { ca_text("Page of a slideshow", "Página de una presentación") } else { ca_kind_text(.Kept) }
 }
 
 priv fn ca_play_text(play: CaPlay) -> freemix.ui.GuideText {
@@ -119,7 +126,13 @@ priv fn ca_step_text(step: CaStep, names: [(u64, str)], lang: freemix.ui.GuideLa
     if step.kept is .Some(kept) {
         return match kept {
             .Script { script } => ca_text("Script ${script}, cannot run from a cue", "Script ${script}, no funciona en un cue").pick(lang),
-            _ => ca_text("Page, cannot run from a cue", "Página, no funciona en un cue").pick(lang),
+            // People count pages from 1.
+            .Page { input, page } => {
+                let number = page.to_u64() + 1
+                let words = ca_text("Go to page ${number}", "Ir a la página ${number}").pick(lang)
+                "${words}  ·  ${ca_target_text(input, names, lang)}"
+            },
+            _ => ca_kind_text(.Kept).pick(lang),
         }
     }
     let out = ca_kind_text(step.kind).pick(lang)
@@ -376,9 +389,9 @@ priv fn ca_field_text(field: CaField) -> (freemix.ui.GuideText, freemix.ui.Guide
 priv fn ca_first_text(kind: CaKind) -> freemix.ui.GuideText {
     match kind {
         .Visual => ca_text("Control", "Control"),
-        .Fade | .Wait => ca_text("Frames", "Fotogramas"), .Delay => ca_text("Seconds", "Segundos"), .Gain => ca_text("dB", "dB"),
+        .Fade | .Wait | .ToBlack | .FromBlack => ca_text("Frames", "Fotogramas"), .Delay => ca_text("Seconds", "Segundos"), .Gain => ca_text("dB", "dB"),
         .TitleText => ca_text("Text", "Texto"), .TitleSet | .TitleAdd => ca_text("Number", "Número"), .Media => ca_text("Frame", "Fotograma"),
-        .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Channel", "Canal"), .Cue => ca_text("List", "Lista"), _ => ca_fine(),
+        .Stream => ca_text("Stream", "Emisión"), .Overlay | .OverlayOff => ca_text("Channel", "Canal"), .Cue => ca_text("List", "Lista"), _ => ca_fine(),
     }
 }
 

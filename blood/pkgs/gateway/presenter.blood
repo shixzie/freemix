@@ -19,7 +19,8 @@ priv struct SlidesState {
     title: str = ""
     next: str = ""
     notes: str = ""
-    /// Why a changed file is not what plays, in the daemon's words.
+    /// Why a changed file is not what plays, in the daemon's words, or
+    /// `PAGE_TURN_DROPPED`, which the script below knows by its text.
     notice: str = ""
     /// Why there is nothing to show, in the page's two languages.
     why: str = ""
@@ -254,7 +255,7 @@ function draw(s){
   text($('title'),s.why?words(s.why):s.title);
   text($('next'),s.why?'':s.page+1>=s.count?t('The end','El final'):s.next);
   text($('notes'),s.why?'':s.notes||t('No notes for this slide.','Esta diapositiva no tiene notas.'));
-  text($('notice'),s.notice?t('The changed file is not on air:','El archivo cambiado no est\u00e1 al aire:')+' '+s.notice:'');
+  text($('notice'),s.notice==='a page turn came too late and was dropped'?t('A page turn of a script, cue or shortcut came too late and was dropped.','Un cambio de p\u00e1gina de un script, cue o atajo lleg\u00f3 demasiado tarde y se descart\u00f3.'):s.notice?t('The changed file is not on air:','El archivo cambiado no est\u00e1 al aire:')+' '+s.notice:'');
   marks();
 }
 function tick(){

@@ -1,0 +1,371 @@
+namespace freemix.control
+
+// What a fired launch leaves behind: for the clients that were connected, in
+// the journal, and for whoever acts before its record is written.
+
+priv fn br_replica(core: ControlCore) -> freemix.client.Replica fails { freemix.client.ClientError } {
+    let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+    replica.install_snapshot(core.snapshot())
+    replica
+}
+
+/// Gives the client the batches that it has not had, and compares its buses with the show's.
+priv fn br_follows(mut replica: freemix.client.Replica, core: ControlCore) -> bool fails { freemix.client.ClientError } {
+    for batch in core.events_page(replica.revision, 16).batches { replica.apply_durable_batch(batch.clone())? }
+    let now = core.snapshot()
+    let .Some(seen) = replica.snapshot else { return false }
+    replica.revision == core.revision() && seen.desired_program == now.desired_program && seen.desired_preview == now.desired_preview
+}
+
+priv fn br_arm(mut core: ControlCore, key: str, target: freemix.types.BeatTarget) -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.protocol.WireError, freemix.ingress.AuthorityError } {
+    let order = bt_order(key, core.revision(), .Arm { quantum: .Beat, target })?
+    recovery_submit(mut core, pc_caller(.Operator), order)?
+}
+
+/// A cut armed on a slow disk and fired on frame 1015, with nothing on the way to the disk.
+priv fn br_fire(mut core: ControlCore, mut disk: freemix.persistence.JournalWriter)
+    needs { freemix.persistence.ProjectPersistence, freemix.persistence.JournalLane, freemix.auth.AuthGate, std.sys.Fs, std.test.Asserts }
+    fails { freemix.protocol.WireError } {
+    let arm = bt_order("arm", 0, .Arm { quantum: .Beat, target: .Cut })?
+    assert (try recovery_submit(mut core, pc_caller(.Operator), arm)) is .Err(.Pending)
+    jf_disk(mut disk, 1)
+    bt_advance(mut core, 1015)
+    assert cc_program(core.show()) == 2 && core.revision() == 1
+}
+
+test "beat record: connected replicas follow a fired cut without a new snapshot, and a restart keeps it" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        assert br_arm(mut core, "take", .Cut)? is .Accepted { scheduled_frame: .Some(1015), .. }
+        // On its frame the disk has nothing of it yet.
+        bt_advance(mut core, 1015)
+        assert cc_program(core.show()) == 2 && core.journal_sequence == 1
+        bt_advance(mut core, 1020)
+        assert br_follows(mut replica, core)?
+        let back = cc_recover()?
+        assert cc_program(back.show()) == 2 && back.show().current_preview() == core.show().current_preview()
+        // Once: nothing more is written, and it is still the launch that the desk reports.
+        assert core.revision() == 2 && core.journal_sequence == 2
+        assert core.events_page(1, 4).batches[0].actor == .Some("person")
+        bt_advance(mut core, 1060)
+        assert core.revision() == 2 && core.last_beat is .Some(row) && row.state == .Fired && row.frame == 1015
+    }
+}
+
+test "beat record: a fade is told while it runs, and a restart opens on its goal" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        assert br_arm(mut core, "fade", .Fade { duration_frames: 12 })? is .Accepted { .. }
+        bt_advance(mut core, 1016)
+        assert !core.show().main_settled() && br_follows(mut replica, core)?
+        assert cc_program(cc_recover()?.show()) == 2
+        bt_advance(mut core, 1040)
+        assert core.show().main_settled() && cc_program(core.show()) == 2 && br_follows(mut replica, core)?
+    }
+}
+
+test "beat record: the arm of the next launch tells of the last one and is not ended by it" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        assert br_arm(mut core, "one", .Cut)? is .Accepted { .. }
+        bt_advance(mut core, 1015)
+        assert br_arm(mut core, "two", .Cut)? is .Accepted { scheduled_frame: .Some(1030), .. }
+        assert core.revision() == 2 && br_follows(mut replica, core)?
+        assert cc_program(cc_recover()?.show()) == 2
+        bt_advance(mut core, 1029)
+        assert core.revision() == 2 && core.armed_beat.is_some()
+        bt_advance(mut core, 1031)
+        assert cc_program(core.show()) == 1 && core.last_beat is .Some(row) && row.state == .Fired && row.frame == 1030
+        assert br_follows(mut replica, core)? && cc_program(cc_recover()?.show()) == 1
+    }
+}
+
+test "beat record: a take before the record stands, on a slow disk as well" {
+    provide { SlowDisk } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let live = pc_caller(.Operator)
+        br_fire(mut core, mut disk)?
+        // The operator selects another input and takes it, before the show can write by itself.
+        let select = pc_cmd("select", "select", .SelectPreview { input: pc_id(4) })
+        assert (try recovery_submit(mut core, live, select)) is .Err(.Pending)
+        bt_advance(mut core, 1018)
+        assert core.revision() == 1
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        assert cc_program(core.show()) == 2 && br_follows(mut replica, core)?
+        let cut = pc_cmd("cut", "cut", .Cut)
+        assert (try recovery_submit(mut core, live, cut)) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        bt_advance(mut core, 1030)
+        assert cc_program(core.show()) == 4 && br_follows(mut replica, core)?
+        // The selection told the launch, so the show had nothing to write.
+        assert core.revision() == 3 && !core.journal_busy()
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+/// How many of the batches after `revision` tell the buses.
+priv fn br_tellers(core: ControlCore, revision: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for batch in core.events_page(revision, 16).batches {
+        if (batch.events.any { e => e.event_type == "desired_switcher" }) { out.push(batch.cursor.revision) }
+    }
+    out
+}
+
+/// The kinds of event before and after the first event of the tempo in this revision's batch.
+priv fn br_parts(core: ControlCore, revision: u64) -> (Vec<str>, Vec<str>) {
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    let passed = false
+    let page = core.events_page(revision - 1, 1)
+    for event in page.batches[0].events {
+        if !passed && event.event_type == "clock_changed" && event.payload.contains("\"tempo\"") { passed = true }
+        else if passed { after.push(event.event_type.clone()) }
+        else { before.push(event.event_type.clone()) }
+    }
+    if passed { (before, after) } else { ([], []) }
+}
+
+test "beat record: whatever the disk takes first tells the launch, one command or several together" {
+    for together in [false, true] {
+        provide { SlowDisk } {
+            let core = bt_core()?
+            let replica = br_replica(core)?
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let admin = pc_caller(.Admin)
+            br_fire(mut core, mut disk)?
+            let first = pc_cmd("first", "first", .RenameInput { input: pc_id(3), name: "Band" })
+            let second = pc_cmd("second", "second", .RenameInput { input: pc_id(3), name: "Singer" })
+            if together {
+                assert core.begin_together()
+                for order in [first.clone(), second.clone()] {
+                    core.ahead_turn()
+                    assert (try recovery_submit(mut core, admin, order)) is .Err(.Pending)
+                    core.ahead_turn()
+                }
+                core.end_together()
+            } else { assert (try recovery_submit(mut core, admin, first)) is .Err(.Pending) }
+            // The journal stays busy for as long as the disk likes, and the show cannot write by itself.
+            bt_advance(mut core, 1200)
+            assert core.revision() == 1
+            jf_disk(mut disk, 1)
+            core.land_journal(0)
+            assert core.revision() == if together { 3u64 } else { 2 }
+            assert cc_program(core.show()) == 2 && br_follows(mut replica, core)? && br_tellers(core, 1) == [2]
+            // The event of the tempo stands between the launch and the command.
+            let (launch, own) = br_parts(core, 2)
+            assert launch.contains("desired_switcher") && !launch.contains("input_lifecycle_changed")
+            assert own == ["input_lifecycle_changed"]
+            bt_advance(mut core, 1210)
+            assert core.revision() == if together { 3u64 } else { 2 }
+            assert !core.journal_busy()
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+/// The writer's turn on a disk that is full: no record gets there, and what is there can be read.
+/// True if the job was an append.
+priv fn br_full_disk() -> bool needs { freemix.persistence.JournalLane, std.sys.Fs } {
+    let .Some(job) = freemix.persistence.JournalLane.next() else { return false }
+    let .Check { root, flush, candidate } = job else {
+        let full = freemix.persistence.PersistenceError.Io { path: "journal", detail: "no space" }
+        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append, result: .Err(full) })
+        return true
+    }
+    let result = provide { freemix.persistence.ProjectPersistence.Disk } { try check_now(root, flush, candidate) }
+    freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Check, result: move result })
+    false
+}
+
+/// Ticks to `end` on a full disk. Returns the frames on which an append was tried, and counts what the operator is told.
+priv fn br_outage(mut core: ControlCore, end: u64, mut told: u64) -> Vec<u64>
+    needs { freemix.persistence.ProjectPersistence, freemix.persistence.JournalLane, freemix.auth.AuthGate, std.sys.Fs } {
+    let asked: Vec<u64> = []
+    let start = core.now_frame + 1
+    for frame in start..=end {
+        told += tick_control_in_place(mut core, frame, (frame - 1000) * 100 / 3).diagnostics.len()
+        if core.journal_busy() && br_full_disk() { asked.push(frame) }
+    }
+    asked
+}
+
+test "beat retry: on a full disk the record is tried at growing intervals and reported once for each outage" {
+    provide { SlowDisk } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        br_fire(mut core, mut disk)?
+        let told: u64 = 0
+        // Two frames pass before the show knows how one went. Four go again at once, the others wait 25 frames.
+        assert br_outage(mut core, 1115, mut told) == [1016, 1019, 1022, 1025, 1028, 1055, 1082, 1109]
+        assert told == 1 && core.revision() == 1 && cc_program(core.show()) == 2
+        // The disk has room again.
+        for frame in 1116..=1140u64 {
+            bt_advance(mut core, frame)
+            if core.journal_busy() { jf_disk(mut disk, 1) }
+        }
+        assert core.revision() == 2 && core.journal_sequence == 2 && br_follows(mut replica, core)?
+        // The next launch, and the disk is full once more.
+        let again = bt_order("again", 2, .Arm { quantum: .Beat, target: .Cut })?
+        assert (try recovery_submit(mut core, pc_caller(.Operator), again)) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        // A beat every 15 frames since 1000.
+        bt_advance(mut core, 1150)
+        assert core.last_beat is .Some(row) && row.state == .Fired && row.frame == 1150 && cc_program(core.show()) == 1
+        assert br_outage(mut core, 1165, mut told) == [1151, 1154, 1157, 1160, 1163] && told == 2
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "beat record: undo after a launch takes back the last edit and never the launch" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let admin = pc_caller(.Admin)
+        let _ = aat_commit(mut core, admin, "name", .RenameInput { input: pc_id(3), name: "Band" })?
+        let _ = aat_commit(mut core, admin, "again", .RenameInput { input: pc_id(3), name: "Singer" })?
+        let .Some(second) = core.snapshot().edit_history.next_undo else { assert false; return }
+        let _ = aat_commit(mut core, admin, "undo", .Undo { expected_edit: second })?
+        let before = core.snapshot().edit_history
+        assert br_arm(mut core, "take", .Cut)? is .Accepted { .. }
+        bt_advance(mut core, 1020)
+        assert core.revision() == 5
+        // Neither an undo step of its own nor the end of redo.
+        assert core.snapshot().edit_history == before
+        let _ = aat_commit(mut core, admin, "redo", .Redo { expected_edit: second })?
+        assert core.show().inputs[2].name == "Singer" && cc_program(core.show()) == 2
+        let _ = aat_commit(mut core, admin, "undo2", .Undo { expected_edit: second })?
+        assert core.show().inputs[2].name == "Band" && cc_program(core.show()) == 2
+        assert cc_program(cc_recover()?.show()) == 2
+    }
+}
+
+test "beat record: undo of the very edit that told the launch takes back the edit alone" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        let admin = pc_caller(.Admin)
+        let was = core.show().inputs[2].name.clone()
+        assert br_arm(mut core, "take", .Cut)? is .Accepted { .. }
+        bt_advance(mut core, 1015)
+        let _ = aat_commit(mut core, admin, "name", .RenameInput { input: pc_id(3), name: "Band" })?
+        assert cc_program(core.show()) == 2 && br_tellers(core, 1) == [2]
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        let _ = aat_commit(mut core, admin, "undo", .Undo { expected_edit: edit })?
+        assert core.show().inputs[2].name == was && cc_program(core.show()) == 2
+        assert br_tellers(core, 1) == [2] && br_follows(mut replica, core)? && cc_program(cc_recover()?.show()) == 2
+        let _ = aat_commit(mut core, admin, "redo", .Redo { expected_edit: edit })?
+        assert core.show().inputs[2].name == "Band" && cc_program(core.show()) == 2
+        bt_advance(mut core, 1020)
+        assert core.revision() == 4 && br_follows(mut replica, core)? && cc_program(cc_recover()?.show()) == 2
+    }
+}
+
+test "beat record: a command that changes nothing tells the launch as well" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        assert br_arm(mut core, "take", .Cut)? is .Accepted { .. }
+        bt_advance(mut core, 1015)
+        // The list has this name already, so the engine has no event for it.
+        let _ = aat_commit(mut core, pc_caller(.Admin), "same", .CueEdit { operation: .Rename { list: 4, name: "Break" } })?
+        let (launch, own) = br_parts(core, 2)
+        assert launch.contains("desired_switcher") && own.is_empty()
+        bt_advance(mut core, 1020)
+        assert core.revision() == 2 && cc_program(core.show()) == 2 && br_follows(mut replica, core)?
+    }
+}
+
+test "beat record: a cue step with several effects is told whole, before what it triggers and to the triggers once" {
+    provide { CueClockTestHost } {
+        let core = bt_core([.Take { input: cw_fix(4) }, .Media { input: cw_fix(1), operation: .Restart }])?
+        let replica = br_replica(core)?
+        assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [it_rule(1, 4, .TransitionIn, 1)] }).is_ok()
+        assert br_arm(mut core, "cue", .Cue { list: 4, cue: 9 })? is .Accepted { scheduled_frame: .Some(1015), .. }
+        bt_advance(mut core, 1014)
+        let .Some(movie) = core.beat_movie() else { assert false; return }
+        core.beat_movie_ready(movie, true)
+        bt_advance(mut core, 1025)
+        assert cc_program(core.show()) == 4 && core.show().media[0].cue_generation == 1
+        assert br_follows(mut replica, core)? && replica.media_frames.contains(1)
+        // The arm, and the trigger's shortcut, which tells of the launch as well. The shortcut ran once.
+        let ran: u64 = 0
+        let told: Option<freemix.protocol.DurableEventBatch> = .None
+        for batch in core.events_page(0, 16).batches {
+            if (batch.events.any { e => e.event_type == "shortcut_changed" }) { ran += 1 }
+            if (batch.events.any { e => e.event_type == "cue_fired" }) { told = .Some(batch.clone()) }
+        }
+        assert ran == 1 && core.revision() == 2 && core.input_triggers.reports().len() == 1
+        let .Some(record) = told else { assert false; return }
+        for kind in ["cue_changed", "media_changed", "desired_switcher"] {
+            assert record.events.any { e => e.event_type == kind }
+        }
+        assert record.cursor.revision == 2 && record.events[0].event_type != "shortcut_changed"
+        let back = cc_recover()?
+        assert cc_program(back.show()) == 4 && back.project_template == core.project_template
+    }
+}
+
+test "beat record: a write that fails is tried again, says so and leaves the show as it is" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let replica = br_replica(core)?
+        assert br_arm(mut core, "take", .Cut)? is .Accepted { .. }
+        bt_advance(mut core, 1015)
+        provide { NoReturnWrites } {
+            let tick = tick_control_in_place(mut core, 1016, 534)
+            assert tick.diagnostics.len() == 1
+            bt_advance(mut core, 1018)
+        }
+        assert core.revision() == 1 && cc_program(core.show()) == 2 && cc_program(cc_recover()?.show()) == 1
+        bt_advance(mut core, 1019)
+        assert core.revision() == 2 && br_follows(mut replica, core)? && cc_program(cc_recover()?.show()) == 2
+    }
+}
+
+test "beat record: a pad that only starts a clip in the grid writes nothing" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        cg_stage(mut core)?
+        cg_sources(mut core, .None)
+        assert br_arm(mut core, "column", .Pad { column: 2 })? is .Accepted { .. }
+        let armed = core.revision()
+        bt_advance(mut core, 1020)
+        assert core.last_beat is .Some(row) && row.state == .Fired && core.revision() == armed && core.journal_sequence == armed
+    }
+}
+
+test "beat press: a tap that a slow disk kept for more than half a beat keeps its beat" {
+    provide { SlowDisk } {
+        let core = bt_core()?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let live = pc_caller(.Operator)
+        let first = bt_order("tap1", 0, .Tap)?
+        let second = bt_order("tap2", 1, .Tap)?
+        assert (try recovery_submit(mut core, live, first)) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        bt_advance(mut core, 1015)
+        // Pressed on the beat at 500 ms. The disk has it 400 ms later.
+        assert (try recovery_submit(mut core, live, second)) is .Err(.Pending)
+        bt_advance(mut core, 1026)
+        jf_disk(mut disk, 1)
+        bt_advance(mut core, 1027)
+        let .Some(heard) = clock_page(core)?.tempo else { assert false; return }
+        assert core.revision() == 2 && heard.now.milli_bpm == 120_000
+        // The press and the frame that has it on the disk are told in whole milliseconds. One is 2,000 millionths of a beat here.
+        assert (heard.position - 1_800_000).abs() <= 2_000
+        freemix.persistence.JournalLane.close()
+    }
+}

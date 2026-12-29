@@ -10,6 +10,7 @@ priv fn scripts_page_issue(token: str) -> freemix.ui.GuideText {
         "script_missing" | "script_removed" | "not_found" => freemix.ui.guide_text("The project no longer has this script.", "El proyecto ya no tiene este guion."),
         "script_module_missing" => freemix.ui.guide_text("The project folder no longer has the module of this script. Save the .wasm file again.", "La carpeta del proyecto ya no tiene el módulo de este guion. Guarda otra vez el archivo .wasm."),
         "script_module_damaged" => freemix.ui.guide_text("The module of this script is damaged in the project folder. Save the .wasm file again.", "El módulo de este guion está dañado en la carpeta del proyecto. Guarda otra vez el archivo .wasm."),
+        "script_module_unread" => freemix.ui.guide_text("The server cannot read the module of this script from the project folder at the moment. If this stays, save the .wasm file again.", "El servidor no puede leer ahora el módulo de este guion en la carpeta del proyecto. Si esto sigue, guarda otra vez el archivo .wasm."),
         "script_module_mismatch" => freemix.ui.guide_text("The script does not describe its module. Save the .wasm file again.", "El guion no describe su módulo. Guarda otra vez el archivo .wasm."),
         "script_running" => freemix.ui.guide_text("The script is running. Stop it first.", "El guion se está ejecutando. Detenlo primero."),
         "script_invalid" => freemix.ui.guide_text("The script has an error, so it cannot run.", "El guion tiene un error y no se puede ejecutar."),
@@ -41,7 +42,7 @@ priv fn scripts_page_module_problem(why: str) -> freemix.ui.GuideText {
 /// Why a restart ended a run that the project file had.
 priv fn scripts_page_dropped(token: str) -> freemix.ui.GuideText {
     match token {
-        "script_module_missing" | "script_module_damaged" | "script_module_mismatch" => scripts_page_issue(token),
+        "script_module_missing" | "script_module_damaged" | "script_module_mismatch" | "script_module_unread" => scripts_page_issue(token),
         "script_interrupted" => freemix.ui.guide_text("INTERRUPTED: the server stopped while it ran", "INTERRUMPIDO: el servidor se detuvo mientras se ejecutaba"),
         "script_changed" => freemix.ui.guide_text("INTERRUPTED: the script was changed since", "INTERRUMPIDO: el guion cambió después"),
         "script_missing" => freemix.ui.guide_text("INTERRUPTED: the script is gone", "INTERRUMPIDO: el guion ya no existe"),

@@ -70,6 +70,10 @@ pub enum ShortcutStep {
     Script
     Cue
     Wait
+    Preview
+    OverlayOff
+    ToBlack
+    FromBlack
 }
 
 pub fn ShortcutStep.token(step: ShortcutStep) -> str {
@@ -78,6 +82,7 @@ pub fn ShortcutStep.token(step: ShortcutStep) -> str {
         .TitleText => "title-text", .TitleNumber => "title-number", .Media => "media", .Page => "page",
         .Stream => "stream", .Overlay => "overlay", .AudioMute => "mute", .AudioGain => "gain", .Visual => "visual",
         .Script => "script", .Cue => "cue", .Wait => "wait",
+        .Preview => "preview", .OverlayOff => "overlay-off", .ToBlack => "to-black", .FromBlack => "from-black",
     }
 }
 
@@ -218,7 +223,7 @@ priv fn check_step(action: WireCueAction) fails { WireError } {
             check_target(input)?
             if field.value == 0 || !no_control_bytes(text) { fail bad_shortcut("title") }
         },
-        .FadeToBlack { duration_frames, .. } => if duration_frames > 3_600 { fail bad_shortcut("duration_frames") },
+        .FadeToBlack { duration_frames, .. } => if duration_frames < 1 || duration_frames > 3_600 { fail bad_shortcut("duration_frames") },
         // A timed sequence is a cue or a script.
         .Wait { .. } | .Delay { .. } => fail bad_shortcut("wait"),
         .Visual { control: p } => if !p.is_valid() { fail bad_shortcut("visual") },

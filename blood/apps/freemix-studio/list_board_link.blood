@@ -15,6 +15,10 @@ priv const LBL_SEND_MS: u64 = 8_000
 priv const LBL_ASK_MS: u64 = 2_000
 // Playing has no event, and neither has a file that was measured.
 priv const LBL_POLL_MS: u64 = 500
+/// A clock newer than the events so far is asked again after this long.
+priv const LBL_AHEAD_MS: u64 = 50
+/// A press waits this long at most for the clock that it depends on.
+priv const LBL_HOLD_MS: u64 = 500
 // A live reader can report the same duration before the file probe finishes.
 priv const LBL_MEASURE_MS: u64 = 5_000
 /// After the server said that it has no media lists.
@@ -49,6 +53,8 @@ priv struct LbReply { token: u64, outcome: LbOutcome }
 priv struct LbFrame { data: LbData, answers: Vec<LbReply> = [] }
 
 priv struct LblSent { token: u64, id: str, until_ms: u64 }
+
+priv struct LblHeld { operation: LbOperation, until_ms: u64 }
 
 @derive(Copy, Eq, Show)
 priv enum LblWhat { Lists, Items, Clock }
@@ -107,6 +113,8 @@ priv struct LbLink {
 
     // An edit, and the one read that the page asks for itself.
     sent: Option<LblSent> = .None
+    // A press that waits for the clock. It was not sent.
+    held: Option<LblHeld> = .None
     export: Option<LblSent> = .None
     last_token: u64 = 0
     // The revision that the edit with `last_token` named, for its repeat.
@@ -167,6 +175,7 @@ priv fn lbl_offline(mut s: LbLink, why: freemix.ui.GuideText, now_ms: u64, stop:
     s.known = .None
     s.resync = false
     s.sent = .None
+    s.held = .None
     s.export = .None
     s.answers = []
     s.lists = .None
@@ -233,6 +242,7 @@ priv fn list_board_link_step(mut s: LbLink, target: DeckTarget, now_ms: u64) nee
         return lbl_offline(mut s, lb_text("The server stopped responding.", "El servidor no responde."), now_ms)
     }
     if s.phase != .Live { return }
+    lbl_held(mut s, now_ms)
     let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
     if late { lbl_settle(mut s, .Unknown) }
     let overdue = s.export is .Some(asked) && now_ms >= asked.until_ms
@@ -260,6 +270,7 @@ priv fn LbLink.close(mut s: LbLink) needs { freemix.client.ClientTransport } {
     s.role = .None
     s.server = .None
     s.sent = .None
+    s.held = .None
     s.export = .None
     s.answers = []
     s.lists = .None
@@ -434,8 +445,12 @@ priv fn lbl_rows_changed(view: freemix.ui.ListEditDesk, old: freemix.protocol.Li
 // Only what moves by itself is taken from here. A measurement, shuffle
 // cycle or structural change needs all the rows of one revision again.
 priv fn lbl_take_clock(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now_ms: u64) {
-    if s.items_old || msg.revision != s.revision {
-        s.poll_at = now_ms.saturating_add(LBL_POLL_MS)
+    // Later events changed no list, or a newer clock or the rows were due. An
+    // answer from before the event is replaced at once. One from after it
+    // waits for the events that the session has not heard.
+    if s.items_old || msg.revision < s.clock_due || msg.revision > s.revision {
+        let rest: u64 = if s.clock_due == 0 { LBL_POLL_MS } else if msg.revision < s.clock_due { 0 } else { LBL_AHEAD_MS }
+        s.poll_at = now_ms.saturating_add(rest)
         return
     }
     let .Items { sheet } = msg.reply else { return lbl_stale(mut s, msg.revision) }
@@ -494,10 +509,10 @@ priv fn lbl_commit(mut s: LbLink, batch: freemix.protocol.DurableEventBatch, now
     for event in batch.events {
         match lbl_touch(event.event_type) {
             .Nothing => {}
+            // The stamp stays: the clock tells whether this list changed.
             .Clock => if s.focus != 0 && !s.plain {
                 s.clock_due = revision
                 s.poll_at = 0
-                s.stamp += 1
                 s.changed = true
             },
             .Read => { touched = true }
@@ -675,12 +690,24 @@ priv fn lbl_read_error(mut s: LbLink, id: str, code: str, now_ms: u64) {
 
 // ---- Work ----------------------------------------------------------------
 
-priv fn lbl_current(s: LbLink) -> bool {
-    s.phase == .Live && !s.resync && s.problem.en.is_empty() && !s.lists_old && (s.focus == 0 || (!s.items_old && s.clock_due == 0))
+priv fn lbl_rows_current(s: LbLink) -> bool {
+    s.phase == .Live && !s.resync && s.problem.en.is_empty() && !s.lists_old && (s.focus == 0 || !s.items_old)
 }
 
-priv fn lbl_for_view(s: LbLink, operation: LbOperation) -> bool {
-    if !lbl_current(s) { return false }
+priv fn lbl_clock_old(s: LbLink) -> bool { s.focus != 0 && s.clock_due != 0 }
+
+priv fn lbl_current(s: LbLink) -> bool { lbl_rows_current(s) && !lbl_clock_old(s) }
+
+priv fn lbl_for_view(s: LbLink, operation: LbOperation) -> bool { lbl_current(s) && lbl_same_list(s, operation) }
+
+// Something in the show changed after the picture of this press. The clock
+// tells whether that was this list: then the stamp moves on.
+priv fn lbl_waits(s: LbLink, operation: LbOperation) -> bool {
+    !operation.again && lbl_clock_old(s) && lbl_rows_current(s) && lbl_same_list(s, operation)
+}
+
+// Whether the list is as it was in the picture of the press.
+priv fn lbl_same_list(s: LbLink, operation: LbOperation) -> bool {
     let current = match operation.act {
         .Export { input } => input == s.focus,
         .Edit { command } => command.input == s.focus,
@@ -714,7 +741,25 @@ priv fn lbl_send(mut s: LbLink, epoch: u64, operation: LbOperation, now_ms: u64)
     let token = operation.token
     // Sent already. Only the operator's own repeat may use a token again.
     if !operation.again && token <= s.last_token { return }
-    if s.phase != .Live || s.sent.is_some() || s.export.is_some() { return lbl_report(mut s, token, .Unsent) }
+    if s.phase != .Live || s.sent.is_some() || s.export.is_some() || s.held.is_some() { return lbl_report(mut s, token, .Unsent) }
+    if lbl_waits(s, operation) {
+        s.held = .Some(LblHeld { operation: operation.clone(), until_ms: now_ms.saturating_add(LBL_HOLD_MS) })
+        return
+    }
+    lbl_deliver(mut s, operation, now_ms)
+}
+
+// A press that waited goes out when the clock shows the list unchanged. Else,
+// and when no clock comes in time, it is stale.
+priv fn lbl_held(mut s: LbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(held) = s.held.clone() else { return }
+    if now_ms < held.until_ms && lbl_waits(s, held.operation) { return }
+    s.held = .None
+    lbl_deliver(mut s, held.operation, now_ms)
+}
+
+priv fn lbl_deliver(mut s: LbLink, operation: LbOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let token = operation.token
     let .Some(role) = s.role else { return lbl_report(mut s, token, .Unsent) }
     if !lbl_for_view(s, operation) { return lbl_report(mut s, token, if operation.again { .Unsent } else { .Stale }) }
     if !lbl_allowed(operation.act, role) { return lbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
@@ -784,7 +829,7 @@ priv fn list_board_link_frame(s: LbLink) -> LbFrame {
     let live = s.phase == .Live || s.synced_at != 0
     LbFrame {
         data: LbData { online: live, epoch: s.epoch, role: if s.phase == .Greeting && !live { .None } else { s.role }, server: s.known.clone(), problem: s.problem.clone(),
-            current: lbl_current(s), stamp: s.stamp, inputs: s.inputs.clone(), lists: s.lists.clone(), focus: s.focus, view: s.view.clone(), plain: s.plain },
+            current: lbl_current(s), clock_old: lbl_rows_current(s) && lbl_clock_old(s), stamp: s.stamp, inputs: s.inputs.clone(), lists: s.lists.clone(), focus: s.focus, view: s.view.clone(), plain: s.plain },
         answers: s.answers.clone(),
     }
 }
@@ -860,6 +905,7 @@ priv fn list_board_port_pull(mut port: ListBoardPort, visible: bool, now_ms: u64
 
 priv fn list_board_port_unread(mut port: ListBoardPort) {
     port.data.current = false
+    port.data.clock_old = false
     port.data.plain = false
     port.data.view = .None
 }

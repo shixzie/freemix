@@ -99,7 +99,7 @@ test "url transports: an HTTPS stream plays from an authority we trust and from 
         let dir = std.test.TempDir.with_prefix("fmtls")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !make_stream(std.path.join(root, "whole.ts"), 3)? || !make_identity(root)? { return }
+        if !can_reach("https") || !make_stream(std.path.join(root, "whole.ts"), 3)? || !make_identity(root)? { return }
         let port = free_port()?
         let server = background("openssl", ["s_server", "-accept", "127.0.0.1:${port}", "-cert", "s.pem", "-key", "s.key", "-WWW", "-quiet"], root)?
         std.sys.Clock.sleep(std.time.millis(300))
@@ -122,7 +122,7 @@ test "url transports: SRT plays as caller and as listener with a passphrase, and
         let dir = std.test.TempDir.with_prefix("fmsrt")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !make_stream(std.path.join(root, "whole.ts"), 20)? { return }
+        if !can_reach("srt") || !make_stream(std.path.join(root, "whole.ts"), 20)? { return }
         for ours in ["caller", "listener", "wrong"] {
             let port = free_port()?
             let theirs = if ours == "listener" { "caller" } else { "listener" }

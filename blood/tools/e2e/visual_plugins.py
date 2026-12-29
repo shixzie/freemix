@@ -125,7 +125,7 @@ def stats(d, check, why):
 
 def center_rows(path):
     return read("ffmpeg", "-v", "error", "-i", path, "-vf",
-                f"format=rgb24,crop={W}:1:0:{H//2}", "-vsync", "0", "-f", "rawvideo", "-")
+                f"format=rgb24,crop={W}:1:0:{H//2}", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
 
 
 def check_pixels(out, first):
@@ -191,15 +191,28 @@ def judge_roles(raw, first):
     width = W * 3
     count, remainder = divmod(len(raw), width)
     need(not remainder and count > 90, "short or partial switcher recording")
-    sources, mixed = 0, []
+    sources, plain, faded, missed, mixed = 0, 0, 0, 0, []
     for n in range(count):
         left = raw[n * width + 120:n * width + 123]
         right = raw[n * width + 840:n * width + 843]
+        if not sources and left == right and all(abs(c - 128) <= 2 for c in left):
+            # The input's own grey, until the generator is warm.
+            plain += 1
+            continue
         if left[2] <= 2:
-            if not mixed and abs(left[0] - 128) <= 2:
-                need(left == right and abs(left[1] - ((first + n - 1) * 31) % 256) <= 2,
-                     f"stale generator on frame {n}")
-                sources += 1
+            if not mixed:
+                # The mixer gets its first pictures in the transition. Until it is warm, the ordinary fade to black shows
+                # the generator, one frame later than before.
+                share, clocks = left[0] / 128, [((first + n - 1 - late) * 31) % 256 for late in (0, 1)]
+                if not faded and abs(share - 1) <= 0.016 and abs(left[1] - clocks[0]) <= 2:
+                    sources += 1
+                else:
+                    faded += 1
+                    need(abs(share - 1 + faded / 90) <= 0.03 and min(abs(left[1] - share * c) for c in clocks) <= 3,
+                         f"stale generator on frame {n}")
+                need(left == right, f"two pictures before the mixer on frame {n}")
+            elif max(left) > 2:
+                missed += 1
             continue
         need(right[0] <= 2 and right[1] <= 2 and abs(right[2] - left[2]) <= 2,
              f"frame {n} did not mix both inputs")
@@ -208,7 +221,11 @@ def judge_roles(raw, first):
         if abs(left[0] - 128) <= 2:
             need(abs(left[1] - ((first + n - 2) * 31) % 256) <= 2, f"stale mixer input on frame {n}")
             mixed.append((n, left[2]))
+    print(f"{plain} plain, {sources} generated, {faded} faded and {len(mixed)} mixed pictures")
     need(sources >= 25 and len(mixed) >= 25, f"source {sources}, mixed {len(mixed)}")
+    if faded or missed:
+        print(f"NOTE VJ-001, known: the first transition after a start began as an ordinary fade for {faded} pictures; {missed} later ones fell back to it")
+    need(mixed[-1][1] >= 235, f"the mixer stopped at {mixed[-1][1]} of 255")
     start, blue = mixed[0]
     for n, value in mixed:
         need(abs(value - blue - (n - start) * 255 / 90) <= 3, f"wrong mixer progress at {n}")

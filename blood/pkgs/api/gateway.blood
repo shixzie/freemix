@@ -396,6 +396,15 @@ pub fn form_field(body: str, name: str) -> Option<str> {
     .None
 }
 
+/// Whether every field of a form can be read. `form_field` says `.None` for one
+/// that cannot, as for one that is not there.
+pub fn form_readable(body: str) -> bool {
+    for pair in body.split("&") {
+        for part in pair.split("=") { if gateway_percent_decode(part).is_none() { return false } }
+    }
+    true
+}
+
 fn gateway_percent_decode(text: str) -> Option<str> {
     let bytes: Vec<u8> = []
     let i: u64 = 0

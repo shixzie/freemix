@@ -1,0 +1,34 @@
+namespace freemix.protocol
+
+// The optional rule and fallback of a mapping that is added while the daemon runs.
+
+priv const FRT_PLAIN: str = "{\"field\":1,\"column\":\"score\",\"kind\":\"text\"}"
+
+priv fn frt_ask(field: FeedDeskBindField) -> FeedDeskRequest {
+    FeedDeskRequest { request_id: "q", ask: .Bind { run: 1, mapping: FeedDeskBind { id: "low", source: "extra", input: WireInputId { value: 7 }, fields: [field.clone()], row: .Some(0) } } }
+}
+
+test "data feeds: a mapping without a rule keeps its bytes, and one with a rule survives the wire" {
+    let plain = FeedDeskBindField { field: 1, column: "score", kind: "text" }
+    std.test.assert_eq("plain", std.json.encode(plain), FRT_PLAIN)
+    assert std.json.decode<FeedDeskBindField>(FRT_PLAIN)? == plain
+    let date = FeedRuleDate { pattern: "%d.%m.%Y", source_offset: .Some("+01:00") }
+    let full = FeedDeskBindField { fallback: .Some("TBC"), rule: .Some(FeedRule { trim: true, number: .Some(FeedRuleScale { divide: 100 }), format: .Some(FeedRuleFormat { decimals: 1 }), date: .Some(date) }), ..plain.clone() }
+    let ask = frt_ask(full)
+    ask.validate()?
+    assert std.json.decode<FeedDeskRequest>(std.json.encode(ask))? == ask
+}
+
+test "data feeds: a rule with an unknown word or an overlong one is refused on the wire" {
+    let head = "{\"field\":1,\"column\":\"score\",\"kind\":\"text\",\"rule\":"
+    assert (try std.json.decode<FeedDeskBindField>("${head}{\"case\":\"upper\"}}")).is_ok()
+    for rule in ["{\"zone\":\"x\"}", "{\"format\":{\"locale\":\"de\"}}", "{\"date\":{}}", "{\"date\":{\"pattern\":\"%d\",\"zone\":\"x\"}}", "{\"number\":{\"plus\":1}}"] {
+        assert (try std.json.decode<FeedDeskBindField>("${head}${rule}}")).is_err()
+    }
+    let long = std.text.repeat("x", MAX_FEED_VALUE_BYTES + 1)
+    let plain = FeedDeskBindField { field: 1, column: "score", kind: "text" }
+    for rule in [FeedRule { prefix: long.clone() }, FeedRule { case: long.clone() }, FeedRule { format: .Some(FeedRuleFormat { thousands: long.clone() }) }, FeedRule { date: .Some(FeedRuleDate { pattern: long.clone() }) }] {
+        assert (try frt_ask(FeedDeskBindField { rule: .Some(rule.clone()), ..plain.clone() }).validate()).is_err()
+    }
+    assert (try frt_ask(FeedDeskBindField { fallback: .Some(std.text.repeat("x", MAX_FEED_KEY_BYTES + 1)), ..plain.clone() }).validate()).is_err()
+}

@@ -2,11 +2,11 @@ namespace freemix.network
 
 test "hostile: 20000 damaged logs of an SRT child are counted within their own numbers" {
     let m = HzMeter { state: 0x5eed_0109 }
-    let words: [str] = ["", "0", "-1", "18446744073709551615", "18446744073709551616", "N/A", "\n", "\r", "é", "total_size="]
+    let words: [str] = ["", "0", "-1", "18446744073709551615", "18446744073709551616", "N/A", "\n", "\r", "é", "total_size=", ", 0x", "0, 1, 2, 3, 18446744073709551615, 0x1"]
     let s = SrtReceiveStats.new()
     let before: u64 = 0
     for round in 0..20_000u64 {
-        let text = hz_text(mut m, "total_size=1048576\n[mpegts @ 0x1] [warning] corrupt input packet in stream é\nprogress=continue\n", words)
+        let text = hz_text(mut m, "total_size=1048576\n[mpegts @ 0x1] [warning] corrupt input packet in stream é\nprogress=continue\n[h264 @ 0x1] 0,  -6000, 0,  3000,  4099, 0xb56692f6, S=1\n", words)
         let bytes = std.bytes.of_str(text).view_of().to_vec()
         if round % 3 == 0 { bytes = hz_bend(mut m, bytes.view_of()) }
         hz_begin(mut m)

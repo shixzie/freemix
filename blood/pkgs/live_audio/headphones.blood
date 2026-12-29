@@ -13,7 +13,7 @@ namespace freemix.live_audio
 //
 // Every change of source, cue or level is ramped. Storage is allocated once.
 
-/// Largest sample ever sent to the ears.
+/// Largest sample ever sent to the ears. See `Headphones.leave_peaks` for the one exception.
 pub const HEADPHONE_CEILING: f32 = 1.0
 
 /// What is heard while nothing is cued. All are stereo.
@@ -97,6 +97,8 @@ pub struct Headphones {
     open: bool
     cueing: bool
     available: bool
+    /// Somebody behind this bus holds the peaks.
+    peaks_left: bool = false
 }
 
 /// Starts silent and fades in. Keep it across mixer rebuilds.
@@ -111,6 +113,10 @@ pub fn Headphones.new(controls: HeadphoneControls) -> Headphones fails { RenderE
         samples: zeros(2 * MAX_FRAMES), length: 0, open: false, cueing: false, available: false,
     }
 }
+
+/// Overs pass to the caller, who must hold them itself: a limiter cannot mend
+/// what was cut before it. What is no number is silence still.
+pub fn Headphones.leave_peaks(mut h: Headphones) { h.peaks_left = true }
 
 pub fn Headphones.controls(h: Headphones) -> HeadphoneControls { h.controls }
 
@@ -243,12 +249,13 @@ priv fn headphone_feed(a: LiveAudio, source: HeadphoneSource) -> Option<[f32]> {
     }
 }
 
-/// Keep NaN and anything over full scale away from the ears.
+/// Keep NaN and, unless the caller does it, anything over full scale away from the ears.
 @budget(max_heap_allocs: 0)
-priv fn guard_ears(mut block: [f32]) {
+priv fn guard_ears(mut block: [f32], peaks_left: bool = false) {
     for i in 0..block.len() {
         let v = block[i]
         if !freemix.types.f32_is_finite(v) { block[i] = 0.0 }
+        else if peaks_left { continue }
         else if v > HEADPHONE_CEILING { block[i] = HEADPHONE_CEILING }
         else if v < -HEADPHONE_CEILING { block[i] = -HEADPHONE_CEILING }
     }
@@ -280,6 +287,6 @@ priv fn finish_headphones(mut h: Headphones, a: LiveAudio) fails { RenderError }
     let dim = if c.dimmed { freemix.audio.MONITOR_DIM_MILLIDB } else { 0 }
     let _ = h.level.set_target(if c.muted { freemix.audio.MIN_GAIN_MILLIDB } else { c.gain_millidb + dim })
     try { h.level.apply_stereo(mut h.samples[0..n])? } catch { _ => fail RenderError.Dsp }
-    guard_ears(mut h.samples[0..n])
+    guard_ears(mut h.samples[0..n], h.peaks_left)
     h.length = n
 }

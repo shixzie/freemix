@@ -33,6 +33,8 @@ pub struct SrtLaunch {
     pub inputs: Vec<SrtInputGrant> = []
     pub outputs: Vec<SrtOutputGrant> = []
     pub rendezvous: bool = false
+    /// Not from the command line: the major version of FFmpeg's libavformat, 0 if not known.
+    pub avformat: u64 = 0
 }
 
 pub fn SrtLaunch.is_empty(l: SrtLaunch) -> bool { l.inputs.is_empty() && l.outputs.is_empty() }
@@ -201,6 +203,8 @@ pub struct SrtInputPlan {
     pub canvas: freemix.live_source.Canvas
     /// Without media for this long, a connection is dropped and tried again.
     pub stall_ms: u64 = 10_000
+    /// Of FFmpeg's libavformat, 0 if not known. It decides how the media is counted.
+    pub avformat: u64 = 0
 }
 
 /// Fits every input approval to the loaded project. An SRT input must not also have
@@ -230,7 +234,7 @@ pub fn plan_srt_inputs(l: SrtLaunch, native: Option<freemix.daemon_arguments.Dae
         }
         link.key_bytes = g.key_bytes
         let stall = if net.timeout_ms == 0 { 10_000u64 } else { std.num.max<u64>(net.timeout_ms.to_u64(), 1_000) }
-        plans.push(SrtInputPlan { grant: g.clone(), link, canvas, stall_ms: stall })
+        plans.push(SrtInputPlan { grant: g.clone(), link, canvas, stall_ms: stall, avformat: l.avformat })
     }
     plans
 }

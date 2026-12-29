@@ -9,6 +9,8 @@ priv const SOCIAL_KEEP: u64 = 2_000
 priv const SOCIAL_KEEP_SLACK: u64 = 200
 priv const SOCIAL_TICK_GAP_MS: u64 = 100
 priv const SOCIAL_TITLE_RETRY_MS: u64 = 500
+/// No desk ever counts this far, so an old title is written again.
+priv const SOCIAL_TITLE_STALE: u64 = 0xffff_ffff_ffff_ffff
 pub const SOCIAL_PAGE_ROWS: u64 = 25
 /// Data feeds number their batches from 1 and share the receipt names. This
 /// start keeps ours apart and still exact in a JSON number.
@@ -19,7 +21,7 @@ priv const SOCIAL_BATCH_BASE: u64 = 4_503_599_627_370_496
 pub struct SocialJob { source: u64, cursor: Option<str>, at: freemix.social.Timestamp }
 
 @derive(Copy, Eq, Show)
-pub enum SocialRefusal { Denied, Malformed, Gone, Conflict, Full, NotHeld, Unavailable }
+pub enum SocialRefusal { Denied, Malformed, Gone, Conflict, Full, NotHeld, Unavailable, ListNotLoaded }
 
 pub fn SocialRefusal.token(r: SocialRefusal) -> str {
     match r {
@@ -30,6 +32,7 @@ pub fn SocialRefusal.token(r: SocialRefusal) -> str {
         .Full => "rotation_full"
         .NotHeld => "title_not_held"
         .Unavailable => "unavailable"
+        .ListNotLoaded => "block_list_not_loaded"
     }
 }
 
@@ -72,6 +75,8 @@ pub struct SocialRow {
     on_air: bool
     in_rotation: bool
     pictures: SocialPicturesReport
+    /// The saved list of blocked authors was not loaded, and this one may be on it.
+    author_unchecked: bool = false
 }
 
 @derive(std.Json)
@@ -91,6 +96,10 @@ pub struct SocialView {
     /// What the caller may do.
     moderate: bool
     produce: bool
+    /// Set while the last run's messages and its blocked authors are unread.
+    not_loaded: Option<SocialNotLoaded> = .None
+    /// Set in the run whose start added blocks from an older file.
+    blocks_taken: Option<SocialBlocksTaken> = .None
 }
 
 priv struct SocialFeed { schedule: freemix.social.SocialSchedule, accepted: u64 = 0, refused: u64 = 0 }
@@ -109,6 +118,8 @@ priv struct SocialTitleState {
     retry_ms: u64 = 0
     /// Somebody else changed the title first. An operator must take it back.
     held: bool = false
+    /// The desk of the last run is unread, so the title may show a message that this one does not know.
+    unknown: bool = false
 }
 
 priv struct SocialState {
@@ -127,6 +138,7 @@ priv struct SocialState {
     saved: u64 = 0
     /// Keys of the pictures on disk or on their way there.
     kept: Vec<str> = []
+    older: SocialOlder = SocialOlder {}
 }
 
 pub shareable service SocialDesk default SocialDesk.Off {
@@ -169,6 +181,11 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn keep(stored: [str]) -> Option<SocialKeep>
     /// The last `keep` did not reach the disk.
     fn unsaved()
+    /// The saved messages and blocked authors in the file `leaf` stay unread in this run. `last`: they are those of the last
+    /// run, so nobody knows what the title shows. Call it before `open`.
+    fn not_loaded(why: SocialUnread, leaf: str, last: bool)
+    /// So many blocks came from an older file, which is called `leaf` now. Call it before `open`.
+    fn blocks_taken(count: u64, leaf: str)
 }
 
 pub layer SocialDesk.Off: SocialDesk {
@@ -200,6 +217,8 @@ pub layer SocialDesk.Off: SocialDesk {
     fn resume(kept: SocialKept) {}
     fn keep(stored: [str]) -> Option<SocialKeep> { .None }
     fn unsaved() {}
+    fn not_loaded(why: SocialUnread, leaf: str, last: bool) {}
+    fn blocks_taken(count: u64, leaf: str) {}
 }
 
 /// Graphics decides what goes on a title, so it also decides here. An operator
@@ -248,7 +267,7 @@ priv fn social_refusal(error: freemix.social.DeskError) -> SocialRefusal {
 }
 
 /// `pictures` has one entry for each row.
-priv fn social_rows(rows: Vec<freemix.social.DeskRow>, pictures: Vec<SocialPicturesReport>) -> Vec<SocialRow> {
+priv fn social_rows(rows: Vec<freemix.social.DeskRow>, pictures: Vec<SocialPicturesReport>, author_unchecked: bool) -> Vec<SocialRow> {
     let out: Vec<SocialRow> = []
     for i in 0..rows.len() {
         let row = rows[i]
@@ -256,7 +275,7 @@ priv fn social_rows(rows: Vec<freemix.social.DeskRow>, pictures: Vec<SocialPictu
             platform: row.message.key.provider_id.as_str(), source: row.message.key.account_id.as_str()
             message: row.message.key.message_id.as_str(), author: row.message.author_name.clone()
             handle: row.message.author_handle.clone(), body: row.message.body.clone(), at_ms: row.message.created_at.ms
-            hidden: row.hidden, on_air: row.on_air, in_rotation: row.in_rotation, pictures: pictures[i].clone()
+            hidden: row.hidden, on_air: row.on_air, in_rotation: row.in_rotation, pictures: pictures[i].clone(), author_unchecked
         })
     }
     out
@@ -385,8 +404,7 @@ priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept
         && title.template == link.template_uri && title.pictures.len() == link.pictures.len() {
         m.title.held = title.held
         m.title.pictures = title.pictures.clone()
-        // No desk ever counts this far, so an old title is written again.
-        m.title.shown = if title.current { m.desk.on_air_generation() } else { 0xffff_ffff_ffff_ffff }
+        m.title.shown = if title.current { m.desk.on_air_generation() } else { SOCIAL_TITLE_STALE }
     }
     social_pin(mut m)
 }
@@ -562,6 +580,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 .Applied { revision } => {
                     m.title.revision = revision
                     m.title.shown = generation
+                    m.title.unknown = false
                     m.title.pictures = m.title.issuing.clone()
                 }
                 .Conflict | .Refused => m.title.held = true
@@ -600,10 +619,12 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 match (try m.desk.execute_as(who, role, command, now)) {
                     .Ok(_) => {
                         m.changes += 1
+                        // This desk has nothing on air then, and would leave the title alone.
+                        if command is .ClearOnAir && social_title_unknown(m) { m.title.shown = SOCIAL_TITLE_STALE }
                         social_chosen(mut m, launch, command, now_ms)
                         Option<SocialRefusal>.None
                     }
-                    .Err(error) => Option<SocialRefusal>.Some(social_refusal(error))
+                    .Err(error) => Option<SocialRefusal>.Some(if m.older.unread.is_some() && (error is .AuthorNotBlocked) { SocialRefusal.ListNotLoaded } else { social_refusal(error) })
                 }
             }
         }
@@ -629,10 +650,12 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
                 queue, decided, barred, queue_pictures, decided_pictures)
         }
+        let (not_loaded, blocks_taken) = state.with { m => (social_not_loaded(m), m.older.taken.clone()) }
+        let unread = not_loaded.is_some()
         SocialView {
-            sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures)
-            approved: social_rows(approved, approved_pictures)
-            blocked: social_blocked(blocked), moderate: true, produce
+            sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures, unread)
+            approved: social_rows(approved, approved_pictures, unread)
+            blocked: social_blocked(blocked), moderate: true, produce, not_loaded, blocks_taken
         }
     }
 
@@ -667,6 +690,19 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     }
 
     fn unsaved() { state.with { mut m => m.changes += 1 } }
+
+    fn not_loaded(why: SocialUnread, leaf: str, last: bool) {
+        state.with { mut m =>
+            if m.opened is .None {
+                m.older.unread = .Some((why.clone(), leaf.clone()))
+                m.title.unknown = last && launch.title.is_some()
+            }
+        }
+    }
+
+    fn blocks_taken(count: u64, leaf: str) {
+        state.with { mut m => if m.opened is .None { m.older.taken = .Some(SocialBlocksTaken { count, file: "${SOCIAL_STORE_FOLDER}/${leaf}" }) } }
+    }
 }
 
 /// Pin the original input generation before a peer can edit the catalogue.

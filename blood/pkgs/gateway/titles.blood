@@ -226,7 +226,7 @@ priv fn title_control(es: bool, f: freemix.protocol.TitleFieldState, draft: Opti
 
 priv fn title_rule(es: bool, kind: str) -> str {
     match kind {
-        "t" => tr(es, "This text is too long.", "Este texto es demasiado largo."),
+        "t" => tr(es, "This text is too long. It can hold at most ${freemix.protocol.MAX_TITLE_FIELD_CHARS} characters.", "Este texto es demasiado largo. Admite ${freemix.protocol.MAX_TITLE_FIELD_CHARS} caracteres como máximo."),
         "n" => tr(es, "Enter a whole number.", "Escribe un número entero."),
         "c" => tr(es, "Choose a color and an opacity from 0 to 255.", "Elige un color y una opacidad de 0 a 255."),
         _ => tr(es, "Enter the asset:// key of a project image.", "Escribe la clave asset:// de una imagen del proyecto."),

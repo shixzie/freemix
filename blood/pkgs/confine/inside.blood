@@ -39,7 +39,7 @@ priv fn no_way(what: str, code: i32) -> Failure { Failure { message: "cannot con
 /// Takes the rights away. After it, only what `want` names is left. Fails when the helper must not go on.
 pub fn confine(want: Confinement) -> Report
     needs { Kernel, std.sys.Fs } fails { Failure } {
-    if want.profile is .Tool { fail Failure { message: "a tool is confined by become_confined" } }
+    if want.profile is .Tool | .Converter { fail Failure { message: "a tool is confined by become_confined" } }
     if want.profile is .Effects { return take_away(Confinement { graphics: true, ..want.clone() }, "")? }
     take_away(want, "")?
 }
@@ -60,6 +60,10 @@ priv fn take_away(want: Confinement, program: str) -> Report
     if want.profile is .Program && (!want.shown.is_empty() || !want.written.is_empty() || !want.devices.is_empty()) {
         fail Failure { message: "a helper for programs has no files" }
     }
+    let converter = want.profile is .Converter
+    if converter && (want.network || want.graphics || !want.shown.is_empty() || !want.written.is_empty() || !want.devices.is_empty()) {
+        fail Failure { message: "a converter is given no rights by name" }
+    }
     if !std.os.linux() {
         // Closing is the parent's there, see `freemix.process`.
         if !confine_limits(want) { report.missing.push(.Limits) }
@@ -74,14 +78,14 @@ priv fn take_away(want: Confinement, program: str) -> Report
     let _ = linux_call((157, 167), 38, 1, 0, 0)?
     drop_capabilities()?
     report.landlock = confine_files(want, program)?
-    if !(want.profile is .Program) && report.landlock == 0 {
+    if !(want.profile is .Program) && !converter && report.landlock == 0 {
         report.missing.push(.Files)
         // Only Landlock knows which program a tool may start.
         if want.profile is .Tool { report.missing.push(.Processes) }
     }
     // PR_SET_DUMPABLE is left alone: it would hide this process from its parent's check where /proc shows only what one
     // may trace, as in our own systemd service. The core limit stops dumps.
-    if !confine_limits(want) { fail Failure { message: "cannot confine this helper: its limits were refused" } }
+    if !converter && !confine_limits(want) { fail Failure { message: "cannot confine this helper: its limits were refused" } }
     if want.step_back > 0 { step_back(0, want.step_back)? }
     report.calls = confine_calls(want)?
     if !report.calls {
@@ -183,7 +187,11 @@ priv fn confine_limits(want: Confinement) -> bool needs { Kernel } {
         // The hard limit of processor time kills. A second above it, the soft one says what happened.
         let pair: [u64; 2] = [row.1, if row.0 == 0 { row.1 + 1 } else { row.1 }]
         // macOS refuses a limit of the address space.
-        if Kernel.cfs_limit(row.0, mut pair) != 0 && (linux || row.0 != 5) { good = false }
+        if Kernel.cfs_limit(row.0, mut pair) == 0 || (!linux && row.0 == 5) { continue }
+        // Whoever started us may have forbidden dumps for good, as sudo does and `LimitCORE=0`. Then 1 is more than we may have.
+        // 0 forbids a file, but a `core_pattern` that is a program is still handed the dump; 1 stops that too.
+        let none: [u64; 2] = [0, 0]
+        if row.0 != 4 || Kernel.cfs_limit(4, mut none) != 0 { good = false }
     }
     good
 }
@@ -195,8 +203,11 @@ priv fn confine_files(want: Confinement, program: str) -> u64 needs { Kernel } f
         // ENOSYS and EOPNOTSUPP: not built, or switched off.
         .Err(std.os.Errno { code }) => if code == 38 || code == 95 { return 0 } else { fail no_way("Landlock", code) }
     }
+    // For a converter it only backs the filter, which is the wall: no TCP, no signal and no abstract socket to others.
+    let converter = want.profile is .Converter
+    if converter && version < 4 { return version }
     // Rights by version: 13 at first, then linking elsewhere, truncating, and controlling devices.
-    let all: u64 = 0x1fff | (if version >= 2 { 0x2000 } else { 0 }) | (if version >= 3 { 0x4000 } else { 0 }) | (if version >= 5 { 0x8000 } else { 0 })
+    let all: u64 = if converter { 0 } else { 0x1fff | (if version >= 2 { 0x2000 } else { 0 }) | (if version >= 3 { 0x4000 } else { 0 }) | (if version >= 5 { 0x8000 } else { 0 }) }
     let bytes = std.bytes.Bytes.with_capacity(24)
     push_u64(mut bytes, all)
     // TCP, version 4; signals and abstract sockets to processes outside, version 6.
@@ -207,7 +218,7 @@ priv fn confine_files(want: Confinement, program: str) -> u64 needs { Kernel } f
         .Ok(fd) => fd.to_u64()
         .Err(code) => fail no_way("Landlock's rules", code)
     }
-    if !(want.profile is .Program) { show_paths(rules, want, program, all)? }
+    if !(want.profile is .Program) && !converter { show_paths(rules, want, program, all)? }
     let _ = linux_call((446, 446), rules, 0, 0, 0)?
     let _ = linux_call((3, 57), rules, 0, 0, 0)?
     version

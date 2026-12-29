@@ -50,3 +50,28 @@ test "input freeze: closing releases it, and a closed input has no picture to fr
         assert core.snapshot().frozen_inputs.is_empty()
     }
 }
+
+test "input freeze: a new growth policy and its undo release it on connected replicas too" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let project = pc_new_project()?
+        project.inputs[2].kind = .Media { asset_uri: "asset://recording.ts", playback: freemix.model.MediaPlaybackSettings {} }
+        let core = ControlCore.from_project(ControlConfig.demo().with_server(pc_server()), project)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let patch = freemix.protocol.MediaSettingsPatch { growth: .Some(freemix.protocol.WireMediaGrowth.follow(12, 6)?) }
+        let steps: Vec<(freemix.protocol.CommandMessage, bool)> = [
+            (frz_cmd("f1", true), true), (pc_cmd("grow", "grow", .ConfigureMedia { input: pc_id(3), patch }), false),
+            (frz_cmd("f2", true), true), (pc_cmd("undo", "undo", .Undo { expected_edit: 1 }), false),
+        ]
+        for i in 0..steps.len() {
+            let cmd = steps[i].0.clone()
+            let frozen = steps[i].1
+            cmd.expected_revision = .Some(i)
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), cmd, i + 1)?) == i + 1
+            replica.apply_durable_batch(core.events_page(i, 1).batches[0].clone())?
+            let .Some(view) = replica.snapshot else { assert false; return }
+            assert core.snapshot().frozen_inputs.contains(pc_id(3)) == frozen
+            assert view.frozen_inputs == core.snapshot().frozen_inputs && view.inputs == core.snapshot().inputs
+        }
+    }
+}

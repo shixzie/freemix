@@ -1,0 +1,18 @@
+namespace freemix.types
+
+// The frame rates at which a show runs. A frame's sound must fit one block, so the length of the longest
+// block decides the lowest rate. The mixer, native media and the starters of new shows all take it from here.
+
+/// The show's sound, in samples a second of one channel.
+pub const SHOW_SOUND_RATE: u64 = 48_000
+/// The longest block of sound, in samples of one channel. The protocol of the audio plug-ins has the same.
+pub const SHOW_SOUND_BLOCK: u64 = 4_096
+/// The lowest whole number of frames a second whose sound fits one block.
+pub const MIN_SHOW_FPS: u64 = (SHOW_SOUND_RATE + SHOW_SOUND_BLOCK - 1) / SHOW_SOUND_BLOCK
+pub const MAX_SHOW_FPS: u64 = 240
+
+/// Whether a show runs at this rate, with sound and with native media. A project file may hold a lower one.
+pub fn FrameRate.runs_a_show(r: FrameRate) -> bool {
+    if r.den == 0 || r.den > 100_000 { return false }
+    r.num / r.den >= MIN_SHOW_FPS && (r.num / r.den < MAX_SHOW_FPS || r.num == r.den * MAX_SHOW_FPS)
+}

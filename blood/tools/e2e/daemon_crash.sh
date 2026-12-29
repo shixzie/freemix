@@ -9,7 +9,7 @@ need_binary freemixd
 need_binary freemix-cli
 mode="${FM_CRASH_MODE:-crash}"
 if [ "$mode" = errors ] && ! command -v strace >/dev/null 2>&1; then
-    { apt-get update && apt-get install -y strace; } >"$FM_WORK/apt.log" 2>&1 || fail "cannot install strace"
+    lacks_packages strace
 fi
 started=$(date +%s)
 bad=0

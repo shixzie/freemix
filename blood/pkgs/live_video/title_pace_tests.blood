@@ -1,0 +1,54 @@
+namespace freemix.live_video
+
+/// The first column with any ink.
+priv fn pace_ink(frame: freemix.types.RawVideo, w: u64, h: u64) -> Option<u64> {
+    for x in 0..w { for y in 0..h { if frame.data[(y * w + x) * 4 + 3] != 0 { return .Some(x) } } }
+    .None
+}
+
+/// The drawn place of the title of input 3 after each frame of a show at 60 fps.
+priv fn pace_run(template: freemix.titles.TitleTemplate, frames: u64) -> Vec<Option<u64>> fails { freemix.titles.InstantiateError, VideoError } {
+    let show = test_show()
+    show.frame_rate = freemix.types.FPS_60
+    let id = freemix.switcher.input(3)
+    show.inputs[2].source = .Title
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+    runtime.take_air()
+    show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 1, on_air_channel: .None })
+    let cache = Cache.new()
+    let engine = freemix.engine.EngineRuntime.new()
+    let c = owned_canvas(320, 20)
+    let out: Vec<Option<u64>> = []
+    for n in 1..=frames {
+        let _ = freemix.engine.tick_show(mut show, mut engine, n, 0)
+        let picture = title_picture(mut cache, c, show.titles[0].runtime.scene, show.titles[0].runtime.playback)?
+        out.push(pace_ink(picture, 320, 20))
+    }
+    move out
+}
+
+test "title pace: a ticker of 120 pixels a second moves two in every frame at 60 fps" {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "News", 320, 20, freemix.titles.COLOR_TRANSPARENT)
+    let field = freemix.titles.FieldId.new(1)
+    template.fields.push(freemix.titles.FieldDefinition.new(field, "News", freemix.titles.FieldValue.Text("HHHH")))
+    template.elements.push(freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(1), "News",
+        freemix.titles.Bounds.new(0, 0, 320, 20), freemix.titles.TickerSpec {
+            field, direction: .Left, pixels_per_second: 120, gap_px: 4, starts_at_ms: 0,
+        }, freemix.titles.TextStyle.new("Sans", 14, freemix.titles.COLOR_WHITE)))
+    let seen = pace_run(template, 150)?
+    let .Some(first) = seen[19] else { assert false; return }
+    // Frame 20 has come 40 pixels in; the rest is the glyph's own margin.
+    assert first >= 280 && first < 290
+    for n in 20..150u64 { assert seen[n] == .Some(first - 2 * (n - 19)) }
+}
+
+test "title pace: a slide of 1,200 pixels a second moves 20 in every frame at 60 fps" {
+    let element = freemix.titles.ElementId.new(1)
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Slide", 320, 20, freemix.titles.COLOR_TRANSPARENT)
+    template.elements.push(freemix.titles.Element.new_shape(element, "Bar", freemix.titles.Bounds.new(0, 0, 10, 20),
+        freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE)))
+    template.animation = freemix.titles.TitleAnimation.empty().with_durations(250, 0)
+    template.animation.push_track(freemix.titles.AnimationTrack.slide_x(element, 0, 300, 250, .Linear))
+    let seen = pace_run(template, 14)?
+    for n in 0..14u64 { assert seen[n] == .Some(20 * (n + 1)) }
+}

@@ -1,0 +1,180 @@
+namespace freemixd_main
+
+// A changed deck on a slow disk. The journal's writer has one job when the test tells it to, and each test looks first
+// whether it has one.
+
+/// Whether every page of these settings is a file in the project.
+priv fn dsv_there(config: freemix.model.SlideshowConfig) -> bool needs { std.sys.Fs } {
+    let there = true
+    for uri in deck_pictures(config) {
+        let file: str = uri["asset://".len()..].clone()
+        if (try std.sys.Fs.lstat("${DECK_ROOT}/assets/${file}")).is_err() { there = false }
+    }
+    there
+}
+
+/// The worker's half after the offer: without a use for them it takes its pictures back. The queue has room for one
+/// verdict, so the wrong one put in here counts only if there is none yet. Without it the test would wait forever.
+priv fn dsv_judged(staged: freemix.presentations.StagedPresentation, expected: bool) -> bool needs { DeckQueue, std.sys.Fs } {
+    DeckQueue.judge(!expected)
+    let used = DeckQueue.verdict()
+    used == expected && (used || staged.discard())
+}
+
+priv fn dsv_saved(core: freemix.control.ControlCore) -> freemix.model.SlideshowConfig {
+    if saved_pages(core, freemix.types.InputId { value: 40 }) is .Some(.Some(saved)) { saved.clone() } else { freemix.model.SlideshowConfig {} }
+}
+
+test "deck save: a changed deck keeps its new pages while a slow disk saves it, and the next change is taken as well" {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.JournalLane.Live,
+        freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        let mounted = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.decks = [deck_playing(mounted[0])]
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let now = 2u64
+        let versions: Vec<Vec<u8>> = [[11, 21, 31], [12, 22, 32]]
+        for reds in versions {
+            put_launch_deck("a.pptx", reds)?
+            let staged = dw_stage("a.pptx")?
+            let before = core.revision()
+            let old = dsv_saved(core)
+            assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(staged.clone()) })
+            // For ten frames the disk has not answered: nothing is judged, nothing is said and nothing is lost.
+            for _ in 0..10 {
+                now += 1
+                assert follow_decks(mut live, mut core, now) == 0 && live.decks[0].notice.is_empty()
+                assert core.append_under_way() && core.revision() == before && dsv_saved(core) == old
+                assert dsv_there(staged.config) && dsv_there(old)
+            }
+            assert disk.turn()
+            core.land_journal(0)
+            now += 1
+            assert core.revision() == before + 1 && follow_decks(mut live, mut core, now) == 0 && live.decks[0].notice.is_empty()
+            assert dsv_judged(staged, true)
+            let saved = dsv_saved(core)
+            assert deck_pictures(saved) == deck_pictures(staged.config) && saved == live.decks[0].config && live.decks[0].pages.len() == 3
+            assert dsv_there(saved)
+            assert follow_decks(mut live, mut core, now) == 0 && core.revision() == before + 1 && !core.append_under_way()
+        }
+        freemix.persistence.JournalLane.close()
+        close_timed_images(mut live.images)
+    }
+}
+
+test "deck save: pages whose save fails in the end go back, the old ones stay, and the next change is taken" {
+    for full in [false, true] { provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.JournalLane.Live,
+        freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        let mounted = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.decks = [deck_playing(mounted[0])]
+        let old = dsv_saved(core)
+        let revision = core.revision()
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        put_launch_deck("a.pptx", [11, 21, 31])?
+        let staged = dw_stage("a.pptx")?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(staged.clone()) })
+        assert follow_decks(mut live, mut core, 2) == 0 && core.append_under_way()
+        // The writer cannot write it. On a full disk the journal is read again first, to know that nothing got there.
+        let _ = freemix.persistence.JournalLane.next()
+        let why: freemix.persistence.PersistenceError = if full { .Io { path: "journal", detail: "no space" } } else { .InvalidRecord { detail: "not written" } }
+        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append, result: .Err(why) })
+        core.land_journal(0)
+        if core.journal_busy() {
+            assert full && follow_decks(mut live, mut core, 3) == 0 && dsv_there(staged.config)
+            assert disk.turn()
+            core.land_journal(0)
+        }
+        assert !core.journal_busy() && follow_decks(mut live, mut core, 4) == 1 && core.revision() == revision
+        assert live.decks[0].notice.contains("could not be saved") && dsv_judged(staged, false)
+        assert !dsv_there(staged.config) && dsv_there(old) && dsv_saved(core) == old && live.decks[0].config == old
+
+        // The disk is good again.
+        put_launch_deck("a.pptx", [12])?
+        let next = dw_stage("a.pptx")?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(next.clone()) })
+        assert follow_decks(mut live, mut core, 5) == 0 && core.append_under_way() && disk.turn()
+        core.land_journal(0)
+        assert follow_decks(mut live, mut core, 6) == 0 && dsv_judged(next, true) && live.decks[0].notice.is_empty()
+        assert core.revision() == revision + 1 && deck_pictures(dsv_saved(core)) == deck_pictures(next.config) && dsv_there(dsv_saved(core))
+        freemix.persistence.JournalLane.close()
+        close_timed_images(mut live.images)
+    } }
+}
+
+test "deck save: after a save of which nobody knows the outcome the pages stay, and the next change goes in under a key of its own" {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.JournalLane.Live,
+        freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        let mounted = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.decks = [deck_playing(mounted[0])]
+        let old = dsv_saved(core)
+        let revision = core.revision()
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        put_launch_deck("a.pptx", [11, 21, 31])?
+        let doubtful = dw_stage("a.pptx")?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(doubtful.clone()) })
+        assert follow_decks(mut live, mut core, 2) == 0 && core.append_under_way()
+        // Neither the record can be written nor the journal be read again.
+        for kind in [freemix.persistence.JournalKind.Append, freemix.persistence.JournalKind.Check] {
+            assert core.journal_busy()
+            let _ = freemix.persistence.JournalLane.next()
+            freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind, result: .Err(.Io { path: "journal", detail: "no answer" }) })
+            core.land_journal(0)
+        }
+        assert !core.journal_busy() && core.append_uncertain()
+        assert follow_decks(mut live, mut core, 3) == 1 && live.decks[0].notice.contains("could not be saved")
+        // The record may name the new pages, and the show still has the old ones.
+        assert dsv_judged(doubtful, true) && dsv_there(doubtful.config) && dsv_there(old) && dsv_saved(core) == old && core.revision() == revision
+
+        // The disk is good again. The journal is read first, and then the next version goes in.
+        put_launch_deck("a.pptx", [12])?
+        let next = dw_stage("a.pptx")?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(next.clone()) })
+        assert follow_decks(mut live, mut core, 4) == 0 && core.journal_busy() && !core.append_under_way()
+        assert follow_decks(mut live, mut core, 5) == 0 && disk.turn()
+        core.land_journal(0)
+        assert !core.append_uncertain() && follow_decks(mut live, mut core, 6) == 0 && core.append_under_way() && disk.turn()
+        core.land_journal(0)
+        assert follow_decks(mut live, mut core, 7) == 0 && dsv_judged(next, true) && live.decks[0].notice.is_empty()
+        assert core.revision() == revision + 1 && deck_pictures(dsv_saved(core)) == deck_pictures(next.config) && dsv_there(dsv_saved(core))
+        freemix.persistence.JournalLane.close()
+        close_timed_images(mut live.images)
+    }
+}
+
+test "deck save: a file that could not be drawn is told while the journal is busy, and the next version finds room" {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        let mounted = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.decks = [deck_playing(mounted[0])]
+        let revision = core.revision()
+        // A list has asked in the last frame, and this one keeps the journal for it.
+        core.note_commands(freemix.control.CommandQueue {})
+        assert core.ask_list_turn(freemix.types.InputId { value: 1 })
+        core.note_commands(freemix.control.CommandQueue {})
+        assert core.journal_busy() && DeckQueue.offer(DeckFresh { input: 40, staged: .Err("LibreOffice could not convert the presentation") })
+        assert follow_decks(mut live, mut core, 2) == 1 && live.decks[0].notice.contains("could not convert")
+        // The file is put right before the journal is free.
+        put_launch_deck("a.pptx", [11, 21, 31])?
+        let staged = dw_stage("a.pptx")?
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(staged.clone()) })
+        assert core.journal_busy() && follow_decks(mut live, mut core, 3) == 0 && follow_decks(mut live, mut core, 4) == 0 && core.revision() == revision
+        core.end_list_asks()
+        assert follow_decks(mut live, mut core, 5) == 0 && core.revision() == revision + 1 && dsv_judged(staged, true)
+        assert live.decks[0].notice.is_empty() && deck_pictures(dsv_saved(core)) == deck_pictures(staged.config) && dsv_there(staged.config)
+        close_timed_images(mut live.images)
+    }
+}

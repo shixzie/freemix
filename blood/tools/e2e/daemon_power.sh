@@ -8,7 +8,7 @@
 need python3
 need_binary freemixd
 need_binary freemix-cli
-command -v mkfs.ext4 >/dev/null 2>&1 || { apt-get update && apt-get install -y e2fsprogs; } >"$FM_WORK/apt.log" 2>&1 || fail "cannot install e2fsprogs"
+command -v mkfs.ext4 >/dev/null 2>&1 || lacks_packages e2fsprogs
 started=$(date +%s)
 python3 -B tools/e2e/power_disk.py prove "$FM_WORK" || fail "the disk does not behave like one that loses its cache"
 # And the judge proves itself: it must find losses when the same daemon's flushes do nothing.

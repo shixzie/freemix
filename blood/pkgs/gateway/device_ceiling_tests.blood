@@ -1,0 +1,17 @@
+namespace freemix.gateway
+
+test "browser mixer: the headphones and the output patch have a ceiling, and none of their own to add" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        let ctx = mix_ctx("/mixer")
+        let html = mix_read(mix_open(ctx, .Audio)?)
+        assert html.contains("<section class='row' id='ceiling-headphones'><h3>Headphones</h3>") && html.contains("<section class='row' id='ceiling-patch'><h3>Output patch</h3>")
+        assert !html.contains("<option value='headphones'>") && !html.contains("<option value='patch'>")
+        let spanish = mix_read(mix_open(mix_ctx("/mixer", true), .Audio)?, true)
+        assert spanish.contains("<h3>Auriculares</h3>") && spanish.contains("<h3>Conexionado de salida</h3>")
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output=headphones&was=off&ceiling=-2"))?.status == 303
+        assert freemix.model.ceiling_of(MixerProbe.show().output_ceilings, .Headphones, 0) == .Some(-2_000)
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output=patch:1&was=off&ceiling=-2"))?.status == 400
+        assert freemix.model.ceiling_of(MixerProbe.show().output_ceilings, .Patch, 0).is_none()
+    }
+}

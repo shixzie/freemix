@@ -21,6 +21,24 @@ priv fn Ramp.plus(r: Ramp, by: Ramp) -> Ramp { Ramp { from: r.from + by.from, to
 
 priv const NOTHING: Ramp = Ramp { from: 0.0, to: 0.0 }
 
+/// An output that is left out of Fade to Black, or taken back, on air.
+@derive(Copy)
+priv struct FadeTurn {
+    /// The fade at the end of the last block.
+    heard: Option<f32> = .None
+    /// Where the next block starts instead of where its fade does.
+    from: Option<f32> = .None
+}
+
+/// The fade of this block.
+@budget(max_heap_allocs: 0)
+priv fn take_turn(mut t: FadeTurn, fade: Ramp) -> Ramp {
+    let start = t.from ?? fade.from
+    t.from = .None
+    t.heard = .Some(fade.to)
+    Ramp { from: start, to: fade.to }
+}
+
 /// What a lane carries. Program sound is a bus, not a lane.
 @derive(Copy, Eq)
 priv enum Feed {
@@ -35,6 +53,7 @@ priv struct Lane {
     minus: Option<Exclusion>
     skip_fade: bool = false
     fade: Ramp = Ramp {}
+    turn: FadeTurn = FadeTurn {}
     gains: Vec<Ramp>
     samples: Vec<f32>
 }

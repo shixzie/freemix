@@ -43,7 +43,7 @@ priv fn tls_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 }
 
 /// What a server with one certificate was told after its handshakes.
-priv struct TlsServer { child: u64, port: u16, heard: Vec<u8> = [] }
+priv struct TlsServer { child: u64, port: u16, heard: Vec<u8> = [], look_ms: u64 }
 
 priv fn tls_serve(certificate: str, dir: str) -> TlsServer needs { freemix.process.Processes, std.sys.Net, std.sys.Clock } fails { freemix.process.ProcError, std.sys.IoError } {
     let port = tls_free_port()?
@@ -52,14 +52,14 @@ priv fn tls_serve(certificate: str, dir: str) -> TlsServer needs { freemix.proce
         program: "openssl", cwd: .Some(dir.clone()), stdin: true, stdout: true,
         args: ["s_server", "-quiet", "-accept", "127.0.0.1:${port}", "-cert", "${certificate}.pem", "-key", "${certificate}.key"].to_vec(),
     })?
-    for _ in 0..200 {
+    for _ in 0..6_000 {
         if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
             std.sys.Net.close_quiet(move fd)
             break
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    TlsServer { child, port }
+    TlsServer { child, port, look_ms: if certificate == "right" { TLS_HEAR_MS } else { TLS_LOOK_MS } }
 }
 
 priv fn tls_listen(mut s: TlsServer) needs { freemix.process.Processes } fails { freemix.process.ProcError } {
@@ -81,6 +81,8 @@ priv enum TlsTold {
 
 /// A child that has been told no is given up at once; one that would try again gets this long.
 priv const TLS_LOOK_MS: u64 = 2_500
+/// Ends as soon as something is heard, so only a busy machine needs more than a moment of it.
+priv const TLS_HEAR_MS: u64 = 60_000
 
 priv fn tls_way(way: str, mut server: TlsServer, dir: str) -> TlsTold
     needs { freemix.process.Processes, freemix.live_sink.Sinks, freemix.live_source.Sources, freemix.live_sink.Volume, std.sys.Env, std.sys.Clock, std.sys.Fs }
@@ -89,7 +91,7 @@ priv fn tls_way(way: str, mut server: TlsServer, dir: str) -> TlsTold
     let scheme = if way.ends_with("rtsps") { "rtsps" } else if way.ends_with("rtmps") { "rtmps" } else { "https" }
     let tail = if way.ends_with("list") { "/${TLS_KEY}/a.m3u8" } else if scheme == "rtmps" { "/app/${TLS_KEY}" } else { "/${TLS_KEY}/a.ts" }
     let url = "${scheme}://127.0.0.1:${server.port}${tail}"
-    let until = std.sys.Clock.now() + TLS_LOOK_MS * 1_000_000
+    let until = std.sys.Clock.now() + (if way == "input rtsps" { TLS_LOOK_MS } else { server.look_ms }) * 1_000_000
     if way.starts_with("direct") {
         let file = freemix.live_sink.DirectFile.new("${dir}/copy.mp4", freemix.live_sink.RecordPlan {})?
         let c = freemix.live_sink.DirectCopy.start("ffmpeg", freemix.live_sink.DirectSource { url, transport: if scheme == "rtsps" { .Tcp } else { .Auto }, ca_file: .Some(ca) }, move file) catch {

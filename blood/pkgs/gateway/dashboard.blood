@@ -48,6 +48,12 @@ priv fn source(state: freemix.api.ApiStatusView, id: u64) -> str {
     "#${id}"
 }
 
+/// Whose source a virtual input shows. Empty for any other.
+priv fn virtual_note(es: bool, state: freemix.api.ApiStatusView, item: freemix.api.ApiInputView) -> str {
+    let .Some(id) = item.shows else { return "" }
+    "<p>${tr(es, "Virtual input with the source of", "Entrada virtual con la fuente de")} <bdi>${source(state, id)}</bdi></p>"
+}
+
 priv fn project_guide_switch(es: bool) -> str {
     let label = tr(es, "Project guides", "Guías del proyecto")
     "<input type='checkbox' id='project-guides' data-guide='monitors.guides' aria-label='${label}'> <label for='project-guides'>${label}</label>"
@@ -121,6 +127,34 @@ priv fn overlays(es: bool, state: freemix.api.ApiStatusView, start: str, edit: b
     out
 }
 
+/// Why an input brings no picture, where an operator can do something about it that "offline" does not tell.
+priv fn offline_reason(es: bool, reason: str) -> str {
+    match reason {
+        "needs_native_media" => tr(es, "This title's file is read only when the server runs with --native-media.", "El archivo de este rótulo solo se lee cuando el servidor funciona con --native-media."),
+        "login_refused" => tr(es, "The source's server refuses the login.", "El servidor de la fuente rechaza las credenciales."),
+        "certificate_untrusted" => tr(es, "The certificate of the source's server is not trusted.", "El certificado del servidor de la fuente no es de confianza."),
+        "network_unavailable" => tr(es, "The source cannot be reached over the network.", "No se puede llegar a la fuente por la red."),
+        "source_missing" => tr(es, "The source was not found.", "No se ha encontrado la fuente."),
+        "unsupported" => tr(es, "The source's format is not supported.", "El formato de la fuente no es compatible."),
+        "tool_unavailable" => tr(es, "The server lacks a media tool that this source needs.", "Al servidor le falta una herramienta multimedia que esta fuente necesita."),
+        "device_unavailable" => tr(es, "The device is not connected or cannot be opened.", "El dispositivo no está conectado o no se puede abrir."),
+        _ => "",
+    }
+}
+
+/// What becomes of an input's HDR pictures, where that is something to know.
+priv fn hdr_note(es: bool, reason: Option<str>) -> str {
+    let .Some(why) = reason else { return tr(es, "HDR, converted for this show", "HDR, convertido para este programa") }
+    let flat = tr(es, "HDR, shown without conversion", "HDR, mostrado sin convertir")
+    let more = match why {
+        "filter_missing" => tr(es, "the server's FFmpeg lacks a filter for it", "al FFmpeg del servidor le falta un filtro para ello"),
+        "table_failed" => tr(es, "the server could not write the table for it", "el servidor no pudo escribir la tabla para ello"),
+        "coding_unsupported" => tr(es, "its color coding is not supported", "su codificación de color no es compatible"),
+        _ => return flat.clone(),
+    }
+    "${flat}: ${more}"
+}
+
 priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, operate: bool, edit: bool, choices: [InputChoice]) -> str {
     let es = ctx.es
     let out = "<h2>${title("/inputs", es)} · ${state.inputs.len()}</h2><div class='grid'>"
@@ -140,12 +174,13 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         if item.closed { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
         if item.paused { out.push("<p>${tr(es, "Paused", "En pausa")}</p>") }
         if item.preparing { out.push("<p>${tr(es, "Preparing", "Preparando")}</p>") }
+        if item.without_sound == .Some(true) { out.push("<p class='hot'>${tr(es, "Live without its sound", "En vivo sin su sonido")}</p>") }
         if item.offline is .Some(reason) {
             out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>")
-            if reason == "needs_native_media" {
-                out.push("<p>${tr(es, "This title's file is read only when the server runs with --native-media.", "El archivo de este rótulo solo se lee cuando el servidor funciona con --native-media.")}</p>")
-            }
+            let why = offline_reason(es, reason)
+            if !why.is_empty() { out.push("<p>${why}</p>") }
         }
+        if item.hdr.is_some() { out.push("<p>${hdr_note(es, item.hdr_reason)}</p>") }
         let begin = "${start}${hidden("input", "${item.id}")}"
         if operate {
             let key = if position <= 9 { "${position}" } else { "" }
@@ -164,6 +199,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         }
         if ctx.path == "/inputs" {
             out.push("<p>${named(item.category)} · ${named(item.color_label)}</p>")
+            out.push(virtual_note(es, state, item))
             if edit {
                 out.push(begin)
                 let stay = order_off(state, position)

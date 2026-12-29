@@ -69,4 +69,6 @@ pub enum SystemKeyEvent {
     Ready
     /// `repeated`: sent by a held key.
     Press { key: u64, repeated: bool }
+    /// A pressed key went up. A desktop may never say it.
+    Release(u64)
 }

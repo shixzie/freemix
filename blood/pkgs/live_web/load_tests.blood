@@ -1,0 +1,189 @@
+namespace freemix.live_web
+
+/// Lets a viewer in and returns the viewer's number.
+priv fn load_viewer(mut v: Viewers, last: u8, name: str, now: u64) -> u64 {
+    let _ = viewers_join(mut v, v4(last), "", .None, name, now)
+    let _ = viewers_admit(mut v, .Some(name.clone()), now)
+    viewers_asked(mut v, .Some(name.clone()), "index.m3u8", true)
+}
+
+/// What a connection does that has sent this much at `now`.
+priv fn load_send(mut v: Viewers, number: u64, bytes: u64, whole: bool, now: u64) needs { std.test.Asserts } {
+    let c = new_conn(-1, true, v4(1), now)
+    c.viewer = number
+    c.counted = bytes
+    c.whole = whole
+    viewers_credit(mut v, mut c)
+    // The same bytes are never handed over twice.
+    assert c.counted == 0 && !c.whole
+}
+
+test "livelan load: each viewer has its own rate over ten seconds, and the sum is what went out" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 4))
+    viewers_publish(mut v, root("/one"))
+    let a = load_viewer(mut v, 1, "a", 0)
+    let b = load_viewer(mut v, 2, "b", 0)
+    assert a == 1 && b == 2
+    for second in 1..=12u64 {
+        let now = second * 1000
+        load_send(mut v, a, 500_000, true, now)
+        load_send(mut v, b, 100_000, false, now)
+        viewers_sample(mut v, 600_000, 1000)
+    }
+    let load = viewers_load(v, 12_000)
+    assert load.window_ms == 10_000 && load.sent_kbps == 4_800 && load.turned_away == 0
+    assert load.viewers == [
+        LiveWebViewer { number: 1, sent_kbps: 4_000, skipped: 0, quiet_ms: 0 },
+        LiveWebViewer { number: 2, sent_kbps: 800, skipped: 0, quiet_ms: 0 },
+    ]
+    // One who has just come is not measured against time in which nobody watched.
+    let c = load_viewer(mut v, 3, "c", 12_000)
+    for second in 13..=14u64 {
+        load_send(mut v, c, 500_000, true, second * 1000)
+        load_send(mut v, b, 100_000, false, second * 1000)
+        viewers_sample(mut v, 600_000, 1000)
+    }
+    load = viewers_load(v, 14_000)
+    assert load.viewers.len() == 3 && load.viewers[2] == (LiveWebViewer { number: 3, sent_kbps: 4_000, skipped: 0, quiet_ms: 0 })
+    // The first has been silent for two seconds and got nothing in them.
+    assert load.viewers[0] == (LiveWebViewer { number: 1, sent_kbps: 3_200, skipped: 0, quiet_ms: 2_000 })
+    // Ten seconds without a request or a byte, and it is off the list. Its number is not used again.
+    load = viewers_load(v, 22_000)
+    assert !(load.viewers.any { row => row.number == 1 })
+    assert load_viewer(mut v, 1, "again", 22_000) == 4
+}
+
+test "livelan load: segments that a viewer jumps over are counted once" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 1))
+    viewers_publish(mut v, root("/one"))
+    let _ = load_viewer(mut v, 1, "a", 0)
+    for leaf in ["seg-000040.m4s", "seg-000041.m4s", "init.mp4", "seg-000045.m4s", "seg-000044.m4s", "seg-000046.m4s", "seg-000048.m4s"] {
+        let _ = viewers_asked(mut v, .Some("a"), leaf, true)
+    }
+    // A question about a file is no request for it.
+    let _ = viewers_asked(mut v, .Some("a"), "seg-000099.m4s", false)
+    assert viewers_load(v, 3_500).viewers == [LiveWebViewer { number: 1, sent_kbps: 0, skipped: 4, quiet_ms: 3_500 }]
+    assert viewers_asked(mut v, .Some("nobody"), "seg-000100.m4s", true) == 0 && viewers_asked(mut v, .None, "init.mp4", true) == 0
+    assert segment_number("seg-000012.m4s") == .Some(12) && segment_number("seg-.m4s") is .None && segment_number("index.m3u8") is .None
+}
+
+test "livelan load: a slow viewer that gets whole segments keeps its place, and one that only trickles gives it up" {
+    for honest in [true, false] {
+        let v = viewers_new()
+        let _ = viewers_set_access(mut v, on("", 1))
+        viewers_publish(mut v, root("/one"))
+        let a = load_viewer(mut v, 1, "a", 0)
+        // One request at the start, and after that only bytes. A whole segment takes the honest one 25 s.
+        for second in 1..=29u64 {
+            load_send(mut v, a, if honest { 20_000 } else { 1 }, honest && second == 25, second * 1000)
+            viewers_sample(mut v, 1, 1000)
+        }
+        assert viewers_count(v, 29_000) == 1
+        assert viewers_join(mut v, v4(2), "", .None, "b", 29_000) == .Err(.Full)
+        load_send(mut v, a, 1, false, 30_000)
+        let late = viewers_join(mut v, v4(2), "", .None, "b", 30_000)
+        if honest {
+            assert late == .Err(.Full) && viewers_load(v, 30_000).turned_away == 1
+        } else {
+            assert late == .Ok("b") && viewers_admit(mut v, .Some("b"), 30_001).is_ok()
+            assert viewers_count(v, 30_001) == 1 && viewers_admit(mut v, .Some("a"), 30_002) == .Err(.Full)
+        }
+    }
+    // With a free place nobody has to go.
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 2))
+    viewers_publish(mut v, root("/one"))
+    let a = load_viewer(mut v, 1, "a", 0)
+    for second in 1..=40u64 { load_send(mut v, a, 1, false, second * 1000) }
+    let _ = load_viewer(mut v, 2, "b", 40_000)
+    assert viewers_count(v, 40_000) == 2
+}
+
+test "livelan load: a viewer that comes back has thirty seconds again before it can lose its place" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 1))
+    viewers_publish(mut v, root("/one"))
+    let a = load_viewer(mut v, 1, "a", 0)
+    for second in 1..=30u64 { load_send(mut v, a, 1, false, second * 1000) }
+    assert viewers_join(mut v, v4(2), "", .None, "b", 30_000) == .Ok("b") && viewers_admit(mut v, .Some("b"), 30_001).is_ok()
+    // The second leaves, and its place is free ten seconds later.
+    assert viewers_join(mut v, v4(1), "", .Some("a"), "x", 40_002) == .Ok("a") && viewers_admit(mut v, .Some("a"), 40_003).is_ok()
+    assert viewers_join(mut v, v4(3), "", .None, "c", 41_003) == .Err(.Full)
+    for second in 42..=69u64 { load_send(mut v, a, 1, false, second * 1000) }
+    assert viewers_join(mut v, v4(3), "", .None, "c", 69_000) == .Err(.Full)
+    load_send(mut v, a, 1, false, 70_003)
+    assert viewers_join(mut v, v4(3), "", .None, "c", 70_003) == .Ok("c")
+}
+
+test "livelan load: who lost its place is told that the house is full, and gets in again with the same cookie" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 1))
+    viewers_publish(mut v, root("/one"))
+    let a = load_viewer(mut v, 1, "a", 0)
+    for second in 1..=30u64 { load_send(mut v, a, 1, false, second * 1000) }
+    assert viewers_join(mut v, v4(2), "", .None, "b", 30_000) == .Ok("b") && viewers_admit(mut v, .Some("b"), 30_001).is_ok()
+    for i in 0..3u64 { assert viewers_join(mut v, v4(1), "", .Some("a"), "x", 30_100 + i) == .Err(.Full) }
+    assert viewers_load(v, 30_200).turned_away == 1 && viewers_count(v, 30_200) == 1
+    // Its own place, that nobody took, is still its own.
+    assert viewers_join(mut v, v4(2), "", .Some("b"), "x", 30_300) == .Ok("b")
+    assert viewers_join(mut v, v4(1), "", .Some("a"), "x", 40_302) == .Ok("a") && viewers_admit(mut v, .Some("a"), 40_303).is_ok()
+    // Asking again is no way back into a place that somebody else has by now.
+    assert viewers_join(mut v, v4(2), "", .Some("b"), "x", 40_304) == .Err(.Full) && viewers_count(v, 40_304) == 1
+}
+
+test "livelan load: who finds the house full counts once, until LiveLAN is switched on again" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 1))
+    viewers_publish(mut v, root("/one"))
+    let _ = load_viewer(mut v, 1, "a", 0)
+    // The page asks again every five seconds.
+    for i in 0..3u64 { assert viewers_join(mut v, v4(2), "", .None, "b", 100 + i) == .Err(.Full) }
+    assert viewers_join(mut v, v4(3), "", .None, "c", 200) == .Err(.Full)
+    assert viewers_load(v, 300).turned_away == 2
+    // Another limit or PIN goes on counting.
+    let _ = viewers_set_access(mut v, on("1234", 1))
+    assert viewers_load(v, 300).turned_away == 2
+    let _ = viewers_set_access(mut v, .None)
+    let _ = viewers_set_access(mut v, on("1234", 1))
+    assert viewers_load(v, 300) == (LiveWebLoad {})
+    for i in 0..300u32 { viewers_turn_away(mut v, .V4(std.sys.Ipv4Addr.from_bits(1000 + i))) }
+    assert viewers_load(v, 300).turned_away == MAX_TURNED_AWAY
+}
+
+test "livelan load: a viewer keeps its place while a long segment is still arriving, and status shows its rate" {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, LiveWeb.Live(both()) } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = std.path.join_in(std.path.host_flavor(), base, "live-load-${std.text.to_hex(std.sys.Random.bytes(8)?)}")
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // More than the system takes in for a reader that is slow.
+        std.sys.Fs.write("${dir}/seg-000000.m4s", Vec.filled(60_000_000, 7u8))?
+        let at = LiveWeb.open()?.live_lan
+        defer LiveWeb.close()
+        LiveWeb.set_access(on("", 1))?
+        LiveWeb.set_media(.Some(dir.clone()), std.sys.Fs.lstat(dir)?.file_id())?
+        let session = cookie(ask(at, join("", ""), 1000)?)
+        let raw = dial(at, get("/live/seg-000000.m4s", session))?
+        let read: u64 = 0
+        for second in 1..=13u64 {
+            for _ in 0..200_000 {
+                let _ = LiveWeb.poll_once(second * 1000)
+                let got = std.bytes.Bytes.new()
+                read += receive(raw, mut got, 65_536) ?? 0
+                if read >= second * 500_000 { break }
+            }
+            assert read >= second * 500_000
+        }
+        let status = LiveWeb.status(13_000)
+        assert status.viewers == 1 && status.live_lan_bytes < 60_000_000
+        assert status.load.viewers.len() == 1
+        let row = status.load.viewers[0]
+        assert row.number == 1 && row.sent_kbps > 0 && row.sent_kbps == status.load.sent_kbps && row.quiet_ms < 2_000
+        assert std.text.ends_with(ask(at, join("", ""), 13_000)?, "full")
+        close_raw(raw)
+        LiveWeb.set_access(.None)?
+        assert LiveWeb.status(13_000).load == (LiveWebLoad {})
+    }
+}

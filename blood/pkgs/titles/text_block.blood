@@ -1,0 +1,207 @@
+namespace freemix.titles
+
+// A text as it is shaped, fitted to its box and broken into lines, apart from
+// where it is drawn. A ticker moves in every frame and changes nothing here,
+// so its block is kept from one frame to the next, with the glyphs it drew.
+
+/// How a text lies in its box.
+@derive(Copy, Eq, Show)
+enum TextFlow {
+    /// Wraps at the box and stands still.
+    Still
+    /// One line for each line of the text, however long, running sideways.
+    Crawl
+    /// Wraps at the box and runs upward, taller than the box or not.
+    Roll
+}
+
+struct TextBlock {
+    text: str
+    /// The style without its colors, which move no glyph.
+    style: TextStyle
+    width: u64
+    height: u64
+    flow: TextFlow
+    fonts: Vec<u64>
+    faces: Vec<u64>
+    shaped: ShapedText
+    pixels: Vec<GlyphPixels>
+    metrics: TextMetrics
+    laid: FaceText
+    /// Characters of the laid lines that no face can draw.
+    missing: Vec<u32>
+    fills: Map<u64, GlyphMask>
+    outlines: Map<u64, GlyphMask>
+    /// Glyphs that turned out to have no outline, with their characters.
+    undrawn: Vec<(u64, u32)>
+    /// Of a roll: how far its ink with the outline stands above the first line
+    /// and hangs below the last. Negative where the lines have room to spare.
+    ink_above: i64 = 0
+    ink_below: i64 = 0
+    mask_bytes: u64
+    turn: u64
+}
+
+/// Texts of tickers that are kept.
+const MAX_KEPT_TEXTS: u64 = 8
+/// Bytes of drawn glyphs that one kept text may hold from frame to frame.
+const MAX_KEPT_MASK_BYTES: u64 = 4_194_304
+
+fn block_style(style: TextStyle) -> TextStyle {
+    let outline: Option<TextOutline> = match style.outline {
+        .Some(o) => .Some(TextOutline { color: COLOR_BLACK, width_px: o.width_px })
+        .None => .None
+    }
+    TextStyle { color: COLOR_BLACK, background: .None, shadow: .None, outline, ..style.clone() }
+}
+
+/// Shapes a text and lays it out in a box. A roll is meant to be taller than
+/// its box, so it neither shrinks to fit nor loses lines.
+fn shape_block(assets: TitleAssets, text: str, style: TextStyle, width: u64, height: u64, flow: TextFlow) -> TextBlock {
+    let font = assets.font_index(style.font_family, style.weight)
+    let faces = assets.face_order(font, style)
+    let shaped = shape_text(assets, faces, text, style.ellipsis)
+    let wrap: u64 = if flow == .Crawl { 0 } else { width }
+    let max_lines: u64 = if flow == .Roll { 0 } else { style.max_lines.to_u64() }
+    let size = style.size_px
+    let metrics = face_metrics(assets, font, style, size)
+    let pixels = size_glyphs(assets, shaped.glyphs, metrics)
+    let laid = layout_shaped(shaped, pixels, metrics, wrap, max_lines)
+    if style.auto_fit_min_px > 0 && flow != .Roll {
+        while size > style.auto_fit_min_px && ((flow == .Still && laid.width_px > width) || laid.height_px > height) {
+            size -= 1
+            metrics = face_metrics(assets, font, style, size)
+            pixels = size_glyphs(assets, shaped.glyphs, metrics)
+            laid = layout_shaped(shaped, pixels, metrics, wrap, max_lines)
+        }
+    }
+    let missing: Vec<u32> = []
+    for line in laid.lines {
+        for glyph in line.glyphs {
+            let ch = shaped.glyphs[glyph.source].missing
+            if ch != 0 && !missing.contains(ch) { missing.push(ch) }
+        }
+    }
+    let block = TextBlock {
+        text: text.clone(), style: block_style(style), width, height, flow, fonts: assets.font_marks(),
+        faces: move faces, shaped: move shaped, pixels: move pixels, metrics, laid: move laid, missing: move missing,
+        fills: Map.new(), outlines: Map.new(), undrawn: [], mask_bytes: 0, turn: 0,
+    }
+    if flow == .Roll { block.measure_ink(assets) }
+    move block
+}
+
+/// Glyphs further than this from their line are not drawn.
+fn TextMetrics.glyph_reach(m: TextMetrics) -> i64 {
+    2 * m.font_size_px.to_i64() * std.num.max(m.char_width_factor_permille.to_i64(), 1000) / 1000
+}
+
+/// Draws the glyphs of the first and the last lines, as many as can reach out
+/// of the text, and notes how far they do.
+fn TextBlock.measure_ink(mut block: TextBlock, assets: TitleAssets) {
+    let height = block.laid.height_px.to_i64()
+    let line_height = block.laid.line_height_px.to_i64()
+    let reach = block.metrics.glyph_reach()
+    let baseline = face_baseline(assets, block.faces[0], block.metrics)
+    let placed: Vec<PlacedGlyph> = []
+    let line_y: i64 = 0
+    for line in block.laid.lines {
+        if line_y <= reach || line_y + line_height + reach >= height {
+            for glyph in line.glyphs {
+                let g = block.shaped.glyphs[glyph.source]
+                if g.kind != .Ink { continue }
+                let y = line_y + block.pixels[glyph.source].dy + baseline - face_baseline(assets, g.face, block.metrics)
+                placed.push(PlacedGlyph { face: g.face, glyph: g.glyph, ch: g.ch, x: 0, y })
+            }
+        }
+        line_y += line_height
+    }
+    block.rasterize(assets, placed)
+    // Without any ink there is nothing to wait for.
+    let top = height
+    let bottom: i64 = 0
+    for glyph in placed {
+        let found = if block.style.outline is .Some(_) { block.outlines.get_view(glyph.key()) } else { block.fills.get_view(glyph.key()) }
+        if found is .Some(mask) && mask.height > 0 {
+            top = std.num.min(top, glyph.y + mask.top)
+            bottom = std.num.max(bottom, glyph.y + mask.top + mask.height.to_i64())
+        }
+    }
+    block.ink_above = 0 - top
+    block.ink_below = bottom - height
+}
+
+/// The way of a roll with this text and a shadow `shadow_y` pixels lower.
+fn TextBlock.roll_text(block: TextBlock, shadow_y: i64) -> RollText {
+    RollText {
+        height: block.laid.height_px
+        above: std.num.max(block.ink_above - std.num.min(shadow_y, 0), 0).to_u64()
+        below: std.num.max(block.ink_below + std.num.max(shadow_y, 0), 0).to_u64()
+    }
+}
+
+/// Draws the glyphs of `placed` that the block does not hold yet.
+fn TextBlock.rasterize(mut block: TextBlock, assets: TitleAssets, placed: [PlacedGlyph]) {
+    let edge_px: Option<u32> = if block.style.outline is .Some(o) { .Some(o.width_px) } else { .None }
+    for glyph in placed {
+        if block.fills.contains(glyph.key()) { continue }
+        let mask = GlyphMask.empty()
+        if glyph.face == BUILTIN_FACE {
+            mask = bitmap_mask(glyph.glyph.to_u32(), block.metrics)
+        } else if assets.fonts[glyph.face].face.rasterize(glyph.glyph, block.metrics) is .Some(drawn) {
+            mask = drawn.clone()
+        } else {
+            block.undrawn.push((glyph.key(), glyph.ch))
+        }
+        block.mask_bytes += mask.coverage.len()
+        if edge_px is .Some(px) {
+            let edge = mask.dilated(px)
+            block.mask_bytes += edge.coverage.len()
+            block.outlines.insert(glyph.key(), move edge)
+        }
+        block.fills.insert(glyph.key(), move mask)
+    }
+}
+
+/// The block of a ticker's text: the one of an earlier frame if nothing that
+/// shapes it has changed. Give it back with `keep_text`.
+fn DrawingCache.take_text(mut c: DrawingCache, assets: TitleAssets, text: str, style: TextStyle, width: u64, height: u64,
+    flow: TextFlow) -> TextBlock {
+    let fonts = assets.font_marks()
+    let bare = block_style(style)
+    let found: Option<u64> = .None
+    for i in 0..c.texts.len() {
+        if c.texts[i].flow == flow && c.texts[i].width == width && c.texts[i].height == height &&
+            c.texts[i].text == text && c.texts[i].style == bare && c.texts[i].fonts == fonts { found = .Some(i) }
+    }
+    if found is .Some(at) {
+        if c.texts.try_remove(at) is .Some(block) { return block }
+    }
+    c.shaped += 1
+    shape_block(assets, text, style, width, height, flow)
+}
+
+fn DrawingCache.keep_text(mut c: DrawingCache, move block: TextBlock) {
+    let kept = move block
+    c.turn += 1
+    kept.turn = c.turn
+    if kept.mask_bytes > MAX_KEPT_MASK_BYTES {
+        kept.fills = Map.new()
+        kept.outlines = Map.new()
+        kept.undrawn.clear()
+        kept.mask_bytes = 0
+    }
+    while c.texts.len() >= MAX_KEPT_TEXTS {
+        let oldest: u64 = 0
+        for i in 1..c.texts.len() { if c.texts[i].turn < c.texts[oldest].turn { oldest = i } }
+        let _ = c.texts.try_remove(oldest)
+    }
+    c.texts.push(move kept)
+}
+
+/// What a frame has found out about the rolls in it that run once.
+@derive(Copy, Eq, Show)
+struct RollNotes {
+    running: bool = false
+    over: bool = false
+}

@@ -55,6 +55,11 @@ priv fn title_channel(show: freemix.engine.ShowState, input: freemix.types.Input
     .Ok(channels[0])
 }
 
+/// A text is refused whole, never cut.
+priv fn title_text_refusal() -> ControlRefusal {
+    ControlRefusal.invalid("fields", "text_too_long", freemix.protocol.TITLE_TEXT_LIMIT)
+}
+
 priv fn unknown_title_field(field: u64) -> ControlRefusal {
     title_refusal(.NotFound, "fields", "unknown_field", "the title has no field ${field}")
 }
@@ -87,6 +92,7 @@ priv fn title_updates(live: freemix.titles.TitleFieldSet, base: u64, fields: [fr
         freemix.titles.UpdateError.UnknownField(field) => .Err(unknown_title_field(field.value)),
         freemix.titles.UpdateError.TypeMismatch { field, .. } =>
             .Err(ControlRefusal.invalid("fields", "type_mismatch", "field ${field.value} has another type")),
+        freemix.titles.UpdateError.TextTooLong { .. } => .Err(title_text_refusal()),
         freemix.titles.UpdateError.ContentTooLarge { .. } =>
             .Err(ControlRefusal.invalid("fields", "content_too_large", "the title would hold too much text")),
         freemix.titles.UpdateError.RevisionExhausted => .Err(title_refusal(.ResourceExhausted, "base_revision",
@@ -101,6 +107,7 @@ priv fn title_updates(live: freemix.titles.TitleFieldSet, base: u64, fields: [fr
 pub fn title_plan(show: freemix.engine.ShowState, cmd: freemix.protocol.TitleCommand, web: bool)
     -> Result<ControlCommandPlan, ControlRefusal> {
     if (try cmd.validate()) is .Err(why) {
+        if why.text_too_long() { return .Err(title_text_refusal()) }
         let field = match why {
             .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
             _ => "title",

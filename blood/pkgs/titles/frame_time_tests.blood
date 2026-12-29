@@ -1,0 +1,145 @@
+namespace freemix.titles
+
+priv fn ftm_rates() -> Vec<freemix.types.FrameRate> {
+    let out: Vec<freemix.types.FrameRate> = []
+    for (num, den) in [(24_000u64, 1_001u64), (24, 1), (25, 1), (30_000, 1_001), (30, 1), (50, 1), (60_000, 1_001), (60, 1), (120, 1), (240, 1),
+        (1, 1), (23_999_999, 100_000)] {
+        out.push(freemix.types.FrameRate { num, den })
+    }
+    out
+}
+
+test "frame time: an hour of frames is an hour at every show rate, one frame or many at a time" {
+    for rate in ftm_rates() {
+        let p = TitlePlayback.new(0, 0)
+        p.take_air()
+        let frames = rate.fps_nominal() * 3_600
+        for n in 1..=frames {
+            p.advance_frames(1, rate)
+            // What is left over always says how far the next millisecond is.
+            if n % 997 == 0 || n == frames {
+                let exact = n * rate.den * 1_000
+                assert p.scene_time_ms == exact / rate.num
+                assert p.parts.scene.part * (rate.num / p.parts.scene.whole) == exact % rate.num
+            }
+        }
+        let jump = TitlePlayback.new(0, 0)
+        jump.take_air()
+        jump.advance_frames(frames, rate)
+        assert jump == p
+    }
+}
+
+test "frame time: a speed counts in full, and a change of speed or rate keeps what was played" {
+    let p = TitlePlayback.new(0, 0)
+    p.take_air()
+    for (speed, frames, ms) in [(500u64, 600u64, 5_000u64), (1_000, 600, 15_000), (1, 60_000, 16_000), (0, 600, 16_000), (333, 6_000, 49_300)] {
+        p.set_speed_permille(speed)
+        for _ in 0..frames { p.advance_frames(1, freemix.types.FPS_60) }
+        assert p.scene_time_ms == ms
+    }
+    // 16 and 2/3 ms, then two frames of 33 and 1/3.
+    let q = TitlePlayback.new(0, 0)
+    q.take_air()
+    q.advance_frames(1, freemix.types.FPS_60)
+    q.advance_frames(2, freemix.types.FPS_30)
+    assert q.scene_time_ms == 83 && q.parts.scene == MsPart { part: 10, whole: 30 }
+    // The same in milliseconds: a slow title no longer stands still.
+    let slow = TitlePlayback.new(0, 0)
+    slow.take_air()
+    slow.set_speed_permille(500)
+    for _ in 0..10 { slow.advance_frames(1, TITLE_TEST_MS) }
+    assert slow.scene_time_ms == 5
+}
+
+test "frame time: a phase takes as many frames as asked beforehand" {
+    for rate in ftm_rates() {
+        for (length, speed) in [(1u64, 1_000u64), (400, 1_000), (1_000, 1_000), (1_000, 750), (2_500, 8_000)] {
+            let p = TitlePlayback.new(length, length)
+            p.set_speed_permille(speed)
+            p.take_air()
+            for state in [RuntimeState.In, .Out] {
+                let frames = p.frames_until(length, rate)
+                assert frames > 0
+                for n in 1..=frames {
+                    assert p.state == state && p.frames_until(length, rate) == frames + 1 - n
+                    p.advance_frames(1, rate)
+                }
+                assert p.state != state
+                p.advance_frames(7, rate)
+                p.off_air()
+            }
+        }
+    }
+    let still = TitlePlayback.new(100, 100)
+    still.set_speed_permille(0)
+    still.take_air()
+    assert still.frames_until(100, freemix.types.FPS_60) == 0
+}
+
+test "frame time: passing frames moves both times and no state" {
+    let p = TitlePlayback.new(100, 100)
+    p.take_air()
+    p.pass_frames(10, freemix.types.FPS_60)
+    assert p.state == .In && p.scene_time_ms == 166 && p.phase_elapsed_ms == 166 && p.parts.scene == p.parts.phase
+    p.seek(5)
+    assert p.parts == TitleParts {}
+}
+
+test "frame time: a ticker's place is exact and its steps are even, also at the highest speed" {
+    for rate in ftm_rates() {
+        for speed in [1u64, 7, 60, 120, 500, 1_920, 100_000] {
+            let spec = TickerSpec { field: FieldId.new(1), direction: .Left, pixels_per_second: speed.to_u32(), gap_px: 0, starts_at_ms: 0 }
+            let p = TitlePlayback.new(0, 0)
+            p.take_air()
+            let last: u64 = 0
+            for n in 1..=2_000u64 {
+                p.advance_frames(1, rate)
+                let place = ticker_distance_px(spec, p.scene_time_ms, p.parts.scene)
+                assert place == n * rate.den * speed / rate.num
+                // A whole number of pixels in a frame is the same number in all; otherwise two steps differ by one.
+                let step = place - last
+                assert step == rate.den * speed / rate.num || (rate.den * speed % rate.num != 0 && step == rate.den * speed / rate.num + 1)
+                last = place
+            }
+        }
+    }
+    // It waits for its start and then counts from there.
+    let late = TickerSpec { field: FieldId.new(1), direction: .Right, pixels_per_second: 1_000, gap_px: 0, starts_at_ms: 100 }
+    assert ticker_distance_px(late, 99, MsPart { part: 9, whole: 10 }) == 0
+    assert ticker_distance_px(late, 100, MsPart { part: 9, whole: 10 }) == 0 && ticker_distance_px(late, 101, MsPart {}) == 1
+}
+
+test "frame time: keyframes move evenly, and two parts of one millisecond are two pictures" {
+    let element = ElementId.new(1)
+    let template = TitleTemplate.new(TemplateId.new(1), "Slide", 640, 360, COLOR_TRANSPARENT)
+    template.elements.push(Element.new_shape(element, "Bar", Bounds.new(0, 0, 10, 10), ShapeStyle.rect(COLOR_WHITE)))
+    template.animation = TitleAnimation.empty().with_durations(1_000, 1_000)
+    template.animation.push_track(AnimationTrack.slide_x(element, 0, 1_200, 1_000, .Linear))
+    let r = TitleRuntime.load(template, TitleId.new(1))?
+    r.take_air()
+    for n in 1..60u64 {
+        r.advance_frames(1, freemix.types.FPS_60)
+        assert std.f64.abs(r.pose(element).offset_x - 20.0 * n.to_f64()) < 0.000001
+    }
+    r.advance_frames(1, freemix.types.FPS_60)
+    assert r.state() == .OnAir
+    r.off_air()
+    for n in 1..60u64 {
+        r.advance_frames(1, freemix.types.FPS_60)
+        assert std.f64.abs(r.pose(element).offset_x - 20.0 * (60 - n).to_f64()) < 0.000001
+    }
+    // At a tenth of the speed 240 fps gives several frames in one millisecond.
+    let slow = TitleRuntime.load(template, TitleId.new(1))?
+    slow.set_speed_permille(100)
+    slow.take_air()
+    let seen: Vec<TitleMoment> = []
+    for _ in 0..4 {
+        slow.advance_frames(1, freemix.types.FrameRate { num: 240, den: 1 })
+        let p = slow.playback
+        let moment = slow.scene.moment(p.scene_time_ms, .In, .Some(p.phase_elapsed_ms), p.parts)
+        assert !seen.contains(moment)
+        seen.push(moment)
+    }
+    assert seen[0].time_ms == 0 && seen[1].time_ms == 0
+}

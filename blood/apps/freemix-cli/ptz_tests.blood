@@ -20,9 +20,13 @@ priv struct ZtState {
     race: bool = false
     /// Cameras never confirm a stop.
     deaf: bool = false
+    /// Cameras repeat the last order instead of telling their own place.
+    repeats: bool = false
+    /// So many more looks find such a camera possibly on its way.
+    slow: u64 = 0
 }
 
-priv enum ZtSet { Cameras(Vec<ZtCamera>), Closing(bool), Lose, Race, Deaf(bool) }
+priv enum ZtSet { Cameras(Vec<ZtCamera>), Closing(bool), Lose, Race, Deaf(bool), Repeats(bool), Slow(u64) }
 
 priv fn zt_set(mut p: ZtState, edit: ZtSet) {
     match edit {
@@ -31,6 +35,8 @@ priv fn zt_set(mut p: ZtState, edit: ZtSet) {
         .Lose => p.lose = true,
         .Race => p.race = true,
         .Deaf(on) => p.deaf = on,
+        .Repeats(on) => p.repeats = on,
+        .Slow(looks) => p.slow = looks,
     }
 }
 
@@ -51,8 +57,10 @@ priv fn zt_read(mut s: DtState, server: freemix.protocol.ServerIdentity, id: str
         let row = c.row.clone()
         row.held = c.holder.is_some()
         row.yours = c.holder == .Some(s.dials)
+        if s.ptz.slow > 0 { row.settled = .None }
         cameras.push(row)
     }
+    if s.ptz.slow > 0 { s.ptz.slow -= 1 }
     dt_line(.PtzDesk(freemix.protocol.PtzDeskStatus {
         request_id: id.clone(), server: server.clone(), revision: s.revision, run: 77, closing: s.ptz.closing, cameras,
     }))
@@ -91,7 +99,10 @@ priv fn zt_carry(mut p: ZtState, cmd: freemix.protocol.PtzCommand, who: u64) -> 
         match cmd {
             .Stop { .. } => {
                 zt_release(mut c)
-                c.row.resting = c.row.state == .Ready && !p.deaf
+                c.row.resting = c.row.state == .Ready && !p.deaf && !p.repeats
+                c.row.settled = if p.repeats { .Some(true) } else { .None }
+                // A network camera tells its place whether or not it rests.
+                c.row.position = if p.deaf { .Some(freemix.protocol.PtzDeskPosition { pan: 1, tilt: 2 }) } else { .None }
             }
             .Recall { slot, .. } => {
                 zt_release(mut c)
@@ -169,15 +180,45 @@ test "cli ptz: a stop goes first, whatever the camera's state, and waits for its
             DtDaemon.set(.Ptz(.Deaf(true)))
             assert dt_run("ptz stop 2")?.exit_code == 3 && DtDaemon.ptz().requests.len() == 5
             DtDaemon.set(.Ptz(.Deaf(false)))
+            // One that does not tell its own place: done, and nothing claimed.
+            DtDaemon.set(.Ptz(.Repeats(true)))
+            let told = dt_run("ptz stop 2")?
+            assert told.exit_code == 0 && told.stdout.contains("does not tell where it is") && !told.stdout.contains("confirmed")
+            assert !std.json.decode<PtzReceipt>(dt_run("ptz stop 2 --json")?.stdout)?.resting && DtDaemon.ptz().requests.len() == 7
+            assert dt_run("ptz")?.stdout.contains("ptz input 2 ready settled")
+            DtDaemon.set(.Ptz(.Repeats(false)))
 
             DtDaemon.set(.Ptz(.Lose))
             let dials = DtDaemon.counts().0
             let silent = dt_run("ptz stop 2")?
             assert silent.exit_code == 3 && silent.stderr.contains("repeating a stop is safe")
-            assert DtDaemon.ptz().requests.len() == 6 && DtDaemon.counts().0 == dials + 1
+            assert DtDaemon.ptz().requests.len() == 8 && DtDaemon.counts().0 == dials + 1
             DtDaemon.set(.Max(.Viewer))
-            assert dt_run("ptz stop 2")?.stderr.contains("needs operator access") && DtDaemon.ptz().requests.len() == 6
+            assert dt_run("ptz stop 2")?.stderr.contains("needs operator access") && DtDaemon.ptz().requests.len() == 8
             assert dt_run("ptz")?.exit_code == 0 && DtDaemon.role() == .Viewer
+        }
+    }
+}
+
+test "cli ptz: a stop waits for a slow motor of a camera that does not tell its own place, and only for that" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            DtDaemon.set(.Ptz(.Cameras(zt_cameras())))
+            DtDaemon.set(.Ptz(.Repeats(true)))
+            // Fifteen looks, 100 ms apart, are more than the second that any other camera gets.
+            DtDaemon.set(.Ptz(.Slow(15)))
+            let done = dt_run("ptz stop 2")?
+            assert done.exit_code == 0 && done.stdout.contains("does not tell where it is")
+            assert DtDaemon.ptz().reads == 16 && DtDaemon.ptz().requests.len() == 1
+            // Told once, and not on standard output, which may be read by a program.
+            let wait = "stop accepted; waiting until the camera rests, up to 75 s"
+            assert std.sys.Stdio.Capture.stderr_text()?.split(wait).len() == 2 && !done.stdout.contains(wait)
+            // A network camera that does not confirm gets the second and no more.
+            DtDaemon.set(.Ptz(.Repeats(false)))
+            DtDaemon.set(.Ptz(.Deaf(true)))
+            assert dt_run("ptz stop 2")?.exit_code == 3
+            assert DtDaemon.ptz().reads <= 16 + 11 && DtDaemon.ptz().requests.len() == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.split(wait).len() == 2
         }
     }
 }

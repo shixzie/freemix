@@ -8,18 +8,26 @@ priv const VET_MAX_BYTES: u64 = 256 * 1024 * 1024
 pub shareable extern service VetSys {
     /// Soft and hard limit, 64 bits each on every system we run on.
     fn set_limit(what: i32, @ptr mut pair: [u64]) -> i32 = "setrlimit";
+    fn set_priority(what: i32, who: u32, nice: i32) -> i32 = "setpriority";
 }
 
-/// `whole` is for a project, which is read with its journal, and for a font: some have 65,535 outlines.
+/// The lowest priority that still gets a share of a full machine. A show must not wait for a check.
+priv const VET_NICE: i32 = 19
+
+/// Processor time. Less than the deadline of the same kind on the clock, or a slow file could not be told from a busy
+/// machine; see `VetFault.Starved`.
+pub fn vet_processor_seconds(whole: bool, brief: bool) -> u64 { if whole { 20 } else if brief { 2 } else { 5 } }
+
+/// `whole` is for a project, which is read with its journal, and for a font: some have 65,535 outlines. `brief` is for a feed.
 /// Every limit, but for that of address space on macOS, which refuses it to every program.
 priv fn vet_must_hold(what: i32, linux: bool) -> bool { linux || what != 5 }
 
 /// False if one was refused: then nothing may be read.
-priv fn vet_limits(whole: bool) -> bool needs { VetSys } {
+priv fn vet_limits(whole: bool, brief: bool) -> bool needs { VetSys } {
     let linux = std.os.target() is .Linux
     let rows: [(i32, u64); 4] = [
         // No core file, processor seconds, address space, and no descriptor beyond the three it has.
-        (4, 0), (0, if whole { 20 } else { 5 }), (if linux { 9 } else { 5 }, if whole { 6 } else { 3 } * 1_073_741_824),
+        (4, 0), (0, vet_processor_seconds(whole, brief)), (if linux { 9 } else { 5 }, if whole { 6 } else { 3 } * 1_073_741_824),
         (if linux { 7 } else { 8 }, 3),
     ]
     for row in rows {
@@ -31,8 +39,13 @@ priv fn vet_limits(whole: bool) -> bool needs { VetSys } {
 }
 
 /// Everything from standard input, under the limits. None if it cannot be read or is too much.
-pub fn vet_input(whole: bool) -> Option<std.bytes.Bytes> needs { std.sys.Stdio, std.sys.Env, VetSys } {
-    if !vet_limits(whole) { return .None }
+/// `first` is for what a daemon reads only at its start: no show of its own runs yet, and the start waits for the check. One that
+/// is starved ends the start, or the show runs without what was in the file.
+pub fn vet_input(whole: bool, brief: bool = false, first: bool = false) -> Option<std.bytes.Bytes> needs { std.sys.Stdio, std.sys.Env, VetSys } {
+    // On Linux this is for the calling thread and those it starts later; there is no other yet. A refusal costs no safety, so
+    // it does not end the check.
+    if !first { let _ = VetSys.set_priority(0, 0, VET_NICE) }
+    if !vet_limits(whole, brief) { return .None }
     let bytes = std.bytes.Bytes.with_capacity(65_536)
     loop {
         let .Ok(n) = (try std.sys.Stdio.read_in_max(mut bytes, 1_048_576)) else { return .None }

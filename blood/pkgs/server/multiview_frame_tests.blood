@@ -1,0 +1,43 @@
+namespace freemix.server
+
+// Pictures of a wall that the next tick draws.
+
+priv layer NextTickWall: ShowHost {
+    fn picture(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewFrameRequest) -> MultiviewSight { .Later }
+}
+
+priv fn drawn_wall(caller: freemix.ingress.CallerContext, id: str, move pixels: Option<MultiviewPixels>) -> MultiviewPicture {
+    MultiviewPicture {
+        caller, pixels: move pixels,
+        request: freemix.protocol.MultiviewFrameRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), slot: 1, view: .Multiview, width: 640, height: 360,
+        },
+    }
+}
+
+test "multiview: a picture that the next tick draws goes once to the session that asked, or it is told that there is none" {
+    provide { freemix.ingress.Authority.Unavailable, freemix.ingress.Editors.Unavailable, WebAccessManager.Unavailable,
+        DisplayCatalog.Unavailable, NextTickWall, ImportHost.Unavailable,
+        TitlePreviewHost.Unavailable, ProductionHost.Unavailable, PhoneHost.Off } {
+        let core = ready_core(test_config())?
+        let id = admit_and_activate(mut core, .Viewer, .Viewer, 0)?
+        let _ = take_outbound(mut core, id)
+        let line = wall_frame("asked", 1, .Multiview)?
+        let report = dispatch_managed_line(mut core, id, line, 1)
+        assert report.outcome is .Handled && take_outbound(mut core, id).lines.is_empty()
+        let .Some(caller) = core.sessions[0].caller else { return assert false }
+        let stranger = freemix.ingress.CallerContext { principal_id: caller.principal_id + 1, ..caller }
+        let gone = freemix.ingress.CallerContext { session_id: caller.session_id + 1, ..caller }
+        deliver_multiview_pictures(mut core, [
+            drawn_wall(caller, "asked", .Some(MultiviewPixels { frame: 16, qoi: [1, 2, 3] })),
+            drawn_wall(stranger, "stranger", .Some(MultiviewPixels { frame: 16, qoi: [1, 2, 3] })),
+            drawn_wall(gone, "gone", .Some(MultiviewPixels { frame: 16, qoi: [1, 2, 3] })),
+        ], 2)
+        let lines = take_outbound(mut core, id).lines
+        assert lines.len() == 1 && core.metrics.telemetry_queued_total == 1
+        assert freemix.protocol.decode_server_line(lines[0])? is .MultiviewFrame(part) && part.request_id == "asked" && part.frame == 16
+        deliver_multiview_pictures(mut core, [drawn_wall(caller, "lost", .None)], 3)
+        let told = take_outbound(mut core, id).lines
+        assert told.len() == 1 && freemix.protocol.decode_server_line(told[0])? is .Error(e) && e.request_id == .Some("lost") && e.error.code == "unavailable"
+    }
+}

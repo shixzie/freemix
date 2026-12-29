@@ -180,6 +180,16 @@ test "presenter page: a turn without an answer is never sent again, and a viewer
     }
 }
 
+test "presenter page: a dropped page turn is said in the page's own words" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        r.notice = freemix.protocol.PAGE_TURN_DROPPED
+        pvt_serve(mut r)?
+        let hint = presenter_hint(r.page.state, r.page.data)
+        assert hint.en == "A page turn of a script, cue or shortcut came too late and was dropped." && hint.es.starts_with("Un cambio de página")
+    }
+}
+
 test "presenter page: long and hostile notes stay in their rows, and a bad picture shows nothing" {
     provide { freemix.client.ClientTransport.Memory } {
         let r = pvt_open(.Operator)?

@@ -1,0 +1,101 @@
+namespace freemix.control
+
+// Cue and shortcut steps that select Preview, take an overlay off and fade to
+// black, as a console sends them. `cpt_`, `cw_`, `sq_` and `cc_` are in the
+// other cue tests.
+
+priv fn csc_channel(number: u8) -> freemix.protocol.WireOverlayChannelId { freemix.protocol.WireOverlayChannelId { number } }
+
+/// List 1 holds one cue with `actions`, and shortcut 1 fires it.
+priv fn csc_core(actions: Vec<freemix.model.CueAction>) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    project.cue_lists.push(freemix.model.CueList { id: 1, name: "Show", cues: [cw_cue(1, actions)] })
+    project.shortcuts.push(freemix.model.Shortcut { id: 1, name: "Key", action: sq_go(1, .Some(1)) })
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    move core
+}
+
+priv fn csc_send(mut core: ControlCore, id: str, payload: freemix.protocol.CommandPayload, role: freemix.protocol.Role = .Operator)
+    -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let now = core.now_ms
+    control_submit_at(mut core, pc_caller(role), pc_cmd(id, id, payload), now)?
+}
+
+test "cue steps: each needs its own right, also after a wait and through a shortcut" {
+    let rows: Vec<(freemix.model.CueAction, freemix.auth.Action, Vec<freemix.auth.Permission>)> = [
+        (.Preview { input: cw_fix(3) }, .SelectPreview, [.SelectPreview, .Transition]),
+        (.OverlayOff { channel: 1 }, .OverlayOff, [.Transition]),
+        (.FadeToBlack { active: true, duration_frames: 5 }, .FadeToBlack, [.Transition]),
+        (.FadeToBlack { active: false, duration_frames: 5 }, .FadeToBlack, [.Transition]),
+    ]
+    for row in rows {
+        for late in [false, true] {
+            let actions: Vec<freemix.model.CueAction> = if late { [.Wait { frames: 9 }, row.0.clone()] } else { [row.0.clone()] }
+            let show = cw_show([[cw_cue(1, actions)]])
+            assert cw_needs(show, cw_go(1)) == row.2
+            let .Ok(access) = cue_go_access(show, 1, .None) else { assert false; return }
+            assert access.actions.contains(row.1)
+            sq_add(mut show, sq_go(1))
+            sq_add(mut show, sq_steps([row.0.clone()]))
+            for key in [1u64, 2] {
+                assert sq_needs(show, key) == row.2 && shortcut_required_actions(show, key).contains(row.1)
+            }
+        }
+    }
+    // A selected input is asked for before the GO, as for a take.
+    assert cw_issue(cw_show([[cw_cue(1, [.Preview { input: .Selected }])]]), cw_go(1)) == "unbound"
+}
+
+test "cue steps: a GO ends where its preview says, over a wait and after a restart" {
+    provide { CueClockTestHost } {
+        let core = csc_core([.Overlay { channel: 2, input: cw_fix(4) }, .Preview { input: cw_fix(3) }, .Wait { frames: 3 },
+            .Take { input: .Preview }, .OverlayOff { channel: 2 }, .FadeToBlack { active: true, duration_frames: 4 }])?
+        let _ = tick_control(mut core, 10, 330)
+        let .Some(seen) = cue_go_preview(core.show(), 1, .None, .None, 10) else { assert false; return }
+        assert seen.refused.is_none() && seen.fault.is_none() && !seen.more
+        let does: Vec<freemix.protocol.ShortcutStep> = [.Overlay, .Preview, .Take, .OverlayOff, .ToBlack]
+        assert seen.steps.map { s => s.does } == does
+        let channels: Vec<Option<u8>> = [.Some(2), .None, .None, .Some(2), .None]
+        assert seen.steps.map { s => s.channel } == channels
+        assert seen.steps[2].input == cw_wire(3) && seen.steps[2].in_frames == 3
+        assert !seen.before.black && seen.now.overlays.len() == 1 && !seen.now.black && seen.after.overlays.is_empty() && seen.after.black
+        assert (try seen.validate()).is_ok()
+        assert csc_send(mut core, "viewer", .Cue { operation: cw_go(1) }, .Viewer)? is .Rejected { .. }
+        assert core.revision() == 0
+        assert csc_send(mut core, "go", .Cue { operation: cw_go(1) })? is .Accepted { .. }
+        for frame in 11..=13u64 { let _ = tick_control(mut core, frame, frame * 33) }
+        // Whatever the operator selects in the wait, the cue takes the input it selected itself.
+        assert csc_send(mut core, "other", .SelectPreview { input: pc_id(2) })? is .Accepted { .. }
+        for frame in 14..=60u64 { let _ = tick_control(mut core, frame, frame * 33) }
+        let last = cue_wire_picture(freemix.engine.cue_picture(core.show()))
+        assert last.program == cw_wire(3) && last.program == seen.after.program && last.overlays == seen.after.overlays && last.black == seen.after.black
+        let back = cc_recover()?
+        let kept = freemix.engine.cue_picture(back.show())
+        assert kept.program == .Some(cw_in(3)) && kept.overlays.is_empty()
+        assert back.show().cues[0].state.fault.is_none()
+    }
+}
+
+test "cue steps: a refused step keeps the whole GO off the show and out of the journal" {
+    provide { CueClockTestHost } {
+        let core = csc_core([.Preview { input: cw_fix(3) }, .FadeToBlack { active: true, duration_frames: 4 }, .OverlayOff { channel: 5 }])?
+        let _ = tick_control(mut core, 10, 330)
+        let before = core.show()
+        let .Some(seen) = cue_go_preview(before, 1, .None, .None, 10) else { assert false; return }
+        assert seen.refused == .Some("overlay_off") && seen.steps.is_empty()
+        let ways: Vec<freemix.protocol.CommandPayload> = [.Cue { operation: cw_go(1) }, .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } }]
+        for i in 0..ways.len() {
+            assert csc_send(mut core, "way${i}", ways[i])? is .Rejected { fields, .. } && fields[0].code == "overlay_off"
+            assert core.revision() == 0 && core.show().switcher == before.switcher && core.show().cues == before.cues
+        }
+        // A shortcut that has only this step gives the same answer.
+        let off: freemix.protocol.WireCueAction = .OverlayOff { channel: csc_channel(5) }
+        let spec = sc_spec("Off", "F9", [off])
+        assert csc_send(mut core, "save", .Shortcut { operation: .Create { shortcut: 2, spec } }, .Admin)? is .Accepted { .. }
+        assert csc_send(mut core, "press", .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } })? is .Rejected { fields, .. } && fields[0].code == "overlay_off"
+        assert core.revision() == 1
+    }
+}

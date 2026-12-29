@@ -217,8 +217,8 @@ priv fn WasmRun.perform(run: WasmRun, call: WasmCall, granted: CapabilitySet, lo
         },
         .Script(.Act(verb)) | .Try(verb) => {
             let place = Span.new(1, 1)
-            // Only `set`, `adjust` and `preset` of a clock take the number.
-            if verb is .Clock && values[1].0 is .Str(operation) && !(operation is "set" | "adjust" | "preset") { values.truncate(2) }
+            // Only `set` and `adjust` of a clock take the number.
+            if verb is .Clock && values[1].0 is .Str(operation) && !(operation is "set" | "adjust") { values.truncate(2) }
             let action = build_action(verb, effect, values, place)?
             let guarded = call is .Try(_)
             let accepted = submit_action(mut actions, action, guarded, place, word)?

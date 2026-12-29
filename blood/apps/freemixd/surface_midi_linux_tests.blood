@@ -38,6 +38,8 @@ test "fader ride: a Linux raw device rides the real mixer, and does so again aft
                     su_turn(1)
                     assert ControlSurface.report().connected == 2
                     let before = SuStage.view().revision
+                    // The motor has come to rest.
+                    su_turn(19)
                     // 1 kHz with running status: many moves in a frame, one revision.
                     for frame in 20..30 {
                         ml_play(desk, [0xE1u8])

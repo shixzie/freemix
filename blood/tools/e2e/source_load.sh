@@ -12,9 +12,7 @@ case "${SOURCE_KINDS:-}" in *srt*) need_ffmpeg srt ;; esac
 for b in freemixd freemix-cli; do need_binary "$b"; done
 [ "${SOURCE_NODES:-0}" = 0 ] || need_binary freemix-capture-node
 . tools/e2e/url_server.sh
-if [ -n "${PERF_PROFILE:-}" ] && ! command -v perf >/dev/null; then
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends linux-perf; } >"$FM_WORK/apt.log" 2>&1 || echo "NOTE no perf(1) here"
-fi
+[ -z "${PERF_PROFILE:-}" ] || command -v perf >/dev/null || lacks_packages linux-perf
 PERF_PROTOCOL_MINOR=$(sed -n 's/^pub const PROTOCOL_MINOR[^=]*= *\([0-9]*\).*/\1/p' pkgs/protocol/*.blood | head -1); export PERF_PROTOCOL_MINOR
 PERF_SECONDS="${PERF_SECONDS:-30}"; export PERF_SECONDS
 # SOURCE_DAEMONS="freemixd-old freemixd" names others, freemixd-old with freemix-cli-old if that is there.

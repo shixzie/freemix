@@ -70,7 +70,7 @@ priv fn store_stinger(mut cache: Cache, input: freemix.types.InputId,
     for clip in cache.stingers {
         if clip.input != input { occupied += clip.bytes; count += 1 }
     }
-    if count >= 8 || bytes + occupied > STINGER_PICTURE_LIMIT { return false }
+    if count >= STINGER_PLACES || bytes + occupied > STINGER_PICTURE_LIMIT { return false }
     for f in frames { if f.format != format || f.data.len() != one { return false } }
     cache.drop_stinger(input)
     cache.stingers.push(StingerPictures { input, frames: move frames, bytes, order: move order })
@@ -149,15 +149,15 @@ priv fn stinger_playback(c: Canvas, live: freemix.titles.TitlePlayback, ordinal:
     -> freemix.titles.TitlePlayback fails { VideoError } {
     if duration > 3600 || c.rate.den > 1_000_000_000 { fail VideoError.InvalidTime }
     let playback = live
-    let at = ordinal.to_u64() * 1000 * c.rate.den / c.rate.num
     let total = duration.to_u64() * 1000 * c.rate.den / c.rate.num
     playback.take_air()
-    let _ = playback.advance(at)
+    let _ = playback.advance_frames(ordinal.to_u64(), c.rate)
     let end = total.saturating_mul(playback.speed_permille) / 1000
     let out = std.num.max(playback.in_duration_ms, end.saturating_sub(playback.out_duration_ms))
     if playback.out_duration_ms > 0 && playback.scene_time_ms >= out {
         playback.off_air()
         playback.phase_elapsed_ms = playback.scene_time_ms - out
+        playback.parts.phase = playback.parts.scene
     }
     playback
 }

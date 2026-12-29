@@ -11,6 +11,8 @@ pub const MAX_FEED_URL_BYTES: u64 = 2_048
 /// What a test shows of a source.
 pub const FEED_TEST_ROWS: u64 = 5
 pub const FEED_TEST_COLUMNS: u64 = 32
+/// How many elements of its title one mapping may hide.
+pub const MAX_FEED_ELEMENTS: u64 = 64
 
 /// One file or one HTTPS address, and how to read it.
 @derive(Eq, Show, std.Json)
@@ -34,7 +36,76 @@ pub struct FeedDeskSpec {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct FeedDeskBindField { pub field: u64, pub column: str, pub kind: str }
+@std.Json(deny_unknown_fields)
+pub struct FeedRuleScale {
+    pub multiply: i64 = 1
+    pub divide: i64 = 1
+    pub offset: i64 = 0
+    /// `reject`, `truncate` or `half_away`. Left out, it is `half_away` beside `format`, which says how many decimals
+    /// are kept, and `reject` without it.
+    @std.Json(omit_empty: true) pub rounding: Option<str> = .None
+}
+
+/// A number as text. Halves round away from zero: 2.5 becomes 3. The separators are one character each and are what
+/// stands here; no language decides them.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FeedRuleFormat { pub decimals: u32 = 0, pub thousands: str = "", pub point: str = "." }
+
+/// A date or time as text, such as `%d.%m.%Y` or `%H:%M`. Offsets are `Z` or `+02:00`. They do not follow daylight
+/// saving time: a show that runs over the change needs its new offsets by hand.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FeedRuleDate {
+    pub pattern: str
+    /// `iso`: `2026-12-28`, or with a time `2026-12-28T20:15:00+01:00`, where the seconds and the offset may be missing.
+    /// `seconds`: counted from 1970, in UTC. Nothing else is read, and nothing is guessed.
+    pub input: str = "iso"
+    /// The offset to show.
+    pub utc_offset: str = "Z"
+    /// That of a date with a time that names none. Left out, such a value is shown as it is written. A date without a
+    /// time is a day, and never moved.
+    @std.Json(omit_empty: true) pub source_offset: Option<str> = .None
+    /// For the names of days and months: `en` or `es`.
+    pub language: str = "en"
+}
+
+/// What happens to a value on its way to a title. The data feed file has the same words for its own mappings.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FeedRule {
+    pub trim: bool = false
+    pub blank_is_missing: bool = false
+    @std.Json(omit_empty: true) pub number: Option<FeedRuleScale> = .None
+    @std.Json(omit_empty: true) pub format: Option<FeedRuleFormat> = .None
+    @std.Json(omit_empty: true) pub date: Option<FeedRuleDate> = .None
+    pub case: str = "keep"
+    pub prefix: str = ""
+    pub suffix: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskBindField {
+    pub field: u64
+    pub column: str
+    pub kind: str
+    /// Shown when the value is missing, or wrong under a rule's `format` or `date`. For a number field, a whole number.
+    @std.Json(omit_empty: true) pub fallback: Option<str> = .None
+    @std.Json(omit_empty: true) pub rule: Option<FeedRule> = .None
+}
+
+/// Hides an element of the title by one cell of the row. The data feed file has the same words. The cell is off when it is
+/// empty, `false`, 0, an empty list or `off_word`; a column that the source does not have is empty.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FeedElementRule {
+    pub element: u64
+    pub column: str
+    /// `off` or `on`.
+    pub hide_when: str = "off"
+    /// Such as `no`. Letter case and spaces around it do not count.
+    @std.Json(omit_empty: true) pub off_word: Option<str> = .None
+}
 
 /// Maps one row of a source to the fields of one title.
 @derive(Eq, Show, std.Json)
@@ -49,6 +120,8 @@ pub struct FeedDeskBind {
     @std.Json(omit_empty: true) pub key: Option<str> = .None
     /// Whether the title is emptied when the row is gone. It keeps it otherwise.
     pub clear_when_missing: bool = false
+    /// Elements that the row hides or shows.
+    @std.Json(omit_empty: true) pub elements: Vec<FeedElementRule> = []
 }
 
 /// What may be added, and what has been. Names only.
@@ -120,12 +193,34 @@ pub fn FeedDeskSpec.validate(s: FeedDeskSpec) fails { WireError } {
     if s.interval_ms == 0 { fail bad_feed("interval_ms") }
 }
 
+/// The length of its words. What they mean is for the daemon to check, as in the data feed file.
+priv fn feed_rule_short(rule: FeedRule) -> bool {
+    let words = [rule.case.clone(), rule.prefix.clone(), rule.suffix.clone()].to_vec()
+    if rule.number is .Some(n) { words.push(n.rounding.clone() ?? "") }
+    if rule.format is .Some(f) {
+        words.push(f.thousands.clone())
+        words.push(f.point.clone())
+    }
+    if rule.date is .Some(d) {
+        for word in [d.pattern.clone(), d.input.clone(), d.utc_offset.clone(), d.source_offset.clone() ?? "", d.language.clone()] { words.push(word.clone()) }
+    }
+    !(words.any { w => w.len() > MAX_FEED_VALUE_BYTES })
+}
+
 pub fn FeedDeskBind.validate(b: FeedDeskBind) fails { WireError } {
     if !feed_desk_id(b.id) { fail bad_feed("mapping") }
     if !feed_desk_id(b.source) { fail bad_feed("source") }
     if b.input.value == 0 { fail bad_feed("input") }
     if b.fields.is_empty() || b.fields.len() > MAX_FEED_PREVIEW_FIELDS { fail bad_feed("fields") }
     for f in b.fields { if !feed_desk_text(f.column, MAX_FEED_COLUMN_BYTES) || !(f.kind is "text" | "number" | "color") { fail bad_feed("fields") } }
+    for f in b.fields {
+        if f.fallback is .Some(text) && text.len() > MAX_FEED_KEY_BYTES { fail bad_feed("fallback") }
+        if f.rule is .Some(rule) && !feed_rule_short(rule) { fail bad_feed("rule") }
+    }
+    if b.elements.len() > MAX_FEED_ELEMENTS { fail bad_feed("elements") }
+    for e in b.elements {
+        if e.element == 0 || !feed_desk_text(e.column, MAX_FEED_COLUMN_BYTES) || !(e.hide_when is "off" | "on") || !feed_optional(e.off_word, MAX_FEED_VALUE_BYTES) { fail bad_feed("elements") }
+    }
     if b.key_column.is_some() != b.key.is_some() || b.row.is_some() == b.key.is_some() { fail bad_feed("row") }
     if b.row is .Some(n) && n > MAX_FEED_ROW { fail bad_feed("row") }
     if !feed_optional(b.key_column, MAX_FEED_COLUMN_BYTES) || !feed_optional(b.key, MAX_FEED_KEY_BYTES) { fail bad_feed("key") }

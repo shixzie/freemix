@@ -32,6 +32,9 @@ pub shareable extern service PipewireSys {
     priv fn pws_event(count: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd";
     priv fn pws_futex(number: i64, word: u64, operation: i64, count: i64, second: i64, other: u64, what: i64) -> i64 = "syscall";
     priv fn pws_close(fd: i32) -> i32 = "close";
+    priv fn pws_socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    priv fn pws_control(fd: i32, command: i32, value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    priv fn pws_connect(fd: i32, @ptr address: [u8], size: u32) -> i32 fails { std.os.Errno } = "connect";
 }
 
 @derive(Copy, Eq, Show)
@@ -199,6 +202,9 @@ pub fn pipewire_map(fd: i32, offset: u64, size: u64, write: bool) -> PipewireMap
     PipewireMap { base, whole, at: base + offset - start, size }
 }
 
+/// A map of nothing: every read and write of it fails.
+pub fn pipewire_unmapped() -> PipewireMap { PipewireMap {} }
+
 pub fn PipewireMap.close(mut m: PipewireMap) needs { PipewireSys } {
     if !(std.os.target() is .Linux) { return }
     if m.base != 0 { let _ = PipewireSys.pws_unmap(m.base, m.whole) }
@@ -362,6 +368,56 @@ pub fn pipewire_wait(mut rows: Vec<PipewireWait>, timeout_ms: u64) needs { Pipew
         rows[i].writable = found & 4 != 0
         rows[i].closed = found & 0x38 != 0
     }
+}
+
+/// A connected stream socket. Unlike `std.sys.Unix.connect` it can be called from any task, and it never waits: a
+/// server whose queue is full answers `Blocked`.
+pub fn pipewire_dial(path: str) -> i32 needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
+    // struct sockaddr_un: AF_UNIX, then at most 107 bytes and a zero.
+    if path.is_empty() || path.len() > 107 { fail PipewireSysError.System { code: std.os.EINVAL } }
+    let address: Vec<u8> = []
+    address.push_u16_le(1)
+    address.push_bytes(std.bytes.of_str(path))
+    address.push(0)
+    // SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
+    let fd = PipewireSys.pws_socket(1, 0x8_0801, 0) catch { std.os.Errno { code } => fail pws_error(code) }
+    let size = address.len().to_u32()
+    let _ = PipewireSys.pws_connect(fd, address, size) catch {
+        std.os.Errno { code } => {
+            let _ = PipewireSys.pws_close(fd)
+            fail pws_error(code)
+        }
+    }
+    fd
+}
+
+/// An eventfd for `pipewire_signal` and `pipewire_signals`. Reading it never waits.
+pub fn pipewire_bell() -> i32 needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
+    PipewireSys.pws_event(0, 0x8_0800) catch { std.os.Errno { code } => fail pws_error(code) }
+}
+
+/// Memory without a file name that another process can map once it has the descriptor. Its size is sealed: were the
+/// other process able to shorten it, our next write would end this one.
+pub fn pipewire_memory(size: u64) -> i32 needs { PipewireSys } fails { PipewireSysError } {
+    if !(std.os.target() is .Linux) { fail PWS_ELSEWHERE }
+    // MFD_CLOEXEC and MFD_ALLOW_SEALING.
+    let fd = PipewireSys.pws_memfd(c"freemix", 3) catch { std.os.Errno { code } => fail pws_error(code) }
+    let _ = PipewireSys.pws_resize(fd, size.to_i64()) catch {
+        std.os.Errno { .. } => {
+            let _ = PipewireSys.pws_close(fd)
+            fail PipewireSysError.Memory
+        }
+    }
+    // F_ADD_SEALS with F_SEAL_SEAL, F_SEAL_SHRINK and F_SEAL_GROW.
+    let _ = PipewireSys.pws_control(fd, 1033, 7) catch {
+        std.os.Errno { .. } => {
+            let _ = PipewireSys.pws_close(fd)
+            fail PipewireSysError.Memory
+        }
+    }
+    fd
 }
 
 /// How often the eventfd was signalled since it was last read.

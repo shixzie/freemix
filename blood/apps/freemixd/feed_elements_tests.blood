@@ -1,0 +1,264 @@
+namespace freemixd_main
+
+// Elements of a title that a row hides, and who shows them again.
+
+priv const FE_RULES: str = "[{\"element\":4,\"column\":\"live\"},{\"element\":5,\"column\":\"status\",\"hide_when\":\"on\",\"off_word\":\"no\"}]"
+priv const FE_HEAD: str = "name,score,live,status\n"
+
+/// The title of `feed_show` with elements 4, 5 and 6; `hidden` is what an earlier run left.
+priv fn fe_show(hidden: Vec<u64> = []) -> freemix.engine.ShowState {
+    let show = feed_show(4, 9)
+    for id in [4u64, 5, 6] {
+        show.titles[0].runtime.scene.elements.push(freemix.titles.Element.new_shape(freemix.titles.ElementId.new(id), "Part ${id}",
+            freemix.titles.Bounds.new(0, 0, 8, 8), freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE)))
+    }
+    if hidden.is_empty() { return show }
+    show.titles[0].runtime.scene.hidden = hidden.map { id => freemix.titles.ElementId.new(id) }
+    show.inputs[0].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle", field_revision: 9,
+        fed_revision: .Some(9), hidden: hidden.clone(), hidden_by: .Some("lower") } })
+    show
+}
+
+priv fn fe_text(rules: str) -> str { std.text.replace(feed_text("live"), "\"row\":0", "\"row\":0,\"elements\":${rules}") }
+
+priv fn fe_launch(rules: str = FE_RULES) -> FeedLaunch fails { FeedManifestError } {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        plan_feeds(std.bytes.of_str(fe_text(rules)).view_of(), "/show.freemix", feed_logins())?
+    }
+}
+
+/// Pushes one row at `now`, and lets the worker map it.
+priv fn fe_push(mut desk: FeedDesk, launch: FeedLaunch, row: str, now: u64) needs { DataFeeds } {
+    let body = "${FE_HEAD}${row}\n"
+    let stamp = 6_000 + now
+    let _ = DataFeeds.push("live", stamp, feed_sign("live", stamp, body), std.bytes.of_str(body).view_of(), now, stamp)
+    feed_turn_at(mut desk, launch, now)
+    feed_turn_at(mut desk, launch, now + 100)
+}
+
+/// What the project says is hidden, which must be what the title draws.
+priv fn fe_hidden(core: freemix.control.ControlCore) -> (Vec<u64>, str) {
+    let show = core.show()
+    let .Some(.Title { title }) = show.inputs[0].saved_kind else { return ([], "no title") }
+    let live: Vec<u64> = show.titles[0].runtime.scene.hidden.map { id => id.value }
+    if live != title.hidden { return (live, "not saved") }
+    (live, title.hidden_by.clone() ?? "")
+}
+
+priv fn fe_name(core: freemix.control.ControlCore) -> str {
+    if core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) is .Some(.Text(name)) { name.clone() } else { "" }
+}
+
+test "data feeds: a row hides and shows elements in the commit of its fields" {
+    let held = HeldFeeds {}
+    let launch = fe_launch()?
+    provide { DataFeeds.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        let core = fd_core(fe_show())
+        DataFeeds.open_pushes(0)
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), core.show()))
+        fe_push(mut desk, launch, "Ana,3,0,NO", 1_000)
+        assert tick_feeds(mut core, mut held, 1_150) == 0
+        assert fe_hidden(core) == ([4], "lower") && fe_name(core) == "Ana" && core.revision() == 1
+        fe_push(mut desk, launch, "Ana,3,yes,break", 2_000)
+        assert tick_feeds(mut core, mut held, 2_150) == 0
+        assert fe_hidden(core) == ([5], "lower") && core.revision() == 2
+        fe_push(mut desk, launch, "Bo,3,1,", 3_000)
+        assert tick_feeds(mut core, mut held, 3_150) == 0
+        assert fe_hidden(core) == ([], "") && fe_name(core) == "Bo" && core.revision() == 3
+        // Nothing is left to show, so nothing more is written.
+        assert tick_feeds(mut core, mut held, 3_300) == 0 && core.revision() == 3
+    }
+}
+
+test "data feeds: elements that an earlier run hid stay until the first row, and those no rule names are shown" {
+    let held = HeldFeeds {}
+    let launch = fe_launch("[{\"element\":4,\"column\":\"live\"}]")?
+    provide { DataFeeds.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        let core = fd_core(fe_show([4, 5]))
+        DataFeeds.open_pushes(0)
+        assert tick_feeds(mut core, mut held, 100) == 0
+        assert fe_hidden(core) == ([4], "lower") && core.revision() == 1
+        // Its source says nothing for a long time.
+        for now in [5_000u64, 60_000, 600_000] {
+            feed_turn_at(mut desk, launch, now)
+            assert tick_feeds(mut core, mut held, now + 50) == 0
+        }
+        assert fe_hidden(core) == ([4], "lower") && core.revision() == 1
+    }
+}
+
+test "data feeds: a daemon without the data feed file shows what an earlier run hid, but not in a locked title" {
+    let held = HeldFeeds {}
+    provide { DataFeeds.Off, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = fd_core(fe_show([4, 6]))
+        core.engine.runtime_update { mut show => show.inputs[0].locked = true }
+        assert tick_feeds(mut core, mut held, 10) == 0 && fe_hidden(core) == ([4, 6], "lower")
+        core.engine.runtime_update { mut show =>
+            show.inputs[0].locked = false
+            show.project_locked = true
+        }
+        assert tick_feeds(mut core, mut held, 20) == 0 && fe_hidden(core) == ([4, 6], "lower") && core.revision() == 0
+        core.engine.runtime_update { mut show => show.project_locked = false }
+        assert tick_feeds(mut core, mut held, 30) == 0 && fe_hidden(core) == ([], "") && core.revision() == 1
+        assert tick_feeds(mut core, mut held, 40) == 0 && core.revision() == 1
+        // Only the elements change: the mark of the last row stays.
+        assert core.show().inputs[0].saved_kind is .Some(.Title { title }) && title.fed_revision == .Some(9)
+    }
+}
+
+test "data feeds: a mapping on hold keeps an element hidden, and one that ended shows it" {
+    let held = HeldFeeds {}
+    let launch = fe_launch()?
+    launch.run = 991
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        let core = fd_core(fe_show())
+        DataFeeds.open_pushes(0)
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), core.show()))
+        fe_push(mut desk, launch, "Ana,3,0,no", 1_000)
+        assert tick_feeds(mut core, mut held, 1_150) == 0 && fe_hidden(core) == ([4], "lower")
+        feed_turn_at(mut desk, launch, 1_250)
+        let hold = fd_order(core.show(), .Hold)?
+        assert fd_send(core.show(), .Graphics, hold).is_none()
+        fe_push(mut desk, launch, "Bo,4,1,yes", 2_000)
+        assert tick_feeds(mut core, mut held, 2_150) == 0
+        assert fe_hidden(core) == ([4], "lower") && fe_name(core) == "Ana" && fd_row(core.show())?.0 == .Held
+        let resume = fd_order(core.show(), .Resume { title_revision: core.show().titles[0].runtime.revision() })?
+        assert fd_send(core.show(), .Graphics, resume).is_none()
+        feed_turn_at(mut desk, launch, 2_300)
+        assert tick_feeds(mut core, mut held, 2_350) == 0 && fe_hidden(core) == ([5], "lower") && fe_name(core) == "Bo"
+        // Another title takes the place of this one: the mapping ends at its next write.
+        core.engine.runtime_update { mut show => show.inputs[0].generation += 1 }
+        fe_push(mut desk, launch, "Cy,4,0,yes", 3_000)
+        assert tick_feeds(mut core, mut held, 3_150) == 1
+        feed_turn_at(mut desk, launch, 3_300)
+        assert tick_feeds(mut core, mut held, 3_350) == 0 && fe_hidden(core) == ([], "") && fe_name(core) == "Bo"
+    }
+}
+
+test "data feeds: removing an added mapping shows what it hid, and a source that is gone does not" {
+    provide { std.sys.Env.Test, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        let launch = fa_launch()?
+        let held = HeldFeeds {}
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            let core = fd_core(fe_show())
+            let desk = FeedDesk {}
+            DataFeeds.open_pushes(0)
+            assert fa_add(core.show(), fa_file()) == .Kept { id: "extra" }
+            let bind = fa_bind()
+            for bad in ["[{\"element\":99,\"column\":\"live\"}]", "[{\"element\":4,\"column\":\"live\"},{\"element\":4,\"column\":\"name\"}]",
+                "[{\"element\":4,\"column\":\"live\",\"off_word\":\" \"}]"] {
+                bind.elements = std.json.decode<Vec<freemix.protocol.FeedElementRule>>(bad)?
+                assert fa_map(core.show(), bind) == .Refused { fault: .BadMapping }
+            }
+            bind.elements = [freemix.protocol.FeedElementRule { element: 4, column: "live" }]
+            assert fa_map(core.show(), bind) == .Kept { id: "low" }
+            let body = "name,score,live\nAna,3,false\n"
+            fa_turn(mut desk, launch, 1_000, body)
+            fa_turn(mut desk, launch, 1_200, body)
+            assert tick_feeds(mut core, mut held, 1_300) == 0 && fe_hidden(core) == ([4], "low") && fe_name(core) == "Ana"
+            fa_turn(mut desk, launch, 3_000, "gone")
+            fa_turn(mut desk, launch, 5_000, "gone")
+            assert tick_feeds(mut core, mut held, 5_100) == 0 && fe_hidden(core) == ([4], "low")
+            assert fa_drop(core.show(), "low", true) == .Kept { id: "low" }
+            assert tick_feeds(mut core, mut held, 5_200) == 0
+            assert fe_hidden(core) == ([], "") && fe_name(core) == "Ana"
+        }
+    }
+}
+
+test "data feeds: a preview says what a row does to elements, and changes nothing" {
+    let launch = fe_launch("[{\"element\":4,\"column\":\"live\"},{\"element\":5,\"column\":\"nowhere\"}]")?
+    launch.run = 992
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = fe_show([5])
+        DataFeeds.open_pushes(0)
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), show))
+        fe_push(mut desk, launch, "Ana,3,0,no", 1_000)
+        let ask = freemix.protocol.FeedDeskAsk.Preview { mapping: "lower", row: .None }
+        let _ = fd_ask(show, fd_caller(.Graphics), ask)
+        feed_turn_at(mut desk, launch, 1_300)
+        let .Some(msg) = fd_ask(show, fd_caller(.Graphics), ask) else { return assert false }
+        msg.validate()?
+        let .Preview { preview } = msg.reply else { return assert false }
+        assert preview.ready && preview.writes && preview.fields.len() == 2 && preview.more_fields == 0
+        assert preview.elements == [
+            freemix.protocol.FeedDeskElement { element: 4, name: "Part 4", status: "mapped", hides: .Some(true), hidden: false },
+            freemix.protocol.FeedDeskElement { element: 5, name: "Part 5", status: "fallback", hides: .Some(true), hidden: true }].to_vec()
+        // The missing column is no problem of a field.
+        assert fd_row(show)?.1.problems.is_empty()
+    }
+}
+
+test "data feeds: the launch file refuses elements that no title can have, and a hiding column is no key" {
+    for rules in ["[{\"element\":0,\"column\":\"live\"}]", "[{\"element\":4,\"column\":\"\"}]", "[{\"element\":4,\"column\":\"live\"},{\"element\":4,\"column\":\"score\"}]",
+        "[{\"element\":4,\"column\":\"live\",\"hide_when\":\"empty\"}]", "[{\"element\":4,\"column\":\"live\",\"off_word\":\"\"}]"] {
+        assert feed_problem(fe_text(rules)) is .Some(.Title { row: 1, problem: .Elements })
+    }
+    let many: Vec<freemix.protocol.FeedElementRule> = []
+    for id in 1..freemix.protocol.MAX_FEED_ELEMENTS + 2 { many.push(freemix.protocol.FeedElementRule { element: id, column: "live" }) }
+    assert feed_problem(fe_text(std.json.encode(many))) is .Some(.Title { row: 1, problem: .Elements })
+    assert feed_problem(fe_text("[{\"element\":4,\"column\":\"live\",\"when\":\"on\"}]")) is .Some(.Invalid)
+    assert FeedManifestError.Title { row: 1, problem: .Elements }.message().contains("hide_when")
+    let launch = fe_launch()?
+    assert launch.links[0].elements == [FeedElement { id: 4, empty: true }, FeedElement { id: 5, empty: false }].to_vec()
+    assert feed_key_column(launch.links[0], .Some("name")) == .Some("name") && feed_key_column(launch.links[0], .Some("live")).is_none()
+}
+
+test "data feeds: a row goes on without an element that the title has lost, and the desk says that it is missing" {
+    let held = HeldFeeds {}
+    let launch = fe_launch()?
+    launch.run = 993
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        // Element 5 is already gone at the start.
+        let show = fe_show()
+        show.titles[0].runtime.scene.elements = show.titles[0].runtime.scene.elements.filter { e => e.id.value != 5 }
+        let core = fd_core(show)
+        DataFeeds.open_pushes(0)
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), core.show()))
+        assert DataFeeds.report().mappings[0].state == "attached"
+        let gone = freemix.protocol.FeedDeskProblem { field: 0, status: "missing", element: .Some(5) }
+        assert fd_row(core.show())?.1.problems == [gone.clone()].to_vec()
+        fe_push(mut desk, launch, "Ana,3,0,yes", 1_000)
+        assert tick_feeds(mut core, mut held, 1_150) == 0
+        assert fe_hidden(core) == ([4], "lower") && fe_name(core) == "Ana"
+        // The other one goes too, and the words still follow.
+        core.engine.runtime_update { mut now =>
+            now.titles[0].runtime.scene.elements = now.titles[0].runtime.scene.elements.filter { e => e.id.value != 4 }
+            now.titles[0].runtime.scene.hidden = []
+        }
+        fe_push(mut desk, launch, "Bo,3,0,yes", 2_000)
+        assert tick_feeds(mut core, mut held, 2_150) == 0
+        assert fe_hidden(core) == ([], "") && fe_name(core) == "Bo"
+        feed_turn_at(mut desk, launch, 2_300)
+        let (state, detail) = fd_row(core.show())?
+        assert state == .Current && detail.more_problems == 0
+        assert detail.problems == [freemix.protocol.FeedDeskProblem { element: .Some(4), ..gone.clone() }, gone.clone()].to_vec()
+        let ask = freemix.protocol.FeedDeskAsk.Preview { mapping: "lower", row: .None }
+        let _ = fd_ask(core.show(), fd_caller(.Graphics), ask)
+        feed_turn_at(mut desk, launch, 2_400)
+        let .Some(msg) = fd_ask(core.show(), fd_caller(.Graphics), ask) else { return assert false }
+        msg.validate()?
+        let .Preview { preview } = msg.reply else { return assert false }
+        assert preview.writes && preview.elements == [freemix.protocol.FeedDeskElement { element: 4, name: "", status: "missing", hidden: false },
+            freemix.protocol.FeedDeskElement { element: 5, name: "", status: "missing", hidden: false }].to_vec()
+    }
+}
+
+test "data feeds: a title opens when its template file has lost an element that a feed hid" {
+    provide { Vetting.Off, std.sys.MemFs } {
+        anl_store(anl_template(2))?
+        let spec = anl_spec(.None)?
+        spec.hidden = [2, 77]
+        spec.hidden_by = .Some("lower")
+        let title = anl_load(freemix.types.InputId { value: 3 }, spec)?
+        assert title.runtime.scene.hidden == [freemix.titles.ElementId.new(2)].to_vec() && title.runtime.scene.fields.revision == 3
+    }
+}

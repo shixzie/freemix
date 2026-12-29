@@ -1,0 +1,11 @@
+namespace freemix_fx_host
+
+test "effects: a library that the system lacks is named, and is no missing OpenGL" {
+    if !std.os.linux() { return }
+    provide { std.Unsafe } { provide { freemix.dynlib.Loader } {
+        assert library_lines(["libc.so.6", "libnot-there.so.9"].to_vec()) == "libc.so.6 ok\nlibnot-there.so.9 missing\n"
+        assert (try system_library("libc.so.6")).is_ok()
+        let got = try system_library("libnot-there.so.9")
+        assert got is .Err(Stuck { what, code }) && what.starts_with("cannot load libnot-there.so.9: ") && code == freemix.effects.EXIT_GRAPHICS
+    } }
+}

@@ -73,6 +73,13 @@ pub enum SavedDesignShape { Rectangle, Ellipse }
 @derive(Copy, Eq, Show, std.Json)
 pub enum SavedDesignClockFormat { MinutesSeconds, MinutesSecondsTenths, MinutesSecondsCompact }
 
+/// Shows the ticker's one field. More fields in sequence would be a list here.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedDesignRoll {
+    /// Runs through one time and leaves the box empty, instead of repeating.
+    pub once: bool = false
+}
+
 @derive(Eq, Show, std.Json)
 pub enum SavedDesignKind {
     Text { field: Option<TitleFieldId>, runs: Vec<SavedDesignRun> }
@@ -80,7 +87,15 @@ pub enum SavedDesignKind {
     Shape { shape: SavedDesignShape, fill: SavedDesignColor, stroke: SavedDesignColor, stroke_px: u32, radius_px: u32 }
     /// Runs on title time, or on the named production clock.
     Clock { production: Option<str>, down: bool, start_value_ms: u64, starts_at_ms: u64, format: SavedDesignClockFormat }
-    Ticker { field: TitleFieldId, right: bool, speed: u32, gap_px: u32, starts_at_ms: u64 }
+    Ticker {
+        field: TitleFieldId
+        right: bool
+        speed: u32
+        gap_px: u32
+        starts_at_ms: u64
+        /// A credit roll: upward, wrapped at the box. Absent for a crawl.
+        @std.Json(omit_empty: true) roll: Option<SavedDesignRoll> = .None
+    }
     /// A still SVG drawing, kept as its own text.
     Drawing { svg: str }
 }
@@ -215,8 +230,9 @@ priv fn check_design_element(design: SavedTitleDesign, element: SavedDesignEleme
             if production is .Some(name) { design_name("design.elements.clock", name)? }
             design_range(start_value_ms <= 360_000_000, "design.elements.clock")?
         },
-        .Ticker { field, speed, gap_px, .. } => {
+        .Ticker { field, right, speed, gap_px, roll, .. } => {
             design_source(design, field, false, false)?
+            design_range(!right || roll.is_none(), "design.elements.ticker")?
             design_range(speed >= 1 && speed <= 100_000 && gap_px <= 4_096, "design.elements.ticker")?
         },
         .Drawing { svg } => check_design_drawing(svg)?,

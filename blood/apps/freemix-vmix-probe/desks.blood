@@ -134,6 +134,7 @@ priv layer ProbeEditors: freemix.ingress.Editors needs { freemix.ingress.Editors
 }
 
 priv struct GearState {
+    mute: bool = false
     orders: Vec<str> = []
     camera: Option<freemix.protocol.PtzControlRequest> = .None
     feed: freemix.protocol.FeedDeskMapping = vp_feed_row()
@@ -159,6 +160,9 @@ priv shareable service Gear {
     fn note(order: str)
     fn move_camera(request: freemix.protocol.PtzControlRequest)
     fn camera_order() -> Option<freemix.protocol.PtzControlRequest>
+    /// From now on the camera only tells that its orders were sent, as a USB camera may.
+    fn mute_camera()
+    fn camera_mute() -> bool
     fn feed() -> freemix.protocol.FeedDeskMapping
     fn set_feed(row: freemix.protocol.FeedDeskMapping)
     fn iso() -> (u64, bool)
@@ -268,6 +272,8 @@ priv layer NotedGear: Gear {
         }
     }
     fn camera_order() -> Option<freemix.protocol.PtzControlRequest> { state.with { s => s.camera.clone() } }
+    fn mute_camera() { state.with { mut s => s.mute = true } }
+    fn camera_mute() -> bool { state.with { s => s.mute } }
     fn feed() -> freemix.protocol.FeedDeskMapping { state.with { s => s.feed.clone() } }
     fn set_feed(row: freemix.protocol.FeedDeskMapping) { state.with { mut s => s.feed = row.clone() } }
     fn iso() -> (u64, bool) { state.with { s => (s.iso_take, s.iso_on) } }
@@ -282,7 +288,7 @@ priv layer NotedGear: Gear {
     fn reel(operation: freemix.protocol.ReelOperation) {
         state.with { mut s =>
             s.orders.push("${operation}")
-            if operation is .Set { spec } { s.reels = [freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .None, error: .None }] }
+            if operation is .Edit { edit } { s.reels = [freemix.protocol.ReelStatus { id: edit.reel, spec: edit.spec(), total_frames: .None, error: .None }] }
         }
     }
     fn reels() -> Vec<freemix.protocol.ReelStatus> { state.with { s => s.reels.clone() } }
@@ -343,7 +349,7 @@ priv layer GearShow: freemix.server.ShowHost needs { Gear, Desk } {
         -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> {
         .Ok(freemix.protocol.PtzDeskStatus {
             request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: Desk.revision(), run: 1, closing: false,
-            cameras: [freemix.protocol.PtzDeskCamera { input: vp_wire(1), generation: 1, epoch: 1, serial: 0, state: .Ready, resting: true,
+            cameras: [freemix.protocol.PtzDeskCamera { input: vp_wire(1), generation: 1, epoch: 1, serial: 0, state: .Ready, resting: !Gear.camera_mute(),
                 held: false, yours: false, recalling: .None, presets: 8, last: .None,
                 position: .Some(freemix.protocol.PtzDeskPosition { pan: 7, tilt: 8, zoom: .Some(9) }), settled: .Some(true) }],
         })
@@ -450,6 +456,7 @@ priv layer ProbeProduction: freemix.server.ProductionHost needs { freemix.server
     }
     fn input_playback() -> Vec<freemix.server.InputPlayback> { Desk.playback() }
     fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)> { Desk.kinds() }
+    fn vmix_note(line: str) { Gear.note(line) }
     fn playlist_running() -> bool { Desk.playlist() }
     fn show_facts() -> freemix.server.ShowFacts { Desk.facts() }
     fn trigger_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest) -> Option<freemix.protocol.TriggerEditMessage> {

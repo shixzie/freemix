@@ -103,6 +103,25 @@ fn PreviewBook.swap(mut book: PreviewBook, mix: u8) {
     }
 }
 
+/// The caller put a named source on Program. Preview gets what Program showed, and keeps its own if the source was there already.
+/// With `keep` it keeps its own too, unless the source stood on it.
+fn PreviewBook.take(mut book: PreviewBook, mix: u8, source: freemix.protocol.WireSecondaryMixSource, keep: bool) {
+    for row in mut book.rows {
+        if row.mix != mix { continue }
+        let there = row.program_known && row.program == .Some(source)
+        let kept = keep && !(row.preview_known && row.preview == .Some(source))
+        if !there && !kept {
+            row.preview = row.program
+            row.preview_known = row.program_known
+            row.preview_read = row.program_read
+        }
+        row.program = .Some(source)
+        row.program_known = true
+        row.program_read = false
+        row.own = true
+    }
+}
+
 /// The caller changed the mix, or something that they began will. 0: any mix.
 pub fn PreviewBook.lose(mut book: PreviewBook, mix: u8) {
     for row in mut book.rows {
@@ -119,6 +138,7 @@ pub fn PreviewBook.follow(mut book: PreviewBook, payload: freemix.protocol.Comma
         .SelectPreview { input } => book.put(1, .Input(input)),
         // The show names the destination of a transition as its Program from the start.
         .Cut | .Fade { .. } | .Transition { .. } => book.swap(1),
+        .TakeInput { input, keep_preview, .. } => book.take(1, .Input(input), keep_preview),
         .Bank { operation } => book.follow_bank(operation),
         .Playlist { operation: .Set { .. } | .Times { .. } } => {},
         // What these set going takes inputs by itself, now or later.
@@ -151,7 +171,10 @@ fn PreviewBook.follow_bank(mut book: PreviewBook, operation: freemix.protocol.Ba
     }
 }
 
-/// The mixes whose Preview the command puts on air. A T-bar is no take: it moves under the operator's hand.
+/// The mixes whose Preview the command puts on air. The start of a T-bar is one: it holds on to the picture that stands
+/// on Preview then, and every movement mixes that one in. While it is held nobody can change Preview, so its end is for
+/// the picture that it began with, unless another T-bar took its place meanwhile. A movement alone is no take.
+/// `TakeInput` names its picture, so it is good on every Preview.
 priv fn taken_mixes(payload: freemix.protocol.CommandPayload) -> Vec<u8> {
     let out: Vec<u8> = []
     match payload {
@@ -159,6 +182,8 @@ priv fn taken_mixes(payload: freemix.protocol.CommandPayload) -> Vec<u8> {
         .Bank { operation: .Stinger { .. } } => out.push(1),
         .Bank { operation: .SecondaryMixCut { number } } => out.push(number.number),
         .Bank { operation: .SecondaryMixTransition { number, .. } } => out.push(number.number),
+        .Bank { operation: .SecondaryMixStartTBar { number, .. } } => out.push(number.number),
+        .Bank { operation: .SecondaryMixCommitTBar { number } } => out.push(number.number),
         .Bank { operation: .MixStinger { targets, .. } } => for target in targets { out.push(target.number) },
         _ => {},
     }

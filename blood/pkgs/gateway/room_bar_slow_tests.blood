@@ -1,0 +1,63 @@
+namespace freemix.gateway
+
+// Orders to a held T-bar that wait for the disk (`RmSlow`) while others give theirs.
+
+priv fn rb_order(id: str, operation: freemix.protocol.BankCommand) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .None, deadline_ms: .None, payload: .Bank { operation: operation.clone() } }
+}
+
+/// The page's order is pressed while something else is at the disk, and `between` is ordered elsewhere before the page's turn
+/// comes. When the page asks again its look is still the show's, so the order goes out, behind them. The answer to it.
+priv fn rb_overtaken(server: http.TestServer, jar: str, key: str, n: u64, form: str, between: Vec<freemix.protocol.BankCommand>) -> RoomReply
+    needs { http.Exchange, RmDisk, freemix.ingress.Authority } {
+    let elsewhere = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Admin }
+    RmDisk.slow(true)
+    let first = mix_rival("first-${n}", .Bus { bus: freemix.protocol.WireBusId { value: 1 }, change: .Gain { gain_millidb: -(n.to_i32()) } })
+    assert (try freemix.ingress.Authority.submit(elsewhere, first)) is .Err(.Pending)
+    assert rm_do(server, jar, key, n, form).1.wait && RmDisk.held() == 1
+    for i in 0..between.len() { assert (try freemix.ingress.Authority.submit(elsewhere, rb_order("between-${n}-${i}", between[i]))) is .Err(.Pending) }
+    RmDisk.land_first()
+    assert rm_do(server, jar, key, n, "${form}&held=1").1.wait && RmDisk.held() == between.len() + 1
+    RmDisk.land()
+    RmDisk.slow(false)
+    let (_, reply) = rm_do(server, jar, key, n, "${form}&held=1")
+    assert !reply.wait
+    move reply
+}
+
+test "web room: an order to a T-bar that waited for the disk behind others is only for the T-bar and the place that its page saw" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
+        freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let number = freemix.protocol.WireMixNumber { number: 1 }
+            let cancel: freemix.protocol.BankCommand = .SecondaryMixCancelTBar { number }
+            let start: freemix.protocol.BankCommand = .SecondaryMixStartTBar { number, kind: .Wipe }
+            let elsewhere: freemix.protocol.BankCommand = .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: 3_000 } }
+            let program = rb_program()
+            assert rm_do(server, jar, key, 1, "op=bar-start&slot=1&kind=wipe").1.ok && rm_do(server, jar, key, 2, rb_form("bar-move", rb_seen(), 4_000)).1.ok
+            // Somebody cancels it and begins another one with the same picture.
+            for (n, op) in [(10u64, "bar-move"), (11, "bar-commit"), (12, "bar-cancel")] {
+                let hand = rb_seen()
+                let no = rb_overtaken(server, jar, key, n, rb_form(op, hand, 9_000), [cancel.clone(), start.clone()].to_vec())
+                let next = rb_seen()
+                assert !no.ok && no.why == room_other_bar().why && next.mix == 1 && next.at == 0 && next.began > hand.moved && rb_program() == program
+            }
+            // Another hand has moved it: this one lets go, and an end is for the T-bar wherever it stands.
+            let hand = rb_seen()
+            let no = rb_overtaken(server, jar, key, 13, rb_form("bar-move", hand, 9_000), [elsewhere.clone()].to_vec())
+            assert !no.ok && no.why == room_let_go().why && rb_seen().at == 3_000 && rb_seen().began == hand.began
+            // It is gone.
+            let gone = rb_overtaken(server, jar, key, 14, rb_form("bar-commit", rb_seen()), [cancel.clone()].to_vec())
+            assert !gone.ok && gone.why == room_no_bar().why && rb_seen().mix == 0 && rb_program() == program
+            assert rm_do(server, jar, key, 3, "op=bar-start&slot=1&kind=wipe").1.ok
+            assert rb_overtaken(server, jar, key, 15, rb_form("bar-commit", rb_seen()), [elsewhere.clone()].to_vec()).ok && rb_program() != program
+        } } }
+        } } }
+    }
+}

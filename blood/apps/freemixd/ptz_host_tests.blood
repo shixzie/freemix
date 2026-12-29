@@ -110,7 +110,7 @@ priv fn ph_look(core: freemix.control.ControlCore, now: u64) -> Option<freemix.p
 
 /// Waits for real time to pass, up to two seconds.
 priv fn ph_until_pan(speed: i32) -> bool needs { PhWire, std.tasks.Tasks } {
-    for _ in 0..1000 {
+    for _ in 0..30_000 {
         if PhWire.pan() == speed { return true }
         std.tasks.sleep(std.time.millis(2)) ?? ()
     }
@@ -184,7 +184,7 @@ test "ptz host: the worker ends a drive while no frame is made, and stops on the
                     defer worker.join_ok()
                     defer ptz_end(ending)
                     let ready = false
-                    for _ in 0..1000 {
+                    for _ in 0..30_000 {
                         if ph_look(core, ptz_now()) is .Some(c) && c.state == .Ready && c.resting {
                             ready = true
                             break

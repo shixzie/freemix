@@ -7,8 +7,9 @@ priv layer FeedTrial: freemix.data.ProviderTrial needs { Vetting } {
             .None => .None
             .Some(.Crashed) => .Some(.TrialFailed)
             .Some(.TooSlow) => .Some(.TrialSlow)
-            .Some(.Busy) => .Some(.TrialBusy)
-            .Some(.NoChecker) => .Some(.TrialMissing)
+            // Read again later, like any payload that found no free checker.
+            .Some(.Busy) | .Some(.Starved) => .Some(.TrialBusy)
+            .Some(.NoChecker) | .Some(.Unreadable) => .Some(.TrialMissing)
         }
     }
 }

@@ -263,6 +263,12 @@ priv fn x11_pointer(mut picture: Vec<u8>, area: X11Area, x: i64, y: i64, image: 
 
 // The root window of one screen, if its pixels are the usual ones.
 priv fn x11_root(b: [u8], screen: u64) -> u32 fails { X11Fault } {
+    let at = x11_screen_at(b, screen)?
+    std.bytes.load_u32_le(b, at)
+}
+
+// Where the greeting describes that screen.
+priv fn x11_screen_at(b: [u8], screen: u64) -> u64 fails { X11Fault } {
     if b.len() < 40 { fail X11Fault.Malformed }
     if b[30] != 0 { fail X11Fault.Unsupported }
     let formats = b[29].to_u64()
@@ -274,7 +280,7 @@ priv fn x11_root(b: [u8], screen: u64) -> u32 fails { X11Fault } {
     at += formats * 8
     for n in 0..screen + 1 {
         if at + 40 > b.len() { fail X11Fault.Malformed }
-        let root = std.bytes.load_u32_le(b, at)
+        let found = at
         let visual = std.bytes.load_u32_le(b, at + 32)
         let depth = b[at + 38]
         let depths = b[at + 39].to_u64()
@@ -293,7 +299,7 @@ priv fn x11_root(b: [u8], screen: u64) -> u32 fails { X11Fault } {
         }
         if n == screen {
             if depth != 24 || !usual { fail X11Fault.Unsupported }
-            return root
+            return found
         }
     }
     fail X11Fault.Malformed

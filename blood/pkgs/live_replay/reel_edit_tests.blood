@@ -204,6 +204,6 @@ test "reel guard: a library has room for more reels than a status lists" {
     assert guard_apply(mut reels, 9, .New, "x", [guard_clip(4, 1)]) == "" && reels.len() == 9
     assert guard_apply(mut reels, 8, guard_base(reels[7].clone()), "x", [guard_clip(5, 1)]) == ""
     let many: Vec<freemix.protocol.ReelClip> = []
-    for _ in 0..64 { many.push(guard_clip(4, 1)) }
+    for _ in 0..freemix.protocol.MAX_REEL_CLIPS { many.push(guard_clip(4, 1)) }
     for id in 1..=9 { assert guard_apply(mut reels, id, guard_base(reels[id - 1].clone()), "x", many) == "" }
 }

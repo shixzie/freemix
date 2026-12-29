@@ -46,9 +46,9 @@ test "cue authority: stale GO, nested writes and title permissions are checked b
         assert pc_accepted_revision(first) == 1 && control_submit_at(mut core, admin, go, 103)? == first
         let stop = live_cue("late", 0, .Stop { list: 1 })?
         assert control_submit_at(mut core, admin, stop, 104)? is .Rejected { reason: .Some(.RevisionConflict), .. }
-        assert live_cue_change(core, 0, 1) is .Some(s) && s.waiting is .Some(w) && w.due == .Frame { frame: 12 }
-        assert tick_control(mut core, 11, 110).show.titles[0].runtime.revision() == 0
-        let tick = tick_control(mut core, 12, 120)
+        assert live_cue_change(core, 0, 1) is .Some(s) && s.waiting is .Some(w) && w.due == .Frame { frame: 13 }
+        for frame in [11u64, 12] { assert tick_control(mut core, frame, 110).show.titles[0].runtime.revision() == 0 }
+        let tick = tick_control(mut core, 13, 120)
         assert tick.show.titles[0].runtime.revision() == 1 && core.revision() == 2
         assert live_cue_change(core, 1, 1) is .Some(s) && s.waiting.is_none()
         assert live_cue_change(core, 1, 2) is .Some(s) && s.played == [5]
@@ -64,15 +64,15 @@ test "cue authority: Confirm checks the held steps and a retry after the next ta
         assert pc_accepted_revision(control_submit_at(mut core, operator, go, 401)?) == 1
         let back = cc_recover()?
         let _ = tick_control(mut back, 100, 3333)
-        assert back.revision() == 1 && cc_held(back.show(), 1) == .Some(3)
+        assert back.revision() == 1 && cc_held(back.show(), 1) == .Some(4)
         let cmd = live_cue("confirm", 1, .Confirm { list: 1 })?
         cmd.deadline_ms = .Some(3340)
         assert refusal_of(control_submit_at(mut back, pc_caller(.Viewer), cmd, 3334)?) == "forbidden"
         let scoped = peer_command(operator, cmd)
         let ack = control_submit_at(mut back, operator, scoped, 3335)?
-        assert pc_accepted_revision(ack) == 2 && freemix.engine.next_cue_frame(back.show()) == .Some(103)
+        assert pc_accepted_revision(ack) == 2 && freemix.engine.next_cue_frame(back.show()) == .Some(104)
         assert control_submit_at(mut back, operator, scoped, 3350)? == ack
-        let _ = tick_control(mut back, 103, 3433)
+        let _ = tick_control(mut back, 104, 3433)
         assert back.revision() == 3 && cc_program(back.show()) == 4 && freemix.engine.next_cue_frame(back.show()).is_none()
         assert control_submit_at(mut back, operator, scoped, 3450)? == ack
         let last = cc_recover()?

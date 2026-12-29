@@ -79,7 +79,8 @@ priv fn guide_pair(mut g: GuideDesk, lists: GuideLists, page: Option<WindowPage>
 priv fn guide_effect_modes(mut g: GuideDesk, page: Option<WindowPage>, sheet: DesignerSheet, id: str) {
     for i in 0..sheet.modes.len() {
         let name = freemix.ui.guide_text("Effect ${i + 1} mode", "Modo del efecto ${i + 1}")
-        let what = freemix.ui.guide_text("Select the flip axes or the deinterlacing method.", "Elige los ejes de volteo o el método de desentrelazado.")
+        let what = freemix.ui.guide_text("Select the flip axes or the deinterlacing method. Motion adaptive is for interlaced pictures with fine detail that stand still or move fast. For slow vertical movement, such as a roll of credits, choose the top field. A still thin line on a slant can look broken with Motion adaptive.",
+            "Elige los ejes de volteo o el método de desentrelazado. Adaptativo es para imágenes entrelazadas con detalle fino que están quietas o se mueven deprisa. Para un movimiento vertical lento, como unos créditos que suben, elige el campo superior. Una línea fina, quieta e inclinada puede verse rota con Adaptativo.")
         let entry = GuideEntry { id: id.clone(), first: 0, count: 0, need: .Edit, name, what }
         guide_put(mut g, page, sheet.modes[i].view, .Some(entry))
     }
@@ -101,6 +102,9 @@ priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { Outp
     let s = b.panel.screens
     guide_pair(mut g, l, page, GUIDE_SCREEN_FIELDS, [s.slot, s.screen.view, s.source.view, s.guides.view, s.mode.view, s.scaling.view, s.hdr.view, s.projection.view])
     guide_bind(mut g, l, page, [s.edit.save, s.edit.reload, s.edit.clear])
+    let f = b.panel.fade
+    guide_pair(mut g, l, page, GUIDE_FADE_FIELDS, [f.output.view, f.change.view, f.frames])
+    guide_bind(mut g, l, page, [f.set])
 
     page = .Some(.Mixes)
     let m = b.mixes
@@ -213,16 +217,10 @@ priv fn guide_bind_natives(mut g: GuideDesk, l: GuideLists, p: NativePanes) need
     if opener < g.controls.len() { g.controls[opener].tip = false }
     for row in m.patch.buttons { guide_bind(mut g, l, page, [row.1]) }
     for mark in channel_patch_marks(m.patch) { guide_put(mut g, page, mark.0, guide_entry(l.fields, mark.1), mark.2) }
-    for i in 0..m.sheets.len() {
-        // One sheet for each section of a strip, then those of an aux and a group.
-        let count = MIXER_SECTIONS.len()
-        let target: MixerTarget = if i < count { .Strip(1) } else if i == count { .Aux(1) } else { .Group(1) }
-        let section: MixerSection = if i < count { MIXER_SECTIONS[i] } else { .Level }
-        let slots = mixer_slots(target, section)
-        for j in 0..std.num.min(slots.len(), m.sheets[i].controls.len()) {
-            let need: GuideNeed = if mixer_slot_renames(target, section, j) { .Edit } else { .Audio }
-            guide_put(mut g, page, m.sheets[i].controls[j].1, .Some(guide_slot("audio.setting", need, slots[j].name, slots[j].help)))
-        }
+    let sheets = mixer_desk_sheets()
+    for i in 0..std.num.min(sheets.len(), m.sheets.len()) {
+        let guides = mixer_sheet_guides(sheets[i].0, sheets[i].1)
+        for j in 0..std.num.min(guides.len(), m.sheets[i].controls.len()) { guide_put(mut g, page, m.sheets[i].controls[j].1, guides.get_cloned(j)) }
     }
 
     page = .Some(.Cues)
@@ -297,6 +295,7 @@ priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page
         .Routing => {
             if c.tag >= SAVE_ROUTE && c.tag <= LOAD_ROUTE { return guide_edit_reason(gate, b.panel.routes.edit) }
             if c.tag >= SAVE_SCREEN && c.tag <= LOAD_SCREEN { return guide_edit_reason(gate, b.panel.screens.edit) }
+            if c.tag == SET_FADE && gate.is_empty() && !b.panel.fade.issue.is_empty() { return b.panel.fade.issue.clone() }
             other
         }
         .Mixes => {
@@ -430,6 +429,7 @@ priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { Out
     guide_relist(mut b.panel.screens.hdr, l)
     guide_relist(mut b.panel.screens.projection, l)
     guide_relist(mut b.panel.screens.guides, l)
+    guide_relist(mut b.panel.fade.change, l)
     guide_relist(mut b.mixes.style, l)
     guide_relist(mut b.mixes.source, l)
     guide_relist(mut b.mixes.key, l)

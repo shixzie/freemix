@@ -157,7 +157,7 @@ test "lighting levels: what a person sets after the desk's level came counts, on
         assert LightingQueue.looks(5).is_none()
         // The desk opens strip 1 and sets its fader. Both wait.
         LightingQueue.offer([ll_order(1, false, 1), ll_gain(1, 90)], 1)
-        assert LightingQueue.looks(5) == .Some(LightingLook { faders: one.to_vec(), news: true })
+        assert LightingQueue.looks(5) == .Some(LightingLook { faders: one.to_vec(), controls: [(true, ll_strip(1)), (false, ll_strip(1))], news: true })
         LightingQueue.seen(5, one, [ll_level(1, 0, false)], false)
         assert LightingQueue.looks(5) is .Some(look) && !look.news
         // Somebody else changes something else.
@@ -244,22 +244,25 @@ test "lighting levels: the order in which things came counts, and not the order 
 }
 
 test "lighting levels: only a command that may set the same fader holds a level up" {
-    let faders: [freemix.automation.SurfaceFader] = [ll_strip(1), .Master]
+    let controls: [(bool, freemix.automation.SurfaceFader)] = [(true, ll_strip(1)), (true, .Master)]
     let by = freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Operator }
     let .Some(one) = surface_payload(ll_order(1, true, 1).command) else { assert false; return }
     let .Some(two) = surface_payload(ll_order(2, true, 1).command) else { assert false; return }
-    assert may_set_faders(by, surface_deck_command("person", .None, one), faders)
-    assert !may_set_faders(by, surface_deck_command("person", .None, two), faders)
-    assert !may_set_faders(by, surface_deck_command("person", .None, .Cut), faders)
-    assert may_set_faders(by, surface_deck_command("person", .None, .Undo { expected_edit: 1 }), faders)
+    assert may_set_faders(by, surface_deck_command("person", .None, one), controls)
+    // Nor does the gain of the same strip hold its mute up.
+    let .Some(gain) = surface_payload(ll_gain(1, 40).command) else { assert false; return }
+    assert !may_set_faders(by, surface_deck_command("person", .None, gain), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, two), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Cut), controls)
+    assert may_set_faders(by, surface_deck_command("person", .None, .Undo { expected_edit: 1 }), controls)
     // No plain edit of the show holds the desk up, not even one of the same strip's sound.
     let input = freemix.protocol.WireInputId { value: 1 }
-    assert !may_set_faders(by, surface_deck_command("person", .None, .Media { input, operation: .Play }), faders)
-    assert !may_set_faders(by, surface_deck_command("person", .None, .Mixer { operation: .Strip { input, change: .Pan { pan_bp: 10 } } }), faders)
-    assert !may_set_faders(by, surface_deck_command("person", .None, .SceneLifecycle { request: .Create { name: .None } }), faders)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Media { input, operation: .Play }), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .Mixer { operation: .Strip { input, change: .Pan { pan_bp: 10 } } }), controls)
+    assert !may_set_faders(by, surface_deck_command("person", .None, .SceneLifecycle { request: .Create { name: .None } }), controls)
     let desk = freemix.ingress.CallerContext { principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Audio }
-    assert may_set_faders(desk, surface_deck_command("lighting:1:1", .None, two), faders)
-    assert !may_set_faders(desk, surface_deck_command("surface:1:1", .None, two), faders)
+    assert may_set_faders(desk, surface_deck_command("lighting:1:1", .None, two), controls)
+    assert !may_set_faders(desk, surface_deck_command("surface:1:1", .None, two), controls)
 }
 
 test "lighting levels: a control that the show refuses is told of once until it works again" {

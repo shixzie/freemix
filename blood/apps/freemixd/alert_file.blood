@@ -75,6 +75,7 @@ pub struct AlertLaunch {
     /// Where vMix functions may write, if anywhere.
     pub files: Option<str> = .None
     pub stills_only: bool = false
+    pub file_limits: StationLimits = StationLimits {}
 }
 
 @derive(Copy, Eq, Show)

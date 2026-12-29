@@ -1,0 +1,61 @@
+namespace freemix_studio_main
+
+test "data feeds: Studio says in the list of a design which feed hides an element" {
+    let sheet = tplt_sheet(5)
+    sheet.hidden = [2]
+    sheet.hidden_by = .Some("scores")
+    sheet.elements[0].visible = false
+    let s = new_template_board_state(100)
+    tpl_sync(mut s, tplt_data(1, sheet))
+    s.list = .Elements
+    let texts: Vec<(str, str)> = []
+    for row in tpl_rows(s) { texts.push((tpl_row_text(s, row, .En), tpl_row_text(s, row, .Es))) }
+    // Front to back: 2, 3, 1.
+    assert texts == [("Text · hidden by the data feed scores", "Texto · oculto por la fuente de datos scores"), ("Clock", "Reloj"), ("Shape · hidden", "Forma · oculto")].to_vec()
+}
+
+test "data feeds: Studio's preview says what the row does to elements, and what has no room" {
+    let s = FeedPageState { mapping: "main" }
+    let p = fpt_preview("main", .None)
+    let kinds: Vec<(Option<bool>, bool)> = [(.Some(true), false), (.Some(true), true), (.Some(false), true), (.Some(false), false), (.None, true)]
+    for i in 0..kinds.len() {
+        p.elements.push(freemix.protocol.FeedDeskElement { element: i + 4, name: if i == 0 { "Badge" } else { "" }, status: "mapped", hides: kinds[i].0, hidden: kinds[i].1 })
+    }
+    let d = FeedPageData { online: true, preview: .Some(p) }
+    let lines = feed_page_preview_lines(s, d, 12).map { t => t.en.clone() }
+    assert lines == ["Home: “3”, now “2”", "Badge: will be hidden", "5: stays hidden", "6: will be shown again", "7: stays shown", "8: stays hidden"].to_vec()
+    let few = feed_page_preview_lines(s, d, 4)
+    assert few.len() == 4 && few[0].en == "Home: “3”, now “2”" && few[3].en == "and 3 more elements" && few[3].es == "y 3 elementos más"
+    let one = feed_page_preview_lines(s, d, 1)
+    assert one.len() == 1
+}
+
+test "data feeds: Studio says that the source has no such column, or the title no such element" {
+    let s = FeedPageState { mapping: "main" }
+    let p = fpt_preview("main", .None)
+    p.elements = [freemix.protocol.FeedDeskElement { element: 3, name: "Name", status: "mapped", hides: .Some(false), hidden: false },
+        freemix.protocol.FeedDeskElement { element: 4, name: "Badge", status: "fallback", hides: .Some(true), hidden: false },
+        freemix.protocol.FeedDeskElement { element: 5, name: "", status: "missing", hidden: false }]
+    let d = FeedPageData { online: true, preview: .Some(p) }
+    let lines = feed_page_preview_lines(s, d, 12)
+    assert lines.map { t => t.en.clone() } == ["Home: “3”, now “2”", "Badge: will be hidden · PROBLEM, the source has no such column",
+        "5: PROBLEM, the title has no such element", "Name: stays shown"].to_vec()
+    assert lines[1].es == "Badge: se ocultará · PROBLEMA, la fuente no tiene esa columna" && lines[2].es == "5: PROBLEMA, el título no tiene ese elemento"
+    // With little room the problem comes first.
+    assert feed_page_preview_lines(s, d, 4)[1].en.starts_with("Badge: will be hidden · PROBLEM")
+}
+
+test "data feeds: Studio counts the elements that the title has lost beside the fields" {
+    let row = fpt_mapping("main", .Current, 0, .None, 4)
+    let .Some(old) = row.detail.clone() else { return assert false }
+    let detail = old.clone()
+    detail.problems = [freemix.protocol.FeedDeskProblem { field: 0, status: "missing", element: .Some(5) }]
+    row.detail = .Some(detail.clone())
+    let s = FeedPageState { mapping: "main" }
+    let one = feed_page_place(s, FeedPageData { online: true, mappings: [row.clone()] })
+    std.test.assert_eq("English", one.en, "Source scores, row 1, 1 element that the title does not have")
+    std.test.assert_eq("Spanish", one.es, "Fuente scores, fila 1, 1 elemento que el título no tiene")
+    detail.problems.push(freemix.protocol.FeedDeskProblem { field: 2, status: "coercion" })
+    row.detail = .Some(detail)
+    assert feed_page_place(s, FeedPageData { online: true, mappings: [row] }).en.ends_with(", 1 element that the title does not have, 1 field with a problem")
+}

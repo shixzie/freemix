@@ -28,7 +28,7 @@ test "framed link pins the two inputs, survives a decline, consumes only exact r
         let link = attach(1, c, t.until)
         link.framed = true
         let rings: Vec<freemix.picture_ring.Ring> = []
-        let inputs = [source(), source()]
+        let inputs = [source(), inset()]
         inputs[0].data[1] = 23
         inputs[1].data[1] = 90
         let plan = c.plan(overlay())
@@ -69,7 +69,7 @@ test "framed link rejects identity, size, checksum, short body, supersession and
             let rings: Vec<freemix.picture_ring.Ring> = []
             let current = t
             assert link.hello() == .Ready
-            assert link.offer(mut rings, t, c.plan(overlay()), [source(), source()]) == .Pending
+            assert link.offer(mut rings, t, c.plan(overlay()), [source(), inset()]) == .Pending
             let event = Event.Pending
             for _ in 0..100 {
                 event = link.turn(mut rings, current)
@@ -82,7 +82,7 @@ test "framed link rejects identity, size, checksum, short body, supersession and
             let expected: Event = match fault { 0 | 1 => .Mismatch, 2 => .BadSum, 3 => .Lost, 4 => .Superseded, _ => .Late }
             assert event == expected && link.remove() is .None
             assert link.reply.is_empty() && link.send.is_empty() && link.bodies.is_empty()
-            assert link.offer(mut rings, t, c.plan(overlay()), [source(), source()]) == .Busy
+            assert link.offer(mut rings, t, c.plan(overlay()), [source(), inset()]) == .Busy
         } }
     }
 }

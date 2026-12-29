@@ -49,7 +49,7 @@ priv fn stick_select(mut stick: CameraStick, s: DeckSession, input: u64, now: u6
     if !s.ptz.fresh || s.sent.is_some() || s.ptz.motion.is_some() { return }
     let .Some(target) = stick_target(s, input, now) else { return }
     let .Some(c) = camera_row(s, input) else { return }
-    if !c.resting || c.held { return }
+    if !c.idle() || c.held { return }
     if !freemix.devices.Gamepad.select_one() { stick.interrupted = true; return }
     stick = CameraStick { target: .Some(target), last_ms: now }
 }

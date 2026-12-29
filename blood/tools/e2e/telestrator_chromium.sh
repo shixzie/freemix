@@ -6,6 +6,7 @@ set -eu
 : "${FM_BIN:?}" "${FM_WORK:?}"
 umask 077
 for tool in chromium python3; do command -v "$tool" >/dev/null || { echo "FAIL $tool is missing"; exit 1; }; done
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 probe="$FM_BIN/freemix-tele-probe"
 [ -x "$probe" ] || { echo "FAIL freemix-tele-probe is not built"; exit 1; }
 trap 'pkill -KILL -f "$probe" 2>/dev/null || true; pkill -KILL -f "$FM_WORK/run-.*\.profile" 2>/dev/null || true' EXIT

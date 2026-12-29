@@ -1,0 +1,131 @@
+namespace freemixd_main
+
+priv fn mov_formats(codec: str, depth: Option<u64> = .None) -> RecorderFormats fails { freemix.daemon_arguments.ArgError } {
+    let words = ["--record-codec=${codec}"].to_vec()
+    if depth is .Some(bits) { words.push("--record-depth=${bits}") }
+    take_recorder_formats(words)?.1
+}
+
+/// As `prepare_recorder` makes it before the format is applied.
+priv fn mov_spec(path: str) -> freemix.live_sink.SinkSpec fails { MediaError } {
+    let spec = freemix.live_sink.SinkSpec { target: file_target(path, false, 1)?, width: 320, height: 180, fps_num: 30, fps_den: 1 }
+    if spec.target is .File { container, .. } && container.managed() { spec.recording = .Some(freemix.live_sink.RecordPlan {}) }
+    move spec
+}
+
+priv fn mov_answer(path: str, formats: RecorderFormats, color: freemix.types.ColorMetadata = freemix.types.BT709_LIMITED) -> str fails { MediaError } {
+    let spec = mov_spec(path)?
+    match (try apply_recorder_format(mut spec, 1, formats, false, color)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "recorder format: MOV slots report the profile, both depths and an estimate from the codec's own rate" {
+    let launch = opt_serve(iso_args(["--native-media", "--record-program=/takes/a.mov", "--record-program-2=/takes/b.mov",
+        "--record-codec=prores-hq", "--record-codec-2=dnxhr-hqx", "--record-segment-seconds=2",
+        "--record-track=Host=master.l", "--record-track-codec=pcm"]))?
+    let .Some(config) = launch.native else { assert false; return }
+    let project = default_demo_project()?
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 320, height: 180 }
+    project.settings.frame_rate = freemix.types.FPS_30
+    project.settings.video.rate = freemix.types.FPS_30
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    let desk = SessionDesk {}
+    let log = freemix.record.SessionLog.begin("movies", 0, 0, 0, 30, 1) ?? fail MediaError { message: "clock" }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/takes")?
+        for (n, codec, encoder, kbps) in [(1u64, "prores-hq", "prores_ks", 6_480u64), (2, "dnxhr-hqx", "dnxhd", 6_151)] {
+            prepare_recorder(mut live, mut show, project, config, n, "/takes", launch.recorder_formats, launch.record_tracks)?
+            let slot = live.destinations[n - 1]
+            assert slot.spec.recording is .Some(_)
+            let .Some(status) = slot.status.format else { assert false; return }
+            assert status.codec == codec && status.encoder == encoder && status.container == "mov" && status.fit == "source"
+            assert status.depth == .Some(10) && status.mix_depth == .Some(8) && status.color == .Some("sdr") && status.video_kbps == 0 && status.audio_kbps == 2304
+            let text = std.json.encode(status)
+            assert text.contains("\"codec\":\"${codec}\"") && text.contains("\"container\":\"mov\"") && text.contains("\"mix_depth\":8")
+            assert std.json.decode<RecorderFormatStatus>(text)? == status
+            assert recorder_format_line(n, status).ends_with("\tdepth=10\tcolor=sdr\tmix_depth=8")
+            assert recording_bps(slot) == (kbps + 2304 + (if n == 1 { 1152 } else { 0 })) * 1000
+            open_session_slot(mut desk, mut log, .Recorder { slot: n - 1, handle: n }, .Program { recorder: n }, slot.spec, "Program", 0)
+            log.show(n - 1)
+            log.note(n - 1, 0, false, false)
+        }
+    }
+    let manifest = log.manifest("/takes", false)
+    assert manifest.files.len() == 2
+    for i in 0..2 {
+        let file = manifest.files[i]
+        // The names that a reader of the files finds in them.
+        assert file.video is .Some(v) && v.codec == (if i == 0 { "prores" } else { "dnxhd" })
+        let .Some(audio) = file.audio else { assert false; return }
+        assert audio.len() == 2 - i
+        for track in audio { assert track.codec == "pcm_s24le" }
+    }
+}
+
+test "recorder format: a MOV and its codec are asked for together, and what does not fit is named" {
+    for codec in ["prores-lt", "prores", "prores-hq", "dnxhr-hqx"] {
+        let formats = mov_formats(codec)?
+        assert mov_answer("/rec/a.mov", formats)? == ""
+        for path in ["/rec/a.mkv", "/rec/a.mp4"] { assert mov_answer(path, formats)? == "destination 1: ${codec} is offered only for .mov recordings" }
+        assert mov_answer("/rec/a.mov", mov_formats(codec, .Some(8))?)? == "destination 1: ${codec} records 10 bits; leave out the depth to record an 8-bit mix"
+        let color = freemix.types.BT709_LIMITED
+        color.transfer = .Hlg
+        assert mov_answer("/rec/a.mov", formats, color)? == "destination 1: ${codec} requires a limited-range BT.709 project"
+        let spec = mov_spec("/rec/a.mov")?
+        assert (try apply_recorder_format(mut spec, 1, formats, true)) is .Err(e) && e.message.contains("requires software encoding")
+        spec.tracks = record_sink_tracks(rtd_requests(["--record-track", "Host=master.l"])?.first)
+        assert (try apply_recorder_format(mut spec, 1, formats, false)) is .Err(e) && e.message.contains("PCM")
+        assert opt_error(iso_args(["--native-media", "--record-program=a.mov", "--record-codec=${codec}", "--record-bitrate-kbps=6000"])).contains("sets its own")
+    }
+    assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hq")?)? == "" && mov_answer("/rec/a.mkv", mov_formats("dnxhr-hq")?)? == ""
+    let takes = "destination 1: a .mov recording takes prores-lt, prores, prores-hq, dnxhr-hq or dnxhr-hqx"
+    assert mov_answer("/rec/a.mov", RecorderFormats {})? == takes
+    for codec in ["h264", "hevc", "ffv1", "ffv1-422", "mpeg2-422"] { assert mov_answer("/rec/a.mov", mov_formats(codec)?)? == takes }
+    for codec in ["prores-4444", "ProRes", "prores_ks", "dnxhr"] {
+        assert rf_refusal(["--record-codec=${codec}"]) == "--record-codec expects h264, hevc, ffv1, ffv1-422, dnxhr-hq, mpeg2-422, prores-lt, prores, prores-hq or dnxhr-hqx"
+    }
+    assert !iso_flag("--record-iso-codec", "prores")
+}
+
+test "recorder format: a 10-bit mix is recorded in its own colours and no lower depth is reported" {
+    for (color, sink, word) in [(freemix.types.BT709_LIMITED, freemix.live_sink.SinkDeep.Sdr, "sdr"),
+        (freemix.live_video.DEEP_HLG, .Hlg, "hlg"), (freemix.live_video.DEEP_PQ, .Pq, "pq")] {
+        let spec = mov_spec("/rec/a.mov")?
+        apply_recorder_format(mut spec, 1, mov_formats("prores", .Some(10))?, false, color)?
+        assert spec.deep == .Some(sink)
+        let .Some(status) = recorder_format_status(spec) else { assert false; return }
+        assert status.depth == .Some(10) && status.color == .Some(word.clone()) && status.mix_depth.is_none()
+        assert !std.json.encode(status).contains("mix_depth") && recorder_format_line(1, status).ends_with("\tdepth=10\tcolor=${word}")
+    }
+    // FFmpeg cannot mark a DNxHR picture as anything but BT.709.
+    assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hqx", .Some(10))?)? == ""
+    for color in [freemix.live_video.DEEP_HLG, freemix.live_video.DEEP_PQ] {
+        assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hqx", .Some(10))?, color)?
+            == "destination 1: dnxhr-hqx records BT.709 only, because FFmpeg cannot mark its pictures as HLG or PQ; use prores-lt, prores or prores-hq for this show"
+        assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hqx")?, color)? == "destination 1: dnxhr-hqx requires a limited-range BT.709 project"
+    }
+    // DNxHR HQ has 8 bits, and a 10-bit mix must not be cut down to them without a word.
+    assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hq", .Some(10))?)? == "destination 1: dnxhr-hq requires 8 bits at the size of the show"
+}
+
+test "recorder format: the later files of a MOV recorder keep its ending" {
+    assert file_target("/takes/a.mov", true, 1)? == .File { path: "/takes/a.mov", container: .Mov, wav: .Some("/takes/a.wav") }
+    assert file_target("/takes/a.mov", true, 12)? == .File { path: "/takes/a-012.mov", container: .Mov, wav: .Some("/takes/a-012.wav") }
+    assert (try file_target("/takes/a.avi", false, 1)) is .Err(e) && e.message == "recording path must end in .mp4, .mkv or .mov"
+}
+
+test "recorder format: a second disk is taken for a MOV as for an MP4, and for nothing else" {
+    let args = iso_args(["--native-media", "--record-program=/takes/a.mov", "--record-codec=prores", "--record-program-2=/takes/b.mp4", "--record-fallback-dir=/spare"])
+    let options = opt_serve(args.clone())?
+    let .Some(config) = options.native else { assert false; return }
+    assert recording_fallback(config, "/") == .Some("/spare")
+    let project = default_demo_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    prepare_recorder(mut live, mut show, project, config, 1, "/takes", options.recorder_formats, options.record_tracks)?
+    assert live.destinations[0].spec.recording == .Some(freemix.live_sink.RecordPlan { fallback: .Some("/spare"), minimum_free: SPACE_FLOOR })
+    for name in ["/takes/a.mkv", "/takes/a.avi", "/takes/amov"] {
+        let other = iso_args(["--native-media", "--record-program=${name}", "--record-fallback-dir=/spare"])
+        assert opt_error(other) == "--record-fallback-dir requires .mp4 or .mov recording outputs"
+    }
+}

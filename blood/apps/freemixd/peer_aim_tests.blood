@@ -46,3 +46,80 @@ test "peer desk: a take in the queue goes on air only with the Preview of its pr
         }
     }
 }
+
+/// Lets the disk write until nobody waits for it any more, `turns` times at most. A writer without a job would sleep for good.
+priv fn aim_land(mut disk: freemix.persistence.JournalWriter, turns: u64) -> bool
+    needs { freemix.persistence.JournalLane, std.sys.Fs, DaemonMaintenance, freemix.ingress.Authority } {
+    for _ in 0..turns {
+        if freemix.ingress.Authority.waiting().is_none() { return true }
+        if !disk.turn() { return false }
+        let _ = DaemonMaintenance.journal_turn(false)
+    }
+    freemix.ingress.Authority.waiting().is_none()
+}
+
+test "peer desk: an order to a T-bar in the queue is only for the T-bar and the place that its page saw" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("bar-aim.freemix")?
+        let config = control_config_for(daemon_options("bar-aim.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "bar-aim.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let other = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Operator }
+                let page = freemix.ingress.CallerContext { web: true, ..pdt_admin() }
+                let disk = freemix.persistence.JournalWriter.new()
+                let number = freemix.protocol.WireMixNumber { number: 1 }
+                let start: freemix.protocol.CommandPayload = .Bank { operation: .SecondaryMixStartTBar { number, kind: .Wipe } }
+                let commit: freemix.protocol.CommandPayload = .Bank { operation: .SecondaryMixCommitTBar { number } }
+                let cancel: freemix.protocol.CommandPayload = .Bank { operation: .SecondaryMixCancelTBar { number } }
+                let place: freemix.protocol.CommandPayload = .Bank { operation: .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: 9_000 } } }
+                let near: freemix.protocol.CommandPayload = .Bank { operation: .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: 3_000 } } }
+                freemix.persistence.JournalLane.begin()
+                freemix.persistence.ProjectPersistence.frame(1_000_000)
+                assert (try freemix.ingress.Authority.submit(other, bun_command("start", "start", start))) is .Err(.Pending)
+                let started = aim_land(mut disk, 16)
+                std.test.assert_eq("the start of the T-bar: nobody waits for the disk after 16 turns", "${started}", "true")
+                let program = freemix.ingress.Authority.snapshot()?.desired_program
+                let preview = freemix.ingress.Authority.snapshot()?.desired_preview
+                // In each round the orders of others lie before the page's in the queue, and all are given while its look is
+                // still the show's. The first of each round only keeps the disk busy.
+                for (round, before, orders, codes) in [
+                    ("a", [cancel.clone(), start.clone()].to_vec(), [place.clone(), commit.clone(), cancel.clone()].to_vec(), ["tbar_replaced", "tbar_replaced", "tbar_replaced"].to_vec()),
+                    ("b", [near.clone()].to_vec(), [place.clone()].to_vec(), ["tbar_moved"].to_vec()),
+                    ("c", [near.clone(), cancel.clone()].to_vec(), [place.clone(), commit.clone()].to_vec(), ["no_tbar", "no_tbar"].to_vec()),
+                    // Two people press Finish: the second finds no T-bar, and the picture that it wanted is on air.
+                    ("d", [commit.clone()].to_vec(), [commit.clone(), cancel.clone()].to_vec(), ["no_tbar", "no_tbar"].to_vec()),
+                ] {
+                    if round == "d" {
+                        assert (try freemix.ingress.Authority.submit(other, bun_command("again", "again", start))) is .Err(.Pending)
+                        let again = aim_land(mut disk, 16)
+                        std.test.assert_eq("the second start: nobody waits for the disk after 16 turns", "${again}", "true")
+                    }
+                    let bars = DaemonMaintenance.room_bars()
+                    assert bars.len() == 1
+                    let (began, moved) = (bars[0].began, bars[0].moved)
+                    assert (try freemix.ingress.Authority.submit(other, bun_command("black-${round}", "black-${round}", .SetFadeToBlack { active: round != "b" && round != "d", duration_frames: 1 }))) is .Err(.Pending)
+                    for i in 0..before.len() { assert (try freemix.ingress.Authority.submit(other, bun_command("${round}-${i}", "${round}-${i}", before[i]))) is .Err(.Pending) }
+                    for i in 0..orders.len() {
+                        let sender = freemix.ingress.CallerContext { bar: .Some(freemix.ingress.BarAim { began, moved: if i == 0 { .Some(moved) } else { .None } }), ..page }
+                        assert (try freemix.ingress.Authority.submit(sender, bun_command("page-${round}-${i}", "page-${round}-${i}", orders[i]))) is .Err(.Pending)
+                    }
+                    let landed = aim_land(mut disk, 16)
+                    std.test.assert_eq("round ${round}: nobody waits for the disk after 16 turns", "${landed}", "true")
+                    for i in 0..orders.len() {
+                        let said = try freemix.ingress.Authority.outcome(page, bun_command("page-${round}-${i}", "page-${round}-${i}", orders[i]), false)
+                        assert said is .Ok(.Rejected { code, .. }) && code == codes[i]
+                    }
+                    let now = DaemonMaintenance.room_bars()
+                    if round == "a" { assert now.len() == 1 && now[0].began > moved && now[0].at == 0 }
+                    if round == "b" { assert now.len() == 1 && now[0].began == began && now[0].at == 3_000 }
+                    if round == "c" || round == "d" { assert now.is_empty() }
+                    let on_air = freemix.ingress.Authority.snapshot()?.desired_program
+                    assert on_air == if round == "d" { preview } else { program }
+                }
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}

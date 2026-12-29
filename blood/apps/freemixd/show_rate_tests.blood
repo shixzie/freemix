@@ -1,0 +1,6 @@
+namespace freemixd_main
+
+test "show rate: the audio plug-in protocol has the show's longest block and rate" {
+    assert freemix.plugins.AUDIO_PLUGIN_MAX_FRAMES == freemix.types.SHOW_SOUND_BLOCK
+    assert freemix.plugins.AUDIO_PLUGIN_RATE.to_u64() == freemix.types.SHOW_SOUND_RATE
+}

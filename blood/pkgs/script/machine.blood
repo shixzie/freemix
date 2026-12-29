@@ -1072,12 +1072,10 @@ priv fn build_action(
                 ClockOperation.Set(args.integer("a clock value in nanoseconds", std.i64.MIN, std.i64.MAX)?)
             } else if operation_word == "adjust" {
                 ClockOperation.Adjust(args.integer("an amount in nanoseconds", std.i64.MIN, std.i64.MAX)?)
-            } else if operation_word == "preset" {
-                ClockOperation.SetPreset(args.integer("a clock value in nanoseconds", std.i64.MIN, std.i64.MAX)?)
             } else {
                 return Result.Err(runtime(
                     at,
-                    "unknown clock operation ${operation_word}; use start, pause, reset, set, adjust, or preset",
+                    "unknown clock operation ${operation_word}; use start, pause, reset, set or adjust",
                 ))
             }
             if !operation.is_valid() {

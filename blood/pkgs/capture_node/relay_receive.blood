@@ -3,6 +3,13 @@ namespace freemix.capture_node
 // The receiving end, inside the studio. Choices are kept by input, so a node
 // that drops out and returns resumes on the same input with the same tally.
 
+/// The longest pause before a node that leaves a question for a source without
+/// an answer is asked again. It starts with `retry_ms`.
+priv const RELAY_ASK_AGAIN_MS: u64 = 30_000
+/// Ended streams of one node that wait for its word, once it left a question
+/// without an answer. What it still sends for an older one breaks the protocol.
+priv const RELAY_UNANSWERED: u64 = 32
+
 pub struct RelayDeskConfig {
     pub listen: BrokerEndpoint
     pub engine: EngineIdentity
@@ -26,6 +33,8 @@ pub struct RelayChoice {
 @derive(Eq, Show)
 pub enum RelayDeskEvent {
     Live { input: u64, format: Option<freemix.io.CaptureFormat>, sound: Option<RelaySound> }
+    /// The sound of a live camera begins or ends; its picture goes on.
+    Sounds { input: u64, sound: Option<RelaySound> }
     /// Show the loss slate and drop queued media.
     Down { input: u64, reason: RelayStop }
     Picture { input: u64, frame: freemix.types.RawVideo }
@@ -45,6 +54,8 @@ pub enum RelayPresence {
     Revoked
     /// Its grant was removed or changed.
     Denied
+    /// It is granted, but speaks another version of the relay protocol.
+    Version
 }
 
 /// Holds no key, name or address, so it can go into public health.
@@ -53,6 +64,9 @@ pub struct RelayReport {
     pub input: u64
     pub node: RelayPresence = .Connecting
     pub live: bool = false
+    /// Live, but the sound that the input wants is not there: the node has
+    /// none, or a camera's microphone has sent nothing for 2 s.
+    pub without_sound: bool = false
     pub refused: Option<RelayStop> = .None
     pub opens: u64 = 0
     pub pictures: u64 = 0
@@ -93,10 +107,23 @@ priv struct RelayWant {
     format: Option<freemix.io.CaptureFormat> = .None
     sound: Option<RelaySound> = .None
     retry_ns: u64 = 0
+    /// When `stream` was asked for, and how often in a row nothing came back.
+    asked_ns: u64 = 0
+    unanswered: u64 = 0
+    /// The node was asked for the sound of a stream that came without one, and
+    /// when it may be asked again.
+    listening: bool = false
+    listen_ns: u64 = 0
     next_picture: u64 = 0
     next_sound: u64 = 0
     picture_pts: Option<u64> = .None
     sound_pts: Option<u64> = .None
+    /// A camera's microphone sends all the time. A screen or an application
+    /// that plays nothing may send nothing.
+    steady: bool = false
+    /// When the sound was agreed on or last came.
+    sound_ns: u64 = 0
+    quiet: bool = false
     /// The newest compressed picture, and whether an earlier one is being
     /// decoded: they stay in order.
     held: Option<RelayDecode> = .None
@@ -129,12 +156,18 @@ priv struct RelayPeer {
     asked_ns: u64 = 0
     /// It sent something that is not a picture.
     broken: bool = false
+    /// It takes nothing, and a message to it was lost.
+    choked: bool = false
     speaker: bool = false
+    speaker_short: Option<u64> = .None
     returns: u64 = 0
 }
 
 @derive(Eq)
 priv struct RelaySeat { node_id: str, generation: u64, turned_away: Option<RelayFault> = .None }
+
+/// So long may a camera's microphone send nothing before it counts as missing.
+priv const RELAY_QUIET_NS: u64 = 2_000_000_000
 
 pub struct RelayDesk {
     priv config: RelayDeskConfig
@@ -204,6 +237,7 @@ pub fn RelayDesk.report(d: RelayDesk, input: u64) -> Option<RelayReport> {
         if w.input != input { continue }
         let report = w.report
         report.node = d.presence(w.choice.node_id)
+        report.without_sound = w.report.live && w.choice.sound && (w.sound.is_none() || w.quiet)
         return .Some(report)
     }
     .None
@@ -217,6 +251,7 @@ priv fn RelayDesk.presence(d: RelayDesk, node_id: str) -> RelayPresence {
         if s.node_id != node_id { continue }
         if s.turned_away == .Some(.Revoked) { return .Revoked }
         if s.turned_away == .Some(.Denied) { return .Denied }
+        if s.turned_away == .Some(.Version) { return .Version }
     }
     .Connecting
 }
@@ -259,10 +294,11 @@ priv fn relay_peer(d: RelayDesk, conn: u64) -> Option<u64> {
     .None
 }
 
-/// A full queue shows as a stall at the next write.
+/// A node whose queue is full misses this, so the next `pump` cuts it off. It
+/// comes back by itself and is then told everything anew.
 priv fn relay_say_node(mut d: RelayDesk, peer: u64, message: RelayToNode) {
     let json = std.json.encode(message)
-    let _ = try relay_put_control(mut d.peers[peer].lane, json)
+    if (try relay_put_control(mut d.peers[peer].lane, json)).is_err() { d.peers[peer].choked = true }
 }
 
 priv fn relay_send_tally(mut d: RelayDesk, want: u64) {
@@ -279,6 +315,8 @@ priv fn relay_down(mut d: RelayDesk, want: u64, reason: RelayStop) {
     d.wants[want].stream = 0
     d.wants[want].conn = 0
     d.wants[want].report.live = false
+    d.wants[want].listening = false
+    d.wants[want].listen_ns = 0
     d.wants[want].held = .None
     d.wants[want].decoding = false
     d.wants[want].report.latency_us = .None
@@ -294,27 +332,70 @@ priv fn relay_unwant(mut d: RelayDesk, want: u64, reason: RelayStop) {
     relay_down(mut d, want, reason)
 }
 
+/// Takes back a question that the node left without an answer, and waits a
+/// little longer each time before the next.
+priv fn relay_unanswered(mut d: RelayDesk, want: u64, now_ns: u64) {
+    let conn = d.wants[want].conn
+    relay_unwant(mut d, want, .Link)
+    d.wants[want].report.refused = .Some(.Link)
+    d.wants[want].unanswered += 1
+    let pause = BackoffPolicy { initial_ms: d.config.retry_ms, maximum_ms: std.num.max<u64>(d.config.retry_ms, RELAY_ASK_AGAIN_MS) }
+    d.wants[want].retry_ns = now_ns.saturating_add(pause.delay_for_attempt(d.wants[want].unanswered) * 1_000_000)
+    let .Some(p) = relay_peer(d, conn) else { return }
+    while d.peers[p].closing.len() > RELAY_UNANSWERED {
+        let old = d.peers[p].closing[0]
+        relay_without(mut d.peers[p].closing, old)
+        relay_forget(mut d.peers[p].lane, old)
+    }
+}
+
+/// Asks for the sound of a live camera whose microphone came after it. The
+/// picture may be on air, so its stream is never opened again for that.
+priv fn relay_listen(mut d: RelayDesk, want: u64, now_ns: u64) {
+    if !d.wants[want].choice.sound || d.wants[want].sound.is_some() || d.wants[want].listening || now_ns < d.wants[want].listen_ns { return }
+    let .Some(p) = relay_peer(d, d.wants[want].conn) else { return }
+    let heard = false
+    if d.peers[p].member is .Some(m) {
+        for o in m.offers { if o.key == d.wants[want].choice.key && o.source == .Camera && o.sound.is_some() { heard = true } }
+    }
+    if !heard || !relay_control_room(d.peers[p].lane) { return }
+    d.wants[want].listening = true
+    let stream = d.wants[want].stream
+    relay_say_node(mut d, p, .Listen { stream })
+}
+
+/// A want that has a stream: takes back a question without an answer, and
+/// looks after the sound of a live camera.
+priv fn relay_attend(mut d: RelayDesk, want: u64, now_ns: u64) {
+    if d.wants[want].report.live {
+        d.wants[want].quiet = d.wants[want].steady && d.wants[want].sound.is_some() && now_ns.saturating_sub(d.wants[want].sound_ns) >= RELAY_QUIET_NS
+        relay_listen(mut d, want, now_ns)
+    } else if now_ns.saturating_sub(d.wants[want].asked_ns) >= d.config.stall_ms * 1_000_000 {
+        relay_unanswered(mut d, want, now_ns)
+    }
+}
+
+/// The node that offers this source, its offer, and whether its grant allows it.
+priv fn relay_pick(d: RelayDesk, choice: RelayChoice) -> Option<(u64, RelayOffer, bool)> {
+    let picked: Option<(u64, RelayOffer, bool)> = .None
+    for i in 0..d.peers.len() {
+        let .Some(m) = d.peers[i].member else { continue }
+        if m.grant.node_id != choice.node_id { continue }
+        for o in m.offers { if o.key == choice.key { picked = .Some((i, o.clone(), m.grant.sources.contains(o.source))) } }
+    }
+    picked
+}
+
 /// Asks for every wanted source its node offers and its grant allows.
 priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
     for i in 0..d.wants.len() {
-        if d.wants[i].stream != 0 || now_ns < d.wants[i].retry_ns { continue }
-        let choice = d.wants[i].choice.clone()
-        let place: Option<u64> = .None
-        let picked: Option<RelayOffer> = .None
-        let allowed = false
-        for j in 0..d.peers.len() {
-            if d.peers[j].member is .Some(m) {
-                if m.grant.node_id != choice.node_id { continue }
-                for o in m.offers {
-                    if o.key != choice.key { continue }
-                    place = .Some(j)
-                    picked = .Some(o.clone())
-                    allowed = m.grant.sources.contains(o.source)
-                }
-            }
+        if d.wants[i].stream != 0 {
+            relay_attend(mut d, i, now_ns)
+            continue
         }
-        let .Some(p) = place else { continue }
-        let .Some(offer) = picked else { continue }
+        if now_ns < d.wants[i].retry_ns { continue }
+        let choice = d.wants[i].choice.clone()
+        let .Some((p, offer, allowed)) = relay_pick(d, choice) else { continue }
         let format: Option<freemix.io.CaptureFormat> = if choice.picture {
             freemix.io.capture_negotiate(offer.formats.clone(), .None, choice.target)
         } else { .None }
@@ -324,9 +405,12 @@ priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
             d.wants[i].retry_ns = now_ns.saturating_add(d.config.retry_ms * 1_000_000)
             continue
         }
+        // Asked by a later turn, once the node has taken some of what waits.
+        if !relay_control_room(d.peers[p].lane) { continue }
         let stream = d.next_stream
         d.next_stream += 1
         d.wants[i].stream = stream
+        d.wants[i].asked_ns = now_ns
         d.wants[i].conn = d.peers[p].lane.conn
         d.wants[i].format = format
         d.wants[i].sound = sound
@@ -334,6 +418,8 @@ priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
         d.wants[i].next_sound = 0
         d.wants[i].picture_pts = .None
         d.wants[i].sound_pts = .None
+        d.wants[i].steady = offer.source == .Camera
+        d.wants[i].quiet = false
         d.peers[p].lane.inbox.limits.push(RelayLimit {
             stream, picture: if format is .Some(f) { relay_picture_bytes(f) ?? 0 } else { 0 },
             channels: if sound is .Some(s) { s.channels } else { 0 },
@@ -351,6 +437,16 @@ priv fn relay_drop(mut d: RelayDesk, peer: u64, fault: RelayFault) needs { Relay
     if p.member is .Some(m) { for s in mut d.seats { if s.node_id == m.grant.node_id { s.turned_away = .Some(fault) } } }
     for i in 0..d.wants.len() {
         if d.wants[i].stream != 0 && d.wants[i].conn == p.lane.conn { relay_down(mut d, i, .Link) }
+    }
+    // What this connection left without an answer says nothing about the next
+    // one, and must not hide why the node is gone.
+    if p.member is .Some(m) {
+        for w in mut d.wants {
+            if w.unanswered == 0 || w.choice.node_id != m.grant.node_id { continue }
+            w.unanswered = 0
+            w.retry_ns = 0
+            if w.report.refused == .Some(.Link) { w.report.refused = .None }
+        }
     }
 }
 
@@ -390,6 +486,24 @@ priv fn relay_generation(mut d: RelayDesk, node_id: str) -> u64 {
     1
 }
 
+/// The node ends after this refusal, so it is kept for the operator to see.
+priv fn relay_outdated(mut d: RelayDesk, node_id: str) {
+    for s in mut d.seats {
+        if s.node_id == node_id {
+            s.turned_away = .Some(.Version)
+            return
+        }
+    }
+    d.seats.push(RelaySeat { node_id: node_id.clone(), generation: 0, turned_away: .Some(.Version) })
+}
+
+/// Nodes that hold a grant but were turned away for their version.
+pub fn RelayDesk.outdated(d: RelayDesk) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in d.seats { if d.presence(s.node_id) == .Version { out.push(s.node_id.clone()) } }
+    out
+}
+
 /// Sends a refusal, as far as the socket takes it at once, and gives up.
 priv fn relay_refuse(mut d: RelayDesk, conn: u64, reason: RelayRefusal, now_ns: u64) needs { RelayLink } fails { RelayFault } {
     d.refused += 1
@@ -400,14 +514,13 @@ priv fn relay_refuse(mut d: RelayDesk, conn: u64, reason: RelayRefusal, now_ns: 
     match reason {
         .Denied => fail RelayFault.Denied,
         .Busy => fail RelayFault.Busy,
-        .Version => fail RelayFault.Protocol,
+        .Version => fail RelayFault.Version,
     }
 }
 
 priv fn relay_hello(
     mut d: RelayDesk, conn: u64, protocol: u32, token: str, node_id: str, name: str, offers: Vec<RelayOffer>, now_ns: u64,
 ) needs { RelayLink, RelayGate } fails { RelayFault } {
-    if protocol != RELAY_PROTOCOL { relay_refuse(mut d, conn, .Version, now_ns)? }
     // A proved key takes the place of the token.
     let code: Option<RelayCode> = if relay_peer(d, conn) is .Some(i) { d.peers[i].code } else { .None }
     let shown: Option<RelayToken> = if code is .Some(c) { .Some(RelayToken.of_node(c)) } else { RelayToken.of(token) }
@@ -417,7 +530,12 @@ priv fn relay_hello(
         return
     }
     // The grant comes first: only its holder learns what else is wrong.
-    if g.node_id != node_id || !relay_text_ok(name, 128) || !relay_offers_ok(offers) { fail RelayFault.Protocol }
+    if g.node_id != node_id { fail RelayFault.Protocol }
+    if protocol != RELAY_PROTOCOL {
+        relay_outdated(mut d, node_id)
+        relay_refuse(mut d, conn, .Version, now_ns)?
+    }
+    if !relay_text_ok(name, 128) || !relay_offers_ok(offers) { fail RelayFault.Protocol }
     let known: u64 = 0
     let old: Option<u64> = .None
     for p in d.peers {
@@ -443,31 +561,61 @@ priv fn relay_want_of(d: RelayDesk, conn: u64, stream: u64) -> Option<u64> {
     .None
 }
 
-priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool, coding: RelayCoding) fails { RelayFault } {
+/// Changes what a node may send in one stream. None leaves a figure as it is.
+priv fn relay_limit(mut inbox: RelayInbox, stream: u64, channels: Option<u64>, coded: bool = false, picture: Option<u64> = .None) {
+    for l in mut inbox.limits {
+        if l.stream != stream { continue }
+        if channels is .Some(count) { l.channels = count }
+        if coded { l.coded = true }
+        if picture is .Some(most) { l.picture = most }
+    }
+}
+
+priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool, coding: RelayCoding, now_ns: u64) fails { RelayFault } {
     let .Some(p) = relay_peer(d, conn) else { return }
-    if d.peers[p].closing.contains(stream) { return }
+    if d.peers[p].closing.contains(stream) {
+        // Too late. Its pictures are dropped, and may be shorter than raw ones.
+        if coding == .Vmx { relay_limit(mut d.peers[p].lane.inbox, stream, .None, true) }
+        return
+    }
     let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
     if d.wants[i].report.live || (sound && d.wants[i].sound.is_none()) { fail RelayFault.Protocol }
     if !sound {
         d.wants[i].sound = .None
-        for l in mut d.peers[p].lane.inbox.limits { if l.stream == stream { l.channels = 0 } }
+        relay_limit(mut d.peers[p].lane.inbox, stream, .Some(0))
     }
     if coding == .Vmx {
         let .Some(f) = d.wants[i].format else { fail RelayFault.Protocol }
         if relay_coded_size(f).is_none() { fail RelayFault.Protocol }
-        for l in mut d.peers[p].lane.inbox.limits {
-            if l.stream == stream {
-                l.coded = true
-                l.picture = relay_coded_limit(f)
-            }
-        }
+        relay_limit(mut d.peers[p].lane.inbox, stream, .None, true, .Some(relay_coded_limit(f)))
     }
     d.wants[i].report.coding = coding
     d.wants[i].report.live = true
+    d.wants[i].sound_ns = now_ns
+    d.wants[i].unanswered = 0
     d.wants[i].report.refused = .None
     d.wants[i].report.opens += 1
     d.events.push(RelayDeskEvent.Live { input: d.wants[i].input, format: d.wants[i].format, sound: d.wants[i].sound })
     if d.wants[i].preview || d.wants[i].program { relay_send_tally(mut d, i) }
+}
+
+/// The sound of a live stream from now on. Only what was asked for may begin.
+priv fn relay_sounds(mut d: RelayDesk, conn: u64, stream: u64, sound: Option<RelaySound>, now_ns: u64) fails { RelayFault } {
+    let .Some(p) = relay_peer(d, conn) else { return }
+    if d.peers[p].closing.contains(stream) { return }
+    let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
+    if !d.wants[i].report.live || d.wants[i].format.is_none() { fail RelayFault.Protocol }
+    if sound is .Some(s) { if !d.wants[i].listening || !relay_sound_ok(s) { fail RelayFault.Protocol } }
+    let changed = d.wants[i].sound != sound
+    d.wants[i].listening = false
+    d.wants[i].listen_ns = now_ns.saturating_add(d.config.retry_ms * 1_000_000)
+    d.wants[i].sound = sound
+    d.wants[i].next_sound = 0
+    d.wants[i].sound_pts = .None
+    d.wants[i].sound_ns = now_ns
+    d.wants[i].quiet = false
+    relay_limit(mut d.peers[p].lane.inbox, stream, .Some(if sound is .Some(s) { s.channels } else { 0 }))
+    if changed { d.events.push(RelayDeskEvent.Sounds { input: d.wants[i].input, sound }) }
 }
 
 priv fn relay_without(mut streams: Vec<u64>, stream: u64) { streams.retain { s => s != stream } }
@@ -480,6 +628,7 @@ priv fn relay_closed(mut d: RelayDesk, conn: u64, stream: u64, reason: RelayStop
     if ours { return }
     let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
     relay_down(mut d, i, reason)
+    d.wants[i].unanswered = 0
     d.wants[i].report.refused = .Some(reason)
     d.wants[i].retry_ns = now_ns.saturating_add(d.config.retry_ms * 1_000_000)
 }
@@ -519,10 +668,14 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
                 d.peers[p].member = .Some(move m)
             }
         }
-        .Opened { stream, sound, coding } => relay_opened(mut d, conn, stream, sound, coding)?,
+        .Opened { stream, sound, coding } => relay_opened(mut d, conn, stream, sound, coding, now_ns)?,
+        .Sounds { stream, sound } => relay_sounds(mut d, conn, stream, sound, now_ns)?,
         .Closed { stream, reason } => relay_closed(mut d, conn, stream, reason, now_ns)?,
         .Speaker { on } => d.peers[p].speaker = on,
-        .Pong { id, node_ns } => relay_pong(mut d, conn, id, node_ns, now_ns)?,
+        .Pong { id, node_ns, speaker_short } => {
+            relay_pong(mut d, conn, id, node_ns, now_ns)?
+            if speaker_short.is_some() { d.peers[p].speaker_short = speaker_short }
+        }
     }
 }
 
@@ -532,6 +685,13 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
 pub fn RelayDesk.has_speaker(d: RelayDesk, node_id: str) -> bool {
     for p in d.peers { if p.speaker && p.member is .Some(m) { if m.grant.node_id == node_id { return true } } }
     false
+}
+
+/// How often the speaker of this node found too little sound, as it says with
+/// each answer to a ping. `None` while it is away or has not said it.
+pub fn RelayDesk.speaker_short(d: RelayDesk, node_id: str) -> Option<u64> {
+    for p in d.peers { if p.member is .Some(m) { if m.grant.node_id == node_id { return p.speaker_short } } }
+    .None
 }
 
 /// Stereo at 48 kHz for the speaker of one node. It goes out with the next
@@ -635,6 +795,8 @@ priv fn relay_media(mut d: RelayDesk, conn: u64, move record: RelayRecord, now_n
     d.wants[i].next_sound = h.sequence + 1
     d.wants[i].sound_pts = .Some(h.pts_ns)
     d.wants[i].report.sounds += 1
+    d.wants[i].sound_ns = now_ns
+    d.wants[i].quiet = false
     d.events.push(RelayDeskEvent.Sound { input, block: freemix.types.RawAudio {
         samples: move samples, channels: s.channels, sample_rate: s.sample_rate, pts_ns: h.pts_ns.to_i64(),
     } })
@@ -746,5 +908,6 @@ pub fn RelayDesk.pump(mut d: RelayDesk, now_ns: u64) needs { RelayLink, RelayGat
     for conn in conns {
         let .Some(p) = relay_peer(d, conn) else { continue }
         if (try relay_write(mut d.peers[p].lane, 1, stall, now_ns)) is .Err(fault) { relay_drop(mut d, p, fault) }
+        else if d.peers[p].choked { relay_drop(mut d, p, .Stalled) }
     }
 }

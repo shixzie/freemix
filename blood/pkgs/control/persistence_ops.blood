@@ -103,6 +103,8 @@ pub fn config_from_core(core: ControlCore) -> ControlConfig {
         checkpoint_interval_ms: core.checkpoint_interval_ms
         autosave_retain: core.autosave_retain
         now_ms: core.now_ms
+        checked_modules: core.script_files.checked.clone()
+        damaged_modules: core.script_files.damaged.clone()
     }
 }
 
@@ -162,6 +164,7 @@ pub fn recover_control_core(
         checkpoint_interval_commits: config.checkpoint_interval_commits
         checkpoint_interval_ms: config.checkpoint_interval_ms
         autosave_retain: config.autosave_retain
+        script_files: ScriptFiles { checked: config.checked_modules.clone(), damaged: config.damaged_modules.clone() }
     }
     load_script_modules(mut core)
     core

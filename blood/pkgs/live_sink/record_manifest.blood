@@ -57,7 +57,7 @@ priv struct RecordEnvelope {
 }
 
 priv fn valid_movie_leaf(name: str) -> bool {
-    if !name.ends_with(".mp4") || name.len() <= 4 || name.len() > 190 { return false }
+    if !(name.ends_with(".mp4") || name.ends_with(".mov")) || name.len() <= 4 || name.len() > 190 { return false }
     for b in std.bytes.of_str(name) { if b < 32 || b == 127 || b == '/' || b == '\\' { return false } }
     true
 }
@@ -66,7 +66,8 @@ priv fn manifest_name(name: str) -> str { "${RECORD_PREFIX}${name}${RECORD_SUFFI
 
 priv fn part_leaf(name: str, number: u64) -> str {
     if number == 1 { return name.clone() }
-    "${name[0..name.len() - 4]}-part${freemix.record.zero_padded(number, 3)}.mp4"
+    let stem = name.len() - 4
+    "${name[0..stem]}-part${freemix.record.zero_padded(number, 3)}${name[stem..]}"
 }
 
 priv fn wav_path(path: str) -> str { "${path[0..path.len() - 4]}.wav" }

@@ -159,6 +159,7 @@ priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.Pi
             if c.input.pacer.held { c.dropped += 1 }
             c.input.pacer.held = true
             c.input.seen = now
+            if c.input.began == 0 { c.input.began = now }
         }
     } else if i == 0 {
         c.publish(now)
@@ -173,21 +174,32 @@ priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.Pi
     }
 }
 
-/// Discard any pending picture made for the old layout, in either direction.
-priv fn Camera.video_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
-    c.format = .None
-    if c.newest.take().is_some() || c.input.pacer.held { c.dropped += 1 }
-    c.input.pacer.held = false
-    c.input.began = std.num.max(c.input.began, c.input.seen)
-    c.input.seen = 0
-    let .Some(f) = format else {
+/// Discard any pending picture made for another layout, in either direction.
+priv fn camera_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
+    let next: Option<freemix.io.PipewireRawVideo> = .None
+    if format is .Some(f) {
+        next = freemix.io.pipewire_picture_format(f)
+        let .Some(v) = next else { fail Ending.Unsupported }
+        if c.texture.is_some() && c.config is .Some(config) && !texture_format(config, c.receiving, v) { fail Ending.Unsupported }
+    }
+    if !c.receiving {
+        c.format = next
+        if c.newest.take().is_some() { c.dropped += 1 }
+        c.input.seen = 0
+    } else if next.is_some() && next != c.format {
+        // A source that pauses clears its format and may come back with the same one. Neither ends its last
+        // picture. Another format has the whole wait for its first picture, and only a picture starts a new
+        // wait, so a source that keeps changing its format still ends.
+        c.format = next
+        if c.input.pacer.held { c.dropped += 1 }
+        c.input.pacer.held = false
+        if c.input.seen >= c.input.began { c.input.began = 0 }
+    }
+    let .Some(v) = next else {
         c.streams[0].client.describe_port(port, .None, [])
         return
     }
-    let .Some(v) = freemix.io.pipewire_picture_format(f) else { fail Ending.Unsupported }
-    if c.texture.is_some() && c.config is .Some(config) && !texture_format(config, c.receiving, v) { fail Ending.Unsupported }
     let bytes = v.width * v.height * 4
-    c.format = .Some(v)
     if c.receiving {
         c.streams[0].client.describe_port(port, format, freemix.io.pipewire_buffers(bytes, bytes, 0), freemix.io.pipewire_crop_wish())
     } else {
@@ -211,13 +223,13 @@ priv fn Camera.link(mut c: Camera, i: u64) {
     }
 }
 
-priv fn Camera.event(mut c: Camera, i: u64, event: freemix.io.PipewireEvent) fails { Ending } {
+priv fn camera_event(mut c: Camera, i: u64, event: freemix.io.PipewireEvent) fails { Ending } {
     if (i == 1 || c.receiving) && c.links.broken(event) { fail Ending.Gone }
     if c.texture is .Some(name) {
         if texture_watch(c.streams[0].client, event, name, c.receiving, c.links.peer)? { c.ready = true }
     }
     match event {
-        .Format { port, format } if i == 0 => c.video_format(port, format)?,
+        .Format { port, format } if i == 0 => camera_format(mut c, port, format)?,
         .Format { port, format } => if !sound_format(mut c.streams[i], port, format) { fail Ending.Unsupported },
         .Refused { .. } => fail Ending.Broken,
         .Deleted { object } if object == c.streams[i].client.node_proxy => fail Ending.Gone,
@@ -241,14 +253,15 @@ priv fn serve_virtual() needs { freemix.devices.PipewireSys, std.sys.Unix, std.s
     let result = try serve_bridge(mut peer, mut c)
     if result is .Err(e) && e != .Done {
         peer.refuse(refusal(e))
-        flush_bridge(mut peer)
+        flush_bridge(mut peer, mut c)
     }
     c.close()
     if result is .Err(e) && e != .Done { fail e }
 }
 
 /// The last words, at most a quarter of a second long.
-priv fn flush_bridge(mut peer: freemix.io.BridgePeer) needs { freemix.devices.PipewireSys } {
+priv fn flush_bridge(mut peer: freemix.io.BridgePeer, mut c: Camera) needs { freemix.devices.PipewireSys } {
+    outbox_release(mut peer, mut c.input)
     for _ in 0..50 {
         if peer.outbox.is_empty() { return }
         match (try freemix.devices.pipewire_write(1, peer.outbox.next())) {
@@ -262,13 +275,14 @@ priv fn flush_bridge(mut peer: freemix.io.BridgePeer) needs { freemix.devices.Pi
     }
 }
 
-priv fn write_bridge(mut peer: freemix.io.BridgePeer) needs { freemix.devices.PipewireSys } fails { Ending } {
-    while !peer.outbox.is_empty() {
-        let n = freemix.devices.pipewire_write(1, peer.outbox.next()) catch {
+priv fn write_bridge(mut peer: freemix.io.BridgePeer, mut input: TextureInput) needs { freemix.devices.PipewireSys } fails { Ending } {
+    while !outbox_done(peer, input) {
+        let from = outbox_from(peer, input)
+        let n = freemix.devices.pipewire_write(1, peer.outbox.next()[from..]) catch {
             freemix.devices.PipewireSysError.Blocked => return,
             _ => fail Ending.Done,
         }
-        peer.outbox.sent(n)
+        outbox_took(mut peer, mut input, n)
     }
 }
 
@@ -283,7 +297,7 @@ priv fn Camera.service_stream(mut c: Camera, i: u64, rows: Vec<freemix.devices.P
     }
     loop {
         let .Some(event) = (c.streams[i].next() catch { t => fail trouble(t) }) else { break }
-        c.event(i, event)?
+        camera_event(mut c, i, event)?
         continue
     }
 }
@@ -291,7 +305,9 @@ priv fn Camera.service_stream(mut c: Camera, i: u64, rows: Vec<freemix.devices.P
 /// At most one unsent status or picture, even behind a congested pipe.
 priv fn camera_report(mut c: Camera, mut peer: freemix.io.BridgePeer, now: u64) fails { Ending } {
     if !peer.outbox.is_empty() || (now <= c.reported + REPORT_NS && c.completed == c.told) { return }
-    let signal = c.texture.is_none() || (c.input.seen != 0 && now.saturating_sub(c.input.seen) <= 1_000_000_000)
+    // A source is lost when its node or its link goes, and then this process ends. One that has sent a
+    // picture and is silent has not changed it. A publisher has a signal while the graph takes its pictures.
+    let signal = c.texture.is_none() || (c.input.seen != 0 && (c.receiving || now.saturating_sub(c.input.seen) <= 1_000_000_000))
     peer.report(freemix.io.BridgeStatus { signal, lock: .FreeRunning, completed: c.completed,
         presented: c.presented, dropped: c.dropped }) catch { _ => fail Ending.Broken }
     c.reported = now
@@ -307,15 +323,15 @@ priv fn serve_bridge(mut peer: freemix.io.BridgePeer, mut c: Camera)
         rows.clear()
         places.clear()
         rows.push(freemix.devices.PipewireWait { fd: 0 })
-        rows.push(freemix.devices.PipewireWait { fd: 1, read: false, write: !peer.outbox.is_empty() })
+        rows.push(freemix.devices.PipewireWait { fd: 1, read: false, write: !outbox_done(peer, c.input) })
         for stream in c.streams { places.push(stream.watch(mut rows)) }
-        let paced = c.receiving && peer.phase == .Running && peer.outbox.is_empty()
+        let paced = c.receiving && peer.phase == .Running && outbox_done(peer, c.input)
         let wait = if paced { c.input.pacer.timeout_ms(std.sys.Clock.now()) } else { 100u64 }
         freemix.devices.pipewire_wait(mut rows, wait) catch { _ => fail Ending.Broken }
         if rows[1].closed { return }
         for i in 0..c.streams.len() { c.service_stream(i, rows, places[i])? }
         let now = std.sys.Clock.now()
-        if rows[0].readable || rows[0].closed { if read_bridge(mut peer, mut c, now)? { flush_bridge(mut peer); return } }
+        if rows[0].readable || rows[0].closed { if read_bridge(mut peer, mut c, now)? { flush_bridge(mut peer, mut c); return } }
         if peer.phase == .Opening && c.config.is_some() {
             if opening == 0 { opening = now }
             if c.ready {
@@ -323,10 +339,11 @@ priv fn serve_bridge(mut peer: freemix.io.BridgePeer, mut c: Camera)
             } else if now > opening + 5_000_000_000 { fail Ending.TimedOut }
         }
         if peer.phase == .Running {
+            if c.receiving { texture_turn(mut peer, mut c, now) }
             camera_report(mut c, mut peer, now)?
             if c.receiving { send_texture(mut peer, mut c, now)? }
         }
-        write_bridge(mut peer)?
+        write_bridge(mut peer, mut c.input)?
         continue
     }
 }

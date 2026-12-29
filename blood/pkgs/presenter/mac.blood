@@ -42,6 +42,7 @@ pub layer Stage.Mac(visible: bool): Stage needs { PresenterSys, freemix.devices.
         rig.with(|mut r: Rig| -> () { rig_paint(r, output, frame, scaling)? })
     }
     fn blank(output: u64) { rig.with { mut r => rig_blank(r, output) } }
+    fn landed(output: u64) -> Option<u64> { .None }
     fn pump() -> bool { rig.with { mut r => rig_pump(mut r, visible) } }
     fn end() { rig.with { mut r => rig_end(mut r, visible) } }
 }

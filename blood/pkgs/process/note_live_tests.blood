@@ -1,0 +1,104 @@
+namespace freemix.process
+
+// `ProcSpec.note`: a pipe for a text that is written once the child has said something.
+
+test "process note: it takes the place of a shared descriptor and is refused where it was not asked for" {
+    let crowd: Vec<SharedFd> = []
+    for i in 1..PROC_MAX_SHARED { crowd.push(SharedFd { name: "n${i}", fd: 7 }) }
+    check_spec(ProcSpec { program: "a", share: crowd.clone(), note: true })?
+    crowd.push(SharedFd { name: "one more", fd: 7 })
+    check_spec(ProcSpec { program: "a", share: crowd.clone() })?
+    assert (try check_spec(ProcSpec { program: "a", share: crowd, note: true })).is_err()
+    assert note_number() == 4 && note_number(5) == share_number(5)
+}
+
+test "posix live: a note reaches the child behind its shared descriptors, however late, and ends when it is closed" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let before = live_fds()?
+        for count in [0u64, 2] {
+            let fds: Vec<i32> = []
+            for i in 0..count { fds.push(live_filled("part ${i} ")?) }
+            let share: Vec<SharedFd> = []
+            for i in 0..count { share.push(SharedFd { name: "part ${i}", fd: fds[i] }) }
+            // By its number and by its name, which is how FFmpeg opens it.
+            let spec = live_sh("echo ready; read -r x; for n in 4 5; do [ $$n -ge $$1 ] || cat <&$$n; done; cat /dev/fd/$$1; printf ' %s' $$x", ["${note_number(count)}"])
+            spec.stdin = true
+            spec.extra = .FromChild
+            spec.share = share
+            spec.note = true
+            let id = Processes.start(spec)?
+            assert live_line(id)? == "ready"
+            // The next child gets neither end, or the text would not end.
+            let next = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+            assert Processes.write(id, .Stdin, std.bytes.of_str("go\n"))? == .Moved { bytes: 3 }
+            assert Processes.write(id, .Note, std.bytes.of_str("late "))? == .Moved { bytes: 5 }
+            assert Processes.write(id, .Note, std.bytes.of_str("text"))? == .Moved { bytes: 4 }
+            Processes.close(id, .Note)?
+            Processes.close(id, .Note)?
+            assert Processes.write(id, .Note, std.bytes.of_str("more"))? == .Closed
+            assert live_text(id)? == (if count == 0 { "late text go" } else { "part 0 part 1 late text go" })
+            assert finish(id)? == .Some(.Code { code: 0 })
+            Processes.release(id)?
+            Processes.abort(next)?
+            for fd in fds { std.sys.close_raw(fd) }
+        }
+        assert live_fds()? == before
+        // Text that is there before anybody opens the pipe is not lost.
+        let early = live_sh("read -r x; cat /dev/fd/4", [])
+        early.stdin = true
+        early.note = true
+        let id = Processes.start(early)?
+        assert Processes.write(id, .Note, std.bytes.of_str("early"))? == .Moved { bytes: 5 }
+        Processes.close(id, .Note)?
+        Processes.close(id, .Stdin)?
+        assert live_text(id)? == "early"
+        assert finish(id)? == .Some(.Code { code: 0 })
+        Processes.release(id)?
+    } }
+}
+
+test "posix live: a note's pipe is closed whichever way the child or its owner goes" {
+    provide { LiveRig } { provide { Processes.Posix } {
+        let before = live_fds()?
+        let waiting = live_sh("cat <&4; echo end", [])
+        waiting.note = true
+        // Its owner drops it while it waits.
+        let dropped = Processes.start(waiting)?
+        Processes.abort(dropped)?
+        assert live_fds()? == before
+        // Its owner asks it to end: then no text will come.
+        let asked = Processes.start(waiting)?
+        Processes.stop(asked, StopPolicy {})?
+        assert live_text(asked)? == "end\n"
+        assert finish(asked)? == .Some(.Code { code: 0 })
+        Processes.release(asked)?
+        // It is gone before it read anything. The owner is told so, and is not ended by a signal.
+        let short = live_sh("exit 3", [])
+        short.note = true
+        let gone = Processes.start(short)?
+        assert finish(gone)? == .Some(.Code { code: 3 })
+        assert Processes.write(gone, .Note, std.bytes.of_str("text"))? == .Closed
+        Processes.release(gone)?
+        // It closed its end and lives on.
+        let deaf = live_sh("exec 4<&-; echo ready; exec sleep 30", [])
+        deaf.note = true
+        let id = Processes.start(deaf)?
+        assert live_line(id)? == "ready"
+        assert Processes.write(id, .Note, std.bytes.of_str("text"))? == .Closed
+        Processes.abort(id)?
+        assert live_fds()? == before
+        // Only who asked for one has one, and nobody reads from it.
+        let plain = Processes.start(live_sh("if (: <&4) 2>/dev/null; then echo open; else echo shut; fi", []))?
+        assert (try Processes.write(plain, .Note, std.bytes.of_str("x"))) is .Err(.WrongPort)
+        assert live_text(plain)? == "shut\n"
+        assert finish(plain)? == .Some(.Code { code: 0 })
+        Processes.release(plain)?
+        let other = Processes.start(waiting)?
+        let one: [u8; 1] = [0u8; 1]
+        assert (try Processes.read(other, .Note, mut one)) is .Err(.WrongPort)
+        Processes.abort(other)?
+        // A start that fails leaves none either.
+        assert (try Processes.start(ProcSpec { program: "freemix-no-such-program", note: true })).is_err()
+        assert live_fds()? == before
+    } }
+}

@@ -9,6 +9,8 @@ pub struct AutomaticOverlayTransition {
     pub elapsed_frames: u32
     pub hold: bool
     pub motion: Option<OverlayTransitionKind>
+    /// It runs the motion of the other direction backwards, from the step at which it was turned round.
+    pub turned: bool = false
 }
 
 pub fn AutomaticOverlayTransition.opacity_at(a: AutomaticOverlayTransition, elapsed_frames: u32) -> u8 {
@@ -96,8 +98,8 @@ pub fn OverlayChannelState.motion(ch: OverlayChannelState) -> Option<OverlayMoti
     }
     .Some(OverlayMotion {
         kind,
-        entering: automatic.target_active,
-        numerator: automatic.elapsed_frames,
+        entering: automatic.target_active != automatic.turned,
+        numerator: if automatic.turned { automatic.duration_frames - automatic.elapsed_frames } else { automatic.elapsed_frames },
         denominator: automatic.duration_frames,
     })
 }
@@ -199,8 +201,33 @@ pub fn OverlayChannelState.request_take_next(mut ch: OverlayChannelState) -> Opt
     }
 }
 
+/// Turns a transition round that runs the other way, so that the picture goes on from what it shows. A motion goes back
+/// over its own steps, whatever the channel has been set to since. A fade starts at the opacity of now. False: there is
+/// none, or the channel is to cut.
+priv fn OverlayChannelState.turn_round(mut ch: OverlayChannelState, on: bool) -> bool {
+    let .Some(run) = ch.automatic else { return false }
+    if !ch.active || run.target_active == on || ch.transition == .Cut { return false }
+    let target: u8 = if on { 255 } else { 0 }
+    if run.motion is .Some(_) {
+        ch.automatic = .Some(AutomaticOverlayTransition {
+            start_opacity: run.start_opacity, target_opacity: target, target_active: on, duration_frames: run.duration_frames,
+            elapsed_frames: run.duration_frames - run.elapsed_frames, hold: false, motion: run.motion, turned: !run.turned,
+        })
+    } else if on && ch.opacity == 255 {
+        // Nothing of it has gone yet.
+        ch.automatic = .None
+    } else {
+        ch.automatic = .Some(AutomaticOverlayTransition {
+            start_opacity: ch.opacity, target_opacity: target, target_active: on, duration_frames: ch.duration_frames,
+            elapsed_frames: 0, hold: false, motion: .None,
+        })
+    }
+    true
+}
+
 pub fn OverlayChannelState.request_take(mut ch: OverlayChannelState, source: freemix.types.InputId) {
     ch.leave_preview(source)
+    if ch.source == .Some(source) && ch.turn_round(true) { return }
     ch.source = .Some(source)
     ch.active = true
     match ch.transition {
@@ -236,6 +263,7 @@ pub fn OverlayChannelState.request_take(mut ch: OverlayChannelState, source: fre
 }
 
 pub fn OverlayChannelState.request_off(mut ch: OverlayChannelState) {
+    if ch.turn_round(false) { return }
     match ch.transition {
         .Fade if ch.active => {
             ch.automatic = .Some(AutomaticOverlayTransition {

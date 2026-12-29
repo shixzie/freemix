@@ -120,9 +120,12 @@ test "texture sharing: the bridge holds only the latest picture behind a blocked
     let .Media(m) = h.receive(move frame)? else { assert false; return }
     assert m.frame == 0 && m.picture[0] == 71 && m.picture[3] == 10 && m.sound.is_empty()
     assert h.status.signal && peer.outbox.is_empty()
-    // A stale producer cannot repeat the last image or stall forever.
+    // A source that never sent a picture cannot stall forever. One that has gone ends at once.
+    c.input.seen = 0
     assert (try send_texture(mut peer, mut c, 1_000_000_001 + PICTURE_FIRST_NS)) is .Err(.TimedOut)
     assert peer.outbox.is_empty()
+    c.links.peer = 17
+    assert (try camera_event(mut c, 0, .Vanished { id: 17 })) is .Err(.Gone)
 }
 
 test "texture sharing: a virtual camera without a consumer keeps stereo and acknowledges every frame" {

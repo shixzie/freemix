@@ -116,7 +116,7 @@ pub fn ScriptTrial.step(mut trial: ScriptTrial, modules: ScriptModules) {
             return
         }
         trial.frames = frame - first
-        let now_ms = trial.began_ms.saturating_add((frame - trial.began) * trial.show.frame_ms())
+        let now_ms = trial.began_ms.saturating_add(trial.show.frames_as_ms(frame - trial.began))
         let tick = tick_show(mut trial.show, mut trial.runtime, frame, now_ms, false, false)
         if !(tick.script_work.any { work => work.run == run }) { continue }
         trial.played = 0

@@ -1,16 +1,21 @@
 namespace freemixd_main
 
 // The true-peak ceilings follow the show (AU-005): the encoders glide to them,
-// and the next file or connection starts with them.
+// and the next file or connection starts with them. The sound devices take
+// theirs in `limit_output`, once a tick before their block.
 
 /// Which ceiling a sink keeps to. Its own number, or 0.
 priv fn limit_sink(mut spec: freemix.live_sink.SinkSpec, p: freemix.model.Project, kind: freemix.model.CeilingKind, number: u64 = 0) {
     spec.ceiling_millidb = p.ceiling(kind, number)
-    spec.ceiling_for = .Some(freemix.live_sink.SinkCeilingKey { kind: sink_ceiling_kind(kind), number })
+    spec.ceiling_for = if sink_ceiling_kind(kind) is .Some(of) { .Some(freemix.live_sink.SinkCeilingKey { kind: of, number }) } else { .None }
 }
 
-priv fn sink_ceiling_kind(kind: freemix.model.CeilingKind) -> freemix.live_sink.SinkCeilingKind {
-    match kind { .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay }
+/// None for a sound device, which has no encoder.
+priv fn sink_ceiling_kind(kind: freemix.model.CeilingKind) -> Option<freemix.live_sink.SinkCeilingKind> {
+    match kind {
+        .Stream => .Some(.Stream), .Recording => .Some(.Recording), .Iso => .Some(.Iso), .Replay => .Some(.Replay),
+        .Headphones | .Patch => .None,
+    }
 }
 
 /// Before anything opens, and then in every tick.
@@ -18,9 +23,12 @@ priv fn sync_ceilings(mut live: MediaState, rows: Vec<freemix.model.OutputCeilin
     let same = if live.ceilings is .Some(known) { known == rows } else { false }
     if same { return }
     live.ceilings = .Some(rows.clone())
-    freemix.live_sink.Sinks.set_ceilings(rows.map { row =>
-        freemix.live_sink.SinkCeiling { kind: sink_ceiling_kind(row.kind), number: row.number, millidb: row.millidb }
-    })
+    let told: Vec<freemix.live_sink.SinkCeiling> = []
+    for row in rows {
+        let .Some(kind) = sink_ceiling_kind(row.kind) else { continue }
+        told.push(freemix.live_sink.SinkCeiling { kind, number: row.number, millidb: row.millidb })
+    }
+    freemix.live_sink.Sinks.set_ceilings(told)
     for d in mut live.destinations {
         let now = freemix.model.ceiling_of(rows, if d.recorder { .Recording } else { .Stream }, d.status.id)
         d.spec.ceiling_millidb = now

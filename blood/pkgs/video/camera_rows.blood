@@ -1,8 +1,10 @@
 namespace freemix.video
 
-// Camera pictures straight to the show's RGBA8, eight pixels at a time. Every
-// byte equals `yuv_to_rgb` of the pixel with the chroma of its own pair; the
-// tests hold the two against each other for all matrices, ranges and layouts.
+// Camera pictures straight to the show's RGBA8, eight pixels at a time. Chroma
+// lies on the even columns, as SDI, HDMI and the camera formats have it: a
+// pixel between two samples gets their rounded mean, the last one its own.
+// Every byte equals `yuv_to_rgb` of that; the tests hold the two against each
+// other for all matrices, ranges and layouts.
 
 /// How a device lays out 8-bit Y'CbCr.
 @derive(Copy, Eq, Show)
@@ -83,42 +85,73 @@ priv fn row_pixel(y: u8, u: u8, v: u8, matrix: ColorMatrix, range: ColorRange, b
     out[at + 3] = 255
 }
 
-/// One row of luma at `y` and its chroma pairs at `c`.
+/// Places in a register for the chroma of even pixels and for that of odd ones, from the places of all.
+priv fn own_and_between(all: [u8; 16]) -> (simd<u8, 16>, simd<u8, 16>) {
+    let own = all
+    let between: [u8; 16] = [255u8; 16]
+    for i in 0..4u64 { between[i * 4 + 3] = all[i * 4 + 3]; own[i * 4 + 3] = 255 }
+    (std.simd.u8x16.from_array(own), std.simd.u8x16.from_array(between))
+}
+
+/// The rounded mean of 16 bytes at `a` with those at `b`, into `out` at `to`.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn mean_bytes(data: [u8], a: u64, b: u64, mut out: [u8], to: u64) {
+    let p = std.simd.u32x4.load(data, a)
+    let q = std.simd.u32x4.load(data, b)
+    ((p | q) - (((p ^ q) >> std.simd.u32x4.splat(1)) & std.simd.u32x4.splat(0x7f7f_7f7f))).store(mut out, to)
+}
+
+/// One row of luma at `y` and its chroma pairs at `c`. Stops where the pair after a block is not in the row.
 @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn row_planar(data: [u8], y: u64, c: u64, width: u64, k: RowLanes, mut out: [u8], to: u64) -> u64 {
     let low = std.simd.u8x16.from_array([0, 255, 1, 255, 2, 255, 3, 255, 4, 255, 5, 255, 6, 255, 7, 255])
     let high = std.simd.u8x16.from_array([8, 255, 9, 255, 10, 255, 11, 255, 12, 255, 13, 255, 14, 255, 15, 255])
-    let cb_low = std.simd.u8x16.from_array([255, 0, 255, 0, 255, 2, 255, 2, 255, 4, 255, 4, 255, 6, 255, 6])
-    let cr_low = std.simd.u8x16.from_array([255, 1, 255, 1, 255, 3, 255, 3, 255, 5, 255, 5, 255, 7, 255, 7])
-    let cb_high = std.simd.u8x16.from_array([255, 8, 255, 8, 255, 10, 255, 10, 255, 12, 255, 12, 255, 14, 255, 14])
-    let cr_high = std.simd.u8x16.from_array([255, 9, 255, 9, 255, 11, 255, 11, 255, 13, 255, 13, 255, 15, 255, 15])
+    let (cb_low, cb_low_mid) = own_and_between([255, 0, 255, 0, 255, 2, 255, 2, 255, 4, 255, 4, 255, 6, 255, 6])
+    let (cr_low, cr_low_mid) = own_and_between([255, 1, 255, 1, 255, 3, 255, 3, 255, 5, 255, 5, 255, 7, 255, 7])
+    let (cb_high, cb_high_mid) = own_and_between([255, 8, 255, 8, 255, 10, 255, 10, 255, 12, 255, 12, 255, 14, 255, 14])
+    let (cr_high, cr_high_mid) = own_and_between([255, 9, 255, 9, 255, 11, 255, 11, 255, 13, 255, 13, 255, 15, 255, 15])
+    let mid = [0u8; 16]
     let x = 0u64
-    while x + 16 <= width {
+    while x + 17 <= width {
         let l = std.simd.u8x16.load(data, y + x)
         let p = std.simd.u8x16.load(data, c + x)
+        mean_bytes(data, c + x, c + x + 2, mut mid, 0)
+        let m = std.simd.u8x16.load(mid, 0)
         let a = std.simd.u8x16.swizzle(l, low)
         let b = std.simd.u8x16.swizzle(l, high)
-        row_eight(a | std.simd.u8x16.swizzle(p, cb_low), a | std.simd.u8x16.swizzle(p, cr_low), k).store(mut out, to + x * 4)
-        row_eight(b | std.simd.u8x16.swizzle(p, cb_high), b | std.simd.u8x16.swizzle(p, cr_high), k).store(mut out, to + x * 4 + 32)
+        row_eight(a | std.simd.u8x16.swizzle(p, cb_low) | std.simd.u8x16.swizzle(m, cb_low_mid),
+            a | std.simd.u8x16.swizzle(p, cr_low) | std.simd.u8x16.swizzle(m, cr_low_mid), k).store(mut out, to + x * 4)
+        row_eight(b | std.simd.u8x16.swizzle(p, cb_high) | std.simd.u8x16.swizzle(m, cb_high_mid),
+            b | std.simd.u8x16.swizzle(p, cr_high) | std.simd.u8x16.swizzle(m, cr_high_mid), k).store(mut out, to + x * 4 + 32)
         x += 16
     }
     x
 }
 
-/// One row of packed pairs at `from`.
+/// One row of packed pairs at `from`. Stops where the pair after a block is not in the row.
 @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn row_packed(data: [u8], from: u64, uyvy: bool, width: u64, k: RowLanes, mut out: [u8], to: u64) -> u64 {
-    let with_cb = std.simd.u8x16.from_array(if uyvy { [1u8, 0, 3, 0, 5, 4, 7, 4, 9, 8, 11, 8, 13, 12, 15, 12] } else { [0u8, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10, 9, 12, 13, 14, 13] })
-    let with_cr = std.simd.u8x16.from_array(if uyvy { [1u8, 2, 3, 2, 5, 6, 7, 6, 9, 10, 11, 10, 13, 14, 15, 14] } else { [0u8, 3, 2, 3, 4, 7, 6, 7, 8, 11, 10, 11, 12, 15, 14, 15] })
+    let (with_cb, cb_mid) = own_and_between(if uyvy { [1u8, 0, 3, 0, 5, 4, 7, 4, 9, 8, 11, 8, 13, 12, 15, 12] } else { [0u8, 1, 2, 1, 4, 5, 6, 5, 8, 9, 10, 9, 12, 13, 14, 13] })
+    let (with_cr, cr_mid) = own_and_between(if uyvy { [1u8, 2, 3, 2, 5, 6, 7, 6, 9, 10, 11, 10, 13, 14, 15, 14] } else { [0u8, 3, 2, 3, 4, 7, 6, 7, 8, 11, 10, 11, 12, 15, 14, 15] })
+    let mid = [0u8; 16]
     let x = 0u64
-    while x + 16 <= width {
-        let a = std.simd.u8x16.load(data, from + x * 2)
-        let b = std.simd.u8x16.load(data, from + x * 2 + 16)
-        row_eight(std.simd.u8x16.swizzle(a, with_cb), std.simd.u8x16.swizzle(a, with_cr), k).store(mut out, to + x * 4)
-        row_eight(std.simd.u8x16.swizzle(b, with_cb), std.simd.u8x16.swizzle(b, with_cr), k).store(mut out, to + x * 4 + 32)
-        x += 16
+    while x + 9 <= width {
+        let at = from + x * 2
+        let a = std.simd.u8x16.load(data, at)
+        mean_bytes(data, at, at + 4, mut mid, 0)
+        let m = std.simd.u8x16.load(mid, 0)
+        row_eight(std.simd.u8x16.swizzle(a, with_cb) | std.simd.u8x16.swizzle(m, cb_mid),
+            std.simd.u8x16.swizzle(a, with_cr) | std.simd.u8x16.swizzle(m, cr_mid), k).store(mut out, to + x * 4)
+        x += 8
     }
     x
+}
+
+/// Chroma of column `x` from the samples at `first`, `step` bytes apart, of which there are `pairs`.
+priv fn chroma_at(data: [u8], first: u64, step: u64, pairs: u64, x: u64) -> u8 {
+    let own = data[first + x / 2 * step]
+    if x % 2 == 0 || x / 2 + 1 == pairs { return own }
+    ((own.to_u32() + data[first + (x / 2 + 1) * step].to_u32() + 1) / 2).to_u8()
 }
 
 /// Opaque RGBA8 (or BGRA8) from rows of `stride` bytes, as the device codes them.
@@ -143,17 +176,15 @@ pub fn camera_to_rgba(data: [u8], layout: CameraLayout, width: u64, height: u64,
             let c = stride * height + y / 2 * stride
             let done = row_planar(data, from, c, width, k, mut out, to)
             for x in done..width {
-                let pair = c + x / 2 * 2
-                row_pixel(data[from + x], data[pair], data[pair + 1], matrix, range, bgra, mut out, to + x * 4)
+                row_pixel(data[from + x], chroma_at(data, c, 2, pairs / 2, x), chroma_at(data, c + 1, 2, pairs / 2, x), matrix, range, bgra, mut out, to + x * 4)
             }
         } else {
             let swap = layout == .Uyvy
             let done = row_packed(data, from, swap, width, k, mut out, to)
             for x in done..width {
-                let pair = from + x / 2 * 4
                 let y_at = if swap { from + x * 2 + 1 } else { from + x * 2 }
-                let c = if swap { pair } else { pair + 1 }
-                row_pixel(data[y_at], data[c], data[c + 2], matrix, range, bgra, mut out, to + x * 4)
+                let c = if swap { from } else { from + 1 }
+                row_pixel(data[y_at], chroma_at(data, c, 4, pairs / 2, x), chroma_at(data, c + 2, 4, pairs / 2, x), matrix, range, bgra, mut out, to + x * 4)
             }
         }
     }

@@ -22,7 +22,7 @@ test "recorder format: options are per slot, strict and only for a granted recor
         assert rf_refusal(["--record-size", size.clone()]).contains("WIDTHxHEIGHT")
     }
     assert rf_refusal(["--record-size", "--record-wav"]).contains("missing value")
-    assert rf_refusal(["--record-codec=av1"]).contains("h264, hevc, ffv1, ffv1-422, dnxhr-hq or mpeg2-422")
+    assert rf_refusal(["--record-codec=av1"]).contains("h264, hevc, ffv1, ffv1-422, dnxhr-hq, mpeg2-422, prores-lt, prores, prores-hq or dnxhr-hqx")
     assert rf_refusal(["--record-fit=zoom"]).contains("fit, fill or stretch")
     assert rf_refusal(["--record-codec", "h264", "--record-codec=hevc"]).contains("duplicate")
 

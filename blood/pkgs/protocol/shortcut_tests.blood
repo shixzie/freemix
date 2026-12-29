@@ -28,7 +28,9 @@ test "shortcut control: commands are bounded and wire errors never repeat privat
     let long: Vec<WireCueAction> = []
     for _ in 0..17 { long.push(.RunScript { script: 1 }) }
     let steps: Vec<Vec<WireCueAction>> = [[], [take.clone(), take.clone()], [.Wait { frames: 1 }], long,
-        [.TitleText { input: .Selected, field: WireTitleFieldId { value: 1 }, text: "SECRET\n" }]]
+        [.TitleText { input: .Selected, field: WireTitleFieldId { value: 1 }, text: "SECRET\n" }],
+        [.Preview { input: .Input(WireInputId { value: 0 }) }], [.OverlayOff { channel: WireOverlayChannelId { number: 9 } }],
+        [.FadeToBlack { active: true, duration_frames: 0 }], [.FadeToBlack { active: false, duration_frames: 3_601 }]]
     for list in steps {
         let bad = spec.clone()
         bad.action = .Actions(list.clone())

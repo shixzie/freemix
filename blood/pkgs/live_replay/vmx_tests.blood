@@ -6,14 +6,14 @@ priv fn vmx_test_config() -> LiveReplayConfig {
     c
 }
 
-priv fn vmx_test_pair(tick: u64) -> freemix.network.OmtReplayFrame
+priv fn vmx_test_pair(tick: u64, rate: u32 = 10) -> freemix.network.OmtReplayFrame
     fails { freemix.network.OmtError, freemix.network.OmtPeerFault } {
     let image = Vec.filled(16 * 16 * 4, 85u8)
     let .Some(vmx) = freemix.network.omt_encode_vmx(image.view_of(), freemix.network.OmtVmxPlan {
         from: .Rgba, width: 16, height: 16, sd: true,
     }) else { fail freemix.network.OmtPeerFault.Frame }
-    let v = freemix.network.OmtVideoFrame.new(.Vmx1, 16, 16, 10, 1, vmx)?.at(tick.to_i64())
-    let pcm = Vec.filled(9600, 0.375f32)
+    let v = freemix.network.OmtVideoFrame.new(.Vmx1, 16, 16, rate, 1, vmx)?.at(tick.to_i64())
+    let pcm = Vec.filled(96_000 / rate.to_u64(), 0.375f32)
     let sound = freemix.network.omt_from_sound(pcm.view_of(), 2, 48_000, tick.to_i64() * 100)?
     let wire = freemix.network.OmtFrame.Video(v).encode()?
     let .Some(pair) = freemix.network.OmtReplayFrame.read(move wire, sound) else { fail freemix.network.OmtPeerFault.Frame }
@@ -62,7 +62,10 @@ test "vmx replay: a mounted session stores native dimensions and exact PCM besid
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let cfg = freemix.control.ControlConfig.demo().with_bundle("/match.freemix")
         let p = session_project()?
+        p.settings.frame_rate.num = 20
+        p.settings.video.rate = p.settings.frame_rate
         let c = vmx_test_config()
+        c.fps_num = 20
         let wrong = freemix.control.ControlCore.from_project(cfg, p)?
         assert (try ReplaySession.attach(mut wrong, c)).is_err()
         p.inputs[0].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://camera.test/one" } }
@@ -76,27 +79,27 @@ test "vmx replay: a mounted session stores native dimensions and exact PCM besid
             let session = ReplaySession.attach(mut core, c)?
             assert session.vmx_channels(1) == 0
             for n in 0..4 {
-                let show = core.tick(n + 1, n * 100).show
+                let show = core.tick(n + 1, n * 50).show
                 blocks.clear()
-                session.frame(show, p, mut cache, mixer, mut frames, mut blocks, n * 100)
+                session.frame(show, p, mut cache, mixer, mut frames, mut blocks, n * 50)
                 assert session.vmx_channels(1) == 2 && session.vmx_channels(2) == 0
-                if n != 1 { assert session.offer_vmx(1, vmx_test_pair(7 + n * 1_000_000)?) == .Queued }
+                if n != 1 { assert session.offer_vmx(1, vmx_test_pair(7 + n * 500_000, 20)?) == .Queued }
                 consume_queue(mut w)
             }
             assert session.diagnostics().stored_frames == 7
             let out = std.bytes.Bytes.new()
             assert w.store.frame_at(cam(1), 0, mut out)?.width == 16 && out.len() == 1024
-            assert (try w.store.frame_at(cam(1), 100_000_000, mut out)) is .Err(.NoMedia { .. })
-            assert w.store.frame_at(cam(2), 100_000_000, mut out)?.width == 64
+            assert (try w.store.frame_at(cam(1), 50_000_000, mut out)) is .Err(.NoMedia { .. })
+            assert w.store.frame_at(cam(2), 50_000_000, mut out)?.width == 64
             let pcm: Vec<f32> = []
-            let range = freemix.replay.TimelineRange { start_ns: 0, end_ns: 400_000_000 }
-            w.store.audio_at(cam(1), range, freemix.replay.REEL_SPEED_REAL_TIME, false, 9600, 4, mut pcm)?
+            let range = freemix.replay.TimelineRange { start_ns: 0, end_ns: 200_000_000 }
+            w.store.audio_at(cam(1), range, freemix.replay.REEL_SPEED_REAL_TIME, false, 4800, 4, mut pcm)?
             assert pcm == Vec.filled(8, 0.375f32)
             let changed = core.show().clone()
             changed.inputs[0].generation += 1
-            update_vmx(mut session, changed, true, 500_000_000)
+            update_vmx(mut session, changed, true, 250_000_000)
             assert session.vmx_channels(1) == 0
-            assert session.offer_vmx(1, vmx_test_pair(4_000_007)?) == .NotRunning
+            assert session.offer_vmx(1, vmx_test_pair(2_000_007, 20)?) == .NotRunning
         }
     }
 }

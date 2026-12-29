@@ -1,0 +1,12 @@
+namespace freemix_cli_main
+
+test "data feeds: an agent maps a field with a rule and a fallback" {
+    let head = "{\"run\":\"9\",\"mapping\":\"lower\",\"source\":\"scores\",\"input\":\"7\",\"row\":0,\"fields\":[{\"field\":\"1\",\"column\":\"day\",\"kind\":\"text\""
+    let date = freemix.protocol.FeedRuleDate { pattern: "%d.%m.%Y", source_offset: .Some("+01:00") }
+    let field = freemix.protocol.FeedDeskBindField { field: 1, column: "day", kind: "text", fallback: .Some("TBC"), rule: .Some(freemix.protocol.FeedRule { trim: true, date: .Some(date) }) }
+    let want = freemix.protocol.FeedDeskBind { id: "lower", source: "scores", input: freemix.protocol.WireInputId { value: 7 }, row: .Some(0), fields: [field] }
+    assert apt_ask("data.map", "${head},\"fallback\":\"TBC\",\"rule\":{\"trim\":true,\"date\":{\"pattern\":\"%d.%m.%Y\",\"source_offset\":\"+01:00\"}}}]}") == apt_feed_ask(.Bind { run: 9, mapping: want })
+    for bad in ["\"rule\":{\"zone\":\"x\"}", "\"rule\":{\"date\":{}}", "\"rule\":\"upper\"", "\"fallback\":3", "\"hint\":\"x\""] {
+        std.test.assert_eq(bad, apt_refused("data.map", "${head},${bad}}]}").starts_with("invalid_argument:fields[0]: "), true)
+    }
+}

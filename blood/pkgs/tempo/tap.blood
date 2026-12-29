@@ -94,9 +94,8 @@ priv fn TapTempo.told(t: TapTempo, on_beat: bool) -> Option<Tapped> {
     .Some(Tapped { milli_bpm: std.num.max(MIN_MILLI_BPM, std.num.min(milli_bpm, MAX_MILLI_BPM)), on_beat })
 }
 
-/// Gives the show the tapped tempo and, for a tap on a beat, its beat.
-pub fn Clock.tapped(mut c: Clock, tap: Tapped, now_ns: u64) fails { Error } {
-    if !tap.on_beat { return }
-    c.set_tempo(tap.milli_bpm, now_ns)?
-    c.beat_is_now(now_ns)?
+/// Gives the show the tapped tempo and, for a tap on a beat, its beat. The
+/// finger came down `age_ns` before `now_ns`.
+pub fn Clock.tapped(mut c: Clock, tap: Tapped, now_ns: u64, age_ns: i64 = 0) fails { Error } {
+    if tap.on_beat { c.beat_is_now(now_ns, age_ns, .Some(tap.milli_bpm))? }
 }

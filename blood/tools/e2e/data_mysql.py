@@ -45,7 +45,7 @@ def sql(text): return shell('sql_client "$1" "$2" -N --default-character-set=utf
 
 
 # ---- logins, tables and the relay -----------------------------------------
-names = ["nat", "natt", "bad", "slow", "miss", "wipe", "wide", "need", "relay", "strip", "lie"] + ([] if MARIA else ["sha", "shat", "cold"])
+names = ["nat", "natt", "bad", "slow", "miss", "wipe", "wide", "need", "relay", "strip", "lie", "mute"] + ([] if MARIA else ["sha", "shat", "cold"])
 SECRETS = {n: "My-" + secrets.token_hex(10) for n in names}
 SECRETS["relay"] = "relay-Password-1"  # also in the recorded flights
 OLD, NEW = "mysql_native_password", "caching_sha2_password"
@@ -107,16 +107,17 @@ class Relay:
             s.close()
 
 
-relay, strip, lie = Relay(RELAY), Relay(RELAY + 1, "strip"), Relay(RELAY + 2, "file")
+relay, strip, lie, mute = Relay(RELAY), Relay(RELAY + 1, "strip"), Relay(RELAY + 2, "file"), Relay(RELAY + 3)
 
 # ---- the launch file --------------------------------------------------------
 GAME = "SELECT home, score FROM game ORDER BY id"
 sources, titles, place = [], [], {}
 
 
-def source(name, user, query=GAME, sealed=False, port=DBPORT, **more):
+def source(name, user, query=GAME, sealed=False, port=DBPORT, word=True, **more):
     title = 11 + len(sources); place[name] = title
     db = {"host": "db.example.test" if sealed else "127.0.0.1", "port": port, "tls": sealed, "private": True, "user": user, "database": "showdb", "secret_env": "FREEMIXD_FEED_" + user.upper(), "query": query, "max_rows": more.pop("max_rows", 5)}
+    if word and not sealed: db["plain_login"] = True
     sources.append(dict({"id": name, "mysql": db, "interval_ms": 1000, "stale_ms": 4000}, **more))
     titles.append({"id": "m-" + name, "source": name, "input": title, "template": "asset://titles/t%d.fmtitle" % title, "row": 0,
                    "fields": [{"field": 1, "column": "home", "kind": "text"}, {"field": 2, "column": "score", "kind": "number"}]})
@@ -126,7 +127,7 @@ source("nat", "nat"); source("natt", "natt", sealed=True); source("bad", "bad");
 source("slow", "slow", "SELECT 'x' AS home, COUNT(*) AS score FROM information_schema.COLUMNS a, information_schema.COLUMNS b, information_schema.COLUMNS c WHERE a.COLUMN_NAME < CONCAT(b.COLUMN_NAME, c.COLUMN_NAME)", stale_ms=60000, interval_ms=30000)
 source("wipe", "wipe", "SELECT home, wipe() AS score FROM game"); source("wide", "wide", max_rows=1); source("need", "need")
 source("relay", "relay", "SELECT id, home, score, ratio, price, live, note, at, flags, raw, big FROM game ORDER BY id", port=RELAY)
-source("strip", "strip", sealed=True, port=RELAY + 1); source("lie", "lie", port=RELAY + 2)
+source("strip", "strip", sealed=True, port=RELAY + 1); source("lie", "lie", port=RELAY + 2); source("mute", "mute", port=RELAY + 3, word=False)
 if not MARIA: source("sha", "sha"); source("shat", "shat", sealed=True); source("cold", "cold")
 config = SHARED + "/mysql-feeds.json"
 with open(config, "w") as f: json.dump({"version": 1, "sources": sources, "titles": titles}, f)
@@ -160,12 +161,14 @@ try:
     before = mark(); sql("UPDATE showdb.game SET score = 13 WHERE id = 1")
     for n in good: shows(n, "2=13$", before)
     passed("mysql_native_password%s, with and without TLS, reaches titles and follows an UPDATE" % ("" if MARIA else " and caching_sha2_password"))
-    for name, fault in [("bad", "login_refused"), ("need", "login_refused"), ("miss", "sql_42s02"), ("slow", "timeout"), ("wipe", "sql_25006"), ("wide", "table_limit"), ("strip", "tls"), ("lie", "encoding")] + ([] if MARIA else [("cold", "login_needs_tls")]):
+    for name, fault in [("bad", "login_refused"), ("need", "login_refused"), ("miss", "sql_42s02"), ("slow", "timeout"), ("wipe", "sql_25006"), ("wide", "table_limit"), ("strip", "tls"), ("lie", "encoding"), ("mute", "login_needs_tls")] + ([] if MARIA else [("cold", "login_needs_tls")]):
         wait("^source %s .*fault=%s" % (name, fault))
     if sql("SELECT COUNT(*) FROM showdb.game").strip() != "2": fail("a SELECT deleted rows")
     passed("refused by name: a wrong password, a login that needs TLS, a missing table, a query over the time limit, a SELECT that writes, too many rows, a server whose TLS offer was removed on the way, and one that asks for a local file")
     if not MARIA: passed("a server that has to see the password gets it over TLS only")
     if strip.count < 1: fail("nobody came to the stripped port")
+    if mute.count: fail("without TLS and plain_login somebody connected %d times" % mute.count)
+    passed("without TLS and without plain_login nobody connects at all")
     # ---- failures on the wire keep the last good row
     for mode, fault in (("stall", "timeout"), ("cut", "unreachable"), ("number", "encoding"), ("long", "too_large")):
         before = mark(); relay.mode = mode; wait("^source relay .*fault=%s" % fault, before, 45)

@@ -257,13 +257,16 @@ fn track_time_for_phase(
     time_ms: u64,
     out_duration_ms: u64,
     phase: AnimationPhase,
+    part: MsPart,
 ) -> f64 {
     let delay = element_index.saturating_mul(stagger_ms)
     let last = track_last_ms(track).to_f64()
+    // Before its delay an element waits at its first key.
+    let over = if time_ms < delay { 0.0 } else { part.part.to_f64() / part.whole.to_f64() }
     match phase {
         .In => {
             let local = time_ms.saturating_sub(delay)
-            local.to_f64()
+            local.to_f64() + over
         }
         .Hold => last
         .Out => {
@@ -271,20 +274,22 @@ fn track_time_for_phase(
             if out_duration_ms == 0 || local >= out_duration_ms {
                 0.0
             } else {
-                let remaining = (out_duration_ms - local).to_f64()
+                let remaining = (out_duration_ms - local).to_f64() - over
                 last * remaining / out_duration_ms.to_f64()
             }
         }
     }
 }
 
-/// Samples every property of `element` at title-local `time_ms`.
+/// Samples every property of `element` at title-local `time_ms`, and `part`
+/// of a millisecond later.
 pub fn sample_pose(
     anim: TitleAnimation,
     element: ElementId,
     element_index: u64,
     time_ms: u64,
     phase: AnimationPhase,
+    part: MsPart = MsPart {},
 ) -> ElementPose {
     if anim.tracks.is_empty() { return ElementPose.identity() }
     let opacity: f64 = 1.0
@@ -305,6 +310,7 @@ pub fn sample_pose(
             time_ms,
             anim.out_duration_ms,
             phase,
+            part,
         )
         let value = if track.property.is_color() { 0.0 } else { sample_track(track, at_ms) }
         match track.property {

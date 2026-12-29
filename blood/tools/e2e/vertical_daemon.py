@@ -1,5 +1,10 @@
-"""Judge the crop and clockwise turn in a portrait recording with a clean and a guided display."""
+"""Judge the crop and clockwise turn in a portrait recording with a clean and a guided display.
+
+The quick check also edits the project's guides while it records. The guide PNG
+and the guided display must follow, and nothing else may."""
 from fractions import Fraction
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -61,7 +66,7 @@ def fixture(root, rate):
     return str(show), str(screens)
 
 
-def displays(d, corner=C, center=D):
+def displays(d, corner=C, center=D, marks=(("corner_rgb", 0xffff00),)):
     deadline = time.monotonic() + 10
     clean = dict(width=W, height=H, corner_rgb=int.from_bytes(corner, "big"), center_rgb=int.from_bytes(center, "big"))
     while True:
@@ -69,9 +74,9 @@ def displays(d, corner=C, center=D):
         need(code == 200, f"media status {code}")
         rows = json.loads(data)["displays"]
         shown = {r["slot"]: r.get("sample") for r in rows if r["health"] == "Live" and r["frames"] > 0}
-        if shown == {1: clean, 2: dict(clean, corner_rgb=0xffff00)}:
+        if shown == {1: clean, 2: dict(clean, **dict(marks))}:
             return {r["slot"]: r["frames"] for r in rows}
-        need(time.monotonic() < deadline, f"wrong display samples {shown}, expected clean {clean}")
+        need(time.monotonic() < deadline, f"wrong display samples {shown}, expected clean {clean} and marks {marks}")
         time.sleep(0.1)
 
 
@@ -100,21 +105,69 @@ def monitor(d, name):
                           input=body, stdout=subprocess.PIPE, timeout=10, check=True).stdout
 
 
-def operator(d):
+# Inclusive edges of 93% and 90%, and of the saved upper-left 10% box.
+ACTION, TITLE, CORNER = (6, 11, 172, 307), (9, 16, 170, 303), (0, 0, 17, 31)
+SAVED = ("action title box:0,0,10,10", (ACTION, TITLE, CORNER))
+
+
+def operator(d, guides=SAVED):
     w, h = 180, 320
     program = monitor(d, "program")
     for x, y, expected in [(20, 40, C), (160, 40, A), (20, 280, D), (160, 280, B)]:
         i = (y * w + x) * 4
         need(program[i:i+3] == expected, f"operator program at {(x,y)}: {program[i:i+3].hex()}")
-    # Inclusive edges of 93%, 90%, and the saved upper-left 10% box.
-    outlines = [(6, 11, 172, 307), (9, 16, 170, 303), (0, 0, 17, 31)]
+    words, outlines = guides
     mask = bytearray(w * h * 4)
     for left, top, right, bottom in outlines:
         for y in range(top, bottom + 1):
             for x in (range(left, right + 1) if y in (top, bottom) else (left, right)):
                 i = (y * w + x) * 4
                 mask[i:i+4] = b"\xff\xff\0\xff"
-    need(monitor(d, "guides") == mask, "incorrect operator guide pixels")
+    need(monitor(d, "guides") == mask, f"incorrect operator guide pixels for {words}")
+    # The answer and the status name the selection, so a monitor can compare.
+    link = http.client.HTTPConnection("127.0.0.1", d.port, timeout=10)
+    try:
+        link.request("GET", "/api/monitor/guides", headers={"Authorization": "Bearer " + d.keys["viewer"]})
+        answer = link.getresponse()
+        answer.read()
+        need(answer.getheader("X-FreeMix-Guides") == words, f"the layer names {answer.getheader('X-FreeMix-Guides')!r}, not {words!r}")
+    finally:
+        link.close()
+    code, raw = d.http("GET", "/api/status", key="viewer")
+    need(code == 200, f"status {code}")
+    told = json.loads(raw)["project_guides"]
+    need(told["title"] == ("title" in words) and told["action"] and len(told["custom"]) == 1, f"the status tells {told} for {words}")
+    need(" ".join(d.agent("outputs.routes", {})["guides"]) == words, f"outputs.routes does not tell {words}")
+
+
+def live_guides(d):
+    # The new box starts in the exact centre of the picture. The old one leaves
+    # the corner, so both changes show in the two samples of the guided display.
+    words = ["action", "box:50,50,25,25"]
+    d.agent("outputs.setGuides", dict(guides=words), "edit")
+    displays(d, marks=(("center_rgb", 0xffff00),))
+    operator(d, (" ".join(words), (ACTION, (90, 160, 134, 239))))
+    # One without any, by the command line.
+    d.feed("guides", "set", "none")
+    displays(d, marks=())
+    need(not any(monitor(d, "guides")), "an empty selection still draws")
+    for _ in range(2):
+        d.agent("history.undo", dict(edit=str(d.agent("show.get", {})["nextUndo"])), "history")
+    displays(d)
+    operator(d)
+
+
+def clean_frames(path, expected):
+    """Every frame from the first good one to the last but one is the exact clean picture."""
+    text = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "framemd5", "-"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=80, check=True).stdout.decode()
+    sums = [line.rsplit(",", 1)[1].strip() for line in text.splitlines() if line and not line.startswith("#")]
+    good = hashlib.md5(expected).hexdigest()
+    need(good in sums, f"no clean frame among {len(sums)}")
+    kept = sums[sums.index(good):-1]
+    bad = [i for i, s in enumerate(kept) if s != good]
+    need(not bad, f"{len(bad)} of {len(kept)} recorded frames are not clean, the first at {bad[:1]}")
+    return len(kept)
 
 
 def counters(d, rate):
@@ -123,7 +176,7 @@ def counters(d, rate):
     return rows["show.skipped"], rows["show.late"]
 
 
-def recording(path, rate, seconds):
+def recording(path, rate, seconds, edited=0.0):
     report = json.loads(read("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                              "stream=codec_name,width,height,pix_fmt,avg_frame_rate:packet=pts_time", "-of", "json", path))
     video, = report["streams"]
@@ -145,6 +198,10 @@ def recording(path, rate, seconds):
         if picture != expected:
             i = next(k for k in range(0, len(expected), 3) if picture[k:k+3] != expected[k:k+3])
             raise RuntimeError(f"recording at {t}s ({i//3%W},{i//3//W}): {picture[i:i+3].hex()} vs {expected[i:i+3].hex()}")
+    if edited:
+        # As long as the guides were being changed, and more.
+        count = clean_frames(path, expected)
+        need(count >= int(rate * (seconds + edited)), f"only {count} clean frames for {seconds}s and {edited:.1f}s of edits")
     return len(pts)
 
 
@@ -163,16 +220,23 @@ def exercise(fps, cert):
                    "--diagnostic-display-inventory", screens, pin_cores=None)
         first = displays(d)
         operator(d)
+        edited = 0.0
+        if not cert:
+            began = time.monotonic()
+            live_guides(d)
+            edited = time.monotonic() - began
         skipped, late = counters(d, rate)
         time.sleep(seconds)
         after, now = counters(d, rate)
         last = displays(d)
         need(all(last[s] > first[s] for s in (1, 2)), f"stalled displays {first} → {last}")
         d.stop()
-        count = recording(out, rate, seconds)
+        count = recording(out, rate, seconds, edited)
         result = f"{W}x{H} {fps}, {count} FFV1 frames, measurement {seconds}s, {after-skipped} skipped, {now-late} late"
         need(not cert or after == skipped, result)
         print("PASS crop, turn, monitor guides and clean recording:", result, flush=True)
+        if not cert:
+            print(f"PASS guides edited for {edited:.1f}s: layer, guided display and undo follow, the clean display and every recorded frame do not", flush=True)
     finally:
         plan.close()
 

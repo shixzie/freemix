@@ -113,6 +113,9 @@ layer NewsroomTrial(bad: str, fault: Option<freemix.vetting.VetFault>): freemix.
     fn refuse(word: str, bytes: [u8]) -> Option<freemix.vetting.VetFault> { .None }
     fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
     fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
+    fn clock() -> u64 { 0 }
+    fn open(row: freemix.vetting.VetOpen) {}
+    fn opened() -> Vec<freemix.vetting.VetOpen> { [] }
 }
 
 /// Whether the command failed and left no bundle.

@@ -94,7 +94,7 @@ priv fn probe_run(plan: freemix_studio_main.LaunchPlan, file: str) -> u8
             }
             outcome
         }
-        let first = reports.recv() catch { _ => freemix_studio_main.LaunchReport.Failed("supervision ended") }
+        let first = reports.recv() catch { _ => freemix_studio_main.launch_lost() }
         let result = 1u8
         if first is .Ready && probe_keys(plan, file) {
             std.sys.Stdio.eprintln("READY joined=${plan.is_joined()} http=${plan.http_port} control=${plan.control_port}")

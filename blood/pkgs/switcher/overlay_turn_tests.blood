@@ -1,0 +1,89 @@
+namespace freemix.switcher
+
+// A channel that is called back while it goes off, or put off while it comes on, goes on from the picture that it shows.
+
+priv fn ott_channel(kind: OverlayTransitionKind, frames: u32) -> OverlayChannelState {
+    OverlayChannelState { transition: kind, duration_frames: frames, ..OverlayChannelState.empty() }
+}
+
+/// On, at rest.
+priv fn ott_on(kind: OverlayTransitionKind, frames: u32) -> OverlayChannelState {
+    let ch = ott_channel(kind, frames)
+    ch.take(input(3))
+    ch
+}
+
+/// What of the motion is drawn: its direction and its step.
+priv fn ott_step(ch: OverlayChannelState) -> (bool, u32) { if ch.motion() is .Some(m) { (m.entering, m.numerator) } else { (ch.active, 1000u32) } }
+
+test "overlay turn: a motion goes back over the steps that it came by, in both directions" {
+    for kind in [OverlayTransitionKind.Wipe, .VerticalWipe, .Slide, .VerticalSlide, .Zoom, .Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge] {
+        for turned_at in 1..=11u32 {
+            for leaves in [true, false] {
+                let ch = if leaves { ott_on(kind, 12) } else { ott_channel(kind, 12) }
+                if leaves { ch.request_off() } else { ch.request_take(input(3)) }
+                for _ in 0..turned_at { let _ = ch.advance() }
+                assert ott_step(ch) == (!leaves, turned_at)
+                if leaves { ch.request_take(input(3)) } else { ch.request_off() }
+                // The order itself moves nothing. Each frame after it is one step back, and still a picture of the first motion.
+                assert ott_step(ch) == (!leaves, turned_at) && ch.opacity == 255
+                for back in 1..turned_at {
+                    assert ch.advance().completed is .None
+                    assert ott_step(ch) == (!leaves, turned_at - back) && ch.opacity == 255
+                }
+                assert ch.advance().completed == .Some(leaves)
+                assert ch.active == leaves && ch.automatic.is_none() && ch.opacity == if leaves { 255u8 } else { 0u8 }
+            }
+        }
+    }
+}
+
+test "overlay turn: turned round twice, a motion goes on where it was" {
+    let ch = ott_on(.Slide, 12)
+    ch.request_off()
+    for _ in 0..8 { let _ = ch.advance() }
+    ch.request_take(input(3))
+    for _ in 0..3 { let _ = ch.advance() }
+    ch.request_off()
+    assert ott_step(ch) == (false, 5)
+    let _ = ch.advance()
+    assert ott_step(ch) == (false, 6)
+    // Another input is not the one that leaves: it comes in from nothing.
+    ch.request_take(input(2))
+    assert ott_step(ch) == (true, 0) && ch.source == .Some(input(2))
+}
+
+test "overlay turn: a fade goes on from the opacity of now" {
+    for leaves in [true, false] {
+        let ch = if leaves { ott_on(.Fade, 12) } else { ott_channel(.Fade, 12) }
+        if leaves { ch.request_off() } else { ch.request_take(input(3)) }
+        for _ in 0..6 { let _ = ch.advance() }
+        let half = ch.opacity
+        assert half > 120 && half < 135
+        if leaves { ch.request_take(input(3)) } else { ch.request_off() }
+        assert ch.opacity == half
+        for _ in 0..12 {
+            let before = ch.opacity
+            let _ = ch.advance()
+            if leaves { assert ch.opacity >= before && ch.opacity - before <= 12 } else { assert ch.opacity <= before && before - ch.opacity <= 12 }
+        }
+        assert ch.active == leaves && ch.automatic.is_none() && ch.opacity == if leaves { 255u8 } else { 0u8 }
+    }
+}
+
+test "overlay turn: a channel that has been set to cut cuts, and one that was only held is whole at once" {
+    let wipe = ott_on(.Wipe, 12)
+    wipe.request_off()
+    let _ = wipe.advance()
+    wipe.configure_transition(.Cut, 1)
+    let back = wipe.clone()
+    back.request_take(input(3))
+    assert back.active && back.automatic.is_none() && back.opacity == 255
+    // Held for a title's way out on a channel that cuts, which is given a length meanwhile.
+    let held = ott_on(.Cut, 1)
+    held.request_off_after(8)
+    let _ = held.advance()
+    held.configure_transition(.Fade, 20)
+    held.request_take(input(3))
+    assert held.active && held.automatic.is_none() && held.opacity == 255
+}

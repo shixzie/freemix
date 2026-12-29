@@ -116,13 +116,15 @@ test "cue authoring: IDs, names, sizes and positions are bounded" {
 test "cue authoring: new steps must name what exists and what a cue can run" {
     let show = cv_title(ce_show())
     show.inputs[3].source = .Media { asset_uri: "fake.mov" }
+    show.inputs[0].saved_kind = .Some(.Slideshow { config: freemix.model.SlideshowConfig {} })
     show.scripts.push(ShowScript { script: 1, name: "Opening", source: "" })
     let rows: Vec<(freemix.model.CueAction, str)> = [
         (.Take { input: cs_fix(99) }, "unknown_input"), (.TitleOn { input: cs_fix(3) }, "not_a_title"), (.TitleOn { input: cs_fix(2) }, ""),
         (cv_text(1, "hello"), ""), (cv_text(5, "SECRET"), "unknown_field"), (cv_add(6, 1), "unknown_field"),
         (.Media { input: cs_fix(3), operation: .Play }, "not_media"), (.Media { input: cs_fix(4), operation: .Play }, ""),
         (.Stream { target: 77, on: true }, "unknown_stream"), (.Cue { list: 1, cue: 99 }, "missing_cue"), (.Cue { list: 9, cue: 1 }, "missing_cue"),
-        (.Script { script: 1 }, "script_unsupported"), (.Page { input: cs_fix(3), page: 1 }, "page_unsupported"),
+        (.Script { script: 1 }, "script_unsupported"), (.Page { input: cs_fix(3), page: 1 }, "not_a_slideshow"),
+        (.Page { input: cs_fix(1), page: 1 }, ""),
         (.Take { input: .Selected }, ""), (.Cue { list: 1, cue: 1 }, ""),
     ]
     for row in rows {

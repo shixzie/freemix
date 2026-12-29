@@ -42,23 +42,6 @@ priv fn distance(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { b - a }
 }
 
-// Prefer exact geometry, then nearest rate. Ties preserve driver preference.
-priv fn closest(modes: Vec<VideoMode>, target: VideoMode) -> Option<VideoMode> {
-    let best: Option<VideoMode> = .None
-    let score = 100000000u64
-    for mode in modes {
-        if mode.width == 0 || mode.width > 8192 || mode.height == 0 || mode.height > 8192 ||
-            mode.fps == 0 || mode.fps > 240 { continue }
-        let geometry = distance(mode.width, target.width) + distance(mode.height, target.height)
-        let cost = geometry * 256 + distance(mode.fps, target.fps)
-        if cost < score {
-            best = .Some(mode)
-            score = cost
-        }
-    }
-    best
-}
-
 priv fn pair(mut args: Vec<str>, key: str, value: str) {
     args.push(key.clone())
     args.push(value.clone())
@@ -113,7 +96,7 @@ priv fn av_input(mut args: Vec<str>, device: Device) fails { DeviceError } {
     }
 }
 
-priv fn input(mut args: Vec<str>, device: Device, format: Format) -> Option<VideoMode> fails { DeviceError } {
+priv fn input(mut args: Vec<str>, device: Device, format: Format, plain: bool = false) -> Option<VideoMode> fails { DeviceError } {
     let native_mode: Option<VideoMode> = .None
     if !valid_text(device.source) { fail DeviceError.InvalidSelection }
     match device.backend {
@@ -134,8 +117,9 @@ priv fn input(mut args: Vec<str>, device: Device, format: Format) -> Option<Vide
             let .Video { mode, .. } = format else { fail DeviceError.InvalidFormat }
             if !node_path(device.source) { fail DeviceError.InvalidSelection }
             pair(mut args, "-f", "v4l2")
-            native_mode = closest(device.modes, mode)
+            native_mode = closest(device.modes, mode, plain)
             if native_mode is .Some(m) {
+                if m.pixels != .Other { pair(mut args, "-input_format", m.pixels.name()) }
                 pair(mut args, "-video_size", "${m.width}x${m.height}")
                 pair(mut args, "-framerate", "${m.fps}")
             }
@@ -148,10 +132,10 @@ priv fn input(mut args: Vec<str>, device: Device, format: Format) -> Option<Vide
 
 /// Pure preview. Do not log the returned argv: it contains the device selector.
 /// Acquisition always rebuilds the plan from a fresh inventory.
-pub fn negotiate(device: Device, format: Format) -> Plan fails { DeviceError } {
+pub fn negotiate(device: Device, format: Format, plain: bool = false) -> Plan fails { DeviceError } {
     let n = byte_count(device.kind, format)?
     let args = base()
-    let native_mode = input(mut args, device, format)?
+    let native_mode = input(mut args, device, format, plain)?
     output(mut args, format)
     Plan { format, byte_count: n, native_mode, args }
 }
@@ -159,11 +143,11 @@ pub fn negotiate(device: Device, format: Format) -> Plan fails { DeviceError } {
 /// The validated FFmpeg input options, ending in `-i <device>`, for continuous capture. The
 /// caller adds global and output options. `format` only guides the native mode: its frame or
 /// sample count must be valid but does not limit the capture. Do not log the result.
-/// Pass a device fresh from `probe`, and only after operator consent.
-pub fn continuous(device: Device, format: Format) -> Vec<str> fails { DeviceError } {
+/// Pass a device fresh from `probe`, and only after operator consent. `plain` leaves a camera's format to FFmpeg.
+pub fn continuous(device: Device, format: Format, plain: bool = false) -> Vec<str> fails { DeviceError } {
     let _ = byte_count(device.kind, format)?
     let args: Vec<str> = []
-    let _ = input(mut args, device, format)?
+    let _ = input(mut args, device, format, plain)?
     args
 }
 

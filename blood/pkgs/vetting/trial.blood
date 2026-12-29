@@ -13,6 +13,11 @@ pub shareable service FileTrial default FileTrial.Off {
     /// Whether a child of this very program has read these very files well.
     fn noted(word: str, place: str, mark: VetMark) -> bool
     fn note(word: str, place: str, mark: VetMark)
+    /// Nanoseconds of the wall clock, to tell young files by.
+    fn clock() -> u64
+    /// This process may read `place`, and has left it as `row.written` says if it changed it. Only this package tells it so.
+    fn open(row: VetOpen)
+    fn opened() -> Vec<VetOpen>
 }
 
 /// Lets every reader go on without a child, but vouches for nothing: `inspect` has no checker here. For tests.
@@ -21,9 +26,30 @@ pub layer FileTrial.Off: FileTrial {
     fn inspect(word: str, bytes: [u8]) -> Result<VetReport, VetFault> { .Err(.NoChecker) }
     fn noted(word: str, place: str, mark: VetMark) -> bool { false }
     fn note(word: str, place: str, mark: VetMark) {}
+    fn clock() -> u64 { 0 }
+    fn open(row: VetOpen) {}
+    fn opened() -> Vec<VetOpen> { [] }
+}
+
+/// Projects that one process has open at most. Beyond that the oldest is forgotten.
+priv const VET_OPENED: u64 = 16
+
+/// A project that this process was allowed to read, and its files as they were right after our own last change.
+@derive(Eq)
+pub struct VetOpen { place: str, written: Option<VetMark> = .None }
+
+priv fn vet_opened() -> std.sync.Mutex<Vec<VetOpen>> { std.sync.Mutex.new([]) }
+
+priv fn vet_keep_open(mut rows: Vec<VetOpen>, row: VetOpen) {
+    let kept: Vec<VetOpen> = []
+    for old in rows { if old.place != row.place { kept.push(old.clone()) } }
+    if kept.len() >= VET_OPENED { let _ = kept.try_remove(0) }
+    kept.push(row.clone())
+    rows = kept
 }
 
 pub layer FileTrial.Live(launch: VetLaunch): FileTrial needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock, std.sys.Fs } {
+    let open_now: std.sync.Mutex<Vec<VetOpen>> = vet_opened()
     fn refuse(word: str, bytes: [u8]) -> Option<VetFault> {
         provide { freemix.process.Processes.Posix } { vet_child(launch, word, bytes, trial_deadline_ms(word)) }.err()
     }
@@ -34,8 +60,11 @@ pub layer FileTrial.Live(launch: VetLaunch): FileTrial needs { std.os.Libc, std.
         if launch.notes is .Some(folder) { vet_noted(VetSubject { folder: folder.clone(), program: launch.program.clone(), word: word.clone(), place: place.clone() }, mark) } else { false }
     }
     fn note(word: str, place: str, mark: VetMark) {
-        if launch.notes is .Some(folder) { vet_make_note(VetSubject { folder: folder.clone(), program: launch.program.clone(), word: word.clone(), place: place.clone() }, mark, std.sys.Clock.wall().ns.to_u64()) }
+        if launch.notes is .Some(folder) { vet_make_note(VetSubject { folder: folder.clone(), program: launch.program.clone(), word: word.clone(), place: place.clone() }, mark) }
     }
+    fn clock() -> u64 { std.sys.Clock.wall().ns.to_u64() }
+    fn open(row: VetOpen) { open_now.with { mut rows => vet_keep_open(mut rows, row) } }
+    fn opened() -> Vec<VetOpen> { open_now.with { mut rows => rows.clone() } }
 }
 
 /// Words of the readers that get the larger limits, in every program.
@@ -44,16 +73,53 @@ pub fn vet_is_whole(word: str) -> bool { word is "project" | "psd" | "archived" 
 
 priv fn trial_deadline_ms(word: str) -> u64 { if vet_is_whole(word) { 30_000 } else { 10_000 } }
 
-/// Every opening of a project that someone else may have written comes through here first.
+/// Every opening of a project that someone else may have written comes through here first, in the programs that load no
+/// modules. The daemon has its own way, which hands those to the child too: `vet_bundle` there.
 pub fn refuse_project(root: str) -> Option<VetFault> needs { FileTrial, std.sys.Fs } {
-    // What cannot be read whole is refused by the reader, with its own words.
-    let seen = vet_project_mark(root)
-    if seen is .Some(mark) && FileTrial.noted(VET_PROJECT, root, mark) { return .None }
-    let .Ok(.Some(pack)) = (try vet_pack(root)) else { return .None }
-    let fault = FileTrial.refuse(VET_PROJECT, pack.view_of())
-    // Only if the child read what is there now.
-    if fault.is_none() && seen is .Some(mark) && vet_project_mark(root) == seen { FileTrial.note(VET_PROJECT, root, mark) }
-    fault
+    if vet_look(root, FileTrial.clock()) is .Some(seen) && FileTrial.noted(VET_PROJECT, root, seen) {
+        FileTrial.open(VetOpen { place: root.clone() })
+        return .None
+    }
+    let now = FileTrial.clock()
+    // Without a manifest that can be read the reader stops at once, with its own words.
+    let .Some(pack) = vet_pack(root) catch { fault => return .Some(fault) } else { return .None }
+    let .Some(mark) = pack.mark(now) else { return FileTrial.refuse(VET_PROJECT, pack.bytes.view_of()) }
+    // The bytes are in hand now, so they are asked for, not the files.
+    let known = !mark.digest.is_empty() && FileTrial.noted(VET_PROJECT, root, mark)
+    if !known && FileTrial.refuse(VET_PROJECT, pack.bytes.view_of()) is .Some(fault) { return .Some(fault) }
+    // Known bytes in files that have settled meanwhile: from now on their times will do.
+    if !known || mark.settled { FileTrial.note(VET_PROJECT, root, mark) }
+    FileTrial.open(VetOpen { place: root.clone() })
+    .None
+}
+
+/// Most bytes of a project that a program reads once more after its own change. The next one tries longer ones in a child.
+priv const VET_OWN_BYTES: u64 = 8_388_608
+
+/// Right after a change of our own, with the project still locked. Without this `note_own_projects` leaves it alone.
+pub fn vet_wrote(root: str) needs { FileTrial, std.sys.Fs } {
+    // Not one that this process has no verdict on.
+    for row in FileTrial.opened() {
+        if row.place == root { FileTrial.open(VetOpen { place: root.clone(), written: vet_look(root, FileTrial.clock()) }) }
+    }
+}
+
+/// For the end of a program that has changed projects itself, so that the next one need not start a child for them.
+/// `read` is the same reader that the child has, and gets the bytes that lie on the disk now. That we wrote them is no
+/// verdict: a reader can fail on what a writer made. If it does so here, it ends this process as it would have ended
+/// the child, and there is no note. So call this when everything else is done and said.
+///
+/// It reads here, without a child, only the very files that `vet_wrote` saw: the same numbers, lengths and times, also of
+/// the open files that the bytes come from. What someone else has put there since is left to the child of the next one.
+pub fn note_own_projects(read: |[u8]| -> bool) needs { FileTrial, std.sys.Fs } {
+    for row in FileTrial.opened() {
+        let .Some(written) = row.written else { continue }
+        let now = FileTrial.clock()
+        let .Ok(.Some(pack)) = (try vet_pack(row.place)) else { continue }
+        let .Some(mark) = pack.mark(now) else { continue }
+        if pack.bytes.len() > VET_OWN_BYTES || mark.lines != written.lines { continue }
+        if read(pack.bytes.view_of()) { FileTrial.note(VET_PROJECT, row.place, mark) }
+    }
 }
 
 /// For readers that open the file themselves. What cannot be read is left to them.
@@ -65,7 +131,7 @@ pub fn refuse_file(word: str, path: str, most: u64) -> Option<VetFault> needs { 
 /// `freemix.catalog_files.load_catalogs`, for a folder that the operator named.
 pub fn load_foreign_catalogs(dir: str) -> (Vec<freemix.catalog.Catalog>, Vec<freemix.catalog.CatalogProblem>) needs { FileTrial, std.sys.Fs } {
     let out: Vec<freemix.catalog.Catalog> = []
-    let seen = vet_folder_mark(dir)
+    let seen = vet_folder_mark(dir, FileTrial.clock())
     let known = if seen is .Some(mark) { FileTrial.noted("catalogue", dir, mark) } else { false }
     let (texts, bad) = freemix.catalog_files.catalog_texts(dir)
     let whole = true
@@ -79,17 +145,17 @@ pub fn load_foreign_catalogs(dir: str) -> (Vec<freemix.catalog.Catalog>, Vec<fre
         for p in problems { bad.push(p.clone()) }
         if loaded is .Some(c) { out.push(move c) }
     }
-    if !known && whole && seen is .Some(mark) && vet_folder_mark(dir) == seen { FileTrial.note("catalogue", dir, mark) }
+    if !known && whole && seen is .Some(mark) && vet_folder_mark(dir, FileTrial.clock()) is .Some(after) && after.lines == mark.lines { FileTrial.note("catalogue", dir, mark) }
     (out, bad)
 }
 
 /// The language files of a folder.
-priv fn vet_folder_mark(dir: str) -> Option<VetMark> needs { std.sys.Fs } {
+priv fn vet_folder_mark(dir: str, now: u64) -> Option<VetMark> needs { std.sys.Fs } {
     let .Ok(rows) = (try std.sys.Fs.list(dir)) else { return .None }
     let paths: Vec<str> = []
     for row in rows { if row.name.ends_with(".po") { paths.push("${dir}/${row.name}") } }
     paths.sort()
-    vet_mark(paths)
+    vet_mark(paths, now)
 }
 
 /// The reader of a language file, in the language that its header names: with any other it would stop there.

@@ -367,7 +367,16 @@ pub fn ProductionClockSpec.new(clock: str, direction: ClockDirection, start_valu
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum TickerDirection { Left, Right }
+pub enum TickerDirection {
+    Left
+    Right
+    /// A credit roll: the lines wrap at the box and run upward, again and again.
+    Up
+    /// A credit roll that runs through one time and leaves the box empty.
+    UpOnce
+}
+
+pub fn TickerDirection.rolls(d: TickerDirection) -> bool { d is .Up | .UpOnce }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct TickerSpec {
@@ -392,7 +401,7 @@ pub enum ElementKind {
     Clock { spec: ClockSpec }
     /// Named production clock evaluated at title-local time.
     ProductionClock { spec: ProductionClockSpec }
-    /// Horizontal ticker bound to a text or number field.
+    /// Ticker or credit roll bound to a text or number field.
     Ticker { spec: TickerSpec }
     /// A still SVG drawing, painted sharp at any size. Its viewBox and
     /// `preserveAspectRatio` place it in the element. A color field or color

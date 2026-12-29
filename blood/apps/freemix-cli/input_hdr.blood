@@ -1,0 +1,17 @@
+namespace freemix_cli_main
+
+/// One sentence for each input that is HDR in a show that works in 8 bits, to stand under their rows.
+priv fn hdr_sentences(inputs: [freemix.protocol.InputStatus]) -> str {
+    let out = ""
+    for row in inputs {
+        let .Some(hdr) = row.lifecycle.hdr_view() else { continue }
+        let id = row.input.value
+        out.push(match hdr {
+            .Mapped => "Input ${id} is HDR; it is converted for this show.\n",
+            .FilterMissing => "Input ${id} is HDR and is shown without conversion, so it looks flat and pale: the server's FFmpeg lacks a filter for it.\n",
+            .TableFailed => "Input ${id} is HDR and is shown without conversion, so it looks flat and pale: the server could not write the table for it.\n",
+            .CodingUnsupported => "Input ${id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported.\n",
+        })
+    }
+    out
+}

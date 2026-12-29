@@ -28,7 +28,7 @@ priv fn outro_levels(transition: freemix.switcher.OverlayTransitionKind, duratio
     let take = freemix.engine.OverlayDeskEdit { channel: 1, change: .Take { source, cut: true } }
     let off = freemix.engine.OverlayDeskEdit { channel: 1, change: .Off { cut: false } }
     assert freemix.engine.apply_overlay_desk(mut show, take, mut events).is_ok()
-    let _ = show.titles[0].runtime.advance(1000)
+    let _ = show.titles[0].runtime.advance_frames(1000, TITLE_TEST_MS)
     assert freemix.engine.apply_overlay_desk(mut show, off, mut events).is_ok()
     let levels: Vec<u8> = []
     for n in 1..=frames {

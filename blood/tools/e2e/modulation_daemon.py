@@ -112,7 +112,7 @@ def compare(out, rate, first, project_bus):
     video = out / "meter.mkv"
     # The square image is fitted inside each half. Sample the two
     # centres, clear of the black pillars and the resampling edges.
-    frames = read("ffmpeg", "-v", "error", "-i", video, "-vf", f"format=rgb24,crop={W}:1:0:{H//2}", "-vsync", "0", "-f", "rawvideo", "-")
+    frames = read("ffmpeg", "-v", "error", "-i", video, "-vf", f"format=rgb24,crop={W}:1:0:{H//2}", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
     return judge(frames, pcm, rate, first, project_bus)
 
 

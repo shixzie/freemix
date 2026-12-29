@@ -165,6 +165,10 @@ test "surface feedback: a ring that repeats what it was sent does not turn its e
     k.sent(SurfaceMessage { device: 0, generation: 1, bytes: [0xB0u8, 17, 1].to_vec() }, 2_000)
     k.receive(0, 1, b"\xB0\x11\x01", 2_300)
     assert k.orders(plan.layout, se_view(0, 0), 2_300, false, 32).len() == 1
+    // One that came during a slow turn is as old as the last look, not as the read.
+    k.sent(SurfaceMessage { device: 0, generation: 1, bytes: [0xB0u8, 17, 1].to_vec() }, 2_400)
+    k.receive_since(0, 1, b"\xB0\x11\x01", 2_400, 2_900)
+    assert k.orders(plan.layout, se_view(0, 0), 2_900, false, 32).is_empty() && k.stats().suppressed == 3
     // Lamps elsewhere on the device are not about an encoder.
     k.sent(SurfaceMessage { device: 0, generation: 1, bytes: [0x90u8, 17, 1].to_vec() }, 3_000)
     k.receive(0, 1, b"\xB0\x11\x01", 3_001)

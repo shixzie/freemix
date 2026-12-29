@@ -19,9 +19,26 @@ pub struct MultiviewReply {
     pub answer: MultiviewAnswer
 }
 
+/// A wall as it was on the tick `frame`: its pictures, its tally and its number belong together.
 pub struct MultiviewPixels {
     pub frame: u64
     pub qoi: Vec<u8>
+}
+
+/// What a host says at once to a request for a picture.
+pub enum MultiviewSight {
+    Ready(MultiviewPixels)
+    /// A coming tick draws it, and `finished_pictures` answers the request once. Unless the same session asks for the
+    /// same wall again before that: then only its newest request is answered.
+    Later
+    Unavailable
+}
+
+/// The answer to a request that was `Later`. None: the wall is gone by now, or could not be drawn.
+pub struct MultiviewPicture {
+    pub caller: freemix.ingress.CallerContext
+    pub request: freemix.protocol.MultiviewFrameRequest
+    pub pixels: Option<MultiviewPixels>
 }
 
 priv fn media_refusal(
@@ -116,7 +133,7 @@ priv fn dispatch_multiview_frame(
     let .Some(server) = core.sessions[index].server.clone() else {
         return media_refusal(mut core, index, session_id, id, "session_invalid", "missing server identity", now_ms)
     }
-    if core.sessions[index].caller is .None {
+    let .Some(caller) = core.sessions[index].caller else {
         return media_refusal(mut core, index, session_id, id, "session_invalid", "no caller", now_ms)
     }
     if !(core.sessions[index].picture_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
@@ -124,16 +141,41 @@ priv fn dispatch_multiview_frame(
         enqueue_error_message(mut core, index, .Some(id.clone()), "resource_exhausted", "picture rate exceeded", true, now_ms)
         return dispatch_report(core, session_id, .RateLimited { retryable: true }, false)
     }
-    let .Some(pixels) = ShowHost.picture(request) else {
-        return media_refusal(mut core, index, session_id, id, "unavailable", "multiview picture unavailable", now_ms)
+    let pixels = match ShowHost.picture(caller, request) {
+        .Ready(pixels) => move pixels,
+        .Later => return dispatch_report(core, session_id, .Handled, true),
+        .Unavailable => return media_refusal(mut core, index, session_id, id, "unavailable", NO_PICTURE, now_ms),
     }
+    show_multiview(mut core, index, session_id, server, request, pixels, now_ms)
+}
+
+priv const NO_PICTURE: str = "multiview picture unavailable"
+
+priv fn show_multiview(
+    mut core: ServerCore, index: u64, session_id: u64, server: freemix.protocol.ServerIdentity,
+    request: freemix.protocol.MultiviewFrameRequest, pixels: MultiviewPixels, now_ms: u64,
+) -> SubmitReport {
     match queue_multiview(mut core, index, server, request, pixels) {
         .Queued => core.metrics.telemetry_queued_total += 1,
         .Replaced => core.metrics.telemetry_coalesced_total += 1,
         _ => {
             core.metrics.telemetry_dropped_total += 1
-            return media_refusal(mut core, index, session_id, id, "resource_exhausted", "picture exceeds queue budget", now_ms)
+            return media_refusal(mut core, index, session_id, request.request_id, "resource_exhausted", "picture exceeds queue budget", now_ms)
         },
     }
     dispatch_report(core, session_id, .Handled, true)
+}
+
+/// Whoever has left, or is somebody else by now, gets nothing.
+priv fn deliver_multiview_pictures(mut core: ServerCore, pictures: [MultiviewPicture], now_ms: u64) {
+    for picture in pictures {
+        let session_id = picture.caller.session_id
+        let .Some(i) = find_session_index(core, session_id) else { continue }
+        if !core.sessions[i].state.accepts_commands() || !is_caller(core, i, picture.caller) { continue }
+        let .Some(server) = core.sessions[i].server.clone() else { continue }
+        let _ = match picture.pixels {
+            .Some(pixels) => show_multiview(mut core, i, session_id, server, picture.request, pixels, now_ms),
+            .None => media_refusal(mut core, i, session_id, picture.request.request_id, "unavailable", NO_PICTURE, now_ms),
+        }
+    }
 }

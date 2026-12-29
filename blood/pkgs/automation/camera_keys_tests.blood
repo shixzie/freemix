@@ -1,0 +1,286 @@
+namespace freemix.automation
+
+priv fn ck_aim(epoch: u64, serial: u64 = 0) -> CameraAim { CameraAim { run: 7, generation: 1, epoch, serial } }
+
+priv fn ck_push(pan: i32, tilt: i32 = 0, zoom: i32 = 0) -> CameraAct { .Move { pan, tilt, zoom } }
+
+priv fn ck_news(epoch: u64, serial: u64 = 0) -> Vec<CameraNews> { [CameraNews { input: 1, aim: .Some(ck_aim(epoch, serial)), rests: true }] }
+
+/// Answers the read that must come now.
+priv fn ck_told(mut h: CameraHands, epoch: u64, now: u64) -> bool {
+    let .Some(.Read(number)) = h.next(now) else { return false }
+    h.told(number, ck_news(epoch), now).is_empty()
+}
+
+@derive(Copy, Eq, Show)
+priv struct CkWent { pan: i32, tilt: i32, zoom: i32, serial: u64, hold_ms: u64 }
+
+priv fn ck_went(pan: i32, tilt: i32, zoom: i32, serial: u64, hold_ms: u64) -> CkWent { CkWent { pan, tilt, zoom, serial, hold_ms } }
+
+/// The push that comes now.
+priv fn ck_drive(mut h: CameraHands, now: u64) -> Option<CkWent> {
+    let .Some(.Drive { pan, tilt, zoom, aim, hold_ms, .. }) = h.next(now) else { return .None }
+    .Some(ck_went(pan, tilt, zoom, aim.serial, hold_ms))
+}
+
+priv fn ck_stops(mut h: CameraHands, now: u64) -> Option<CameraEnd> {
+    match h.next(now) { .Some(.Stop { input: 1, why }) => .Some(why), _ => .None }
+}
+
+test "camera keys: every act reads back as it was written, and nothing else is an act" {
+    for text in ["left 300", "right 1", "up 1000", "down 20", "up-left 5", "up-right 6", "down-left 7", "down-right 8", "zoom-in 9", "zoom-out 10",
+        "recall 0", "recall 254", "stop", "home", "go", "store"] {
+        let .Some(action) = keymap_action("camera ${text} name:Cam 1") else { std.test.assert_eq(text, "", ""); return }
+        assert keymap_action_text(action) == "camera ${text} name:Cam 1"
+        let words = std.text.replace(text, " ", ".")
+        let .Some(.Camera { act, input }) = surface_action("camera.${words}.4") else { std.test.assert_eq(words, "", ""); return }
+        assert input.value == 4 && camera_act_text(act) == text
+        assert action == .Camera { act, input: .Named("Cam 1") }
+    }
+    assert keymap_action("camera up-left 5 2") == .Some(.Camera { act: ck_push(-5, 5), input: .Place(2) })
+    assert keymap_action("camera zoom-out 10 preview") == .Some(.Camera { act: ck_push(0, 0, -10), input: .Preview })
+    for bad in ["camera", "camera left", "camera left 1", "camera left 0 1", "camera left 1001 1", "camera left 01 1", "camera left -5 1", "camera recall 255 1",
+        "camera recall 1", "camera stop", "camera stop 5 1", "camera focus 5 1", "camera go", "camera Left 5 1"] {
+        if keymap_action(bad).is_some() { std.test.assert_eq(bad, "refused", "") }
+    }
+    for bad in ["camera", "camera.left", "camera.left.5", "camera.left.5.0", "camera.left.5.1.2", "camera.stop", "camera.stop.0", "camera.stop.5.1", "camera.recall.255.1"] {
+        if surface_action(bad).is_some() { std.test.assert_eq(bad, "refused", "") }
+    }
+}
+
+test "camera keys: a press is looked up in the show like any other" {
+    let show = KeymapShow { inputs: [(8, "Host"), (9, "Wide")], program: 8, preview: 9 }
+    let go = CameraAct.Go
+    assert keymap_order(.Camera { act: go, input: .Preview }, show) == .Ok(.Camera { act: go, input: 9 })
+    assert keymap_order(.Camera { act: go, input: .Place(3) }, show) == .Err(.NoInput)
+    assert keymap_order(.Camera { act: go, input: .Pointed }, show) == .Err(.NothingPointed)
+    assert keymap_order_text(.Camera { act: ck_push(-300), input: 8 }, show) == "Move the camera of input 1 (Host) (left 300) while the key is held"
+    assert keymap_order_text(.Camera { act: .Recall(3), input: 9 }, show) == "Recall preset 3 of the camera of input 2 (Wide)"
+}
+
+test "camera keys: a held key moves, is renewed in its epoch, and its release stops at once" {
+    let h = CameraHands.new(.None)
+    assert h.down(1, 50, ck_push(300), 1_000) && h.busy(1_000)
+    assert ck_told(mut h, 4, 1_000)
+    assert ck_drive(mut h, 1_005) == .Some(ck_went(300, 0, 0, 1, CAMERA_LEASE_MS)) && h.next(1_005).is_none()
+    assert h.next(1_005 + CAMERA_RENEW_MS - 1).is_none()
+    let .Some(.Drive { aim, .. }) = h.next(1_005 + CAMERA_RENEW_MS) else { assert false; return }
+    assert aim == ck_aim(4, 2)
+    assert h.moving(1_200) == [1u64].to_vec()
+    h.up(50, true)
+    assert ck_stops(mut h, 1_201) == .Some(.Released) && h.next(1_201).is_none() && !h.busy(1_201) && h.moving(1_201).is_empty()
+    // The same again needs a new look: the stop began another epoch.
+    assert h.down(1, 50, ck_push(300), 1_300) && ck_told(mut h, 5, 1_300) && ck_drive(mut h, 1_300) == .Some(ck_went(300, 0, 0, 1, CAMERA_LEASE_MS))
+}
+
+test "camera keys: two keys make a diagonal, and one of them released leaves the other" {
+    let h = CameraHands.new(.None)
+    assert h.down(1, 50, ck_push(700), 0) && h.down(1, 51, ck_push(700, 200), 0) && ck_told(mut h, 1, 0)
+    // Together never faster than full speed.
+    assert ck_drive(mut h, 0) == .Some(ck_went(1_000, 200, 0, 1, CAMERA_LEASE_MS))
+    h.up(50, true)
+    assert ck_drive(mut h, 10) == .Some(ck_went(700, 200, 0, 2, CAMERA_LEASE_MS)) && h.next(10).is_none()
+    assert h.down(1, 52, ck_push(0, 0, 90), 20) && ck_drive(mut h, 20) == .Some(ck_went(700, 200, 90, 3, CAMERA_LEASE_MS))
+    h.up(51, true)
+    assert ck_drive(mut h, 30) == .Some(ck_went(0, 0, 90, 4, CAMERA_LEASE_MS))
+    h.up(52, true)
+    assert ck_stops(mut h, 40) == .Some(.Released) && h.next(40).is_none()
+    // Another camera is not touched by any of it.
+    assert h.down(1, 50, ck_push(1), 50) && h.down(2, 51, ck_push(2), 50)
+    let .Some(.Read(number)) = h.next(50) else { assert false; return }
+    let rows = ck_news(3)
+    rows.push(CameraNews { input: 2, aim: .Some(ck_aim(9)), rests: true })
+    assert h.told(number, rows, 50).is_empty() && h.next(50) is .Some(.Drive { input: 1, .. }) && h.next(50) is .Some(.Drive { input: 2, .. })
+    h.up(50, false)
+    assert h.next(51) == .Some(.Stop { input: 1, why: .Released }) && h.next(51).is_none() && h.moving(51) == [2u64].to_vec()
+}
+
+test "camera keys: a refused key stays without effect until it goes up" {
+    let h = CameraHands.new(.None)
+    assert h.down(1, 50, ck_push(300), 0) && ck_told(mut h, 4, 0)
+    let .Some(.Drive { turn, .. }) = h.next(0) else { assert false; return }
+    // Somebody else stopped the camera. Several renewals may be refused for it.
+    assert h.refused(1, turn) && !h.refused(1, turn)
+    for now in [10u64, 200, 5_000] { assert h.next(now).is_none() }
+    // No stop either: the camera may be somebody else's by now.
+    h.up(50, true)
+    assert h.next(5_001).is_none() && !h.busy(5_001)
+    // A late refusal of the first push must not end the second.
+    assert h.down(1, 50, ck_push(300), 6_000) && ck_told(mut h, 5, 6_000) && ck_drive(mut h, 6_000).is_some()
+    assert !h.refused(1, turn) && ck_drive(mut h, 6_000 + CAMERA_RENEW_MS).is_some()
+}
+
+test "camera keys: a quick tap still gives a short push, and the next press waits for its end" {
+    let h = CameraHands.new(.None)
+    assert h.down(1, 50, ck_push(300), 0) && h.next(0) is .Some(.Read(1))
+    h.up(50, true)
+    assert h.told(1, ck_news(4), 5).is_empty()
+    assert ck_drive(mut h, 5) == .Some(ck_went(300, 0, 0, 1, CAMERA_TAP_MS)) && h.next(5).is_none()
+    // Pressed again before the daemon ended it: a stop first, then a fresh look.
+    assert h.down(1, 50, ck_push(300), 60) && ck_stops(mut h, 60) == .Some(.Released) && ck_told(mut h, 5, 61)
+    assert ck_drive(mut h, 62) == .Some(ck_went(300, 0, 0, 1, CAMERA_LEASE_MS))
+    h.up(50, true)
+    assert ck_stops(mut h, 70).is_some() && !h.busy(70)
+    // Without the tap, as after a lost device, nothing is sent at all.
+    assert h.down(1, 50, ck_push(300), 2_000) && h.next(2_000) is .Some(.Read(_))
+    h.up(50, false)
+    assert h.next(2_001).is_none()
+}
+
+test "camera keys: notches of a wheel go on in one push and end by themselves" {
+    let h = CameraHands.new(.None)
+    h.nudge(1, ck_push(0, 0, 80))
+    assert ck_told(mut h, 4, 0) && ck_drive(mut h, 0) == .Some(ck_went(0, 0, 80, 1, CAMERA_NUDGE_MS))
+    h.nudge(1, ck_push(0, 0, 80))
+    assert ck_drive(mut h, 100) == .Some(ck_went(0, 0, 80, 2, CAMERA_NUDGE_MS)) && h.next(100).is_none()
+    // Near the end of its lease the epoch may change on the way.
+    h.nudge(1, ck_push(0, 0, 80))
+    assert ck_stops(mut h, 390) == .Some(.Released) && ck_told(mut h, 5, 391) && ck_drive(mut h, 392) == .Some(ck_went(0, 0, 80, 1, CAMERA_NUDGE_MS))
+    assert h.busy(500) && h.next(700).is_none() && !h.busy(700)
+    // Long after its end this console has nothing to stop, whatever the clock says.
+    assert h.next(900).is_none() && h.moving(0).is_empty()
+}
+
+test "camera keys: a release that never comes ends by silence or after a minute" {
+    let h = CameraHands.new(.Some(400))
+    assert h.down(1, 50, ck_push(300), 0) && ck_told(mut h, 4, 0) && ck_drive(mut h, 0).is_some()
+    h.still(50, 300)
+    assert ck_drive(mut h, 700).is_some() && ck_stops(mut h, 701) == .Some(.Silent)
+    // Saying that it is held starts nothing again.
+    h.still(50, 702)
+    assert h.next(702).is_none()
+
+    let long = CameraHands.new(.None)
+    assert long.down(1, 50, ck_push(300), 0) && ck_told(mut long, 4, 0)
+    let now: u64 = 0
+    let pushes: u64 = 0
+    while now < CAMERA_HOLD_MAX_MS {
+        if ck_drive(mut long, now).is_some() { pushes += 1 }
+        now += CAMERA_RENEW_MS
+    }
+    assert pushes == CAMERA_HOLD_MAX_MS / CAMERA_RENEW_MS && ck_stops(mut long, now) == .Some(.TooLong) && long.next(now + 200).is_none()
+}
+
+test "camera keys: a camera that somebody else moves gets nothing, not even the stop of a quick tap" {
+    let h = CameraHands.new(.None)
+    let theirs = [CameraNews { input: 1, aim: .Some(ck_aim(4)), rests: false, taken: true }].to_vec()
+    assert h.down(1, 50, ck_push(300), 0)
+    let .Some(.Read(held)) = h.next(0) else { assert false; return }
+    assert h.told(held, theirs, 1) == [(1u64, CameraLack.Taken)].to_vec() && h.next(1).is_none()
+    h.up(50, true)
+    assert h.next(2).is_none() && h.moving(2).is_empty() && !h.busy(2)
+    // Up before the answer, and an order that needs no hold.
+    assert h.down(1, 50, ck_push(300), 100)
+    let .Some(.Read(tapped)) = h.next(100) else { assert false; return }
+    h.up(50, true)
+    assert h.told(tapped, theirs, 101).len() == 1 && h.next(101).is_none() && !h.busy(101)
+    assert h.once(1, .Recall(2), 1)
+    let .Some(.Read(recalled)) = h.next(200) else { assert false; return }
+    assert h.told(recalled, theirs, 201).len() == 1 && h.next(201).is_none()
+}
+
+test "camera keys: a camera on its own way that takes no other order is stopped first, but not to keep where it is" {
+    let h = CameraHands.new(.None)
+    let going = [CameraNews { input: 1, aim: .Some(ck_aim(4)), rests: false, blocked: true }].to_vec()
+    assert h.down(1, 50, ck_push(300), 0)
+    let .Some(.Read(first)) = h.next(0) else { assert false; return }
+    assert h.told(first, going, 1).is_empty() && ck_stops(mut h, 1) == .Some(.Released)
+    // The key is still held, and moves the camera as soon as it has stopped.
+    assert ck_told(mut h, 5, 2) && ck_drive(mut h, 3) == .Some(ck_went(300, 0, 0, 1, CAMERA_LEASE_MS))
+    h.up(50, true)
+    assert ck_stops(mut h, 10).is_some()
+
+    assert h.once(1, .Store, 6)
+    let end: Option<CameraStep> = .None
+    let now: u64 = 1_000
+    while end.is_none() && now < 9_000 {
+        match h.next(now) { .Some(.Read(number)) => { let _ = h.told(number, going, now) }, other => end = other }
+        now += 20
+    }
+    assert end == .Some(.Late { input: 1, moving: true }) && now <= 1_000 + CAMERA_PATIENCE_MS + 40
+}
+
+test "camera keys: a recall ends a held key first, and each order looks at the camera again" {
+    let h = CameraHands.new(.None)
+    assert h.down(1, 50, ck_push(300), 0) && ck_told(mut h, 4, 0) && ck_drive(mut h, 0).is_some()
+    assert h.once(1, .Recall(2), 1) && h.once(1, .Home, 1)
+    assert ck_stops(mut h, 10) == .Some(.Released) && ck_told(mut h, 5, 10)
+    assert h.next(11) == .Some(.Once { input: 1, aim: ck_aim(5), act: .Recall(2), kept: 1 })
+    assert ck_told(mut h, 6, 12) && h.next(12) == .Some(.Once { input: 1, aim: ck_aim(6), act: .Home, kept: 1 })
+    // The key that was held is over, and its release asks for nothing.
+    h.up(50, true)
+    assert h.next(13).is_none()
+    // A stop drops what waits, and goes out without a look.
+    assert h.once(1, .Go, 9) && h.once(1, .Stop, 1) && ck_stops(mut h, 20) == .Some(.Released) && h.next(20).is_none()
+    for i in 0..4u64 { assert h.once(1, .Recall(i.to_u16()), 1) }
+    assert !h.once(1, .Home, 1) && !h.once(1, ck_push(1), 1) && !h.down(1, 1, .Home, 30)
+}
+
+test "camera keys: a camera that is not ready is looked at again, and not for ever" {
+    let h = CameraHands.new(.None)
+    let resting = [CameraNews { input: 1, aim: .None, rests: false }].to_vec()
+    assert h.down(1, 50, ck_push(300), 0) && h.next(0) is .Some(.Read(1)) && h.told(1, resting, 0).is_empty()
+    assert h.next(79).is_none() && ck_told(mut h, 8, 80) && ck_drive(mut h, 80).is_some()
+    h.up(50, true)
+    assert ck_stops(mut h, 90).is_some()
+
+    // Where a camera is counts only once it rests there.
+    let moving = [CameraNews { input: 1, aim: .Some(ck_aim(9)), rests: false }].to_vec()
+    assert h.once(1, .Store, 6) && h.next(100) is .Some(.Read(3)) && h.told(3, moving, 100).is_empty() && h.next(100).is_none()
+    assert ck_told(mut h, 9, 180) && h.next(180) == .Some(.Once { input: 1, aim: ck_aim(9), act: .Store, kept: 6 })
+    // Any other order may break in.
+    assert h.once(1, .Recall(1), 1) && h.next(200) is .Some(.Read(5)) && h.told(5, moving, 200).is_empty() && h.next(200) is .Some(.Once { act: .Recall(1), .. })
+
+    assert h.once(1, .Home, 1)
+    let late: Option<CameraStep> = .None
+    let now: u64 = 1_000
+    while late.is_none() && now < 9_000 {
+        match h.next(now) { .Some(.Read(number)) => { let _ = h.told(number, resting, now) }, other => late = other }
+        now += 20
+    }
+    assert late == .Some(.Late { input: 1, moving: false }) && now <= 1_000 + CAMERA_PATIENCE_MS + 40 && h.next(now).is_none()
+    // No camera behind the input, or no answer at all.
+    assert h.down(3, 50, ck_push(1), 9_000)
+    let .Some(.Read(number)) = h.next(9_000) else { assert false; return }
+    assert h.told(number, resting, 9_000) == [(3u64, CameraLack.NoCamera)].to_vec() && h.next(9_001).is_none()
+    assert h.once(1, .Home, 1)
+    let .Some(.Read(unread)) = h.next(9_100) else { assert false; return }
+    assert h.unread(unread + 1).is_empty() && h.unread(unread) == [1u64].to_vec() && h.next(9_100).is_none()
+}
+
+test "camera keys: whatever is pressed and refused, no camera is driven without a held key or a pulse" (seed: u64, mut t: std.Tape) {
+    let h = CameraHands.new(.None)
+    let held: Vec<u64> = []
+    let epoch: u64 = 1
+    let now: u64 = 0
+    // Until when the daemon would let the motor run, and in which epoch.
+    let until: u64 = 0
+    for _ in 0..300 {
+        now += t.uint_span(0, 200)
+        if now >= until && until != 0 { epoch += 1; until = 0 }
+        let key = t.uint_span(1, 3)
+        match t.uint_span(0, 5) {
+            0 | 1 => if !held.contains(key) { assert h.down(1, key, ck_push(100), now); held.push(key) }
+            2 | 3 => { h.up(key, true); held.retain { k => k != key } }
+            4 => { epoch += 1; until = 0 }
+            _ => { assert h.once(1, .Stop, 1) }
+        }
+        for _ in 0..16 {
+            let .Some(step) = h.next(now) else { break }
+            match step {
+                .Read(number) => { let _ = h.told(number, ck_news(epoch), now) }
+                .Stop { .. } => { epoch += 1; until = 0 }
+                .Drive { turn, aim, hold_ms, .. } => {
+                    if aim.epoch != epoch { let _ = h.refused(1, turn) } else {
+                        // A lease longer than a tap has a key behind it.
+                        assert hold_ms <= CAMERA_TAP_MS || !held.is_empty()
+                        until = now + hold_ms
+                    }
+                }
+                _ => { assert false }
+            }
+        }
+        assert h.next(now).is_none()
+        if held.is_empty() { assert until <= now + CAMERA_TAP_MS }
+    }
+}

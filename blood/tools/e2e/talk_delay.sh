@@ -10,11 +10,13 @@ web_install certutil libnss3-tools
 web_install ffmpeg ffmpeg
 web_install pulseaudio pulseaudio
 web_install parec pulseaudio-utils
-trap 'pkill -KILL -x pulseaudio 2>/dev/null || true; pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true; pkill -KILL -f "$FM_BIN/freemix-capture-node" 2>/dev/null || true; pkill -KILL -f "$FM_WORK/.*\.profile" 2>/dev/null || true' EXIT
+root="$FM_WORK"
+# Only what this run started: another run may use the same programs at the same time.
+trap 'for own in "pulseaudio .*$root/" "freemixd serve .*$root/" "freemix-capture-node relay .*$root/" "$root/.*\.profile"; do pkill -KILL -f -- "$own" 2>/dev/null || true; done' EXIT
 export PYTHONPATH=tools/e2e
 export XDG_RUNTIME_DIR="$FM_WORK/run" PULSE_SERVER="unix:$FM_WORK/run/pulse/native"; mkdir -p -m 700 "$XDG_RUNTIME_DIR/pulse"
 PACAT=$(readlink -f "$(command -v pacat)"); export PACAT
-root="$FM_WORK"; n=1
+n=1
 while [ "$n" -le "${FM_RUNS:-3}" ]; do
     rm -f "$root/run/pulse/native"
     HOME="$root/run" pulseaudio -n --daemonize=no --exit-idle-time=-1 --disable-shm=yes --log-target=file:"$root/pulse.log" \
@@ -23,6 +25,6 @@ while [ "$n" -le "${FM_RUNS:-3}" ]; do
     export FM_WORK="$root/delay-$n" FM_TABLE="$root/table"; mkdir -p "$FM_WORK"
     timeout 300 python3 -B tools/e2e/talk_delay.py run >"$FM_WORK/out" 2>&1 && code=0 || code=$?
     if [ "$code" -eq 0 ]; then grep '^PASS\|^  ' "$FM_WORK/out" | cut -c1-300; else cut -c1-500 "$FM_WORK/out"; for f in "$FM_WORK"/*.log; do echo "--- $f"; tail -n 8 "$f" | cut -c1-300; done; echo "FAIL talk_delay run $n"; exit 1; fi
-    rm -rf "$FM_WORK"; n=$((n + 1)); pkill -KILL -x pulseaudio; sleep 0.5
+    rm -rf "$FM_WORK"; n=$((n + 1)); pkill -KILL -f -- "pulseaudio .*$root/"; sleep 0.5
 done
 FM_WORK="$root" python3 -B tools/e2e/talk_delay.py judge "$FM_TABLE" ${FM_MOST:-}

@@ -156,7 +156,7 @@ test "image stinger: a clip beyond the shared pool or with a lost file fails unt
         let pool = StingerPool { bytes: others }
         assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) == 1
         assert images.loads[0].report.fault == .Some("Capacity") && pool.bytes == others && reds.is_empty()
-        // Nothing is tried again on its own.
+        // It is not tried again here. In the daemon `make_stinger_room` does that once there is room.
         pool.bytes = 0
         assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) == 0
         std.sys.Fs.write("show/assets/pics/f_2.png", [1u8, 2, 3])?

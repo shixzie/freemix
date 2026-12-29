@@ -1,0 +1,47 @@
+namespace freemix.model
+
+/// A title input as a project had it before a feed could hide elements.
+priv const TH_BEFORE: str = "{\"template_uri\":\"asset://titles/lower.fmtitle\",\"field_revision\":2,\"fields\":[],\"fed_revision\":2}"
+
+priv fn th_title(hidden: Vec<u64>, by: Option<str>) -> TitleInput {
+    TitleInput { design: .Some(tdm_design()), hidden: hidden.clone(), hidden_by: by.clone() }
+}
+
+priv fn th_words(title: TitleInput) -> str {
+    match (try validate_title_hidden(title)) {
+        .Ok(_) => ""
+        .Err(.Invalid { detail, .. }) => detail.clone()
+        .Err(_) => "refused"
+    }
+}
+
+test "hidden elements: a title without them keeps its bytes" {
+    let title = std.json.decode<TitleInput>(TH_BEFORE)?
+    assert title.hidden.is_empty() && title.hidden_by.is_none()
+    std.test.assert_eq("bytes", std.json.encode(title), TH_BEFORE)
+    title.hidden = [2]
+    title.hidden_by = .Some("scores")
+    let text = std.json.encode(title)
+    assert text.contains("\"hidden\":[2],\"hidden_by\":\"scores\"") && std.json.decode<TitleInput>(text)? == title
+}
+
+test "hidden elements: a project that breaks the list is refused and says where" {
+    assert th_words(th_title([], .None)) == "" && th_words(th_title([1, 3], .Some("scores"))) == ""
+    let long = std.text.repeat("x", MAX_TITLE_HIDDEN_BY_BYTES + 1)
+    let many: Vec<u64> = []
+    for id in 1..MAX_TITLE_HIDDEN + 2 { many.push(id) }
+    let bad: Vec<(str, TitleInput)> = [
+        ("zero", th_title([0], .Some("scores"))), ("twice", th_title([1, 1], .Some("scores"))), ("order", th_title([3, 1], .Some("scores"))),
+        ("unknown", th_title([1, 9], .Some("scores"))), ("many", th_title(many, .Some("scores"))), ("no name", th_title([1], .None)),
+        ("blank name", th_title([1], .Some(""))), ("long name", th_title([1], .Some(long))), ("only a name", th_title([], .Some("scores"))),
+        ("only a blank name", th_title([], .Some("")))]
+    for (what, title) in bad {
+        std.test.assert_eq(what, th_words(title).is_empty(), false)
+        let p = Project {}
+        p.add_input(Input { id: freemix.types.InputId { value: 1 }, name: "Color" })?
+        p.add_input(Input { id: freemix.types.InputId { value: 2 }, name: "Lower", kind: .Title { title: title.clone() } })?
+        let report = validate_project(p)
+        std.test.assert_eq(what, (report.errors.any { e => e.field.starts_with("kind.title.hidden") && e.entity == .Some(.Input { id: 2 }) }), true)
+    }
+    assert th_words(th_title([1, 9], .Some("scores"))).contains("unknown element 9")
+}

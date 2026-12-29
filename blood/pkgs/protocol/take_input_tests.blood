@@ -1,0 +1,42 @@
+namespace freemix.protocol
+
+test "take input: the exact words of a cut and of a transition on the wire" {
+    let rows: Vec<(CommandPayload, str)> = [
+        (.TakeInput { input: WireInputId { value: 5_000_000_000 }, kind: .None, duration_frames: 0 },
+            "{\"TakeInput\":{\"input\":5000000000,\"kind\":null,\"duration_frames\":0,\"keep_preview\":false}}"),
+        (.TakeInput { input: WireInputId { value: 3 }, kind: .None, duration_frames: 0, keep_preview: true },
+            "{\"TakeInput\":{\"input\":3,\"kind\":null,\"duration_frames\":0,\"keep_preview\":true}}"),
+        (.TakeInput { input: WireInputId { value: 3 }, kind: .Some(.VerticalSlide), duration_frames: 12 },
+            "{\"TakeInput\":{\"input\":3,\"kind\":\"VerticalSlide\",\"duration_frames\":12,\"keep_preview\":false}}"),
+    ]
+    for (payload, text) in rows {
+        assert std.json.encode(payload) == text
+        assert std.json.decode<CommandPayload>(text)? == payload && payload.token() == "take_input" && !payload.needs_revision()
+        let request = ClientMessage.Command(media_command(payload))
+        assert decode_client_line(encode_client_line(request)?)? == request
+    }
+}
+
+test "take input: without a word about Preview it does not stay" {
+    let rows: Vec<(str, CommandPayload)> = [
+        ("{\"TakeInput\":{\"input\":3,\"kind\":null,\"duration_frames\":0}}",
+            .TakeInput { input: WireInputId { value: 3 }, kind: .None, duration_frames: 0, keep_preview: false }),
+        ("{\"TakeInput\":{\"input\":3,\"kind\":\"Fade\",\"duration_frames\":12}}",
+            .TakeInput { input: WireInputId { value: 3 }, kind: .Some(.Fade), duration_frames: 12, keep_preview: false }),
+    ]
+    for (text, payload) in rows { assert std.json.decode<CommandPayload>(text)? == payload }
+}
+
+test "take input: no input, a cut with a length, a transition without one or that keeps Preview, and an unknown kind are refused" {
+    let three = WireInputId { value: 3 }
+    let bad: Vec<CommandPayload> = [
+        .TakeInput { input: WireInputId { value: 0 }, kind: .None, duration_frames: 0 },
+        .TakeInput { input: three, kind: .None, duration_frames: 1 },
+        .TakeInput { input: three, kind: .Some(.Fade), duration_frames: 0 },
+        .TakeInput { input: three, kind: .Some(.Fade), duration_frames: 3_601 },
+        .TakeInput { input: three, kind: .Some(.Fade), duration_frames: 9, keep_preview: true },
+    ]
+    for payload in bad { assert (try media_command(payload).validate()).is_err() }
+    for frames in [1u32, 3_600] { media_command(.TakeInput { input: three, kind: .Some(.Fade), duration_frames: frames }).validate()? }
+    assert (try std.json.decode<CommandPayload>("{\"TakeInput\":{\"input\":3,\"kind\":\"Cut\",\"duration_frames\":0}}")).is_err()
+}

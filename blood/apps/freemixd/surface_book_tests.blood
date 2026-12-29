@@ -274,3 +274,29 @@ test "surface profiles: learning ends by itself, and a daemon without a file ref
         }
     }
 }
+
+test "surface profiles: presses that came to nothing stay counted when another file is loaded, and without a surface there is no count" {
+    let config = su_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { SurfaceBook.Live(.Some(SB_PATH)) } { provide { OscNet, SuAuthority(core) } {
+            provide { ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 2
+                su_turn(1)
+                assert SuStage.counts() == .Some(SurfaceCounts {})
+                SuMidi.play([0x90u8, 60, 127])
+                su_turn(100)
+                assert SuStage.counts() == .Some(SurfaceCounts { presses: 1 })
+                // The surface is learned anew from an empty file.
+                let _ = sb_ask(.Learn { midi: "Desk" }, 3_400)?
+                su_turn(101)
+                assert ControlSurface.report().devices == 1 && ControlSurface.report().input.dropped_presses == 0
+                assert SuStage.counts() == .Some(SurfaceCounts { presses: 1 })
+                // Nobody learns any more, and the file has no device.
+                for frame in 3_000..3_003u64 { su_turn(frame) }
+                assert ControlSurface.report().devices == 0 && SuStage.counts().is_none()
+                ControlSurface.close()
+            }
+        } }
+    }
+}

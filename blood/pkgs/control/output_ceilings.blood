@@ -3,13 +3,17 @@ namespace freemix.control
 // The true-peak ceilings of the outputs between the wire and the engine (AU-005).
 
 priv fn ceiling_kind(kind: freemix.protocol.OutputCeilingKind) -> freemix.model.CeilingKind {
-    match kind { .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay }
+    match kind {
+        .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay, .Headphones => .Headphones, .Patch => .Patch,
+    }
 }
 
 pub fn ceiling_states(rows: [freemix.model.OutputCeiling]) -> Vec<freemix.protocol.OutputCeilingState> {
     let out: Vec<freemix.protocol.OutputCeilingState> = []
     for row in rows {
-        let kind: freemix.protocol.OutputCeilingKind = match row.kind { .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay }
+        let kind: freemix.protocol.OutputCeilingKind = match row.kind {
+            .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay, .Headphones => .Headphones, .Patch => .Patch,
+        }
         out.push(freemix.protocol.OutputCeilingState {
             target: freemix.protocol.OutputCeilingTarget { kind, number: row.number }, millidb: if row.millidb is .Some(v) { .Some(v.to_i32()) } else { .None },
         })

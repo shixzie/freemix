@@ -1,0 +1,37 @@
+namespace freemixd_main
+
+priv fn vw_queue(edits: Vec<freemix.live_effects.Edit>) -> std.sync.Mutex<Vec<freemix.live_effects.Edit>> { std.sync.Mutex.new(edits.clone()) }
+
+/// Tells one edit after the other and never has a picture.
+priv layer VwEdits(edits: Vec<freemix.live_effects.Edit>): freemix.live_effects.Effects {
+    let left: std.sync.Mutex<Vec<freemix.live_effects.Edit>> = vw_queue(edits)
+    fn free(_slot: u64) -> bool { false }
+    fn submit(_slot: u64, move _request: freemix.live_effects.Request) -> bool { false }
+    fn take(_slot: u64) -> Option<freemix.live_effects.Reply> { .None }
+    fn edit(_slot: u64) -> Option<freemix.live_effects.Edit> { left.with { mut l => l.try_remove(0) } }
+    fn state(_slot: u64) -> freemix.live_effects.State { .On }
+    fn release(_slot: u64) {}
+    fn close() {}
+    fn run(move _approvals: Vec<freemix.live_effects.Approval>) -> bool { false }
+}
+
+priv fn vw_notices(rack: VisualRack) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in visual_rows(rack) { if row.metric == "show.visual_notice" { out.push(row.subject.clone()) } }
+    out
+}
+
+test "visual edits: the statistics say that a shader edit waits, until it is applied" {
+    let id = freemix.types.InputId { value: 7 }
+    let target = freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: 1 } }
+    let rack = VisualRack {}
+    rack.slots.push(VisualBinding { key: "wash", inputs: 1, source: VisualInput { id, owner: 0 },
+        link: freemix.live_video.VisualLink { target, input: id, width: 64, height: 32, generation: 1 } })
+    provide { VwEdits([freemix.live_effects.Edit.Waiting, .Applied]) } {
+        let _ = visual_result(mut rack.slots[0], 0, 1)
+        // The whole text fits into the row.
+        assert vw_notices(rack) == ["shader edit waits for airtime"] && rack.slots[0].refused == 0
+        let _ = visual_result(mut rack.slots[0], 0, 2)
+        assert vw_notices(rack).is_empty() && rack.slots[0].reloads == 1
+    }
+}

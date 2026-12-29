@@ -3,11 +3,14 @@ namespace freemix.live_replay
 // Guarded reel edits. Only the worker calls this, between taking the action from its queue and
 // changing the reel, so no other action can come in between. Nothing here reads a file.
 
+/// Two ways to say which clip is which. With the clips' IDs nothing has to be guessed, and that page sends them.
+priv const NAME_THE_CLIPS: str = "edit the reel on Studio's Highlights page, or give each clip its ID, which reel status shows (id=N at the end of the clip on the command line)"
+
 /// The reel to store for an edit made from `base`, or a refusal when `base` is not what `reels`
 /// holds now. The reel is compared as a status shows it.
 priv fn edited_reel(
     reels: Vec<freemix.replay.NamedReel>, rate: TickRate, id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase,
-    name: str, timeline: freemix.replay.ReelTimeline,
+    name: str, timeline: freemix.replay.ReelTimeline, said: Vec<bool> = [],
 ) -> freemix.replay.NamedReel fails { LiveReplayError } {
     let found: Option<freemix.replay.NamedReel> = .None
     for r in reels { if r.id == id { found = .Some(r.clone()) } }
@@ -19,7 +22,7 @@ priv fn edited_reel(
             // A reel that no status can show cannot have been read either.
             let same = if reel_spec(rate, now) is .Some(spec) { spec.fingerprint() == fingerprint } else { false }
             if !same { refuse("reel_changed", "reel ${id.value} was changed; read it again")? }
-            next = keep_unseen(now.timeline, next, rate)?
+            next = keep_unseen(now.timeline, next, rate, said)?
         }
     }
     freemix.replay.NamedReel { id, name: name.clone(), timeline: move next }
@@ -41,25 +44,45 @@ priv fn visible_rows(t: freemix.replay.ReelTimeline, rate: TickRate) -> Vec<Opti
     let out: Vec<Option<freemix.protocol.ReelClip>> = []
     for c in t.clips {
         let row = reel_wire_clip(rate, c)
-        // Compared without the ID, which a client may not send back.
-        if row is .Some(x) { row = .Some(freemix.protocol.ReelClip { id: .None, ..x }) }
+        // Compared without the ID and the sound, which a client may not send back.
+        if row is .Some(x) { row = .Some(freemix.protocol.ReelClip { id: .None, sound: .None, ..x }) }
         out.push(row)
     }
     move out
 }
 
-/// Carries over what a status does not show: fades, whether a clip's own sound plays, and trims
-/// finer than a frame. Refuses where it cannot tell which clip a setting belongs to.
-priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.ReelTimeline, rate: TickRate)
+/// Whether the clips of one event and angle had their own sound on, for those of them now that the edit left unsaid.
+/// Refuses where they differ, or where one of them came to be and it is unclear which.
+priv fn shot_sound(old: freemix.replay.ReelTimeline, event: freemix.replay.EventId, before: Vec<u64>, after: Vec<u64>, said: Vec<bool>)
+    -> bool fails { LiveReplayError } {
+    let sound = old.clips[before[0]].program_audio
+    let unsaid = after.any { a => !(said.get_cloned(a) ?? false) }
+    for b in before {
+        if unsaid && old.clips[b].program_audio != sound {
+            refuse("needs_editor", "clips of event ${event.value} have different sound settings; ${NAME_THE_CLIPS}")?
+        }
+    }
+    // An unsaid clip has its sound on so far.
+    if unsaid && !sound && after.len() > before.len() {
+        refuse("needs_editor", "it is unclear which clip of event ${event.value} has its sound off; ${NAME_THE_CLIPS}")?
+    }
+    sound
+}
+
+/// Carries over what a status does not show, which is fades and trims finer than a frame, and what the edit
+/// does not speak of: where the reel's sound comes from, and whether a clip's own sound plays unless `said`
+/// has it. Refuses where it cannot tell which clip a setting belongs to.
+priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.ReelTimeline, rate: TickRate, said: Vec<bool>)
     -> freemix.replay.ReelTimeline fails { LiveReplayError } {
     let next = edited.clone()
+    next.sound = old.sound
     if old.fade_in_frames != 0 || old.fade_out_frames != 0 {
-        if old.frame_rate != edited.frame_rate { refuse("needs_editor", "the reel's fades were made for another frame rate; edit it in FreeMix")? }
+        if old.frame_rate != edited.frame_rate { refuse("needs_editor", "the reel's fades were made for another frame rate; change one clip at a time, or make a new reel")? }
         next.fade_in_frames = old.fade_in_frames
         next.fade_out_frames = old.fade_out_frames
     }
     if names_clips(edited) {
-        keep_named(old, mut next, rate)
+        keep_named(old, mut next, rate, said)
         return next
     }
     // Both reels were checked to hold at most `freemix.protocol.MAX_REEL_CLIPS` clips.
@@ -82,24 +105,16 @@ priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.Ree
             // Nothing visible changed here, so each clip is the one it was.
             for k in 0..after.len() {
                 let from = old.clips[before[k]]
-                next.clips[after[k]].program_audio = from.program_audio
+                if !(said.get_cloned(after[k]) ?? false) { next.clips[after[k]].program_audio = from.program_audio }
                 next.clips[after[k]].trim_in_nanos = from.trim_in_nanos
                 next.clips[after[k]].trim_out_nanos = from.trim_out_nanos
             }
             continue
         }
-        let sound = old.clips[before[0]].program_audio
-        for b in before {
-            if old.clips[b].program_audio != sound {
-                refuse("needs_editor", "clips of event ${clip.event_id.value} have different sound settings; edit them in FreeMix")?
-            }
-        }
-        if sound != clip.program_audio && after.len() > before.len() {
-            refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has its sound off; edit them in FreeMix")?
-        }
+        let sound = shot_sound(old, clip.event_id, before, after, said)?
         let single = before.len() == 1 && after.len() == 1
         for a in after {
-            next.clips[a].program_audio = sound
+            if !(said.get_cloned(a) ?? false) { next.clips[a].program_audio = sound }
             let trims = if single { single_trims(old.clips[before[0]], edited.clips[a], rate) }
                 else { repeated_trims(old, was, before, edited.clips[a], now, a, rate)? }
             next.clips[a].trim_in_nanos = trims.0
@@ -150,6 +165,6 @@ priv fn repeated_trims(
         for row in now { if row == now[place] { count += 1 } }
         if count > alike { unclear = true }
     }
-    if unclear { refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has a trim finer than a frame; edit them in FreeMix")? }
+    if unclear { refuse("needs_editor", "it is unclear which clip of event ${clip.event_id.value} has a trim finer than a frame; ${NAME_THE_CLIPS}")? }
     trims
 }

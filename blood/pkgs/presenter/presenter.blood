@@ -53,7 +53,7 @@ pub layer Presenter.Off: Presenter {
     fn shutdown() {}
 }
 
-/// The platform half of the presenter: `Stage.Mac` on macOS.
+/// The platform half of the presenter: `Stage.Mac` on macOS, `Stage.X11` on Linux.
 pub service Stage {
     fn begin() fails { PresenterError }
     fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError }
@@ -62,6 +62,9 @@ pub service Stage {
     fn detach(output: u64)
     fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError }
     fn blank(output: u64)
+    /// Pictures that reached the screen since the start, on a system that confirms them. Elsewhere those that `paint`
+    /// took are counted.
+    fn landed(output: u64) -> Option<u64>
     /// Returns whether the operator pressed Escape.
     fn pump() -> bool
     fn end()
@@ -72,6 +75,8 @@ priv struct Slot {
     guides: bool = false
     attached: bool = false
     frames: u64 = 0
+    /// What the stage had confirmed before this slot's first picture.
+    before: Option<u64> = .None
     rejected: u64 = 0
     pts: Option<i64> = .None
     /// When the picture now on screen arrived.
@@ -252,6 +257,7 @@ priv fn reconcile(mut c: Core) -> Vec<freemix.io.DisplayOutputChange> needs { St
                 // A picture fault stays reported until a picture succeeds.
                 if !c.slots[i].attached { c.slots[i].fault = .None }
                 c.slots[i].attached = true
+                if c.slots[i].before.is_none() { c.slots[i].before = Stage.landed(i) }
                 continue
             }
             c.slots[i].fault = fault
@@ -334,14 +340,15 @@ priv fn paint_projection(mut c: Core, output: u64) needs { Stage, ProjectionQueu
     if shown is .Err(e) { picture_failed(mut c, output, e) }
 }
 
-priv fn core_status(c: Core) -> PresenterStatus {
+priv fn core_status(c: Core) -> PresenterStatus needs { Stage } {
     let outputs: Vec<OutputStatus> = []
     for i in 0..c.slots.len() {
         if c.tracker.config(i) is .Some(config) && c.tracker.state(i) is .Some(state) {
             let slot = c.slots[i]
+            let frames = if slot.before is .Some(old) && Stage.landed(i) is .Some(now) { now.saturating_sub(old) } else { slot.frames }
             outputs.push(OutputStatus {
                 output: i, source: config.source, state, health: health(slot, c.now),
-                frames: slot.frames, rejected: slot.rejected, last_pts_ns: slot.pts,
+                frames, rejected: slot.rejected, last_pts_ns: slot.pts,
             })
         }
     }

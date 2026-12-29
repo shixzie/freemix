@@ -1,7 +1,7 @@
 namespace freemixd_main
 
 priv fn projected_sample() -> Option<DisplaySample> needs { freemix.presenter.Presenter, DisplayProbe, std.tasks.Tasks } {
-    for i in 0..2_000 {
+    for i in 0..60_000 {
         let _ = freemix.presenter.Presenter.poll(i + 1)
         if DisplayProbe.sample(1) is .Some(sample) { return .Some(sample) }
         let _ = try std.tasks.sleep(std.time.millis(1))

@@ -1,0 +1,107 @@
+namespace freemix.live_source
+
+// Why a network address failed, from what FFmpeg printed. Servers write into that text: FFmpeg repeats the phrase of
+// an RTSP status, the description of an RTMP refusal and the addresses in a playlist. So a reason comes from the
+// protocol's own number wherever there is one. FFmpeg makes its last line from that number, and nobody else can.
+// A reason that rests on a server's words may slow the next tries down, and never ends them.
+
+priv struct Verdict {
+    error: SourceError
+    /// It rests on no words of a server.
+    sure: bool = true
+}
+
+priv const OPEN_FAILED: str = "Error opening input files: "
+
+/// FFmpeg's last word on an address that it could not open; empty when it was opened.
+priv fn open_reason(log: str) -> str {
+    let said = "".clone()
+    for line in log.split("\n") { if line.starts_with(OPEN_FAILED) { said = line[OPEN_FAILED.len()..].trim() } }
+    said
+}
+
+/// Whether the TLS library refused the certificate. That happens before the server can say anything, and only the
+/// library writes lines that begin like this.
+priv fn refuses_certificate(log: str) -> bool {
+    for line in log.split("\n") {
+        if line.starts_with("[tls @ ") && mentions(line, ["certificate failed verification", "certificate verify failed",
+            "does not match hostname", "verify peer certificate", "Certificate verification failed",
+            "not correctly signed by the trusted CA", "Invalid certificate chain", "certificate check failed"]) { return true }
+    }
+    false
+}
+
+/// Whether the address was opened, and then FFmpeg could not do what it was told to. Its last line says so.
+priv fn output_failed(log: str) -> bool {
+    let last = "".clone()
+    for line in log.split("\n") { if !line.trim().is_empty() { last = line.clone() } }
+    last.starts_with("Error opening output file")
+}
+
+/// Whether the address was opened and has not the picture or the sound that was asked for.
+priv fn lacks_stream(log: str) -> bool {
+    let named = false
+    for line in log.split("\n") { if line.starts_with("Stream map '") && line.contains("matches no streams") { named = true } }
+    named && output_failed(log)
+}
+
+/// What an RTMP server says of a login. The protocol has no number for it.
+priv fn rtmp_login(log: str) -> bool {
+    mentions(log, ["authentication failed", "Authentication failed", "No credentials set", "Incorrect username", "not authorized",
+        "401 Unauthorized", "403 Forbidden"])
+}
+
+/// What the number means with which a server answered.
+priv fn status_reason(why: str) -> SourceError {
+    if why.starts_with("Server returned 401") || why.starts_with("Server returned 403") { return .Denied }
+    if why.starts_with("Server returned 404") { .NotFound } else { .Unreachable }
+}
+
+/// What an SRT server's refusal says, if it says anything.
+priv fn srt_refusal(log: str) -> Option<SourceError> {
+    // The handshake carries a number, and the library its words. These two are about the passphrase.
+    if mentions(log, ["BADSECRET", "UNSECURE"]) { return .Some(.Denied) }
+    // Many servers have this one answer for a wrong login and for a stream that nobody sends yet.
+    if mentions(log, ["ERROR:PEER", "Peer rejected connection"]) { return .Some(.NotFound) }
+    .None
+}
+
+/// What `found`, which `classify` made of `words`, means for the address `url`.
+priv fn network_reason(found: SourceError, words: str, url: str) -> SourceError {
+    match found {
+        // Of a number that is this computer's, or a firewall that lets nothing out.
+        .Denied | .Untrusted | .MissingStream => .Unreachable,
+        // All that FFmpeg says when an RTSP or a TCP server hangs up before it sends anything.
+        .UnsupportedMedia => if url.starts_with("rtsp") || url.starts_with("tcp://") { .Unreachable } else { found },
+        .Decoder { .. } => if mentions(words, ["End of file", "Input/output error", "Network is down", "Broken pipe",
+            "Software caused connection abort"]) { .Unreachable } else { found },
+        _ => found,
+    }
+}
+
+priv fn judge_url(log: str, code: u8, url: str) -> Verdict {
+    let why = open_reason(log)
+    let rtmp = url.starts_with("rtmp")
+    // This text may hold several lines, so after it no line is certain to be FFmpeg's.
+    let told = rtmp && log.contains("Server error: ")
+    if !rtmp && why.starts_with("Server returned ") { return Verdict { error: status_reason(why) } }
+    if refuses_certificate(log) { return Verdict { error: .Untrusted, sure: !told } }
+    if lacks_stream(log) { return Verdict { error: .MissingStream, sure: !told } }
+    if why == "Protocol not found" {
+        // This FFmpeg was built without TLS or SRT. From an address that needs neither, a server sent us on to one that does.
+        let ours = url.starts_with("https") || url.starts_with("rtsps") || url.starts_with("rtmps") || url.starts_with("srt")
+        return Verdict { error: .MissingTool, sure: ours && !told }
+    }
+    if url.starts_with("srt") && !why.is_empty() && srt_refusal(log) is .Some(error) { return Verdict { error } }
+    if rtmp && rtmp_login(log) { return Verdict { error: .Denied, sure: false } }
+    // The server was reached and refused the application or the stream.
+    if told { return Verdict { error: .NotFound } }
+    // No sender can write into this one. What FFmpeg makes of it in the end is another error in each version.
+    if (url.starts_with("udp://") || url.starts_with("rtp://")) && log.contains("bind failed: Address already in use") { return Verdict { error: .Busy } }
+    // A playlist behind a name that does not say so.
+    if log.contains("not on whitelist") { return Verdict { error: .UnsupportedMedia } }
+    let found = classify(if why.is_empty() { log } else { why }, code)
+    // The whole log also holds the addresses in a playlist.
+    let sure = found != .MissingTool || !why.is_empty() || output_failed(log)
+    Verdict { sure, error: network_reason(found, if why.is_empty() { log } else { why }, url) }
+}

@@ -1,0 +1,12 @@
+namespace freemix.control
+
+test "title author: a client reads which elements a feed hides, and by which mapping" {
+    let (show, record) = tdc_show(.LowerThird)
+    assert tdc_read(show, record).0.hidden.is_empty()
+    let input = freemix.types.InputId { value: 77 }
+    let out = freemix.engine.step(show, .FeedTitleFields { input, expected_revision: 0, fields: [], hidden: .Some(freemix.engine.FeedHidden { hide: [1, 3], by: "scores" }) })
+    assert out.rejection.is_none()
+    let (sheet, _) = tdc_read(out.show, record)
+    assert sheet.hidden == [1, 3] && sheet.hidden_by == .Some("scores")
+    assert (sheet.elements.all { e => e.visible })
+}

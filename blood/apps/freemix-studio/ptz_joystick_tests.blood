@@ -73,6 +73,23 @@ test "PTZ joystick: focus, role, a fresh camera and explicit selection precede a
     }
 }
 
+test "PTZ joystick: a camera that cannot confirm its rest can be selected once its orders were sent" {
+    provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
+        let stick = CameraStick {}
+        let s = camera_session(.Operator)?
+        let page = camera_fixture("sent")
+        page.cameras[0].resting = false
+        s.ptz.page = .Some(page.clone())
+        stick_turn(mut stick, mut s, 2, 500, true, true, 4)
+        assert stick.target.is_none() && StickFixture.attempts() == 0
+        page.cameras[0].settled = .Some(true)
+        s.ptz.page = .Some(page)
+        stick_turn(mut stick, mut s, 2, 500, true, true, 5)
+        assert stick.target.is_some() && StickFixture.selected()
+        s.close()
+    }
+}
+
 test "PTZ joystick: connecting held, drifting, pressing off center and holding through expiry never move the camera again" {
     provide { SimulatedStick, freemix.client.ClientTransport.Memory } {
         let s = camera_session(.Operator)?

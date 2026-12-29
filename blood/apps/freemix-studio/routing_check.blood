@@ -46,6 +46,13 @@ priv fn check_routes() -> bool needs { OutputKit, StudioWords } fails { OutputsE
         || freemix.routing.audio_text(c.audio) != "bus:5000000000" || freemix.routing.overlays_text(c.overlays) != "channels:2,8" {
         return false
     }
+    if OutputKit.enabled(b.panel.fade.set) { return false }
+    pick_value(b.panel.fade.change, FadeChange.LeftOut)
+    paint_board(mut b, view, 6, .Some(info.clone()))
+    OutputKit.click(b.panel.fade.set, .None)
+    let faded = take_input(mut b, view, 6)
+    if faded.actions.len() != 1 || (faded.actions[0] != .FadeSetting { revision: 5,
+        operation: .Output { output: freemix.protocol.WireOutputId { value: 4294967340 }, affected: false } }) { return false }
     pick_value(b.panel.screens.mode, freemix.protocol.ModeRequest.Exact(mode))
     pick_value(b.panel.screens.source, freemix.protocol.DisplayOutputSource.Preview)
     pick_value(b.panel.screens.hdr, freemix.protocol.HdrRequest.Auto)

@@ -1,0 +1,26 @@
+namespace freemix.network
+
+test "omt replay: a pair tells when its picture was read, not when the show took it" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_811, 1, OmtIntakeConfig {})?
+        ours.compress(0)
+        theirs.set_aside()
+        assert theirs.replay(0, 2).is_none()
+        let audio = replay_sound(2)
+        let begun = now
+        ours.show(0, work_scene(32, 32, 5_000))?
+        ours.play(0, audio.view_of(), 2, 5_000)?
+        publish_step(mut ours, mut theirs, mut now, 6)
+        let read = now
+        let .Some(job) = theirs.next_job() else { assert false; return }
+        theirs.finish_job(OmtJob.run(move job))
+        for _ in 0..20 { publish_step(mut ours, mut theirs, mut now, 1) }
+        let .Some(pair) = theirs.replay(0, 2) else { assert false; return }
+        assert now > read && pair.arrived_ns() is .Some(at) && at >= begun * 1_000_000 && at <= read * 1_000_000
+        // Read from a file, nothing is known.
+        let sound = omt_from_sound(audio.view_of(), 2, 48_000, 5_000)?
+        assert OmtReplayFrame.read(pair.wire().to_vec(), sound) is .Some(f) && f.arrived_ns().is_none()
+        ours.close()
+        theirs.close()
+    }
+}

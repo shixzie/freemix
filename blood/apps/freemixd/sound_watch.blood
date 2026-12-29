@@ -21,6 +21,20 @@ priv struct SoundWatch {
     /// Blocks of guests' voices for each input, and blocks for their returns.
     voices: Vec<(u64, u64)> = []
     returns: u64 = 0
+    /// The mixer refused the show's frame rate. No later tick can change that.
+    slow_show: bool = false
+    /// How long one frame of the show lasts.
+    frame_ms: u64 = 0
+}
+
+/// What the alert says: 0 while sound passes, else why it does not.
+priv fn sound_reading(live: MediaState) -> i64 {
+    if live.sound.stopped.is_none() { return 0 }
+    if live.sound.slow_show { freemix.protocol.SOUND_STOPPED_SLOW_SHOW } else { freemix.protocol.SOUND_STOPPED_STAGE }
+}
+
+priv fn note_frame_rate(mut live: MediaState, rate: freemix.types.FrameRate) {
+    if rate.num > 0 { live.sound.frame_ms = 1_000 * rate.den / rate.num }
 }
 
 priv fn sound_due(mut w: SoundWatch, now_ms: u64, least_ms: u64) -> bool {
@@ -86,8 +100,13 @@ priv fn sound_stages(live: MediaState) -> Vec<SoundStage> {
 priv fn watch_sound(mut live: MediaState, draining: bool, now_ms: u64) needs { std.sys.Stdio } {
     if draining { return }
     // Three frames of a slow show may take longer.
-    let least = match live.roster.canvas { .Some(c) if c.rate.num > 0 => std.num.max(SOUND_LOOK_MS, 3_000 * c.rate.den / c.rate.num), _ => SOUND_LOOK_MS }
+    let least = std.num.max(SOUND_LOOK_MS, 3 * live.sound.frame_ms)
     if !sound_due(mut live.sound, now_ms, least) { return }
     let stages = sound_stages(live)
-    if sound_look(mut live.sound, now_ms, stages) is .Some(line) { std.sys.Stdio.eprintln(line) }
+    if sound_look(mut live.sound, now_ms, stages) is .Some(line) {
+        std.sys.Stdio.eprintln(line)
+        if live.sound.slow_show && live.sound.stopped.is_some() {
+            std.sys.Stdio.eprintln("freemixd: the show's frame rate is below ${freemix.types.MIN_SHOW_FPS} frames per second; the mixer needs at least ${freemix.types.MIN_SHOW_FPS}")
+        }
+    }
 }

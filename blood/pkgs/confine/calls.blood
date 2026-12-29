@@ -152,14 +152,16 @@ fn confine_filter(want: Confinement, arm: bool, pid: u32) -> std.bytes.Bytes {
     for call in HIDDEN_CALLS { f.answer(call, NO_SUCH_CALL) }
     let profile = want.profile
     let refused = if profile is .Program { CALL_KILL } else { NOT_PERMITTED }
-    // kill and tgkill reach the process itself, for abort().
-    f.only((62, 129), 0, pid, NOT_PERMITTED)
-    f.only((234, 131), 0, pid, NOT_PERMITTED)
-    // clone: threads, and no processes.
-    if !(profile is .Program) || want.threads { f.bits((56, 220), 0, 0x0001_0000, CALL_ALLOW, refused) } else { f.answer((56, 220), refused) }
-    // prlimit64 and sched_setaffinity, which reach other processes too, for this one.
+    if !(profile is .Converter) {
+        // kill and tgkill reach the process itself, for abort().
+        f.only((62, 129), 0, pid, NOT_PERMITTED)
+        f.only((234, 131), 0, pid, NOT_PERMITTED)
+        // clone: threads, and no processes.
+        if !(profile is .Program) || want.threads { f.bits((56, 220), 0, 0x0001_0000, CALL_ALLOW, refused) } else { f.answer((56, 220), refused) }
+        f.only((203, 122), 0, 0, NOT_PERMITTED)
+    }
+    // prlimit64 and, above, sched_setaffinity, which reach other processes too, for this one.
     f.only((302, 261), 0, 0, NOT_PERMITTED)
-    f.only((203, 122), 0, 0, NOT_PERMITTED)
     match profile {
         .Program => {
             for call in PROGRAM_CALLS { f.answer(call, CALL_ALLOW) }
@@ -182,6 +184,14 @@ fn confine_filter(want: Confinement, arm: bool, pid: u32) -> std.bytes.Bytes {
             for call in REFUSED_CALLS { f.answer(call, NOT_PERMITTED) }
             // prctl: names of threads only. PR_SET_NAME is 15.
             f.only((157, 167), 0, 15, NOT_PERMITTED)
+            f.put(BPF_AT_LEAST, 0, 1, LAST_CALL + 1)
+            f.put(BPF_RETURN, 0, 0, NO_SUCH_CALL)
+            f.put(BPF_RETURN, 0, 0, CALL_ALLOW)
+        }
+        .Converter => {
+            // socket: only for programs on this machine, which is family 1. Not the internet's 2 and 10, nor netlink,
+            // whole packets, or a family that carries TCP under another name.
+            f.only((41, 198), 0, 1, NO_ACCESS)
             f.put(BPF_AT_LEAST, 0, 1, LAST_CALL + 1)
             f.put(BPF_RETURN, 0, 0, NO_SUCH_CALL)
             f.put(BPF_RETURN, 0, 0, CALL_ALLOW)

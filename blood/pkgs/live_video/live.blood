@@ -67,6 +67,9 @@ pub struct Cache {
     priv stingers: Vec<StingerPictures> = []
     priv paused: Vec<PausedPicture> = []
     priv freezes: Vec<FreezeTrack> = []
+    // Credit rolls that have gone through, by title. See `roll_end.blood`.
+    priv rolls: Vec<RollEnd> = []
+    priv rolls_over: bool = false
     // Only an explicitly registered live provider can render an empty
     // slot while it prepares or recovers. Unbound inputs still report errors.
     priv providers: Vec<freemix.types.InputId> = []
@@ -486,11 +489,15 @@ priv fn source_frame(
 priv fn live_title_picture(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, t: u64,
     playback: freemix.titles.TitlePlayback) -> freemix.types.RawVideo fails { VideoError } {
     if !freemix.engine.has_production_clock(show, show.titles[t].runtime.scene) {
-        return title_picture(mut cache, c, show.titles[t].runtime.scene, playback)?
+        let picture = title_picture(mut cache, c, show.titles[t].runtime.scene, playback)?
+        note_roll(mut cache, show, t, playback)
+        return move picture
     }
     let scene = show.titles[t].runtime.scene.clone()
     let readings = freemix.engine.bind_production_clocks(show, mut scene, show.utc_ms)
-    title_picture(mut cache, c, scene, playback, readings)?
+    let picture = title_picture(mut cache, c, scene, playback, readings)?
+    note_roll(mut cache, show, t, playback)
+    move picture
 }
 
 priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleScene, playback: freemix.titles.TitlePlayback,
@@ -500,9 +507,10 @@ priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleSc
     let (picture, _) = try {
         freemix.render.render_title_cached_with(
             mut cache.titles, scene, cache.assets, cache.asset_revision, playback.scene_time_ms, phase, c.width, c.height,
-            readings, .Some(playback.phase_elapsed_ms),
+            readings, .Some(playback.phase_elapsed_ms), playback.parts,
         )?
     } catch { e => fail VideoError.Render(e) }
+    cache.rolls_over = picture.rolls_over
     keep_shape_warnings(mut cache.shape_warnings, picture.shape_warnings)
     for d in move picture.diagnostics {
         if cache.diagnostics.len() >= 1024 { break }

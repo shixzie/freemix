@@ -1,0 +1,31 @@
+namespace freemix.control
+
+priv fn tkp_take(input: u64) -> freemix.protocol.CommandPayload {
+    .TakeInput { input: pc_id(input), kind: .None, duration_frames: 0, keep_preview: true }
+}
+
+test "take input: a cut that keeps Preview leaves the one that stands there at that moment, in one revision" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let who = pc_caller(.Operator)
+        let _ = aat_commit(mut core, who, "one", tkp_take(4))?
+        assert tin_buses(core) == (4, 2) && core.revision() == 1 && core.journal_sequence == 1
+        // The Preview of now counts, whoever chose it. A replay cuts too.
+        let _ = aat_commit(mut core, who, "else", .SelectPreview { input: pc_id(1) })?
+        let _ = aat_commit(mut core, who, "deck", tkp_take(3))?
+        assert tin_buses(core) == (3, 1) && core.revision() == 3
+        assert core.show().switcher.mix(1) is .Some(main) && main.transition.is_none()
+        // An input cannot stay on Preview and be on Program, so the old Program takes its place.
+        let _ = aat_commit(mut core, who, "itself", tkp_take(1))?
+        assert tin_buses(core) == (1, 3) && core.revision() == 4
+        let _ = aat_commit(mut core, who, "again", tkp_take(1))?
+        assert tin_buses(core) == (1, 3)
+        assert core.events_page(0, 16).batches.len() == core.revision()
+        assert tin_buses(recover_control_core(pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0), TIN_ROOT)?) == (1, 3)
+        // Refused as a whole while a transition runs.
+        let _ = aat_commit(mut core, who, "wipe", tin_take(4, .Some(.Wipe), 12))?
+        let during = core.snapshot()
+        assert control_submit_at(mut core, who, pc_cmd("late", "late", tkp_take(2)), 5)? is .Rejected { .. }
+        assert core.snapshot() == during
+    }
+}

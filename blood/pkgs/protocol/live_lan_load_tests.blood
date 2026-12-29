@@ -1,0 +1,37 @@
+namespace freemix.protocol
+
+priv fn lan_load_sample() -> LiveLanLoad {
+    LiveLanLoad {
+        window_ms: 10_004, sent_kbps: 6_020, planned_seat_kbps: 4_128, planned_full_kbps: 12_384, turned_away: 14,
+        viewers: [
+            LiveLanViewer { number: 3, sent_kbps: 4_110, skipped: 0, quiet_ms: 210 },
+            LiveLanViewer { number: 7, sent_kbps: 1_910, skipped: 9, quiet_ms: 3_400 },
+        ],
+    }
+}
+
+test "livelan load: the wire has measured and calculated figures by name, and leaves them out when there are none" {
+    let status = LiveLanStatus { state: .Live, url: "http://192.168.1.20:8080/", viewers: 2, egress_kbps: 5_900 }
+    let plain = encode_server_line(.LiveLanStatus(status.clone()))?
+    assert !plain.contains("load") && decode_server_line(plain)? == .LiveLanStatus(status.clone())
+    status.load = .Some(lan_load_sample())
+    let line = encode_server_line(.LiveLanStatus(status.clone()))?
+    assert line.contains("\"load\":{\"window_ms\":10004,\"sent_kbps\":6020,\"planned_seat_kbps\":4128,\"planned_full_kbps\":12384,\"turned_away\":14,\"viewers\":[{\"number\":3,\"sent_kbps\":4110,\"skipped\":0,\"quiet_ms\":210},{\"number\":7,")
+    assert decode_server_line(line)? == .LiveLanStatus(status)
+}
+
+test "livelan load: more viewers than places, or one without a number, are refused" {
+    let status = LiveLanStatus { state: .Live, url: "http://192.168.1.20:8080/", viewers: 2, egress_kbps: 0 }
+    let load = lan_load_sample()
+    load.viewers[1].number = 0
+    status.load = .Some(load.clone())
+    assert (try validate_server_message(.LiveLanStatus(status.clone()))).is_err()
+    load.viewers.clear()
+    for n in 1..=33u32 { load.viewers.push(LiveLanViewer { number: n, sent_kbps: 0, skipped: 0, quiet_ms: 0 }) }
+    status.load = .Some(load.clone())
+    assert (try validate_server_message(.LiveLanStatus(status.clone()))).is_err()
+    let most = load.viewers[0..32].to_vec()
+    load.viewers = move most
+    status.load = .Some(load.clone())
+    validate_server_message(.LiveLanStatus(status))?
+}

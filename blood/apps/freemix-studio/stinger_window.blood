@@ -64,7 +64,7 @@ priv fn build_stinger_page(root: Ref, picks: Ref) -> StingerPage needs { OutputK
 priv fn stinger_summary(view: freemix.studio_admin.OutputView, n: u8) -> str {
     if !view.online { return "${n}     —" }
     let .Some(s) = stinger_at(view, n) else { return "${n}     Empty" }
-    let state = match s.readiness { .Ready => "Ready", .NotRequested => "Not armed", .Missing => "Unavailable" }
+    let state = freemix.ui.stinger_stage_text(s).en
     let live: Vec<str> = []
     if view.main_stinger == .Some(s.slot) { live.push("Main") }
     for bank in view.secondary_mix_states {
@@ -136,7 +136,7 @@ priv fn paint_stingers(mut p: StingerPage, view: freemix.studio_admin.OutputView
             let slot = freemix.protocol.WireStingerSlotId { number }
             let ink = if view.online && freemix.ui.slot_in_use(view.main_stinger, view.secondary_mix_states, slot) {
                 OutputKit.red(colors)
-            } else if view.online && stinger_at(view, number) is .Some(s) && s.readiness == .Missing {
+            } else if view.online && stinger_at(view, number) is .Some(s) && freemix.ui.stinger_needs_retry(s) {
                 OutputKit.orange(colors)
             } else { OutputKit.plain_color(colors) }
             OutputKit.ink(p.rows[i].view, ink)
@@ -156,7 +156,7 @@ priv fn paint_stingers(mut p: StingerPage, view: freemix.studio_admin.OutputView
     let locked = freemix.ui.slot_in_use(view.main_stinger, view.secondary_mix_states, slot)
     let edit = view.online && !view.busy && view.edit_refusal.is_none() && !locked
     for item in [p.media.view, p.cut, p.sound.view, p.preload, p.fallback.view] { OutputKit.enable(item, edit) }
-    let retry = row is .Some(s) && s.preload && s.readiness == .Missing && saved == draft
+    let retry = row is .Some(s) && s.preload && freemix.ui.stinger_needs_retry(s) && saved == draft
     let issue = if locked { "Slot in use. Editing locked." }
         else if draft.is_none() { "Choose input and cut frame (0–3600)" } else { "" }
     paint_edit(mut p.edit, view, now, saved.is_some() && !locked, draft != saved || retry, issue,

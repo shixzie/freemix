@@ -1,0 +1,46 @@
+namespace freemixd_main
+
+test "omt arrival: a tick that is overdue does not date the pictures it reads before they arrived" {
+    provide { NativeTestHost, CabledOmt, OmtWork.Off, OmtCameras.Off } { provide { freemix.process.Processes.Posix, OmtPeers.Live("studio", false) } {
+        provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let p = iso_project()?
+            let id = p.inputs[2].id.value
+            let o = vmx_options(id)?
+            let show = freemix.engine.from_project(p)?
+            let live = test_roster(p)?
+            live.omt = prepare_omt(o.omt, show, p, o.native)?
+            live.omt_status = describe_omt(live.omt)
+            // The test is the sender.
+            live.omt.sends.clear()
+            for _ in 0..12 { OmtPeers.pump_once(std.sys.Clock.now() / 1_000_000) }
+            assert OmtPeers.wanted(0) == (true, true) && OmtPeers.replay(id, 2).is_none()
+            let block = Vec.filled(3200, 0.125f32)
+            provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, TestMediaDriver } {
+                for way in 0u64..2 {
+                    let pts = (way * 33_333_300).to_i64()
+                    let sent = std.sys.Clock.now() / 1_000_000
+                    assert OmtPeers.play(0, block.view_of(), pts)
+                    assert OmtPeers.show(0, freemix.types.RawVideo { pts_ns: pts, ..omt_wide_picture(64) })
+                    // The tick was due half a second ago.
+                    let due = sent - 500
+                    let arrived: Option<u64> = .None
+                    for _ in 0..60 {
+                        if way == 0 {
+                            show.current_frame += 1
+                            let _ = MediaDriver.advance(mut live, show, p, due)
+                        } else {
+                            let _ = MediaDriver.omt_place("nobody", due)
+                            let _ = OmtPeers.picture(id)
+                        }
+                        if OmtPeers.replay(id, 2) is .Some(pair) {
+                            arrived = pair.arrived_ns()
+                            break
+                        }
+                    }
+                    assert arrived is .Some(at) && at >= sent * 1_000_000
+                }
+            }
+            close_omt(mut live.omt)
+        }
+    } }
+}

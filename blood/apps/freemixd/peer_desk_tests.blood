@@ -255,6 +255,8 @@ test "peer desk: two presses of a mute button on a slow disk mute and open again
                 let _ = DaemonMaintenance.journal_turn(false)
                 let _ = DaemonMaintenance.tick(40, 1_320)
                 assert DaemonMaintenance.revision() == 2 && !pdt_muted()
+                // Later than the echo of the lamp that was lit at 1,287 can come.
+                ControlSurface.poll_once(1_400)
                 // Behind a command that takes longer than a second.
                 assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("slow"))) is .Err(.Pending)
                 SuMidi.play(press)
@@ -267,7 +269,7 @@ test "peer desk: two presses of a mute button on a slow disk mute and open again
                 let _ = DaemonMaintenance.journal_turn(false)
                 let _ = DaemonMaintenance.tick(80, 3_300)
                 ControlSurface.poll_once(3_300)
-                assert freemix.ingress.Authority.waiting() is .None && DaemonMaintenance.revision() == 3 && ControlSurface.report().input.dropped == 1
+                assert freemix.ingress.Authority.waiting() is .None && DaemonMaintenance.revision() == 3 && ControlSurface.report().input.dropped_presses == 1
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
             }

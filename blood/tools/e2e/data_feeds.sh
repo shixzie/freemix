@@ -3,17 +3,12 @@
 # workbooks from real programs, IRC and line streams. Three runs in a row by default.
 # FM_DATA_MODE=daemon puts the real freemixd and freemix-cli behind the same peers instead of the probe,
 # with titles on air recorded by FFmpeg (needs both built); data_daemon.sh does just that.
-# It runs as root on a throwaway machine: it installs packages, names hosts in
+# It runs as root on a throwaway machine: it names hosts in
 # /etc/hosts and trusts a certificate authority that it makes itself.
 . tools/e2e/data_lib.sh
 [ "$(id -u)" = 0 ] || fail "this script changes /etc and must run as root on a throwaway machine"
-{ [ -x /usr/sbin/ngircd ] && command -v sqlite3 soffice && [ -d /usr/lib/postgresql ] && /usr/bin/python3 -c 'import openpyxl'; } >/dev/null 2>&1 || {
-    { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        postgresql sqlite3 python3-openpyxl libreoffice-calc ngircd openssl ca-certificates procps; } >"$FM_WORK/apt.log" 2>&1 || {
-        tail -5 "$FM_WORK/apt.log"
-        fail "the peers could not be installed"
-    }
-}
+{ [ -x /usr/sbin/ngircd ] && command -v sqlite3 soffice && [ -d /usr/lib/postgresql ] && /usr/bin/python3 -c 'import openpyxl'; } >/dev/null 2>&1 ||
+    lacks_packages postgresql sqlite3 python3-openpyxl libreoffice-calc ngircd openssl ca-certificates procps
 MODE="${FM_DATA_MODE:-probe}"
 PROBE=/nonexistent
 if [ "$MODE" = daemon ]; then
@@ -23,7 +18,7 @@ if [ "$MODE" = daemon ]; then
     # The daemon refuses HTTPS sources on private addresses, and nothing can switch that off. So this
     # machine gives itself a public address, on its loopback interface only.
     WEB_ADDR=11.22.33.44
-    command -v ip >/dev/null 2>&1 || apt-get install -y --no-install-recommends iproute2 >/dev/null 2>&1 || fail "iproute2 could not be installed"
+    command -v ip >/dev/null 2>&1 || lacks_packages iproute2
     ip address add "$WEB_ADDR/32" dev lo 2>/dev/null || ip address show dev lo | grep -q "$WEB_ADDR" || fail "the loopback interface takes no second address"
     FM_DAEMON=1
     sql_install

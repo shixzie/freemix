@@ -318,14 +318,15 @@ priv fn set_return_outputs(mut a: LiveAudio, show: freemix.engine.ShowState, bas
         if a.destinations[at].lane is .Some(from) {
             let lane = make_lane(a.lanes[from].feed, .Some(x), n)
             lane.skip_fade = a.lanes[from].skip_fade
-            a.destinations.push(Destination { id, bus: 0, mix: 0, lane: .Some(a.lanes.len()), excluded, faded: [] })
+            lane.turn = a.lanes[from].turn
+            a.destinations.push(Destination { id, bus: 0, mix: 0, lane: .Some(a.lanes.len()), excluded, faded: [], turn: a.destinations[at].turn })
             a.lanes.push(move lane)
         } else {
             let bus = a.destinations[at].bus
             let node = a.destinations[at].project_bus
             a.destinations.push(Destination {
                 id, bus, mix: group_of(a, .Some(x)) ?? 0, project_bus: node, lane: .None, excluded,
-                faded: if !excluded || node.is_some() { zeros(n) } else { [] },
+                faded: zeros(n), turn: a.destinations[at].turn,
             })
         }
     }

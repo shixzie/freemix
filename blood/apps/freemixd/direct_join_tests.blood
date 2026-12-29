@@ -1,0 +1,101 @@
+namespace freemixd_main
+
+// A camera's file at 30000/1001, cut into clips that follow each other and exported by the daemon's own worker, with
+// FFmpeg on both sides. The session is that of direct_replay_tests.blood.
+
+/// Frames of the clips, from show frame 10 on. Rounded to samples, the ends and starts at the four cuts lie -1, 0, 1
+/// and -1 samples apart.
+priv const DJ_LENGTHS: [u64; 5] = [16, 17, 11, 12, 14]
+
+/// Length of so many frames in whole nanoseconds, as trims have it.
+priv fn dj_ns(frames: u64) -> u64 { frames * 1001 * 1_000_000_000 / 30_000 }
+
+/// The left channel of a movie.
+priv fn dj_sound(path: str) -> Vec<f64> needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = ["-v", "error", "-i", path.clone(), "-vn", "-af", "pan=mono|c0=c0", "-ar", "48000", "-f", "s16le", "-"].to_vec()
+    let pcm = av_tool("ffmpeg", args, 400_000)?.stdout
+    let out: Vec<f64> = []
+    for i in 0..pcm.len() / 2 {
+        let word = pcm[2 * i].to_i64() + pcm[2 * i + 1].to_i64() * 256
+        out.push((if word >= 32768 { word - 65536 } else { word }).to_f64() / 32768.0)
+    }
+    out
+}
+
+test "direct replay: clips cut from one recording at 29.97 are exported without a hole, on the camera's own samples" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("freemix-direct-join")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+            for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
+            let .Some(s) = dr_show("${dir}/iso", .X264, [0]) else { assert false; return }
+            assert dr_record(mut s, 90) && dr_finish(mut s)
+
+            let reel = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(30_000, 1001)?)
+            let from = 0u64
+            for k in 0..DJ_LENGTHS.len() {
+                freemix.replay.ReelTimeline.push(mut reel, freemix.replay.ReelClipSpec {
+                    id: freemix.replay.unnamed_clip(k), event_id: freemix.replay.EventId { value: 1 }, angle: replay_camera(3)
+                    trim_in_nanos: dj_ns(from), trim_out_nanos: dj_ns(72 - from - DJ_LENGTHS[k]), speed: freemix.replay.REEL_SPEED_REAL_TIME
+                    reverse: false, transition_in: .Cut, program_audio: true
+                })?
+                from += DJ_LENGTHS[k]
+            }
+            let c = dr_config(dir, "${dir}/iso")
+            let out = "${dir}/out/cuts.mp4"
+            provide { freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+                let end = scope {
+                    let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+                    defer freemix.live_replay.ReplayDesk.shutdown()
+                    assert replay_ready() && dr_ask(dr_capture(s, 10, 82, [])) == .Done(.Event(freemix.replay.EventId { value: 1 }))
+                    let id = freemix.replay.ReelId { value: 1 }
+                    assert dr_ask(.SetReel { id, name: "cuts", timeline: reel }) == .Done(.Reel(id))
+                    assert dr_ask(.Export { reel: id, path: out.clone() }) is .Done(.Export(_))
+                    let state: Option<freemix.replay.RecordExportState> = .None
+                    for _ in 0..8000 {
+                        let l = freemix.live_replay.ReplayDesk.library()
+                        if l.exports.len() == 1 && l.exports[0].state.is_terminal() {
+                            state = .Some(l.exports[0].state.clone())
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    }
+                    assert state == .Some(.Completed)
+                    freemix.live_replay.ReplayDesk.shutdown()
+                    std.tasks.Task.join(move worker)
+                }
+                assert end.is_ok()
+            }
+
+            // Every picture once and in order, as in the uncut recording.
+            let raw = av_tool("ffmpeg", ["-v", "error", "-i", out.clone(), "-an", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"].to_vec(), 4096)?.stdout
+            assert raw.len() == 3 * 70
+            for frame in 0..70u64 { assert dr_is(.Some(raw[3 * frame]), 3, 10 + frame) }
+
+            let heard = dj_sound(out)?
+            assert heard.len() > 70 * 1601
+            let begins = 0u64
+            for k in 1..DJ_LENGTHS.len() {
+                begins += DJ_LENGTHS[k - 1]
+                let cut = begins * 1001 * 48_000 / 30_000
+                // The camera's square wave is never quiet: its size is 0.5 all the time. A hole of 40 ms has more than 200
+                // samples below a tenth of that.
+                for part in 0..38u64 {
+                    let first = cut - 1216 + 64 * part
+                    let size = 0.0f64
+                    for i in first..first + 64 { size += std.f64.abs(heard[i]) }
+                    assert size / 64.0 > 0.25
+                }
+                // It turns every 50 samples from the start of each frame. This stretch lies behind the blend, in the clip's first frame.
+                let sum = 0.0f64
+                for i in 0..480u64 { sum += if i / 50 % 2 == 0 { heard[cut + 1000 + i] } else { 0.0 - heard[cut + 1000 + i] } }
+                assert sum / 480.0 > 0.35 && sum / 480.0 < 0.6
+            }
+        }
+    } }
+}

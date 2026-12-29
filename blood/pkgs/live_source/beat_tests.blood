@@ -10,7 +10,7 @@ priv fn beat_faults(path: str, times: str, rate: freemix.types.FrameRate) -> Opt
     let args = decode_args(spec, 0, whole_span(spec, 0, 0), true, false)?
     let chain = ""
     for i in 1..args.len() { if args[i - 1] == "-vf" { chain = args[i].clone() } }
-    let end = std.text.find(chain, ",scale=iw") ?? 0
+    let end = std.text.find(chain, ",${stream_picture(canvas.width, canvas.height)}") ?? 0
     assert end > 0
     // Two grey levels say the number: its low and its high six bits.
     let made = run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",

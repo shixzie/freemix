@@ -1,0 +1,227 @@
+namespace freemix.live_replay
+
+priv fn rs_choose(print: u64, sound: freemix.protocol.ReelSound) -> freemix.protocol.ReelOperation {
+    .Sound { edit: freemix.protocol.ReelSoundEdit { reel: 5, fingerprint: print, sound } }
+}
+
+priv fn rs_input(n: u64) -> freemix.protocol.ReelSound { .Input { input: wid(n) } }
+
+priv fn rs_export(job: u64, print: u64) -> freemix.protocol.ReelOperation {
+    .Export { job, reel: 6, destination: "/exports/${job}.mp4", fingerprint: .Some(print) }
+}
+
+priv fn rs_read() -> freemix.protocol.ReelSpec needs { ReplayDesk } fails { freemix.protocol.WireError } { reels_now("/t")?.reels[0].spec.clone() }
+
+/// The code and the words of a refusal.
+priv fn rs_why(a: ReplayAnswer) -> str { if a is .Failed(.Refused { code, detail }) { "${code}: ${detail}" } else { "" } }
+
+/// Event 1 with both inputs, event 2 with input 1 alone, and reel 5 with both angles of event 1.
+priv fn rs_reel(mut w: Worker) needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts }
+    fails { LiveReplayError } {
+    feed(mut w, 0, 60)
+    assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+    let _ = save_event(mut w, "Wide only", freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 2_000_000_000 }, [cam(1)])?
+    assert tell_reel(mut w, "/t", .Set { spec: wire_spec(5, [wire_clip(1, 1, 100, 0), wire_clip(1, 2, 100, 0)]) }) == ci_reel(5)
+}
+
+test "reel sound: one input is chosen for all clips, kept by edits, taken back and still there after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            let read = rs_read()?
+            assert read.sound.is_none()
+            assert tell_reel(mut w, "/t", rs_choose(read.fingerprint(), rs_input(2))) == ci_reel(5)
+            let chosen = rs_read()?
+            assert chosen.sound == .Some(rs_input(2)) && chosen.clips == read.clips && chosen.fingerprint() != read.fingerprint()
+            // Somebody who read the reel before cannot undo the choice by accident.
+            assert rs_why(tell_reel(mut w, "/t", rs_choose(read.fingerprint(), .Off))).starts_with("reel_changed")
+            assert tell_reel(mut w, "/t", rs_choose(chosen.fingerprint(), rs_input(3))) is .Failed(_)
+            // Edits of the clips say nothing about it.
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 1 }, .Move { to: 1 })) == ci_reel(5)
+            let moved = rs_read()?
+            assert tell_reel(mut w, "/t", ci_whole([moved.clips[1], moved.clips[0], wire_clip(1, 1, 50, 0)], moved.fingerprint())) == ci_reel(5)
+            assert rs_read()?.sound == .Some(rs_input(2)) && rs_read()?.clips.len() == 3
+            assert tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), .Off)) == ci_reel(5) && rs_read()?.sound == .Some(.Off)
+            assert tell_reel(mut w, "/t", .Undo) == ci_reel(5) && rs_read()?.sound == .Some(rs_input(2))
+            stop_worker(mut w)?
+            let again = mount_worker(c)?
+            report_view(mut again, 0, true)
+            assert rs_read()?.sound == .Some(rs_input(2))
+            stop_worker(mut again)?
+        }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            report_view(mut w, 0, true)
+            assert tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), .Angle)) == ci_reel(5) && rs_read()?.sound.is_none()
+            // A reel put in place of another has the sound of its angles, as it has no music.
+            assert tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), .Off)) == ci_reel(5)
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(5, [wire_clip(1, 1, 100, 0)]) }) == ci_reel(5) && rs_read()?.sound.is_none()
+        }
+    }
+}
+
+test "reel sound: one clip is silenced by itself, and an edit that does not speak of it leaves it so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 2 }, .Sound { on: false })) == ci_reel(5)
+            let read = rs_read()?
+            assert read.clips[0].sound.is_none() && read.clips[1].sound == .Some(false)
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 2 }, .Replace { clip: wire_clip(1, 1, 50, 0) })) == ci_reel(5)
+            assert rs_read()?.clips[1].sound == .Some(false) && rs_read()?.clips[1].speed_percent == 50
+            // By ID, and without any ID: the clip is found by what it shows.
+            for named in [true, false] {
+                let clips = rs_read()?.clips.map { x => freemix.protocol.ReelClip { sound: .None, id: if named { x.id } else { .None }, ..x } }
+                assert tell_reel(mut w, "/t", ci_whole(clips, rs_read()?.fingerprint())) == ci_reel(5)
+                assert rs_read()?.clips[0].sound.is_none() && rs_read()?.clips[1].sound == .Some(false)
+                // What is said counts, for each clip.
+                clips[0].sound = .Some(false)
+                clips[1].sound = .Some(true)
+                assert tell_reel(mut w, "/t", ci_whole(clips, rs_read()?.fingerprint())) == ci_reel(5)
+                assert rs_read()?.clips[0].sound == .Some(false) && rs_read()?.clips[1].sound.is_none()
+                assert tell_reel(mut w, "/t", .Undo) == ci_reel(5)
+            }
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 2 }, .Sound { on: true })) == ci_reel(5) && rs_read()?.clips[1].sound.is_none()
+        }
+    }
+}
+
+test "reel sound: a clip whose event lacks the input is refused with the event and the way out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            assert tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), rs_input(2))) == ci_reel(5)
+            let read = rs_read()?
+            let clips = read.clips.clone()
+            clips.push(wire_clip(2, 1, 100, 0))
+            let why = rs_why(tell_reel(mut w, "/t", ci_whole(clips, read.fingerprint())))
+            assert why == "sound_missing: event 2 has no sound of input 2: turn that clip's sound off, or take the reel's sound from the angle"
+            assert rs_read()? == read
+            // Both ways out work.
+            clips[2].sound = .Some(false)
+            assert tell_reel(mut w, "/t", ci_whole(clips, read.fingerprint())) == ci_reel(5)
+            assert rs_why(tell_reel(mut w, "/t", ci_edit(5, .Id { id: 3 }, .Sound { on: true }))).starts_with("sound_missing: event 2 ")
+            assert tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), .Angle)) == ci_reel(5)
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 3 }, .Sound { on: true })) == ci_reel(5)
+            assert rs_why(tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), rs_input(2)))).starts_with("sound_missing: event 2 ")
+        }
+    }
+}
+
+test "reel sound: an export is refused before it starts when the chosen sound is gone since, and never made silent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/out")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 2 }, .Remove)) == ci_reel(5)
+            assert tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), rs_input(2))) == ci_reel(5)
+            let whole = w.store.state.clone()
+            for lost in [true, false] {
+                w.store.state = whole.clone()
+                if lost { for e in mut w.store.state.events.events { e.angles = [cam(1)] } }
+                else { let _ = freemix.replay.RollingSegmentCatalog.remove_camera_segments(mut w.store.state.catalog, cam(2)) }
+                assert rs_why(tell_reel(mut w, "/t", .Export { job: 7, reel: 5, destination: "/exports/a.mp4" })).starts_with("sound_missing: event 1 has no sound of input 2")
+                assert w.store.state.exports.jobs.is_empty()
+            }
+            // The angle's own sound is still there.
+            assert tell_reel(mut w, "/t", rs_choose(rs_read()?.fingerprint(), .Angle)) == ci_reel(5)
+            assert tell_reel(mut w, "/t", .Export { job: 7, reel: 5, destination: "/exports/a.mp4" }) is .Done(.Export(_))
+        }
+    }
+}
+
+test "reel sound: a bin of 100 events becomes one reel, and eight reels of 256 clips are read page by page" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 30)
+            let ids: Vec<u32> = []
+            for i in 1..=100u64 {
+                let _ = save_event(mut w, "Goal ${i}", freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 1_400_000_000 }, [])?
+                ids.push(i.to_u32())
+            }
+            assert tell(mut w, lib(.AddBin { name: "Season" })) == .Done(.Done)
+            assert tell(mut w, lib(.Place { bin: 1, from: .None, events: ids.clone(), reels: [] })) == .Done(.Done)
+            let build = freemix.protocol.ReelBuild { reel: 5, name: "Season", filter: freemix.protocol.ReplayEventFilter { bin: .Some(1) }, playlist_order: .Some(true) }
+            assert tell_reel(mut w, "/t", .Build { build }) == ci_reel(5)
+            let made = rs_read()?
+            assert made.clips.len() == 100 && made.clips[99].event == 100
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: made.clips[80].id ?? 0 }, .Sound { on: false })) == ci_reel(5)
+            assert rs_read()?.clips[80].sound == .Some(false) && rs_read()?.clips[81].sound.is_none()
+            let clips: Vec<freemix.protocol.ReelClip> = []
+            for i in 0..freemix.protocol.MAX_REEL_CLIPS { clips.push(freemix.protocol.ReelClip { trim_in_frames: 0, trim_out_frames: 0, event: ids[i % 100], ..wire_clip(1, 1 + i % 2, 100, 0) }) }
+            for id in 11..=18u64 { assert tell_reel(mut w, "/t", .Set { spec: wire_spec(id, clips) }) == ci_reel(id) }
+            clips.push(clips[0])
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(19, clips) }) is .Failed(_)
+            // Every page is one line of the protocol, or it could not be encoded.
+            let seen: Vec<u64> = []
+            let page = freemix.protocol.ReelPage {}
+            loop {
+                let s = reel_status(wiring("/t"), server_id(), 8, .None, .Some(page))
+                let _ = freemix.protocol.encode_server_line(.ReelStatus(s.clone()))?
+                for r in s.reels {
+                    seen.push(r.id)
+                    if r.id > 10 { assert r.spec.clips.len() == 256 && r.error.is_none() }
+                }
+                let next: u64 = 0
+                if s.library is .Some(l) { next = l.next ?? 0 }
+                if next == 0 { break }
+                page.after = next
+            }
+            assert seen == [5u64, 11, 12, 13, 14, 15, 16, 17, 18].to_vec()
+        }
+    }
+}
+
+test "reel sound: two clients that both found the same free ID make one reel, and the other is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/out")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            let first = wire_spec(6, [wire_clip(1, 1, 100, 0)])
+            let second = wire_spec(6, [wire_clip(1, 2, 100, 0)])
+            second.name = "other"
+            for (spec, made) in [(first.clone(), true), (second.clone(), false)] {
+                let edit = freemix.protocol.ReelEdit { reel: spec.id, base: .New, name: spec.name.clone(), clips: spec.clips.clone() }
+                let answer = tell_reel(mut w, "/t", .Edit { edit })
+                if made { assert answer == ci_reel(6) } else { assert rs_why(answer).starts_with("reel_exists") }
+            }
+            // The refused one does not export the reel of the other either.
+            assert rs_why(tell_reel(mut w, "/t", rs_export(1, second.fingerprint()))).starts_with("reel_changed")
+            assert w.store.state.exports.jobs.is_empty()
+            assert tell_reel(mut w, "/t", rs_export(2, first.fingerprint())) is .Done(.Export(_))
+        }
+    }
+}
+
+test "reel sound: reels too long for the status are passed over, and what a clip takes is never less than was counted" {
+    let least = freemix.protocol.ReelClip { event: 1, angle: wid(1), trim_in_frames: 0, trim_out_frames: 0, speed_percent: 25, reverse: true, dissolve_frames: 0 }
+    assert std.json.encode<freemix.protocol.ReelClip>(least).len() >= REEL_CLIP_LEAST
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            rs_reel(mut w)?
+            let clips: Vec<freemix.protocol.ReelClip> = []
+            for i in 0..freemix.protocol.MAX_REEL_CLIPS { clips.push(wire_clip(1, 1 + i % 2, 100, 0)) }
+            for id in 11..=17u64 { assert tell_reel(mut w, "/t", .Set { spec: wire_spec(id, clips) }) == ci_reel(id) }
+            let s = reel_status(wiring("/t"), server_id(), 8, .None)
+            let _ = freemix.protocol.encode_server_line(.ReelStatus(s.clone()))?
+            // The short one is still listed, and the newest ID with it.
+            let ids = s.reels.map { r => r.id }
+            assert ids.contains(5) && ids.len() < 8 && ids.len() > 1
+            assert s.library is .Some(l) && l.reels == 8 && l.newest == 17
+        }
+    }
+}

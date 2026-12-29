@@ -1,5 +1,8 @@
 namespace freemix.titles
 
+// One frame at this rate is a millisecond.
+priv const TITLE_TEST_MS: freemix.types.FrameRate = freemix.types.FrameRate { num: 1_000, den: 1 }
+
 priv fn playback_demo_template() -> TitleTemplate {
     let field = FieldDefinition.new(FieldId.new(1), "Title", FieldValue.Text("LIVE"))
     let style = TextStyle { size_px: 14, ..TextStyle.default() }
@@ -57,9 +60,9 @@ test "playback lifecycle moves loaded, in, on air, out, off air" {
     p.take_air()
     assert p.state == .In && p.is_playing()
     assert p.animation_phase() == .In
-    assert p.advance(400) == 400
+    assert p.advance_frames(400, TITLE_TEST_MS) == 400
     assert p.phase_elapsed_ms == 400 && p.scene_time_ms == 400
-    assert p.advance(700) == 700
+    assert p.advance_frames(700, TITLE_TEST_MS) == 700
     assert p.state == .OnAir
     assert p.animation_phase() == .Hold
     assert p.scene_time_ms == 1_100
@@ -67,9 +70,9 @@ test "playback lifecycle moves loaded, in, on air, out, off air" {
     assert p.state == .Out && p.is_playing()
     assert p.animation_phase() == .Out
     assert p.phase_elapsed_ms == 0
-    assert p.advance(250) == 250
+    assert p.advance_frames(250, TITLE_TEST_MS) == 250
     assert p.state == .Out && p.phase_elapsed_ms == 250
-    assert p.advance(300) == 300
+    assert p.advance_frames(300, TITLE_TEST_MS) == 300
     assert p.state == .OffAir && !p.is_playing()
     assert p.phase_elapsed_ms == 500
     p.off_air()
@@ -88,15 +91,15 @@ test "playback pause, resume, seek, speed, and retake" {
     let p = TitlePlayback.new(1_000, 500)
     p.play()
     assert p.state == .In && p.is_playing()
-    assert p.advance(100) == 100
+    assert p.advance_frames(100, TITLE_TEST_MS) == 100
     p.pause()
     assert !p.is_playing()
-    assert p.advance(100) == 0
+    assert p.advance_frames(100, TITLE_TEST_MS) == 0
     assert p.scene_time_ms == 100
     p.play()
     assert p.is_playing()
     assert p.state == .In
-    assert p.advance(100) == 100
+    assert p.advance_frames(100, TITLE_TEST_MS) == 100
     p.seek(250)
     assert p.phase_elapsed_ms == 250 && p.scene_time_ms == 250
     p.seek(2_000)
@@ -106,7 +109,7 @@ test "playback pause, resume, seek, speed, and retake" {
     assert p.state == .In && p.phase_elapsed_ms == 0 && p.scene_time_ms == 0
     p.set_speed_permille(2_000)
     assert p.speed_permille() == 2_000
-    assert p.advance(100) == 200
+    assert p.advance_frames(100, TITLE_TEST_MS) == 200
     assert p.scene_time_ms == 200
     p.set_speed_permille(99_999)
     assert p.speed_permille == MAX_SPEED_PERMILLE
@@ -118,20 +121,20 @@ test "playback loop restarts in instead of going off air" {
     let p = TitlePlayback.new(500, 500)
     p.set_mode(.Loop)
     p.take_air()
-    p.advance(600)
+    p.advance_frames(600, TITLE_TEST_MS)
     assert p.state == .OnAir
     p.off_air()
     assert p.state == .Out
-    p.advance(500)
+    p.advance_frames(500, TITLE_TEST_MS)
     assert p.state == .In
     assert p.is_playing()
     assert p.scene_time_ms == 0
     assert p.phase_elapsed_ms == 0
     let once = TitlePlayback.new(100, 100)
     once.take_air()
-    once.advance(100)
+    once.advance_frames(100, TITLE_TEST_MS)
     once.off_air()
-    once.advance(100)
+    once.advance_frames(100, TITLE_TEST_MS)
     assert once.state == .OffAir && !once.is_playing()
 }
 
@@ -155,23 +158,23 @@ test "runtime loads scene, updates fields live, and samples pose" {
     assert stale
     runtime.take_air()
     assert runtime.state() == .In
-    runtime.advance(500)
+    runtime.advance_frames(500, TITLE_TEST_MS)
     assert runtime.scene_time_ms() == 500
     let pose = runtime.pose(ElementId.new(1))
     assert pose.opacity > 0.49 && pose.opacity < 0.52
     assert pose.offset_x > 49.0 && pose.offset_x < 51.0
-    runtime.advance(500)
+    runtime.advance_frames(500, TITLE_TEST_MS)
     assert runtime.state() == .OnAir
     let hold_pose = runtime.pose(ElementId.new(1))
     assert hold_pose.opacity > 0.99 && hold_pose.offset_x > 99.0
     runtime.pause()
-    assert runtime.advance(500) == 0
+    assert runtime.advance_frames(500, TITLE_TEST_MS) == 0
     runtime.off_air()
     assert runtime.state() == .Out
     assert runtime.phase() == .Out
     assert runtime.pose(ElementId.new(1)).opacity > 0.99
     runtime.set_mode(.Loop)
-    runtime.advance(1_000)
+    runtime.advance_frames(1_000, TITLE_TEST_MS)
     assert runtime.state() == .In
     assert runtime.paint_order().len() == 3
     assert runtime.scene().width == 64
@@ -190,7 +193,7 @@ test "runtime production clock and scene clock text embed title-local time" {
     assert clocks[0].clock == "Countdown"
     assert clocks[0].text == "01:00"
     runtime.take_air()
-    runtime.advance(1_000)
+    runtime.advance_frames(1_000, TITLE_TEST_MS)
     assert runtime.clock_text(ElementId.new(2)) == .Some("00:59")
     assert runtime.scene_clock_text(ElementId.new(3)) == .Some("00:01")
     let clocks_later = runtime.production_clock_texts()
@@ -234,7 +237,7 @@ test "playback property: scene time never decreases and pause freezes it" (seed:
             if t.pick(4) == 0 { p.pause() } else { p.play() }
             let delta = t.uint_span(0, 200)
             let before = p.scene_time_ms
-            let applied = p.advance(delta)
+            let applied = p.advance_frames(delta, TITLE_TEST_MS)
             assert p.scene_time_ms >= before
             assert applied <= delta * MAX_SPEED_PERMILLE / 1000
             if !p.is_playing() { assert applied == 0 }

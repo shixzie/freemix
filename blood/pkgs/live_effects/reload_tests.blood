@@ -1,0 +1,431 @@
+namespace freemix.live_effects
+
+// The worker's own turns and polls on a simulated clock, with files in memory and a scripted helper process. The ring
+// between them is the real one.
+
+priv const RT_HOST: str = "/opt/fx-host"
+
+/// The files in memory have no permission bits, and the helper has to be a program.
+priv layer RtFiles: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == RT_HOST { st.mode = 0o100755 }
+        st
+    }
+    ..
+}
+
+priv struct RtChild {
+    heard: Vec<u8> = []
+    says: Vec<u8>
+    /// Said only from this time on.
+    later: Vec<u8> = []
+    due: u64 = 0
+    broken: bool
+    heavy: bool
+    renamed: bool
+    unused: bool
+    tires: bool
+    drawn: u64 = 0
+    stopped: bool = false
+}
+
+priv service RtScript {
+    /// Helpers started so far, and those that still run.
+    fn starts() -> u64
+    fn running() -> u64
+}
+
+priv fn rt_say(mut out: Vec<u8>, head: freemix.effects.FxHead, body: [u8]) {
+    let full = head
+    full.length = body.len()
+    out.push_bytes(freemix.effects.write_head(full))
+    out.push_bytes(body)
+}
+
+/// Answers one whole message, if one is there. Its pictures are black, as the ring's fresh memory is.
+priv fn rt_answer(mut c: RtChild, now: u64) -> bool {
+    let .Some(head) = freemix.effects.read_head(c.heard) else { return false }
+    let long = freemix.effects.HEAD_BYTES + head.length
+    if c.heard.len() < long { return false }
+    let body = c.heard[freemix.effects.HEAD_BYTES..long].to_vec()
+    c.heard.consume(long)
+    if head.kind == .Setup {
+        if c.broken {
+            rt_say(mut c.says, freemix.effects.FxHead { kind: .Refused }, std.bytes.of_str("0:12(3): error: missingInk"))
+            return true
+        }
+        let info = freemix.effects.FxInfo { format: "ISF", name: "wash", id: "", version: "2", role: "effect" }
+        if c.renamed { info.uniforms.push(freemix.effects.IsfInput { name: "tint", label: "Tint", line: 3, kind: .Bool { initial: .None } }) }
+        if c.unused { info.ignored.push("KEYWORDS (line 2)") }
+        rt_say(mut c.says, freemix.effects.FxHead { kind: .Inventory }, std.bytes.of_str(std.json.encode(info)))
+        rt_say(mut c.says, freemix.effects.FxHead { kind: .Ready }, std.bytes.of_str("script"))
+        return true
+    }
+    if head.kind != .Picture { return true }
+    let .Ok(order) = (try freemix.picture_ring.decode_order(body[0..freemix.picture_ring.ORDER_BYTES])) else { return true }
+    let sum = freemix.picture_ring.picture_sum(Vec.zeroed_u8(head.width * head.height * 4))
+    let answer = freemix.picture_ring.Answer { request: order.tag.request, slot: order.slot, sum: .Some(sum) }
+    let said: Vec<u8> = []
+    rt_say(mut said, head, answer.encode())
+    c.drawn += 1
+    // After ten good pictures every other one is late, for fifty of them.
+    if c.heavy || (c.tires && c.drawn > 10 && c.drawn <= 60 && c.drawn % 2 == 0) {
+        c.later = move said
+        c.due = now + 100_000_000
+    } else { c.says.push_bytes(said) }
+    true
+}
+
+priv layer RtHelpers: freemix.process.Processes, RtScript needs { std.sys.Fs, std.sys.Clock } {
+    let children: std.sync.Mutex<Vec<RtChild>> = std.sync.Mutex.new([])
+    fn starts() -> u64 { children.with { list => list.len() } }
+    fn running() -> u64 {
+        children.with { list =>
+            let n = 0u64
+            for c in list { if !c.stopped { n += 1 } }
+            n
+        }
+    }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        let shader = std.sys.Fs.read_text(spec.args[3]) catch { _ => "missingInk" }
+        let hello: Vec<u8> = []
+        let report = freemix.confine.Report { profile: .Effects, calls: true }
+        rt_say(mut hello, freemix.effects.FxHead { kind: .Hello }, std.bytes.of_str(report.line()))
+        children.with { mut list =>
+            list.push(RtChild { says: hello.clone(), broken: shader.contains("missingInk"), heavy: shader.contains("heavy"),
+                renamed: shader.contains("renamed"), unused: shader.contains("more fields"), tires: shader.contains("tires") })
+            list.len()
+        }
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let now = std.sys.Clock.now()
+        let data = bytes.to_vec()
+        children.with { mut list =>
+            list[id - 1].heard.push_bytes(data)
+            while rt_answer(mut list[id - 1], now) {}
+        }
+        .Moved { bytes: bytes.len() }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let now = std.sys.Clock.now()
+        let room = into.len()
+        let part = children.with { mut list =>
+            if !list[id - 1].later.is_empty() && now >= list[id - 1].due {
+                let late = std.mem.take(mut list[id - 1].later)
+                list[id - 1].says.push_bytes(late)
+            }
+            let n = std.num.min<u64>(room, list[id - 1].says.len())
+            let data = list[id - 1].says[0..n].to_vec()
+            list[id - 1].says.consume(n)
+            data
+        }
+        if part.is_empty() { return .Blocked }
+        for i in 0..part.len() { into[i] = part[i] }
+        .Moved { bytes: part.len() }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let stopped = children.with { list => list[id - 1].stopped }
+        let phase = if stopped { freemix.process.ProcPhase.Exited { exit: .Code { code: 0 } } } else { freemix.process.ProcPhase.Running }
+        freemix.process.ProcStatus { id, pid: 77, phase, stdin_open: true, stdout_open: true, extra_open: false, stderr_bytes: 0 }
+    }
+    fn stop(id: u64, policy: freemix.process.StopPolicy) { children.with { mut list => list[id - 1].stopped = true } }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn release(id: u64) {}
+    fn abort(id: u64) {}
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+}
+
+priv fn rt_save(leaf: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("/show/${leaf}", std.bytes.of_str(text))?
+}
+
+priv fn rt_config(leaf: str) -> Config {
+    Config { program: RT_HOST, folder: "/show", leaf: leaf.clone(), layer: 1, width: 64, height: 32, budget_us: 20_000, follow: true }
+}
+
+/// The approved effects `leaves`, whose files are written first.
+priv fn rt_workers(leaves: [str]) -> Vec<Approval> needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    std.sys.Fs.make_dir_all("/opt")?
+    std.sys.Fs.make_dir_all("/show")?
+    std.sys.Fs.make_dir_all("/proc/77")?
+    std.sys.Fs.write_atomic(RT_HOST, b"helper")?
+    std.sys.Fs.write_atomic("/proc/77/status", b"NoNewPrivs:\t1\nSeccomp:\t2\n")?
+    let out: Vec<Approval> = []
+    for leaf in leaves {
+        rt_save(leaf, "first")?
+        out.push(approve(rt_config(leaf))?)
+    }
+    move out
+}
+
+/// The supervisor's loop for `ms`. The effects in `drawn` get a picture every 20 ms, the first of them at once.
+priv fn rt_run(ports: [Port], mut workers: Vec<Approval>, mut survey: Survey, ms: u64, drawn: [u64])
+    needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    for step in 0..ms {
+        if step % 20 == 0 {
+            for i in drawn {
+                let _ = collect(ports[i])
+                let _ = offer(ports[i], Request { number: step + 1, pixels: Vec.zeroed_u8(64 * 32 * 4), seconds: 0.0 })
+            }
+        }
+        let worked = false
+        for i in 0..ports.len() { worked = turn(ports[i], mut workers[i]) || worked }
+        if !worked { poll_edits(mut survey, ports, mut workers, std.sys.Clock.now() / 1000) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// The live renderer is the one that was started for what the file holds now.
+priv fn rt_current(a: Approval) -> bool needs { std.sys.Fs } {
+    if selection(a.config) is .Some(g) { a.slot.matches(g) } else { false }
+}
+
+test "shader edits: one saved while the effect is off the air waits and is applied when it is drawn again" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        assert status(ports[0]) == .On && rt_current(workers[0])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 90_000, [])
+        // The operator was told once.
+        assert edit_result(ports[0]) == .Some(.Waiting)
+        rt_run(ports, mut workers, mut survey, 10_000, [])
+        assert edit_result(ports[0]) == .None
+        // One spare helper all that time, not one after the other.
+        assert RtScript.starts() == 2 && RtScript.running() == 2 && !rt_current(workers[0])
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        assert RtScript.starts() == 2 && RtScript.running() == 1 && status(ports[0]) == .On
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: a transition effect warms its edit up over several short fades" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wipe.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 15_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting)
+        // Two pictures a fade: the fifth, in the third fade, ends the warm-up.
+        for fade in 0..3u64 {
+            assert edit_result(ports[0]) == .None && !rt_current(workers[0])
+            rt_run(ports, mut workers, mut survey, 40, [0])
+            rt_run(ports, mut workers, mut survey, 15_000, [])
+        }
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && RtScript.starts() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: off the air an error is told at once and a newer save replaces the one that waits" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 5_000, [])
+        rt_save("wash.fs", "third, with missingInk")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Refused { detail: "ISF compile error at 0:12: missingInk" })
+        rt_run(ports, mut workers, mut survey, 60_000, [])
+        // The refused text is not tried again by itself.
+        assert edit_result(ports[0]) == .None && RtScript.starts() == 3 && RtScript.running() == 1
+        rt_save("wash.fs", "fourth, with a renamed control")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Refused { detail: "shader input changes require fresh approval" })
+        rt_save("wash.fs", "fifth")?
+        rt_run(ports, mut workers, mut survey, 40_000, [])
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && RtScript.starts() == 5
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: a second effect saved off the air is compiled at once while the first one waits" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting)
+        rt_save("wipe.fs", "second, with missingInk")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[1]) == .Some(.Refused { detail: "ISF compile error at 0:12: missingInk" })
+        // The first one waits again, with one helper.
+        rt_run(ports, mut workers, mut survey, 60_000, [])
+        assert RtScript.starts() == 5 && RtScript.running() == 3 && edit_result(ports[1]) == .None
+        let _ = edit_result(ports[0])
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && RtScript.starts() == 5
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: one that waits gives way to an effect on the air and is applied after it" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 5_000, [0])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && !rt_current(workers[1])
+        // Its turn again, once, however long it takes until it is drawn.
+        rt_run(ports, mut workers, mut survey, 60_000, [0])
+        assert edit_result(ports[1]) == .Some(.Waiting) && RtScript.starts() == 5 && RtScript.running() == 3
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        assert edit_result(ports[1]) == .Some(.Applied) && rt_current(workers[1])
+        assert RtScript.starts() == 5 && RtScript.running() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: of three that wait each is applied when its effect comes on the air, whichever is first" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["a.fs", "b.fs", "c.fs"])?
+        let ports = ports_for(3)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1, 2])
+        let leaves = ["a.fs", "b.fs", "c.fs"]
+        for i in 0..3u64 {
+            rt_save(leaves[i], "second")?
+            rt_run(ports, mut workers, mut survey, 2_000, [])
+            assert edit_result(ports[i]) == .Some(.Waiting)
+        }
+        // Every one was compiled once, and one helper waits. They do not take turns.
+        rt_run(ports, mut workers, mut survey, 60_000, [])
+        assert RtScript.starts() == 6 && RtScript.running() == 4
+        // The first gave way long ago. Its files have not changed since.
+        rt_run(ports, mut workers, mut survey, 3_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && !rt_current(workers[1]) && !rt_current(workers[2])
+        for i in 1..3u64 {
+            rt_run(ports, mut workers, mut survey, 35_000, [i])
+            assert edit_result(ports[i]) == .Some(.Applied) && rt_current(workers[i])
+        }
+        assert RtScript.running() == 3
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: one that is too slow with pictures is still refused, and once" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        rt_save("wash.fs", "heavy")?
+        rt_run(ports, mut workers, mut survey, 60_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting)
+        rt_run(ports, mut workers, mut survey, 12_000, [0])
+        assert edit_result(ports[0]) == .Some(.Refused { detail: "shader edit missed the picture budget" })
+        assert status(ports[0]) == .On && RtScript.starts() == 2 && RtScript.running() == 1
+        rt_run(ports, mut workers, mut survey, 40_000, [0])
+        assert edit_result(ports[0]) == .None && RtScript.starts() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: two transitions used in turn, with short fades far apart, both get theirs" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting) && edit_result(ports[1]) == .Some(.Waiting)
+        // The first fade is too short to start the edit of that effect again. The other edit keeps the process.
+        for fade in 0..3u64 {
+            rt_run(ports, mut workers, mut survey, 35_000, [])
+            rt_run(ports, mut workers, mut survey, 200, [fade % 2])
+        }
+        rt_run(ports, mut workers, mut survey, 1_000, [])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        assert edit_result(ports[1]) == .Some(.Applied) && rt_current(workers[1])
+        assert RtScript.starts() == 5 && RtScript.running() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: two transitions used in turn, with fades that end just as an edit starts again, both get theirs" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting) && edit_result(ports[1]) == .Some(.Waiting)
+        // The first two fades each take the process and end too early for it. The next time they would have to last longer.
+        for fade in 0..5u64 {
+            rt_run(ports, mut workers, mut survey, 5_000, [])
+            rt_run(ports, mut workers, mut survey, 2_100, [fade % 2])
+        }
+        rt_run(ports, mut workers, mut survey, 1_000, [])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        assert edit_result(ports[1]) == .Some(.Applied) && rt_current(workers[1])
+        assert RtScript.starts() == 7 && RtScript.running() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: a transition with short fades gets its edit although the one that waits belongs to an effect that nobody uses" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting) && edit_result(ports[1]) == .Some(.Waiting)
+        // One second is the usual fade. None of them is long enough alone.
+        for _ in 0..5u64 {
+            rt_run(ports, mut workers, mut survey, 35_000, [])
+            rt_run(ports, mut workers, mut survey, 1_000, [0])
+        }
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        // The other one was started again after it and waits as before.
+        assert edit_result(ports[1]) == .Some(.Waiting) && !rt_current(workers[1])
+        assert RtScript.starts() == 6 && RtScript.running() == 3
+        assert drain(mut workers)
+    } } }
+}

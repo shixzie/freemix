@@ -141,57 +141,75 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
     let plan = match move opened {
         .Ok(.Some(plan)) => plan,
         .Ok(.None) => return 1u8,
-        .Err(error) => return refuse(error.message),
+        .Err(error) => {
+            let code = refuse(error.message)
+            tell_launch_failed(opts, launch_refused(error.message))
+            return code
+        }
     }
-    run_planned(opts, plan)
+    let (code, failed) = run_planned(opts, plan)
+    if failed is .Some(why) { tell_launch_failed(opts, why) }
+    code
 }
 
-priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> u8
+/// Whoever started a window from Finder never sees standard error.
+priv fn tell_launch_failed(opts: StudioCliOptions, why: LaunchFailure) needs { std.sys.Host, OutputKit, StudioWords, RejoinAlertKit } {
+    if rejoin_asker(opts, std.sys.Stdio.is_tty(0)) == .Alert { launch_failed_alert(why, guidance_start(opts.language).language) }
+}
+
+/// The exit code, and why neither window nor prompt opened if none did.
+priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> (u8, Option<LaunchFailure>)
     needs { freemix.vetting.FileTrial, DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
-    let control = plan.target() catch { error => return refuse(error.message) }
-    let deck = plan.deck() catch { error => return refuse(error.message) }
+    let control = plan.target() catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) }
+    let deck = plan.deck() catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) }
     // Only a supervised launch pairs the HTTP monitor and control socket.
     // Use the operator key even when the devices panel also has admin access.
     let graphics: Option<DeckTarget> = if opts.window && opts.snapshot.is_none() {
-        .Some(DeckTarget.open("127.0.0.1:${plan.control_port}", plan.operator_key()) catch { error => return refuse(error.message) })
+        .Some(DeckTarget.open("127.0.0.1:${plan.control_port}", plan.operator_key()) catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) })
     } else { .None }
     // Before `scope` starts a thread: see `hold_launch_signals`.
     let held = hold_launch_signals() catch {
         _ => {
             std.sys.Stdio.eprintln("freemix-studio: signals are unavailable")
-            return 1u8
+            return (1u8, .Some(launch_refused("signals are unavailable")))
         }
     }
     defer { std.sys.Signals.close(move held) ?? () }
     let stop = std.sync.Channel.new<bool>(1)
     let reports = std.sync.Channel.new<LaunchReport>(4)
-    let code = scope {
+    let stage = std.sync.Mutex.new(LaunchStage.Waiting)
+    defer { let _ = std.sync.Mutex.into_inner(move stage) }
+    let ended = scope {
         let child = fork {
             let outcome = supervise_launch(plan, stop, reports)
             // The window or prompt may be waiting for input. The daemon has stopped.
-            if !stop.is_closed() { std.sys.Process.exit(1) }
+            // Without one the main thread still has to tell why.
+            let opened = stage.with { mut s => stage_over(mut s) }
+            if opened && !stop.is_closed() { std.sys.Process.exit(1) }
             outcome
         }
-        let first = reports.recv() catch { _ => LaunchReport.Failed("supervision ended") }
+        let first = reports.recv() catch { _ => launch_lost() }
         let result = 1u8
-        if first is .Ready {
+        let failed = stage.with { mut s => stage_first(mut s, first) }
+        if first is .Ready && failed.is_none() {
             let session = opts.clone()
             session.url = "http://127.0.0.1:${plan.http_port}"
             session.token = .Some(plan.operator_key())
             result = run_modes(session, .Some(control.clone()), .Some(control), .Some(deck), graphics)
         }
         stop.close()
-        match std.tasks.Task.join(move child) {
+        let code = match std.tasks.Task.join(move child) {
             .Ok(outcome) => outcome.exit_code(result),
             .Err(_) => {
                 std.sys.Stdio.eprintln("freemix-studio: supervision failed; check the daemon, recordings and last save")
                 1u8
             },
         }
+        (code, failed)
     }
     std.sync.Channel.release(move stop)
     std.sync.Channel.release(move reports)
-    code
+    ended
 }
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,

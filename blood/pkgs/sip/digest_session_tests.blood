@@ -1,0 +1,9 @@
+namespace freemix.sip
+
+test "sip digest: the long form of MD5 mixes both numbers into the password, and is named back" {
+    let .Some(c) = SipChallenge.parse("Digest realm=\"cam\", nonce=\"77\", algorithm=MD5-sess, qop=\"auth\"") else { return assert false }
+    // Reckoned with Python's hashlib by RFC 2617, 3.2.2.2.
+    assert c.answer("joe", SipSecret.new("word"), "DESCRIBE", "rtsp://c/", "abcd", 1) ==
+        "Digest username=\"joe\", realm=\"cam\", nonce=\"77\", uri=\"rtsp://c/\", response=\"b346ac95aa6c59c142d1e6b7816ece69\", algorithm=MD5-sess, qop=auth, nc=00000001, cnonce=\"abcd\""
+    assert SipChallenge.parse("Digest realm=\"cam\", nonce=\"77\", algorithm=SHA-512-256") is .None
+}

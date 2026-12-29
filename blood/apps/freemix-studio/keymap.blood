@@ -318,6 +318,7 @@ priv fn step_title(step: freemix.protocol.ShortcutStep) -> str {
         .Take => "Take", .Cut => "Cut", .Fade => "Fade", .TitleOn => "Title on", .TitleOff => "Title off", .TitleText => "Title text",
         .TitleNumber => "Title number", .Media => "Media", .Page => "Page", .Stream => "Stream", .Overlay => "Overlay",
         .AudioMute => "Mute", .AudioGain => "Gain", .Visual => "Visual control", .Script => "Script", .Cue => "Cue", .Wait => "Wait",
+        .Preview => "Select on Preview", .OverlayOff => "Overlay off", .ToBlack => "Fade to black", .FromBlack => "Fade from black",
     }
 }
 

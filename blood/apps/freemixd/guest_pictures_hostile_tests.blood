@@ -4,7 +4,8 @@ namespace freemixd_main
 // case must end with a value or a typed refusal, within a bound on what it
 // allocates (everything a case allocates, not only what it keeps) and on time.
 
-priv const GJ_CASE_NS: u64 = 4_000_000_000
+// A case takes far less than a millisecond. This only finds one that hardly ends, whatever else the machine does.
+priv const GJ_CASE_NS: u64 = 60_000_000_000
 
 priv struct GjMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
 

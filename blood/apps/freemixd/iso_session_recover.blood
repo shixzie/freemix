@@ -127,7 +127,7 @@ priv fn find_session_takes(m: freemix.record.SessionManifest, home: str, dirs: V
         if f.part != 1 || !(m.files.any { g => g.take == f.take && g.state == .Recording }) { continue }
         let .Some(path) = freemix.record.absolute_path(home, f.file) else { continue }
         if !dirs.contains(freemix.persistence.path_parent(path)) { continue }
-        if path.ends_with(".mp4") {
+        if freemix.live_sink.sink_container(path) is .Some(container) && container.managed() {
             if freemix.live_sink.recording_busy(path, dirs) { return .None }
             if freemix.live_sink.recorded_movie(path, dirs) is .Some(movie) {
                 let (pieces, _) = movie_pieces(movie)

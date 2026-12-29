@@ -6,6 +6,7 @@ priv bundle Host = {
 
 priv const SMALL: Canvas = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 }
 
+/// Whether a tool ended without a fault. Only a hang takes ten minutes; making a clip on a busy machine may take one.
 priv fn run(program: str, args: Vec<str>) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
     let id = try {
         freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args: args.clone() })?
@@ -13,7 +14,7 @@ priv fn run(program: str, args: Vec<str>) -> bool needs { freemix.process.Proces
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => return false,
         _ => ?,
     }
-    for _ in 0..4000 {
+    for _ in 0..120_000 {
         if freemix.process.Processes.poll_once(id)?.phase is .Exited { exit } {
             freemix.process.Processes.release(id)?
             return exit == .Code { code: 0 }
@@ -114,7 +115,7 @@ test "Stinger reservations and decoder buffer replacements share an atomic capac
 
 test "urls, paths and shapes are validated without opening anything" {
     for bad in ["", "file:///etc/passwd", "concat:a|b", "http://", "http:///x", "https://a b", "HTTP://x", "-i", "pipe:0",
-        "tcp://h:1", "data:text/plain,x", "http://h/\n", "rtsp://user:word@h/a", "https://h/a?token=x", "srt://h:9000?passphrase=x", "http://h/a#x"] { assert protocols(bad) is .None }
+        "tcp://h", "data:text/plain,x", "http://h/\n", "rtsp://user:word@h/a", "https://h/a?token=x", "srt://h:9000?passphrase=x", "http://h/a#x"] { assert protocols(bad) is .None }
     assert protocols("https://h/live.m3u8") == .Some("https,tls,tcp,crypto")
     assert protocols("srt://h:9000") == .Some("srt")
     check_spec(SourceSpec { input: clips(["a.mp4"], false), video: .Some(SMALL), audio: true })?

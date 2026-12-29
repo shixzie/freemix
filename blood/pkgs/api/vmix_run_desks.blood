@@ -651,7 +651,7 @@ priv fn vmix_ptz_place(mut job: VmixJob, act: VmixPtzPlace) needs { freemix.ingr
     let (camera, kept) = vmix_position(job, named)?
     if act is .Keep && camera == named { fail vmix_unavailable("only a virtual input keeps a camera position") }
     let (target, row) = job.camera(camera)?
-    if !row.resting || row.held { fail vmix_unavailable("the PTZ camera is still moving") }
+    if !row.idle() || row.held { fail vmix_unavailable("the PTZ camera is still moving") }
     if act is .Go {
         let .Some(.At { pan, tilt, zoom }) = kept else { fail vmix_unavailable("the input has no camera position; make one with PTZCreateVirtualInput") }
         return job.move_camera(.Place { target, pan, tilt, zoom })?

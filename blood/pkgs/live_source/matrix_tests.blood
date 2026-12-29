@@ -1,0 +1,105 @@
+namespace freemix.live_source
+
+/// One plain green, stored with the matrix `made` in a file that calls it `said`.
+priv struct MatrixClip {
+    name: str
+    width: u64 = 1280
+    height: u64 = 720
+    pixel: str = "yuv420p"
+    made: str = "bt709"
+    said: str = "unknown"
+    primaries: str = "unknown"
+    coder: str = "-c:v libx264 -qp 0"
+    /// Played by a linear show.
+    deep: bool = false
+}
+
+priv fn make_matrix_clip(path: str, clip: MatrixClip) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let range = if clip.pixel.starts_with("yuvj") { "pc" } else { "tv" }
+    let filter = "color=c=0x20B040:s=${clip.width}x${clip.height}:r=25:d=0.12,format=gbrp,scale=out_color_matrix=${clip.made}:out_range=${range},format=${clip.pixel},setparams=color_primaries=${clip.primaries}:color_trc=unknown:colorspace=${clip.said}"
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", filter]
+    for word in clip.coder.split(" ") { args.push(word.clone()) }
+    args.push(path.clone())
+    run("ffmpeg", args)?
+}
+
+/// The most that red, green or blue in the middle of an RGBA8 picture is off the green of the clips.
+priv fn colour_error(f: freemix.types.RawVideo, c: Canvas) -> u64 {
+    let at = (c.height / 2 * c.width + c.width / 2) * 4
+    let most = 0u64
+    for (i, want) in [(0u64, 0x20i64), (1, 0xB0), (2, 0x40)] { most = std.num.max<u64>(most, (f.data[at + i].to_i64() - want).abs().to_u64()) }
+    most
+}
+
+test "clip matrix: HD that names no matrix has the colours of HD, and everything else what it had" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmmatrix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let made: Vec<MatrixClip> = [
+            MatrixClip { name: "untagged-720.mp4" },
+            MatrixClip { name: "tagged-720.mp4", said: "bt709" },
+            MatrixClip { name: "untagged-576.mp4", width: 720, height: 576, made: "smpte170m" },
+            // Black bars were cut off: fewer lines, and HD all the same.
+            MatrixClip { name: "film.mp4", height: 544 },
+            MatrixClip { name: "half-width.mp4", pixel: "yuv422p" },
+            MatrixClip { name: "ten-bits.mkv", pixel: "yuv420p10le", coder: "-c:v ffv1" },
+            MatrixClip { name: "linear.mp4", deep: true },
+            MatrixClip { name: "wide-colour.mp4", made: "bt2020", primaries: "bt2020" },
+            // What a file says goes, and Motion JPEG has one matrix at every size.
+            MatrixClip { name: "old-matrix-720.mp4", made: "smpte170m", said: "smpte170m" },
+            MatrixClip { name: "motion.avi", pixel: "yuvj420p", made: "smpte170m", coder: "-c:v mjpeg -q:v 1" },
+        ]
+        let wrong: Vec<str> = []
+        for clip in made {
+            let path = std.path.join(std.test.TempDir.path(dir), clip.name)
+            if !make_matrix_clip(path, clip)? {
+                std.sys.Stdio.eprintln("clip matrix ${clip.name}: skipped, this FFmpeg cannot write it")
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                continue
+            }
+            let c = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25, deep: clip.deep }
+            let f = first_picture(path, c)?
+            assert f.format.pixel == .Rgba8
+            let error = colour_error(f, c)
+            std.sys.Stdio.eprintln("clip matrix ${clip.name}: at most ${error} codes off")
+            if error > 3 { wrong.push(clip.name.clone()) }
+        }
+        assert wrong == Vec.new<str>()
+    } } }
+}
+
+priv fn matrix_probe(width: u64, height: u64, pixel: str, more: str) -> Streams {
+    parse_probe("index=0\ncodec_name=h264\ncodec_type=video\nwidth=${width}\nheight=${height}\nsample_aspect_ratio=1:1\npix_fmt=${pixel}\n${more}field_order=progressive\nDISPOSITION:attached_pic=0\n", .None)
+}
+
+test "clip matrix: only what the probe leaves out is filled in, by size, curve and primaries" {
+    for (width, height, matrix) in [(1280u64, 720u64, "bt709"), (1920, 1080, "bt709"), (720, 1280, "bt709"), (1280, 544, "bt709"), (960, 720, "bt709"),
+        (720, 576, ""), (1024, 576, ""), (640, 360, ""), (0, 0, "")] {
+        let want = if matrix.is_empty() { "" } else { "setparams=colorspace=${matrix}," }
+        assert matrix_label(matrix_probe(width, height, "yuv420p", "").matrix) == want
+        assert matrix_label(matrix_probe(width, height, "yuv420p", "color_space=unknown\n").matrix) == want
+    }
+    for said in ["bt709", "smpte170m", "bt470bg", "smpte240m", "fcc", "bt2020nc", "ycgco"] { assert matrix_probe(1920, 1080, "yuv420p", "color_space=${said}\n").matrix.is_none() }
+    for pixel in ["rgb24", "gbrp", "bgra", "rgba64le", "gray", "ya8", "pal8", ""] { assert matrix_probe(1920, 1080, pixel, "").matrix.is_none() }
+    for pixel in ["yuvj420p", "yuva420p", "nv12", "p010le", "yuv422p10le", "uyvy422", "yuyv422"] { assert matrix_probe(1920, 1080, pixel, "").matrix == .Some(.Bt709) }
+    for more in ["color_transfer=smpte2084\n", "color_transfer=arib-std-b67\n", "color_primaries=bt2020\n"] {
+        assert matrix_label(matrix_probe(1920, 1080, "yuv420p10le", more).matrix) == "setparams=colorspace=bt2020nc,"
+    }
+}
+
+test "clip matrix: it is named after the download from a decoder device, and never where the show reads the samples itself" {
+    let found = matrix_probe(1280, 720, "yuv420p", "")
+    let spec = SourceSpec { input: clips(["a.mp4"], false), video: .Some(SMALL) }
+    let look = picture_of(found, SMALL, .Missing)
+    let args = decode_args(spec, 0, Span { at_us: 0 }, true, false, 2, look, false, .Vaapi)?
+    assert chain_of(args).starts_with("hwdownload,format=nv12,format=yuv420p,setparams=colorspace=bt709,fps=")
+    // Everything but the filters is as it is for a file that names its matrix.
+    let tagged = decode_args(spec, 0, Span { at_us: 0 }, true, false, 2, picture_of(matrix_probe(1280, 720, "yuv420p", "color_space=bt709\n"), SMALL, .Missing), false, .Vaapi)?
+    assert tagged.len() == args.len()
+    for i in 0..args.len() { assert args[i].replace("setparams=colorspace=bt709,", "") == tagged[i] }
+    // A linear show gets the samples and the matrix, by the same rule.
+    let linear = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25, deep: true }
+    let film = picture_of(matrix_probe(1280, 544, "yuv420p10le", ""), linear, .Missing)
+    assert film.matrix.is_none() && film.deep is .Some(signal) && signal.color.matrix == .Bt709
+}

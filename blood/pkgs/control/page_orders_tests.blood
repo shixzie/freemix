@@ -1,0 +1,63 @@
+namespace freemix.control
+
+/// The fresh project with a slideshow as input 3.
+priv fn pgt_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    project.inputs[2].kind = .Slideshow { config: freemix.model.SlideshowConfig { source: .Folder { folder: "asset://pics" } } }
+    project
+}
+
+priv fn pgt_page(navigation: freemix.protocol.PagedNavigation) -> freemix.protocol.WireCueAction {
+    .Page { input: .Input(pc_id(3)), navigation }
+}
+
+test "page orders: a script turns pages in its real run only, and no restart turns them again" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "pages.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pgt_project()?)?
+        let _ = save_control_project(mut core)?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, "page_next 3\npage_goto 3, 4\n"))? == "accepted"
+        let trial = tr_whole(mut core, .Operator, 1, 0)?
+        assert trial.state == "done" && tr_done(trial) == ["+0 page_next 3", "+0 page_goto 3, 4"]
+        assert core.show().page_orders.last == 0
+        // Audio may not move pictures.
+        assert sw_do(mut core, .Audio, "low", .RunScript { script: 1 })?.starts_with("forbidden")
+        assert sw_do(mut core, .Operator, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut core, 1)
+        assert (core.show().page_orders.rows.map { row => row.turn }) == [.Next, .Goto { page: 4 }]
+        assert core.show().script_runs.is_empty()
+        let turned = core.revision()
+        let restored = recover_control_core(config, root)?
+        assert restored.revision() == turned && restored.show().page_orders == freemix.engine.PageOrders {}
+        assert restored.show().inputs[2].saved_kind is .Some(.Slideshow { .. })
+        // The project is the same with and without the orders.
+        let plain = core.show()
+        plain.page_orders = freemix.engine.PageOrders {}
+        assert project_from_show(core.project_template, core.show()) == project_from_show(core.project_template, plain)
+    }
+}
+
+test "page orders: a shortcut goes to a page by number and says what to do for the other moves" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pgt_project()?)?
+        let editor = pc_caller(.Admin)
+        let moves: Vec<freemix.protocol.PagedNavigation> = [.Goto(6), .First]
+        for i in 0..moves.len() {
+            assert sc_issue(control_submit_at(mut core, editor,
+                sc_cmd("new${i}", .Create { shortcut: i + 1, spec: sc_spec("Page ${i}", "F${i + 1}", [pgt_page(moves[i])]) }), 1)?) == "accepted"
+        }
+        let refused: Vec<freemix.protocol.PagedNavigation> = [.Next, .Previous, .Last]
+        for i in 0..refused.len() {
+            let made = control_submit_at(mut core, editor,
+                sc_cmd("bad${i}", .Create { shortcut: 9, spec: sc_spec("Bad", "F9", [pgt_page(refused[i])]) }), 1)?
+            assert sc_issue(made) == "unsupported_command:action:action_unsupported"
+        }
+        assert shortcut_required_actions(core.show(), 1) == [.MediaTransport]
+        assert sc_issue(control_submit_at(mut core, pc_caller(.Audio), sc_cmd("low", .Invoke { shortcut: 1, selected: .None }), 2)?).starts_with("forbidden")
+        for id in [1u64, 2] {
+            assert sc_issue(control_submit_at(mut core, pc_caller(.Operator), sc_cmd("go${id}", .Invoke { shortcut: id, selected: .None }), 2)?) == "accepted"
+        }
+        assert (core.show().page_orders.rows.map { row => row.turn }) == [.Goto { page: 6 }, .Goto { page: 0 }]
+    }
+}

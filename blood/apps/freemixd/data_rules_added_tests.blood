@@ -1,0 +1,160 @@
+namespace freemixd_main
+
+// A mapping that is added while the daemon runs has the rules and fallbacks of the launch file.
+
+/// The mapping of `fa_bind`, whose text field shows the column `score` by `rule`.
+priv fn frl_bind(rule: freemix.protocol.FeedRule, fallback: str = "TBC") -> freemix.protocol.FeedDeskBind {
+    let bind = fa_bind()
+    bind.fields = [freemix.protocol.FeedDeskBindField { field: 1, column: "score", kind: "text", fallback: .Some(fallback.clone()), rule: .Some(rule.clone()) }]
+    bind
+}
+
+/// A mapping of title `input` that has `bytes` bytes in the file, most of them in the fallbacks of its 64 fields.
+priv fn frl_sized(input: u64, bytes: u64) -> freemix.protocol.FeedDeskBind {
+    let fields: Vec<freemix.protocol.FeedDeskBindField> = []
+    for id in 1..freemix.protocol.MAX_FEED_PREVIEW_FIELDS + 1 { fields.push(freemix.protocol.FeedDeskBindField { field: id, column: "score", kind: "text", fallback: .Some("x") }) }
+    let bind = freemix.protocol.FeedDeskBind { id: "m${input}", source: "scores", input: freemix.protocol.WireInputId { value: input }, row: .Some(0), fields }
+    let have = std.json.encode(bind).len()
+    let left = if bytes > have { bytes - have } else { 0 }
+    for i in 0..bind.fields.len() {
+        let more = if left > 1_000 { 1_000 } else { left }
+        bind.fields[i].fallback = .Some(std.text.repeat("x", more + 1))
+        left -= more
+    }
+    bind
+}
+
+/// Titles 7 and up, each with 64 text fields.
+priv fn frl_titles(count: u64) -> freemix.engine.ShowState {
+    let show = feed_show(4, 9)
+    let first = show.inputs[0].clone()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 1920, 1080, freemix.titles.Color {})
+    template.fields = []
+    for id in 1..freemix.protocol.MAX_FEED_PREVIEW_FIELDS + 1 { template.fields.push(freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(id), "Field ${id}", .Text(""))) }
+    show.inputs = []
+    show.titles = []
+    for at in 0..count {
+        let input = freemix.types.InputId { value: 7 + at }
+        let row = first.clone()
+        row.id = input
+        show.inputs.push(row)
+        let runtime = freemix.titles.TitleRuntime.load(template.clone(), freemix.titles.TitleId.new(7 + at)) catch { _ => return show }
+        runtime.scene.fields.revision = 9
+        show.titles.push(freemix.engine.ShowTitle { input, runtime, template_id: 1, on_air_channel: .None })
+    }
+    show
+}
+
+/// What the title is given for `cell`, by a daemon that was just started.
+priv fn frl_shown(launch: FeedLaunch, rule: freemix.protocol.FeedRule, cell: str) -> str needs { DataFeeds, freemix.auth.AuthGate } {
+    let show = feed_show(4, 9)
+    let desk = FeedDesk {}
+    DataFeeds.open_pushes(0)
+    if !(fa_add(show, fa_file()) is .Kept { .. }) { return "not added" }
+    if !(fa_map(show, frl_bind(rule)) is .Kept { .. }) { return "refused" }
+    let body = "name,score\nAna,${cell}\n"
+    fa_turn(mut desk, launch, 1_000, body)
+    fa_turn(mut desk, launch, 1_200, body)
+    if DataFeeds.ready() is .Some(batch) { fd_name(batch) } else { "nothing" }
+}
+
+test "data feeds: a mapping added while the daemon runs writes numbers and dates by its rule" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        let amount = freemix.protocol.FeedRule { format: .Some(freemix.protocol.FeedRuleFormat { decimals: 1, thousands: ".", point: "," }), suffix: " %" }
+        let day = freemix.protocol.FeedRule { date: .Some(freemix.protocol.FeedRuleDate { pattern: "%d.%m. %H:%M", utc_offset: "+01:00", source_offset: .Some("Z") }) }
+        let rows = [
+            (freemix.protocol.FeedRule {}, "1234.5", "1234.5"),
+            (amount.clone(), "-1234.25", "-1.234,3 %"),
+            (amount, "n/a", "TBC"),
+            (freemix.protocol.FeedRule { number: .Some(freemix.protocol.FeedRuleScale { divide: 100 }), format: .Some(freemix.protocol.FeedRuleFormat { decimals: 1 }) }, "1245", "12.5"),
+            (day.clone(), "2026-12-28 23:30:00", "29.12. 00:30"),
+            (day, "28/12/2026", "TBC"),
+            (freemix.protocol.FeedRule { case: "upper", prefix: "No. " }, "a7", "No. A7"),
+        ]
+        for (rule, cell, want) in rows {
+            let launch = fa_launch()?
+            provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } { std.test.assert_eq(cell, frl_shown(launch, rule, cell), want) }
+        }
+    }
+}
+
+test "data feeds: a rule or fallback that does not fit its field is refused, and a good one comes back after a restart" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        std.sys.Fs.make_dir_all("/etc/freemix")?
+        let more = "${FA_MORE},\"file\":\"${FA_FILE}\""
+        let launch = fa_launch(more)?
+        let show = feed_show(4, 9)
+        let good = freemix.protocol.FeedRule { format: .Some(freemix.protocol.FeedRuleFormat { decimals: 2 }) }
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            DataFeeds.open_pushes(0)
+            assert fa_add(show, fa_file()) == .Kept { id: "extra" }
+            for rule in [
+                freemix.protocol.FeedRule { case: "title" }, freemix.protocol.FeedRule { case: "upper", ..good.clone() },
+                freemix.protocol.FeedRule { format: .Some(freemix.protocol.FeedRuleFormat { decimals: 7 }) },
+                freemix.protocol.FeedRule { date: .Some(freemix.protocol.FeedRuleDate { pattern: "DD.MM." }) },
+                freemix.protocol.FeedRule { number: .Some(freemix.protocol.FeedRuleScale { divide: 0 }) },
+            ] { assert fa_map(show, frl_bind(rule)) == .Refused { fault: .BadMapping } }
+            // On the number field: whole digits only, and no text step.
+            let number = fa_bind()
+            for word in ["TBC", "1.5", "\"3\"", ""] {
+                number.fields[1].fallback = .Some(word.clone())
+                assert fa_map(show, number) == .Refused { fault: .BadMapping }
+            }
+            number.fields[1].fallback = .Some("3")
+            number.fields[1].rule = .Some(good.clone())
+            assert fa_map(show, number) == .Refused { fault: .BadMapping }
+            assert fa_map(show, frl_bind(good)) == .Kept { id: "low" }
+            save_added_feeds(launch)
+        }
+        let again = fa_launch(more)?
+        assert again.links.len() == 1 && again.links[0].spec.bindings.len() == 1
+        let binding = again.links[0].spec.bindings[0].clone()
+        assert binding.fallback == .Some(.Text("TBC")) && binding.rule is .Some(rule) && rule.format is .Some(f) && f.decimals == 2
+    }
+}
+
+test "data feeds: added mappings fill their file to its limit and come back, and one byte more is refused and changes nothing" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        std.sys.Fs.make_dir_all("/etc/freemix")?
+        let more = "${FA_MORE},\"file\":\"${FA_FILE}\""
+        let launch = fa_launch(more)?
+        let show = frl_titles(14)
+        let kept: Vec<FeedAddedBind> = []
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            DataFeeds.open_pushes(0)
+            for input in 7u64..19 {
+                let bind = frl_sized(input, 64_000)
+                assert fa_map(show, bind) == .Kept { id: "m${input}" }
+                kept.push(FeedAddedBind { bind, template: "asset://titles/lower.fmtitle" })
+            }
+            let used = std.json.encode(kept).len()
+            assert used < MAX_FEED_MAPPED_BYTES
+            let room = MAX_FEED_MAPPED_BYTES - used
+            let last = frl_sized(19, room)
+            std.test.assert_eq("bytes of the last", std.json.encode(last).len(), room)
+            assert fa_map(show, frl_sized(19, room + 1)) == .Refused { fault: .Full }
+            assert fa_map(show, last) == .Kept { id: "m19" }
+            save_added_feeds(launch)
+            assert fa_ask(show, .Grants) is .Grants { grants } && grants.saved && grants.mappings.len() == 13
+            let stored = std.sys.Fs.read_regular_bounded_nofollow(FA_FILE, MAX_FEED_ADDED_BYTES)?.to_str()?
+            assert stored.len() > MAX_FEED_MAPPED_BYTES
+            let one = fa_bind("small", "scores")
+            one.input = freemix.protocol.WireInputId { value: 20 }
+            one.fields = [freemix.protocol.FeedDeskBindField { field: 1, column: "name", kind: "text" }]
+            assert fa_map(show, one) == .Refused { fault: .Full }
+            assert fa_ask(show, .Grants) is .Grants { grants } && grants.saved && grants.mappings.len() == 13
+            save_added_feeds(launch)
+            assert std.sys.Fs.read_regular_bounded_nofollow(FA_FILE, MAX_FEED_ADDED_BYTES)?.to_str()? == stored
+            // Room comes back with what is taken away.
+            assert fa_drop(show, "m19", true) == .Kept { id: "m19" } && fa_map(show, one) == .Kept { id: "small" }
+        }
+        let again = fa_launch(more)?
+        assert again.links.len() == 13 && again.links[12].spec.id == "m19" && again.links[12].spec.bindings.len() == freemix.protocol.MAX_FEED_PREVIEW_FIELDS
+    }
+}

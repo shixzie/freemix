@@ -89,9 +89,9 @@ test "keymap: an agent's test says what a key would do and sends nothing" {
 }
 
 test "keymap: press turns keys into the actions of the page they are pressed on" {
-    let page = ["keymap", "k.json", "press", "--control", "127.0.0.1:9", "page=mixer", "Space", "G 2", "G 3", "selected=4"].to_vec()
+    let page = ["keymap", "k.json", "press", "--control", "127.0.0.1:9", "page=mixer", "Space", "G 2", "G 3", "selected=4", "hold=700"].to_vec()
     let call = parse_keymap_press(page.view_of())?
-    assert call.page == .Some("mixer") && call.keys.len() == 3 && call.selected == .Some(4)
+    assert call.page == .Some("mixer") && call.keys.len() == 3 && call.selected == .Some(4) && call.hold_ms == 700
     let map = freemix.automation.Keymap {}
     for row in [("Space", "cut", ""), ("Space", "take 3", "mixer"), ("G 2", "preview 2", "")] {
         let .Ok(b) = freemix.automation.keymap_binding(row.0, row.1, row.2, "", "") else { assert false; return }
@@ -99,7 +99,8 @@ test "keymap: press turns keys into the actions of the page they are pressed on"
     }
     let does = keymap_pressed(map, call).map { row => if row.1 is .Some(a) { freemix.automation.keymap_action_text(a) } else { "nothing" } }
     assert does == ["take 3", "preview 2", "nothing"].to_vec()
-    for bad in [["keymap", "k", "press"].to_vec(), ["keymap", "k", "press", "F9"].to_vec(), ["keymap", "k", "press", "--control", "10.0.0.1:9", "F9"].to_vec(), ["keymap", "k", "press", "--control", "127.0.0.1:9", "Hyper+1"].to_vec()] {
+    for bad in [["keymap", "k", "press"].to_vec(), ["keymap", "k", "press", "F9"].to_vec(), ["keymap", "k", "press", "--control", "10.0.0.1:9", "F9"].to_vec(), ["keymap", "k", "press", "--control", "127.0.0.1:9", "Hyper+1"].to_vec(),
+        ["keymap", "k", "press", "--control", "127.0.0.1:9", "F9", "hold=0"].to_vec(), ["keymap", "k", "press", "--control", "127.0.0.1:9", "F9", "hold=60001"].to_vec()] {
         assert (try parse_keymap_press(bad.view_of())).is_err()
     }
 }

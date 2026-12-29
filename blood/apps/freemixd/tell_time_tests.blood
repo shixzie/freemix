@@ -1,0 +1,51 @@
+namespace freemixd_main
+
+// What a daemon says about clocks between its start and its first frame.
+
+/// 28 December 2026, 15:15 UTC.
+priv const TLT_WALL_MS: i64 = 1_798_470_900_000
+
+priv layer TltClock: std.sys.Clock {
+    fn now() -> u64 { 7_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: TLT_WALL_MS * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn tlt_read(id: u64) -> (freemix.protocol.ProductionClockState, Option<i64>) needs { freemix.server.ProductionHost } {
+    let request = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "early" }
+    let .Some(page) = freemix.server.ProductionHost.clock_desk(request) else { return (.Unavailable, .Some(-2)) }
+    for row in page.clocks { if row.definition.clock == id { return (row.state, row.value_ms) } }
+    (.Unavailable, .Some(-3))
+}
+
+test "first answer: a daemon that was away knows the time before its first frame" {
+    provide { NativeTestHost, std.sys.Stdio.Capture } {
+        provide { std.sys.MemFs, TltClock, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let p = default_demo_project()?
+            p.production_clocks = [
+                freemix.model.ProductionClock { id: 1, name: "Up", kind: .ShowElapsed },
+                freemix.model.ProductionClock { id: 2, name: "Day", kind: .TimeOfDay },
+            ]
+            // It stood at 3.4 s and ran on for 5.011 s, most of them while the daemon was away.
+            p.production_clock_runs = [freemix.model.ProductionClockRun {
+                clock: 1, value_ms: 3_400, running: true, utc_ms: .Some(TLT_WALL_MS - 5_011),
+            }]
+            let core = freemix.control.ControlCore.from_project(control_config_for(daemon_options("early.freemix")?, p), p)?
+            provide { DetachedWorkers } {
+                provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                    // Without the time there is nothing to add and no time of day.
+                    assert tlt_read(1) == (.Running, .Some(3_400)) && tlt_read(2) == (.Unavailable, .None)
+                    // The frames count from what this returns, so the daemon cannot start them without telling the time.
+                    assert tell_time() == 7
+                    assert tlt_read(1) == (.Running, .Some(8_411))
+                    assert tlt_read(2) == (.Running, .Some(std.i64.rem_floor(TLT_WALL_MS, 86_400_000)))
+                    // The first frame goes on from there and does not count the time away twice.
+                    DaemonMaintenance.sample_utc(TLT_WALL_MS + 40)
+                    let _ = DaemonMaintenance.tick(1, 47)
+                    assert tlt_read(1) == (.Running, .Some(8_451))
+                }
+            }
+        }
+    }
+}

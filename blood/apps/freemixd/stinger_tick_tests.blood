@@ -1,0 +1,108 @@
+namespace freemixd_main
+
+// The room of Stingers and pads on the daemon's whole tick, with commands from outside. Eight small clips of
+// stinger_room_tests.blood are ready on eight pads, and a slot names a ninth.
+
+/// The real loader of the clips, and no other source, picture or sound.
+priv layer RoomDriver: MediaDriver needs { StingerPasses, freemix.live_source.Sources, std.sys.Fs } {
+    fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
+    fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
+    fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
+    fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> { .None }
+    fn display_change(mut live: MediaState, project: freemix.model.Project) {}
+    fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {}
+    fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) -> Vec<MediaStep> {
+        reconcile_stingers(mut live, show)
+        let steps: Vec<MediaStep> = []
+        stinger_changes(live, show, project, mut steps)
+        pump_stingers(mut live.stingers, mut live.video, live.feeds)
+        move steps
+    }
+    fn service_io(mut live: MediaState, draining: bool) -> bool { true }
+}
+
+/// The frame before the one on which the ninth movie wants a place.
+priv fn room_before_ninth() -> ReelRig needs { InputQueue, TimedImageQueue, StingerPasses, freemix.live_source.Sources, freemix.process.Processes,
+    freemix.live_source.ScreenFeeds, std.sys.Fs, std.test.Asserts } fails { BootError, MediaError, std.sys.IoError, freemix.codec.ProbeError, freemix.engine.EngineLoadError } {
+    let r = reel_rig(9)?
+    room_unslot(mut r.show)
+    let all = [0u64, 1, 2, 3, 4, 5, 6, 7]
+    room_pads(mut r.show, all)
+    room_ticks(mut r, 20)
+    assert room_all_but(r, all, .None)
+    room_slot(mut r.show, 0, 8)
+    grid_availability(mut r.show, r.live)
+    r.project = freemix.control.project_from_show(r.project, r.show)
+    move r
+}
+
+/// The press of the last pad, number 7 of the rig.
+priv fn room_press() -> freemix.protocol.CommandMessage needs { DaemonMaintenance } {
+    let press = bun_command("press", "press", .ProductionClock { operation: .PlayGrid { action: .Press { column: 2, layer: .Some(4) } } })
+    press.expected_revision = .Some(DaemonMaintenance.revision())
+    press
+}
+
+/// The inputs that play on the pads, and those without room.
+priv fn room_seen() -> (Vec<u64>, Vec<u64>) needs { freemix.server.ProductionHost } {
+    let request = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "grid" }
+    if freemix.server.ProductionHost.clock_desk(request) is .Some(page) && page.clip_grid is .Some(grid) {
+        let short = grid.issues.filter { row => row.reason == .Capacity }
+        return (grid.voices.map { voice => voice.input }, short.map { row => row.input })
+    }
+    ([], [])
+}
+
+test "stinger room: a press right after the frame that took the pad's clip is refused" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DetachedWorkers, freemix.live_replay.ReplayDesk.Off, RoomDriver } {
+            let r = room_before_ninth()?
+            let core = freemix.control.ControlCore.new(r.show, r.project, freemix.control.ControlConfig.demo())
+            let at = r.show.current_frame
+            let live = new_media()
+            std.mem.swap(mut live, mut r.live)
+            provide { DaemonControlLayer(core, move live) } {
+                let _ = DaemonMaintenance.tick(at + 1, (at + 1) * 33)
+                assert room_seen().1 == [reel_input(7).value].to_vec()
+                assert freemix.ingress.Authority.submit(bun_operator(), room_press())? is .Rejected { .. }
+                assert room_seen().0.is_empty()
+            }
+        }
+    } }
+}
+
+test "stinger room: a press that waits for the disk keeps its clip, and another pad gives way" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        provide { std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, DetachedWorkers,
+            freemix.live_replay.ReplayDesk.Off, RoomDriver } { provide { freemix.persistence.ProjectPersistence.Behind } {
+            let r = room_before_ninth()?
+            let config = control_config_for(bun_options("press.freemix")?, r.project).with_checkpoint_cadence(0, 0)
+            let core = freemix.control.ControlCore.new(r.show, r.project, config)
+            let _ = freemix.control.save_control_project(mut core)?
+            let at = r.show.current_frame
+            let live = new_media()
+            std.mem.swap(mut live, mut r.live)
+            provide { DaemonControlLayer(core, move live) } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                freemix.persistence.ProjectPersistence.frame(1_000_000)
+                assert (try freemix.ingress.Authority.submit(bun_operator(), room_press())) is .Err(.Pending)
+                for n in 1..=5u64 {
+                    let _ = DaemonMaintenance.tick(at + n, (at + n) * 33)
+                    let seen = room_seen()
+                    assert seen.0.is_empty() && seen.1 == [reel_input(6).value].to_vec()
+                }
+                assert disk.turn()
+                for n in 6..=12u64 {
+                    let _ = DaemonMaintenance.journal_turn(false)
+                    let _ = DaemonMaintenance.tick(at + n, (at + n) * 33)
+                    // It plays, with its pictures.
+                    let seen = room_seen()
+                    assert seen.0 == [reel_input(7).value].to_vec() && seen.1 == [reel_input(6).value].to_vec()
+                }
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        } }
+    } }
+}

@@ -59,10 +59,19 @@ priv fn shortcut_saved_step(action: freemix.protocol.WireCueAction) -> Result<fr
         } }),
         .Visual { control: p } => .Ok(.Visual { control: p.clone() }),
         .RunScript { script } => .Ok(.Script { script }),
-        .Preview { .. } => .Err(no_shortcut_action("a Preview selection")),
-        .OverlayOff { .. } => .Err(no_shortcut_action("an overlay off")),
-        .FadeToBlack { .. } => .Err(no_shortcut_action("a fade to black")),
-        .Page { .. } => .Err(no_shortcut_action("page navigation")),
+        .Preview { input } => .Ok(.Preview { input: shortcut_saved_target(input) }),
+        .OverlayOff { channel } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .Ok(.OverlayOff { channel: number }),
+            .None => .Err(ControlRefusal.invalid("channel", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
+        },
+        .FadeToBlack { active, duration_frames } => .Ok(.FadeToBlack { active, duration_frames }),
+        .Page { input, navigation } => match navigation {
+            .Goto(page) => .Ok(.Page { input: shortcut_saved_target(input), page }),
+            .First => .Ok(.Page { input: shortcut_saved_target(input), page: 0 }),
+            // The project's step holds a page number and no direction.
+            .Next | .Previous | .Last => .Err(ControlRefusal.unsupported("action", "action_unsupported",
+                "a shortcut can go to a page by its number; for the next, previous or last page let it run a script")),
+        },
         .Wait { .. } | .Delay { .. } => .Err(no_shortcut_action("a wait")),
     }
 }
@@ -101,6 +110,8 @@ priv fn shortcut_public_step(action: freemix.model.CueAction) -> freemix.protoco
         .Media { .. } => .Media, .Page { .. } => .Page, .Stream { .. } => .Stream, .Overlay { .. } => .Overlay,
         .AudioMute { .. } => .AudioMute, .AudioGain { .. } => .AudioGain, .Visual { .. } => .Visual,
         .Script { .. } => .Script, .Cue { .. } => .Cue, .Wait { .. } | .Delay { .. } => .Wait,
+        .Preview { .. } => .Preview, .OverlayOff { .. } => .OverlayOff,
+        .FadeToBlack { active, .. } => if active { .ToBlack } else { .FromBlack },
     }
 }
 

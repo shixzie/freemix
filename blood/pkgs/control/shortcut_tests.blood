@@ -80,7 +80,7 @@ test "shortcut control: conflicts, unsupported actions and unknown IDs are refus
             sc_cmd("b", .Create { shortcut: 2, spec: sc_spec("Second", "Ctrl+K@mixer", [sc_take(.Preview)]) }), 1)?) == 2
         let osc = sc_spec("X", "F9", [sc_take(.Preview)])
         osc.osc = .Some("go")
-        let off = freemix.protocol.WireCueAction.FadeToBlack { active: true, duration_frames: 5 }
+        let off = freemix.protocol.WireCueAction.Page { input: .Preview, navigation: .Next }
         let bad: Vec<(freemix.protocol.ShortcutCommand, str)> = [
             (.Create { shortcut: 1, spec: sc_spec("X", "F8", [sc_take(.Preview)]) }, "conflict:shortcut:id_in_use"),
             (.Create { shortcut: 3, spec: sc_spec("X", "Ctrl+k", [sc_take(.Preview)]) }, "conflict:key:key_in_use"),

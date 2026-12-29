@@ -131,9 +131,10 @@ test "grade desk: the library adds, edits for every follower and removes only wh
     let named = gdc_apply(show, .LibraryEdit { grade: 7, name: .Some("Hall"), values: .None })
     assert named.grading.grade(7) is .Some(row) && row.name == "Hall" && row.grade == grade_desk_model_values(gdc_values())
     assert gdc_issue(show, .LibraryEdit { grade: 7, name: .Some("Stage"), values: .None }) == "grade_unchanged"
-    // The engine itself would leave the program following nothing.
+    // The engine refuses it too, or the program would follow nothing and the project could not be saved.
     assert gdc_issue(show, .LibraryRemove { grade: 7 }) == "grade_in_use"
-    assert freemix.engine.step(show, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }).rejection.is_none()
+    assert freemix.engine.step(show, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }).rejection is .Some(why) &&
+        why.fields[0].code == "grade_in_use"
     assert gdc_apply(show, .LibraryRemove { grade: 9 }).grading.grade(9).is_none()
     show.grading.grades[1].id = 18_446_744_073_709_551_615
     assert gdc_apply(show, .LibraryAdd { name: "Night", values: gdc_values() }).grading.grade(1).is_some()
@@ -180,7 +181,7 @@ test "grade desk: padlocks hold targets and the library grades that they follow"
     shown.inputs[2].locked = true
     assert gdc_issue(shown, .Clear { target: .Layer { scene: 5, layer: 1 } }) == "input_locked" && gdc_issue(shown, edit) == "input_locked"
     assert gdc_issue(shown, .Clear { target: .Program }) == ""
-    // The engine does not look at inputs that follow the grade.
+    // An input that follows the grade holds it too, as the engine also says.
     let camera = gdc_show()
     camera.inputs[0].locked = true
     camera.grading.inputs[0].source = .Library { id: 7 }

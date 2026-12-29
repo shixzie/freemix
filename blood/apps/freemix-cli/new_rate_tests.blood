@@ -1,0 +1,12 @@
+namespace freemix_cli_main
+
+test "new rate: a show that could not run is not made, and the refusal names the range in English and Spanish" {
+    provide { freemix.catalog.Catalogs.BuiltIn, freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        for rate in ["10/1", "12000/1001"] {
+            let bad = run_cli(["new", "/slow.freemix", "--video", "1080x1920@${rate}"].to_vec())
+            assert bad.exit_code == 2 && bad.stderr.contains("${freemix.types.MIN_SHOW_FPS} to ${freemix.types.MAX_SHOW_FPS} frames per second")
+        }
+        assert !(std.sys.Fs.exists("/slow.freemix")?)
+        assert cli_run_in("es", ["new", "a.freemix", "--video", "1080x1920@10/1"]).stderr.contains("de 12 a 240 fotogramas por segundo")
+    }
+}

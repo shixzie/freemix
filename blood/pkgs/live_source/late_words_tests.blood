@@ -1,0 +1,65 @@
+namespace freemix.live_source
+
+// Who is started again with the filters in the command: an FFmpeg that says it cannot read them from the pipe, and
+// nobody else.
+
+test "late words: only FFmpeg's own refusal of the option starts it again, not a server that refuses at once" {
+    let old = "Unrecognized option '/filter:v'.\nError splitting the argument list: Option not found\n"
+    let blind = "[out#0 @ 0x1] Error reading the value for option 'filter:v' from file: /dev/fd/4\nError opening output files: No such file or directory\n"
+    assert cannot_be_told(old) && cannot_be_told(blind)
+    for other in [
+        "", "Connection refused\n", "Unrecognized option 'nostats'.\n",
+        "[in#0 @ 0x1] Error opening input: Connection refused\nError opening input file http://h/filter:v.\n",
+        "http://h/Unrecognized option '/filter:v': Connection refused\n",
+        "http://h/dev/fd/4: Server returned 404 Not Found\n",
+        // It has opened the stream, so it knows the option.
+        "Input #0, concat, from 'pipe:0':\n${old}",
+    ] { assert !cannot_be_told(other) }
+    // A camera whose address has the very words in it hangs up at once, on every try.
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(url_spec("http://h/filter:v/dev/fd/4"))?
+        wide_later(1)
+        let first = ScreenScript.running("ffmpeg")
+        assert told(id, last_words("", "http://h/filter:v/dev/fd/4: Connection refused"), 146)? is .Recovering { attempt: 1, error: .Unreachable }
+        // It waits its turn like any other, and is asked in the same way.
+        assert ScreenScript.live() == 0
+        wide_later(100)
+        let second = ScreenScript.running("ffmpeg")
+        assert second != 0 && second != first && ScreenScript.args(second).contains("-/filter:v")
+        Sources.close(id)?
+    } }
+}
+
+test "late words: the FFmpeg here refuses an unknown option in those words, and calls nobody first" {
+    if !std.os.linux() { return }
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } {
+        if !run("ffmpeg", ["-hide_banner", "-loglevel", "quiet", "-version"])? { skip_without_ffmpeg()?; return }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        // No FFmpeg has this one, as those before 7.0 do not have `/filter:v`.
+        let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args: [
+            "-nostdin", "-hide_banner", "-loglevel", "info", "-i", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/a.ts",
+            "-filter_nobody_has:v", "null", "-f", "null", "-"] })?
+        let ended = false
+        for _ in 0..4000 {
+            if freemix.process.Processes.poll_once(id)?.phase is .Exited { exit } {
+                assert exit != .Code { code: 0 }
+                ended = true
+                break
+            }
+            let _ = freemix.process.Processes.wait(id, false, 5)?
+        }
+        assert ended
+        let log = last_said(id)?
+        assert log.split("\n").any { line => line.starts_with("Unrecognized option 'filter_nobody_has:v'") }
+        assert !log.contains("Input #0,")
+        let called = false
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(caller) {
+            called = true
+            std.sys.Net.close_quiet(move caller)
+        }
+        assert !called
+        freemix.process.Processes.release(id)?
+    } }
+}

@@ -86,6 +86,8 @@ priv struct TplData {
     /// A number that no input had when the session last looked.
     free_input: u64 = 0
     source: Option<TplSource> = .None
+    /// The show's, for what a speed means in pixels a frame.
+    rate: Option<freemix.types.FrameRate> = .None
     /// Why there is no connection.
     problem: str = ""
     /// Why nothing can be read.

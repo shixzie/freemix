@@ -321,6 +321,8 @@ pub struct ShowTitle {
     pub on_air_channel: Option<u8>
     /// Set while the input plays its own animation: what the template has.
     pub template_animation: Option<freemix.titles.TitleAnimation> = .None
+    /// What the newest row of a feed says about elements that the title does not have now. Not saved.
+    pub absent: FeedHidden = FeedHidden {}
 }
 
 /// One media input's pure transport state (freemix.playback.MediaPlayback).
@@ -346,6 +348,8 @@ pub struct ShowMediaList {
     pub ended: bool = false
     /// Increments when the reader must start at the active item.
     pub cue_generation: u64 = 0
+    /// The cue whose item gave way by itself to a later one. Never saved.
+    pub gave_way: Option<u64> = .None
     /// Last observed place, local to this reader. Never saved with the list.
     pub timing: Option<MediaListTiming> = .None
 }
@@ -618,6 +622,12 @@ pub enum EngineCommand {
     CancelManualTransition
     SetFadeToBlack { active: bool, duration_frames: u32 }
     SetFadeToBlackCurve { curve: freemix.types.FadeToBlackCurve }
+    /// Whether Fade to Black fades this project output. See `fade_settings.blood`.
+    SetFadeToBlackOutput { output: freemix.types.OutputId, affected: bool }
+    /// The output's own length. `None` follows the length of each fade.
+    SetFadeToBlackOutputDuration { output: freemix.types.OutputId, duration_frames: Option<u32> }
+    /// All the guides of the project at once. See `project_guides.blood`.
+    SetProjectGuides { guides: freemix.model.SafeAreaGuideSelection }
     TakeOverlay { channel: u8, source: freemix.types.InputId }
     UpdateOverlay { channel: u8, source: freemix.types.InputId }
     OverlayOff { channel: u8 }
@@ -747,6 +757,7 @@ pub enum EngineCommand {
         input: freemix.types.InputId
         expected_revision: u64
         fields: Vec<freemix.titles.FieldUpdate>
+        hidden: Option<FeedHidden> = .None
     }
     SetTitleField {
         input: freemix.types.InputId
@@ -781,6 +792,8 @@ pub enum EngineCommand {
     SetZoneRules { clocks: Vec<freemix.model.ProductionClockZone>, starts: Vec<freemix.clock.ZoneRules> }
     MediaConfigure { input: freemix.types.InputId, config: freemix.playback.MediaSourceConfig }
     MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
+    /// Asks the host for a page turn. See `page_orders.blood`.
+    TurnPage { input: freemix.types.InputId, turn: PageTurn }
     SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     /// `Select` is a live operation; the rest are project edits.
     EditMediaList { edit: MediaListEdit }
@@ -806,7 +819,10 @@ pub enum EngineCommand {
     SetInputTriggers { edit: InputTriggerEdit }
     /// All settings of one drawing input.
     SetDrawBoard { board: freemix.model.DrawBoard }
-    FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None, public_only: bool = false }
+    /// `list_item` is the item that a trigger rule fired for: the media list and its cue then. Once the list has left
+    /// it, a step that would move that list again is left out.
+    FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None, public_only: bool = false,
+        list_item: Option<(freemix.types.InputId, u64)> = .None }
     /// Saved cue lists. `SetCueList` is for lists that only live in memory.
     EditCues { edit: CueListEdit }
     SetScript { script: u64, name: str, source: str }
@@ -909,6 +925,9 @@ pub enum EngineEvent {
     ProjectReplaced { name: str }
     ShowRenamed { name: str }
     SceneReferenceChanged { scene: freemix.types.SceneId }
+    /// Which outputs Fade to Black fades, or how long one takes. A new curve is a switcher event.
+    FadeToBlackSettingsChanged
+    ProjectGuidesChanged
 }
 
 /// Accepted command summary stored in durable receipts.
@@ -1003,6 +1022,8 @@ pub struct ShowState {
     pub titles: Vec<ShowTitle>
     pub media: Vec<ShowMedia>
     pub media_lists: Vec<ShowMediaList> = []
+    /// Page turns for the host to carry out. Never saved.
+    pub page_orders: PageOrders = PageOrders {}
     pub playlist: freemix.model.Playlist
     /// Decoder end signal, tagged with the airing that received it.
     pub playlist_end: Option<u64> = .None
@@ -1043,9 +1064,13 @@ pub struct ShowState {
     pub live_lan: freemix.model.LiveLanConfig = freemix.model.default_live_lan()
     pub multiviews: Vec<freemix.model.MultiviewSlot> = []
     pub display_outputs: Vec<freemix.model.DisplayOutputEntry> = []
+    /// What the project draws for its operators. Never part of a clean picture.
+    pub safe_area_guides: freemix.model.SafeAreaGuideSelection = freemix.model.default_safe_area_guides()
     pub project_locked: bool
     pub history: ShowHistory
     pub current_frame: u64
+    /// While a shortcut fires that comes too late to move this list. See `input_trigger_list`.
+    pub list_moved: Option<freemix.types.InputId> = .None
     pub next_run: u64
     pub next_title_id: u64
     pub next_grade_id: u64
@@ -1076,6 +1101,11 @@ pub struct ShowOutput {
     /// duration and exclusion; position is live state and starts clear.
     pub fade_duration: Option<u32> = .None
     pub fade: freemix.switcher.FadeToBlackController = freemix.switcher.FadeToBlackController.default()
+    /// The output gave up its own length while its fade was not where Main's
+    /// is. `fade` runs on until both rest together. Live state, never saved.
+    pub fade_rejoins: bool = false
+    /// Fade to Black leaves this output alone. Saved.
+    pub fade_excluded: bool = false
 }
 
 pub fn ShowState.has_output(show: ShowState, id: freemix.types.OutputId) -> bool {

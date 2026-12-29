@@ -73,7 +73,7 @@ priv fn ls_level(target: freemix.automation.SurfaceFader) -> freemix.automation.
 priv fn ls_gain(value: u16) -> i32 { freemix.automation.surface_gain(value, 255, -60_000, 0) }
 
 test "lighting show: on a slow disk every fader and mute arrives once, at its last value, past the edits of others" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("light.freemix")?
         let config = control_config_for(daemon_options("light.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -156,7 +156,7 @@ priv fn ls_console(id: str, muted: bool) -> freemix.protocol.CommandMessage {
 }
 
 test "lighting show: a microphone muted at the console stays muted while the desk's unmute waits" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("console.freemix")?
         let config = control_config_for(daemon_options("console.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -211,9 +211,9 @@ test "lighting show: a lost source takes the levels with it that still wait, and
         LightingQueue.offer([ll_order(2, true, 99)], 61)
         assert LightingQueue.exchange(62, 1, .None, true).is_none()
         assert LightingQueue.looks(1) is .Some(look) && look.faders.len() == 2
-        let _ = lighting_controls(mut plan.ports, 60 + freemix.network.DMX_SOURCE_LOSS_MS)
-        assert LightingQueue.exchange(3_000, 1, .None, false) is .Some(item) && item.order == ll_order(2, true, 99)
+        let _ = lighting_controls(mut plan.ports, 60 + freemix.network.ART_SOURCE_LOSS_MS)
+        assert LightingQueue.exchange(10_100, 1, .None, false) is .Some(item) && item.order == ll_order(2, true, 99)
         LightingQueue.answer(1, .Some(2))
-        assert LightingQueue.exchange(3_001, 2, .None, false).is_none()
+        assert LightingQueue.exchange(10_101, 2, .None, false).is_none()
     }
 }

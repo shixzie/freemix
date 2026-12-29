@@ -192,14 +192,15 @@ test "screenkit: sound is bounded, follows the picture's proof and is refused wh
             KitScript.deliver(freemix.devices.KitDelivery { pcm: Vec.filled(96_000, 0.25f32) })
             kit_later(1)
             let first = KitFeeds.read(id, 480)?
-            assert first.audio is .None
+            // Two seconds at once are too many. What stays is enough to play at once (F103).
+            assert first.audio == .Some(Vec.filled(960, 0.25f32))
             KitScript.deliver(freemix.devices.KitDelivery { pcm: Vec.filled(1920, 0.25f32) })
             kit_later(1)
             let playing = KitFeeds.read(id, 960)?
             let sound = playing.audio ?? []
             assert sound.len() == 1920 && sound[0] == 0.25
             let .Some(clock) = playing.device_sync else { assert false; return }
-            assert clock.kind == .Screen && clock.primed && clock.buffered_frames == TAP_LEAD
+            assert clock.kind == .Screen && clock.primed && clock.buffered_frames >= TAP_LEAD && clock.overruns == 0
             assert KitFeeds.status(id)?.sound == .Live
             KitScript.deliver(freemix.devices.KitDelivery { bad_sound: true })
             kit_later(1)

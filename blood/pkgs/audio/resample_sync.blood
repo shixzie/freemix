@@ -216,6 +216,8 @@ pub struct SyncPullReport {
     pub requested_frames: u64
     pub rendered_frames: u64
     pub underrun: bool
+    /// Read slower than the loop asked, because a few frames were missing.
+    pub stretched: bool
     pub fade_frames_applied: u64
     pub fill_frames: u64
     pub correction_ppm: i64
@@ -232,6 +234,8 @@ pub struct SyncTelemetry {
     pub resyncs: u64
     pub concealed_frames: u64
     pub trimmed_frames: u64
+    /// Pulls read slower than the loop asked, because a few frames were missing.
+    pub stretched_pulls: u64
 }
 
 /// Async-source synchronizer: rational phase tracking, buffer-fill drift
@@ -243,6 +247,10 @@ pub struct SourceSyncState {
     cursor: u64
     phase_q24: u64
     drift: freemix.types.AudioDrift
+    room: SlipRoom
+    reader: CurveReader
+    /// The fill that the last pull steered to.
+    steered: u64
     primed: bool
     fade_remaining: u64
     next_source_index: u64
@@ -254,6 +262,7 @@ pub struct SourceSyncState {
     resyncs: u64
     concealed_frames: u64
     trimmed_frames: u64
+    stretched_pulls: u64
 }
 
 pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> SourceSyncState fails { AudioMixError } {
@@ -265,6 +274,9 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
         cursor: 0,
         phase_q24: 0,
         drift: freemix.types.AudioDrift.new(),
+        room: SlipRoom {},
+        reader: CurveReader {},
+        steered: config.target_fill_frames,
         primed: false,
         fade_remaining: 0,
         next_source_index: 0,
@@ -276,6 +288,7 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
         resyncs: 0,
         concealed_frames: 0,
         trimmed_frames: 0,
+        stretched_pulls: 0,
     }
 }
 
@@ -299,6 +312,7 @@ pub fn SourceSyncState.telemetry(s: SourceSyncState) -> SyncTelemetry {
         resyncs: s.resyncs,
         concealed_frames: s.concealed_frames,
         trimmed_frames: s.trimmed_frames,
+        stretched_pulls: s.stretched_pulls,
     }
 }
 
@@ -310,6 +324,7 @@ priv fn lose_clock(mut s: SourceSyncState, clear: bool = true) {
     s.phase_q24 = 0
     s.primed = false
     s.fade_remaining = 0
+    s.reader.before = .None
     s.drift = freemix.types.AudioDrift.new()
 }
 
@@ -352,6 +367,7 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     }
     let concealed = s.ring.push_silence(gap)
     let pushed = s.ring.push_frames(samples[start..samples.len()])
+    if !samples.is_empty() { s.room.push = samples.len() }
     s.pushes += 1
     s.trimmed_frames = s.trimmed_frames.saturating_add(trimmed)
     s.concealed_frames = s.concealed_frames.saturating_add(concealed)
@@ -389,6 +405,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
                 requested_frames: requested,
                 rendered_frames: 0,
                 underrun: false,
+                stretched: false,
                 fade_frames_applied: 0,
                 fill_frames: s.ring.len_frames(),
                 correction_ppm: s.drift.ppm,
@@ -396,9 +413,8 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
             }
         }
     }
-    let base = s.config.input_rate_hz * PHASE_ONE / s.config.output_rate_hz
-    let step_q24 = s.drift.step(base, s.ring.len_frames(), s.config.target_fill_frames,
-        s.config.drift_limit_ppm, s.config.drift_slew_ppm)
+    let before = s.stretched_pulls
+    let step_q24 = pull_step(mut s, render_n)
     while f < render_n {
         let avail = s.ring.len_frames()
         if avail < s.cursor + 2 {
@@ -421,7 +437,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
         let i0 = s.ring.sample_at(s.cursor, 0)
         let i1 = s.ring.sample_at(s.cursor + 1, 0)
         let frac = s.phase_q24.to_f32() / PHASE_ONE.to_f32()
-        let v = i0 + (i1 - i0) * frac
+        let v = if s.reader.on && s.phase_q24 != 0 { curve_read(s.ring, s.reader, s.cursor, i0, i1, frac) } else { i0 + (i1 - i0) * frac }
         if s.fade_remaining > 0 {
             let declick = s.config.declick_frames
             let g = 1.0 - s.fade_remaining.to_f32() / declick.to_f32()
@@ -438,6 +454,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
     }
     if !underrun {
         let drop = s.cursor
+        if s.reader.on && drop > 0 { s.reader.before = .Some(s.ring.sample_at(drop - 1, 0)) }
         let _ = s.ring.discard_frames(drop)
         s.cursor = 0
     }
@@ -447,6 +464,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
         requested_frames: requested,
         rendered_frames: rendered,
         underrun: underrun,
+        stretched: s.stretched_pulls > before,
         fade_frames_applied: fade_applied,
         fill_frames: fill_after,
         correction_ppm: s.drift.ppm,

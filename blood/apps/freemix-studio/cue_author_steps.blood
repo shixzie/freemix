@@ -6,13 +6,13 @@ namespace freemix_studio_main
 
 @derive(Copy, Eq, Show)
 priv enum CaKind {
-    Take, Cut, Fade, TitleOn, TitleOff, TitleText, TitleSet, TitleAdd, Media, Stream, Overlay, Mute, Gain, Visual, Wait, Delay, Cue
+    Take, Cut, Fade, TitleOn, TitleOff, TitleText, TitleSet, TitleAdd, Media, Stream, Overlay, Mute, Gain, Visual, Wait, Delay, Cue, Preview, OverlayOff, ToBlack, FromBlack
     /// A script or page step from the project. It stays as it is.
     Kept
 }
 
 /// The kinds that can be added, in menu order.
-priv const CA_KINDS: [CaKind; 17] = [.Take, .Cut, .Fade, .Overlay, .Media, .Wait, .Delay, .TitleOn, .TitleOff, .TitleText, .TitleSet, .TitleAdd, .Mute, .Gain, .Visual, .Stream, .Cue]
+priv const CA_KINDS: [CaKind; 21] = [.Take, .Cut, .Fade, .Preview, .Overlay, .OverlayOff, .ToBlack, .FromBlack, .Media, .Wait, .Delay, .TitleOn, .TitleOff, .TitleText, .TitleSet, .TitleAdd, .Mute, .Gain, .Visual, .Stream, .Cue]
 
 @derive(Copy, Eq, Show)
 priv enum CaPlay { Play, Pause, Stop, Restart, Next, Previous, Seek }
@@ -71,11 +71,12 @@ priv fn ca_count(text: str) -> Option<u64> {
 
 // ---- Fields --------------------------------------------------------------
 
-priv fn ca_targeted(kind: CaKind) -> bool { !(kind is .Cut | .Stream | .Wait | .Delay | .Cue | .Visual | .Kept) }
+priv fn ca_targeted(kind: CaKind) -> bool { !(kind is .Cut | .Stream | .Wait | .Delay | .Cue | .Visual | .OverlayOff | .ToBlack | .FromBlack | .Kept) }
 
 priv fn ca_firsted(step: CaStep) -> bool {
     match step.kind {
-        .Fade | .TitleText | .TitleSet | .TitleAdd | .Stream | .Overlay | .Gain | .Visual | .Wait | .Delay | .Cue => true,
+        .Fade | .TitleText | .TitleSet | .TitleAdd | .Stream | .Overlay | .Gain | .Visual | .Wait | .Delay | .Cue
+            | .OverlayOff | .ToBlack | .FromBlack => true,
         .Media => step.play == .Seek,
         _ => false,
     }
@@ -90,9 +91,11 @@ priv fn ca_turned(step: CaStep, kind: CaKind) -> CaStep {
     if kind == step.kind || kind == .Kept { return step.clone() }
     let next = CaStep { kind, target: step.target }
     match kind {
-        .Fade | .Wait => next.first = "30",
+        .Fade | .Wait | .ToBlack | .FromBlack => next.first = "30",
         .Delay => next.first = "1",
-        .Overlay => next.first = "1",
+        .Overlay | .OverlayOff => next.first = "1",
+        // Preview is there already.
+        .Preview => if next.target == .Preview { next.target = .Program },
         .Gain => next.first = "0",
         .Visual => next.second = "0",
         _ => {}
@@ -176,6 +179,15 @@ priv fn ca_step_form(step: freemix.protocol.CueEditStep) -> CaStep {
             out.first = "${list}"
             out.second = "${cue}"
         }
+        .Preview { .. } => out.kind = .Preview,
+        .OverlayOff { channel } => {
+            out.kind = .OverlayOff
+            out.first = "${channel.number}"
+        }
+        .FadeToBlack { active, duration_frames } => {
+            out.kind = if active { .ToBlack } else { .FromBlack }
+            out.first = "${duration_frames}"
+        }
         .Script { .. } | .Page { .. } => {
             out.kind = .Kept
             out.kept = .Some(step.clone())
@@ -214,6 +226,12 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
             if frames < 1 || frames > 3_600 { return ca_need("A fade takes 1 to 3600 frames.", "Un fundido dura de 1 a 3600 fotogramas.") }
             .Fade { input, duration_frames: frames.to_u32() }
         }
+        .Preview => .Preview { input },
+        .ToBlack | .FromBlack => {
+            let frames = ca_count(step.first) ?? 0
+            if frames < 1 || frames > 3_600 { return ca_need("A fade takes 1 to 3600 frames.", "Un fundido dura de 1 a 3600 fotogramas.") }
+            .FadeToBlack { active: step.kind == .ToBlack, duration_frames: frames.to_u32() }
+        }
         .TitleText => {
             if step.first.len() > freemix.protocol.MAX_CUE_EDIT_TEXT_BYTES { return ca_need("Title text holds up to 128 bytes.", "El texto del título admite hasta 128 bytes.") }
             .TitleText { input, field, text: step.first.clone() }
@@ -243,6 +261,11 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
             let number = ca_count(step.first) ?? 0
             if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
             .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input }
+        }
+        .OverlayOff => {
+            let number = ca_count(step.first) ?? 0
+            if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
+            .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() } }
         }
         .Gain => {
             let gain_millidb = ca_decimal(step.first, 3) ?? 99_999

@@ -168,8 +168,7 @@ priv fn grade_desk_command(show: freemix.engine.ShowState, command: freemix.prot
         .LibraryAdd { .. } | .LutImport { .. } | .LutRemove { .. } => grade_desk_locks(show, .Program)?,
         .LibraryEdit { grade, .. } | .LibraryRemove { grade } => {
             if show.grading.grade(grade).is_none() { return .Err(unknown_library_grade(grade)) }
-            // The engine guards locked scenes that follow the grade, and not
-            // locked inputs.
+            // The engine holds these padlocks too, also for undo and redo.
             grade_desk_locks(show, .Program)?
             for target in grade_desk_users(show, grade) { grade_desk_locks(show, target)? }
         },

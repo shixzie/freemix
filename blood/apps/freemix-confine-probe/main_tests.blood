@@ -1,0 +1,29 @@
+namespace freemix_confine_probe
+
+priv fn code_of(attempt: str, target: str) -> i32 needs { std.sys.Process, std.sys.Clock, ProbeSys } {
+    match (try tried(attempt, target)) { .Ok(_) => 0, .Err(std.os.Errno { code }) => code }
+}
+
+// Without confinement the attempts must work. One that fails by itself would look like a rule that holds.
+test "confine probe: an attempt does what its name says on this processor" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, ProbeSys } {
+        let tmp = std.test.TempDir.with_prefix("fmprobe")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let (file, fresh) = ("${dir}/secret", "${dir}/new")
+        std.sys.Fs.write_atomic(file, b"a secret of the operator")?
+        assert code_of("read", file) == 0
+        assert tried("read", file)? == 16
+        // Only a folder can be listed.
+        assert code_of("list", dir) == 0 && code_of("list", file) == std.os.ENOTDIR
+        let opened = tried("write", fresh)?
+        assert std.sys.Fs.exists(fresh)? && tried("descriptor", "${opened}")? == 0
+        assert tried("chmod", file)? == 0 && std.sys.Fs.stat(file)?.mode.to_u64() & 0x1ff == 0x1ff
+        assert tried("delete", file)? == 0 && !std.sys.Fs.exists(file)?
+        let own = "${std.sys.Process.pid()}"
+        assert tried("signal", own)? == 0 && tried("limits", own)? == 0 && tried("read_memory", own)? == 0
+        assert tried("socket", "-")? > 2 && tried("socket_local", "-")? > 2 && tried("run_memory", "-")? > 0
+        assert code_of("new_call", "-") == std.os.ENOSYS && code_of("clone3", "-") == 14
+    }
+}

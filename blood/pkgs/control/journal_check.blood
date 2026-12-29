@@ -46,7 +46,9 @@ priv fn land_check(mut core: ControlCore, move result: Result<freemix.persistenc
     let .Some(check) = core.checking.take() else { return }
     let checked = try apply_check(mut core, move result)
     let .Append { keys, error } = check else {
-        if checked is .Err(why) { core.check_failure = .Some(why.clone()) }
+        // Another flush may have made it good meanwhile (`idle_flushed`). Then there is nothing left to refuse.
+        let needed = core.pending_manifest_sync || core.uncertain_checkpoint.is_some()
+        if checked is .Err(why) && needed { core.check_failure = .Some(why.clone()) }
         return
     }
     if checked.is_ok() {

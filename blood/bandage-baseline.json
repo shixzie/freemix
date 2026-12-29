@@ -4093,7 +4093,6 @@
     "unused-function:apps/freemix-studio/keymap_mac_kit.blood:freemix_studio_main.keymap_focus": 1,
     "unused-function:apps/freemix-studio/native_author_window.blood:freemix_studio_main.author_language": 1,
     "unused-function:apps/freemixd/rejoin.blood:freemixd_main.rejoin_off": 1,
-    "unused-function:apps/freemixd/runtime.blood:freemixd_main.tell_time": 1,
     "unused-function:apps/freemixd/talkback.blood:freemixd_main.close_talk_path": 1,
     "unused-function:pkgs/api/vmix_hostile_tests.blood:freemix.api.hz_bend": 1,
     "unused-function:pkgs/automation/condition_intent_coalesce_tests.blood:freemix.automation.ci_input": 1,

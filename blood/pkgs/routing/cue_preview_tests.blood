@@ -18,6 +18,16 @@ test "go preview: the console line asks for it, and the text lists steps, pictur
     for part in ["list 1 cue=2", "+0 frames: list 1 cue 2 step 0: take input:4", "+50 frames: list 3 cue 1 step 1: overlay input:6", "GO:    preview=input:4 program=input:4", "overlay2=input:6 standby=3"] {
         assert text.contains(part)
     }
+    // An overlay step names its channel, and black is said.
+    let dark = p.clone()
+    dark.steps = [freemix.protocol.CueGoStep { in_frames: 0, list: 1, cue: 2, step: 0, does: .OverlayOff, input: .None, channel: .Some(8) },
+        freemix.protocol.CueGoStep { in_frames: 9, list: 1, cue: 2, step: 1, does: .ToBlack, input: .None }]
+    dark.after.black = true
+    dark.validate()?
+    let said = cue_preview_text(dark)
+    for part in ["step 0: overlay-off channel:8\n", "+9 frames: list 1 cue 2 step 1: to-black\n", "overlay2=input:6 black standby=3"] { assert said.contains(part) }
+    dark.steps[0].channel = .Some(9)
+    assert (try dark.validate()).is_err()
     p.steps = []
     p.refused = .Some("unbound")
     p.validate()?

@@ -68,6 +68,9 @@ def run(browser, held):
     print("the first visit, without the certificate")
     stranger = Browser("stranger")
     held.append(stranger.close)
+    alike = [w.replace("/stranger.", "/chromium.") for w in stranger.child.args]
+    check("it is started like the one that has the certificate, and neither is told to ignore errors",
+          alike == browser.child.args and not any("ignore-cert" in w or "insecure" in w for w in alike), " ".join(alike)[:200])
     page = stranger.page(stranger.context())
     seen = interstitial(page, probe.url + "/")
     check("Chromium warns before it sends anything", seen["code"] in ("net::ERR_CERT_AUTHORITY_INVALID", "NET::ERR_CERT_AUTHORITY_INVALID"), "%s: %s" % (seen["title"], seen["code"]))

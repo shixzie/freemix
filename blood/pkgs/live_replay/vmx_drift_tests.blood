@@ -1,0 +1,227 @@
+namespace freemix.live_replay
+
+priv const DRIFT_SECOND: u64 = 1_000_000_000
+
+/// A sender and a show. Pictures are read at the show's 5 ms wakes, but not in the busy part of a tick.
+@derive(Copy)
+priv struct DriftCase {
+    /// Pictures in 1,001 seconds.
+    sender: u64
+    show: u64 = 30
+    /// So much faster is the sender's clock.
+    ppm: i64 = 0
+    seconds: u64 = 60
+    first_late_ns: u64 = 0
+    busy_ns: u64 = 0
+    phase_ns: u64 = 7_000_000
+}
+
+@derive(Copy, Eq, Show)
+priv struct DriftRun { refused: u64 = 0, skipped: u64 = 0, twice: u64 = 0, moved_ns: u64 = 0, backward: u64 = 0 }
+
+priv fn drift_run(d: DriftCase) -> DriftRun {
+    let tick = DRIFT_SECOND / d.show
+    let picture = 1_001 * DRIFT_SECOND / d.sender
+    let v = VmxCamera { camera: cam(1), owner: 4 }
+    let run = DriftRun {}
+    let last = 0u64
+    let noise = 1u64
+    let first: Option<i64> = .None
+    for k in 0..d.seconds * DRIFT_SECOND / picture {
+        noise = (noise * 48_271) % 2_147_483_647
+        // What the sender's clock says, and when that is by the show's.
+        let said = k * 1_001 * DRIFT_SECOND / d.sender
+        let sent = ((3 * DRIFT_SECOND + d.phase_ns + said).to_i64() - said.to_i64() / 1_000_000 * d.ppm).to_u64()
+        // The network holds a picture up to 5 ms.
+        let read = sent + noise % 5_000_000 + (if k == 0 { d.first_late_ns } else { 0 })
+        read = (read / 5_000_000 + 1) * 5_000_000
+        if read % tick < d.busy_ns { read = read / tick * tick + d.busy_ns }
+        v.active_ns = .Some((read + tick - 1) / tick * tick)
+        let .Some(at) = vmx_time(mut v, 1, said / 100) else {
+            run.refused += 1
+            continue
+        }
+        let slip = vmx_slip(mut v, at, picture, .Some(read / 1_000_000 * 1_000_000))
+        if slip == .Skip {
+            run.skipped += 1
+            continue
+        }
+        if at <= last { run.backward += 1 }
+        last = at
+        if slip is .Twice(again) {
+            run.twice += 1
+            last = again
+        }
+        // How far the recording went from where the connection put it.
+        let off = at.to_i64() - sent.to_i64()
+        let from = first ?? off
+        first = .Some(from)
+        run.moved_ns = std.num.max<u64>(run.moved_ns, (std.num.max<i64>(off, from) - std.num.min<i64>(off, from)).to_u64())
+    }
+    run
+}
+
+test "vmx drift: a sender clock 100 or 500 ppm off for eight hours is never refused and stays within one picture" {
+    // 8 h at 100 ppm are 2.88 s, which is 86 pictures.
+    let picture = 33_333_333u64
+    let fast = drift_run(DriftCase { sender: 30_030, ppm: 100, seconds: 28_800 })
+    assert fast.refused == 0 && fast.backward == 0 && fast.moved_ns <= picture
+    assert fast.skipped >= 84 && fast.skipped <= 88 && fast.twice == 0
+    let slow = drift_run(DriftCase { sender: 30_030, ppm: -100, seconds: 28_800 })
+    assert slow.refused == 0 && slow.backward == 0 && slow.moved_ns <= picture
+    assert slow.twice >= 84 && slow.twice <= 88 && slow.skipped == 0
+    let far = drift_run(DriftCase { sender: 30_030, ppm: 500, seconds: 28_800 })
+    assert far.refused == 0 && far.backward == 0 && far.moved_ns <= picture
+    assert far.skipped >= 428 && far.skipped <= 434 && far.twice == 0
+}
+
+test "vmx drift: a sender on the show's own clock never loses a picture, whatever the rates, the phase and the waits" {
+    for (sender, show) in [(25_025u64, 25u64), (30_030, 30), (60_060, 60), (60_060, 30), (25_025, 30), (30_030, 25), (30_000, 30), (60_000, 30), (60_000, 60)] {
+        let tick = DRIFT_SECOND / show
+        for phase in 0u64..8 {
+            for (first, busy) in [(0u64, 0u64), (5_000_000, 0), (100_000_000, 0), (0, tick * 3 / 5)] {
+                let run = drift_run(DriftCase { sender, show, seconds: 120, first_late_ns: first, busy_ns: busy, phase_ns: phase * tick / 8 })
+                assert run.refused == 0 && run.skipped == 0 && run.twice == 0 && run.backward == 0
+            }
+        }
+    }
+    // 29.97 into 30 meets every phase of a tick, once in a thousand seconds.
+    let long = drift_run(DriftCase { sender: 30_000, seconds: 3_000, busy_ns: 20_000_000 })
+    assert long.refused == 0 && long.skipped == 0 && long.twice == 0
+}
+
+/// One 16x16 picture of a 10 fps sender, read at a time of the show's clock.
+priv fn drift_pair(vmx: Vec<u8>, tick: u64, arrived_ms: u64) -> freemix.network.OmtReplayFrame
+    fails { freemix.network.OmtError, freemix.network.OmtPeerFault } {
+    let v = freemix.network.OmtVideoFrame.new(.Vmx1, 16, 16, 10, 1, vmx.clone())?.at(tick.to_i64())
+    let pcm = Vec.filled(9_600, 0.375f32)
+    let sound = freemix.network.omt_from_sound(pcm.view_of(), 2, 48_000, tick.to_i64() * 100)?
+    let wire = freemix.network.OmtFrame.Video(v).encode()?
+    let .Some(pair) = freemix.network.OmtReplayFrame.read(move wire, sound, .Some(arrived_ms)) else { fail freemix.network.OmtPeerFault.Frame }
+    move pair
+}
+
+test "vmx drift: a picture that the network brought late has waited for the worker only since it came" {
+    let image = Vec.filled(16 * 16 * 4, 85u8)
+    let .Some(vmx) = freemix.network.omt_encode_vmx(image.view_of(), freemix.network.OmtVmxPlan {
+        from: .Rgba, width: 16, height: 16, sd: true,
+    }) else { assert false; return }
+    let late = ReplayInput {
+        camera: cam(1), at_ns: 1_000_000_000, duration_ns: FRAME, width: 16, height: 16, source_sequence: 0, source_frame: 123,
+        rgba: [], audio: [], vmx: .Some(drift_pair(vmx, 123, 1_300)?),
+    }
+    provide { ReplayDesk.Live(vmx_test_config()) } {
+        assert ReplayDesk.offer(move late) == .Queued
+        assert ReplayFeed.behind_from([]) == .Some(1_400_000_000)
+        // Of any other picture its own time is known, which is the show's.
+        assert ReplayFeed.next() is .Some(.Frame(_))
+        assert ReplayDesk.offer(picture(2, 0, 1_000_000_000)) == .Queued
+        assert ReplayFeed.behind_from([]) == .Some(1_100_000_000)
+    }
+}
+
+test "vmx drift: a mounted session records a fast and a slow sender without a refusal or a hole" {
+    for direction in 0u64..2 {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+            freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let p = session_project()?
+            p.inputs[0].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://camera.test/one" } }
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("/match.freemix"), p)?
+            let c = vmx_test_config()
+            let image = Vec.filled(16 * 16 * 4, 85u8)
+            let .Some(vmx) = freemix.network.omt_encode_vmx(image.view_of(), freemix.network.OmtVmxPlan {
+                from: .Rgba, width: 16, height: 16, sd: true,
+            }) else { assert false; return }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                let session = ReplaySession.attach(mut core, c)?
+                // One per cent off, so that four minutes take the clocks 2.4 s apart.
+                let step = if direction == 0 { 99_000_000u64 } else { 101_000_000 }
+                let end = 240_000_000_000u64
+                for k in 0..end / step {
+                    let now = (k * step + FRAME - 1) / FRAME * FRAME
+                    session.vmx[0].active_ns = .Some(now)
+                    let _ = session.offer_vmx(1, drift_pair(vmx, k * 1_000_000, k * step / 1_000_000)?)
+                    consume_queue(mut w)
+                }
+                let h = ReplayDesk.health()
+                assert session.diagnostics().unavailable_frames == 0
+                assert h.cameras[0].lost() == 0 && h.faults == 0
+                // The last minute is there without a hole, across every slip.
+                let edge = w.store.live_edge_ns() ?? 0
+                assert edge >= end.to_i64() - 3 * FRAME.to_i64()
+                let range = freemix.replay.TimelineRange { start_ns: edge - 60_000_000_000, end_ns: edge }
+                assert freemix.replay.RollingSegmentCatalog.coverage(w.store.state.catalog, cam(1), range).gaps.is_empty()
+                // Each slip begins the camera's numbers again, which the health counts.
+                assert h.cameras[0].restarts >= 20 && h.cameras[0].restarts <= 26
+                assert h.cameras[0].restarts == session.vmx[0].slips
+                w.store.save()?
+                let back = freemix.replay_io.mount_replay(c.store)?
+                assert back.report.unreadable.is_empty()
+            }
+        }
+    }
+}
+
+test "vmx replay: a sender clock that jumped is refused, and that is told once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = session_project()?
+        p.inputs[0].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://camera.test/one" } }
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("/match.freemix"), p)?
+        let c = vmx_test_config()
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let session = ReplaySession.attach(mut core, c)?
+            for n in 0u64..40 {
+                session.vmx[0].active_ns = .Some(n * FRAME)
+                // From the sixth picture on the sender is a minute ahead.
+                let ahead = if n < 5 { 0u64 } else { 600_000_000 }
+                assert (session.offer_vmx(1, vmx_test_pair(7 + n * 1_000_000 + ahead)?) == .Queued) == (n < 5)
+                consume_queue(mut w)
+                assert record_frame(mut w, picture(2, n, n * FRAME)) == .Stored
+            }
+            let h = ReplayDesk.health()
+            assert h.cameras[0].stored == 5
+            assert h.faults == 1 && h.last_fault.contains("input 1") && h.last_fault.contains("clock")
+            assert !h.last_fault.contains("rtsp") && !h.last_fault.contains("/desk")
+            // The status names the camera: its last picture stays behind the live one.
+            report_view(mut w, 0, true)
+            let rows = replay_status(wiring("/desk"), server_id(), 1, .None, .None)
+            assert rows.recorded[0].last_frame == .Some(4) && rows.recorded[1].last_frame == .Some(39)
+            assert rows.live_frame is .Some(live) && live >= 39
+        }
+    }
+}
+
+priv fn vmx_offer(tick: u64, at_ns: u64, sequence: u64) -> ReplayInput
+    fails { freemix.network.OmtError, freemix.network.OmtPeerFault } {
+    let packet = vmx_test_pair(tick)?
+    ReplayInput {
+        camera: cam(1), at_ns, duration_ns: packet.duration_ns(), width: 16, height: 16, source_sequence: sequence,
+        source_frame: tick, rgba: [], audio: [], vmx: .Some(move packet),
+    }
+}
+
+test "vmx replay: a camera that reconnected while storage was low records again when there is room" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { FileVolume } {
+        std.sys.Fs.write_atomic("/free", b"100000000")?
+        std.sys.Fs.write_atomic("/free-out", b"100000000")?
+        let c = vmx_test_config()
+        c.minimum_free_bytes = 1_000
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            assert record_frame(mut w, vmx_offer(7, 0, 0)?) == .Stored
+            assert record_frame(mut w, vmx_offer(1_000_007, 100_000_000, 1)?) == .Stored
+            std.sys.Fs.write_atomic("/free", b"0")?
+            measure_store(mut w)
+            // A new connection with another anchor.
+            for n in 0u64..3 {
+                assert record_frame(mut w, vmx_offer(50_000_000 + n * 1_000_000, 300_000_000 + n * 100_000_000, n)?) == .Full
+            }
+            std.sys.Fs.write_atomic("/free", b"100000000")?
+            assert record_frame(mut w, vmx_offer(53_000_000, 600_000_000, 3)?) == .Stored
+            assert record_frame(mut w, vmx_offer(54_000_000, 700_000_000, 4)?) == .Stored
+        }
+    } }
+}

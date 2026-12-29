@@ -128,19 +128,22 @@ priv fn PortalKeys.numbered(c: PortalKeys, v: DbusValue) -> Option<u64> {
     .None
 }
 
+priv fn PortalKeys.pressed(mut c: PortalKeys, m: DbusMessage) {
+    let down = m.member == "Activated"
+    if (!down && m.member != "Deactivated") || m.body.len() < 2 { return }
+    let .Path(session) = m.body[0] else { return }
+    if session != c.session { return }
+    let .Some(key) = c.numbered(m.body[1]) else { return }
+    c.events.push(if down { .Press { key, repeated: false } } else { .Release(key) })
+}
+
 priv fn PortalKeys.signal(mut c: PortalKeys, m: DbusMessage) fails { PortalFault } {
     // Any program on the bus can send a signal here, but not under the portal's own name.
     if c.owner.is_empty() || m.sender != c.owner { return }
     if m.interface == PORTAL_SESSION && m.member == "Closed" && m.path == c.session && !c.session.is_empty() {
         fail if c.stage == .Binding { PortalFault.Cancelled } else { PortalFault.Ended }
     }
-    if m.interface == PORTAL_KEYS && m.member == "Activated" && c.stage == .Ready {
-        if m.body.len() < 2 || !(m.body[0] is .Path(_)) { return }
-        let .Path(session) = m.body[0] else { return }
-        if session != c.session { return }
-        if c.numbered(m.body[1]) is .Some(key) { c.events.push(.Press { key, repeated: false }) }
-        return
-    }
+    if m.interface == PORTAL_KEYS && c.stage == .Ready { return c.pressed(m) }
     if m.interface != PORTAL_REQUEST || m.member != "Response" || m.path != c.request { return }
     if !(c.stage is .Creating | .Binding) || m.body.len() != 2 { return }
     let code = m.body[0].uint() ?? 2

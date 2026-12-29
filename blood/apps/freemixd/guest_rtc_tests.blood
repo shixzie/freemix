@@ -104,12 +104,12 @@ priv fn gr_round(mut g: GrGuest, mut room: freemix.guest_media.RtcRoom, check: b
     out
 }
 
-/// Relays between OpenSSL on `fd` and the room, in real time, until `done` or 15 s.
+/// Relays between OpenSSL on `fd` and the room, in real time, until `done` or two minutes.
 priv fn gr_relay(fd: std.os.Fd, mut peer: Option<std.sys.SocketAddr>, mut room: freemix.guest_media.RtcRoom, key: str, connected: bool)
     -> bool needs { freemix.guest_media.GuestReturns, freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock }
     fails { freemix.guest.LobbyRefusal } {
     let buffer = std.bytes.Bytes.with_capacity(2048)
-    for _ in 0..1500 {
+    for _ in 0..12_000 {
         let now = std.sys.Clock.now() / 1_000_000
         buffer.clear()
         let got: Option<std.sys.DatagramInfo> = try { Option.Some(std.sys.Net.recv_from(fd, mut buffer, 2048)?) } catch { _ => Option.None }
@@ -140,7 +140,7 @@ priv fn gr_hang_up(move child: std.sys.IoChild) -> std.sys.Output needs { std.sy
 priv fn gr_run(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
     let command = std.sys.command(program)
     command.args = args.clone()
-    command.timeout_ns = 20_000_000_000
+    command.timeout_ns = 120_000_000_000
     provide { std.sys.Clock.Live } { std.sys.Process.run(command)? }
 }
 
@@ -182,7 +182,7 @@ priv fn gr_call(openssl: str, dir: str, lobby: u64, name: str, leave: bool, mut 
     let command = std.sys.command(openssl)
     command.args = ["s_client", "-dtls1_2", "-connect", "127.0.0.1:${std.sys.Net.local_port(fd)?}", "-cert", "${dir}/c.pem", "-key", "${dir}/k.pem",
         "-use_srtp", "SRTP_AEAD_AES_128_GCM"]
-    command.timeout_ns = 25_000_000_000
+    command.timeout_ns = 150_000_000_000
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
     let peer: Option<std.sys.SocketAddr> = .None
     let up = try gr_relay(fd, mut peer, mut room, key, true)

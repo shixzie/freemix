@@ -648,7 +648,10 @@ test "browser linux: process, memory, core and socket tables are read as the ker
     assert process_row("42 (chrome (x) y) S 7 42 42 0") == .Some(ProcessRow { id: 42, parent: 7 }) && process_row("42 chrome S 7").is_none() && process_row("").is_none()
     let rows = [ProcessRow { id: 9, parent: 5 }, ProcessRow { id: 5, parent: 2 }, ProcessRow { id: 3, parent: 1 }, ProcessRow { id: 2, parent: 9 }].to_vec()
     assert process_tree(rows, 2) == [2u64, 5, 9].to_vec()
-    assert process_pages("1000 300 120 1 0 5 0\n") == .Some((180u64, 120u64)) && process_pages("1 2").is_none()
+    assert process_memory("Name:\tx\nVmRSS:\t     300 kB\nRssAnon:\t     180 kB\nRssFile:\t     100 kB\nRssShmem:\t      20 kB\nThreads:\t9\n") == .Some((180u64, 120u64))
+    // A process that has ended but was not collected yet has no such lines.
+    assert process_memory("Name:\tx\nState:\tZ (zombie)\n").is_none() && process_memory("RssAnon:\t180 kB\nRssFile:\tx kB\nRssShmem:\t20 kB\n").is_none()
+    assert process_memory("RssAnon:\t180\nRssFile:\t100 kB\nRssShmem:\t20 kB\n").is_none()
     assert process_guard("Name:\tx\nNSpid:\t812\t4\nSeccomp:\t2\nSeccomp_filters:\t3\n") == .Confined
     assert process_guard("NSpid:\t812\nSeccomp:\t2\n") == .Open && process_guard("NSpid:\t812\nSeccomp:\t0\n") == .Open && process_guard("") == .Open
     // Only a process that is in its namespace may still be without a filter, and only for a while.

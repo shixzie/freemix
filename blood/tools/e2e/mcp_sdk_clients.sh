@@ -1,35 +1,17 @@
 #!/bin/sh
 # `freemix-cli mcp` driven by the official MCP clients against a real daemon:
 # the TypeScript SDK in both of its lines, the Python SDK and the Inspector.
-# Every version is pinned. Nothing but the npm and PyPI registries is reached,
-# and no install script runs. The Inspector needs a newer Node than Debian has,
-# so that too comes from npm. MCP_SDK_DIR keeps the packages for another run.
+# Every version is pinned. tools/ci/peers.sh fetches them, with a newer Node for the Inspector than Debian has; MCP_SDK_DIR
+# names another folder that holds them.
 . tools/e2e/lib.sh
-if ! command -v npm >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nodejs npm python3-pip; } >"$FM_WORK/apt.log" 2>&1 || fail "cannot install nodejs and npm"
-fi
-need curl python3 ps node npm
+need curl python3 ps
+command -v node >/dev/null || lacks_packages nodejs
 need_binary freemix-cli
 need_binary freemixd
-TS1=1.32.3 TS2=2.6.0 PY=2.4.1 INSPECTOR=2.20.0 NODE=24.24.0
-D=${MCP_SDK_DIR:-$FM_WORK/sdk}
-
-if [ ! -f "$D/ready-$TS1-$TS2-$PY-$INSPECTOR-$NODE" ]; then
-    rm -rf "$D"; mkdir -p "$D/js" "$D/inspector"
-    case "$(uname -sm)" in
-        'Linux x86_64') host=node-linux-x64 ;;
-        'Linux aarch64') host=node-linux-arm64 ;;
-        'Darwin arm64') host=node-darwin-arm64 ;;
-        'Darwin x86_64') host=node-darwin-x64 ;;
-        *) fail "no pinned Node for $(uname -sm)" ;;
-    esac
-    fetch() { (cd "$1" && shift && echo '{"private":true}' >package.json && npm install --ignore-scripts --no-audit --no-fund --before=2026-12-20 "$@") >"$FM_WORK/npm.log" 2>&1 || { tail -5 "$FM_WORK/npm.log"; fail "npm could not install $*"; }; }
-    fetch "$D/js" "@modelcontextprotocol/sdk@$TS1" "@modelcontextprotocol/client@$TS2"
-    fetch "$D/inspector" "@modelcontextprotocol/inspector@$INSPECTOR" "$host@$NODE"
-    ln -s "$D/inspector/node_modules/$host/bin/node" "$D/node"
-    python3 -m pip install -q --only-binary :all: --target "$D/py" "mcp==$PY" >"$FM_WORK/pip.log" 2>&1 || { tail -5 "$FM_WORK/pip.log"; fail "pip could not install mcp $PY"; }
-    : >"$D/ready-$TS1-$TS2-$PY-$INSPECTOR-$NODE"
-fi
+D=${MCP_SDK_DIR:-$FM_PEERS/mcp}
+[ -f "$D/ready-1.32.3-2.6.0-2.4.1-2.20.0-24.24.0" ] || lacks_peer mcp "the MCP clients in $D"
+cp -R "$D" "$FM_WORK/sdk"
+D=$FM_WORK/sdk
 # Node looks for packages beside the program.
 cp tools/e2e/mcp_sdk_client.mjs "$D/js/"
 

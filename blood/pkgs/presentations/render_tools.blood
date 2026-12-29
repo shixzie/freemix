@@ -57,9 +57,12 @@ pub enum PageTool {
 pub enum NetworkWall {
     /// A Linux network namespace without any interface.
     Namespace { program: str, user: bool }
+    /// The kernel refuses every internet socket to the converter and to all that it starts. `program` is one of ours that
+    /// answers `freemix.confine.confined_command`: it takes the right away from itself and then becomes the converter.
+    Filter { program: str }
     /// The macOS sandbox, which denies every internet address.
     Seatbelt
-    /// This system offers neither. The converter's own settings still refuse links.
+    /// This system offers none of them. The converter's own settings still refuse links.
     SettingsOnly
 }
 
@@ -146,6 +149,7 @@ priv const SEATBELT_RULES: str = "(version 1)(allow default)(deny network-outbou
 pub fn wall_args(wall: NetworkWall) -> Vec<str> {
     match wall {
         .Namespace { program, user } => if user { [program.clone(), "-r", "-n", "--"] } else { [program.clone(), "-n", "--"] }
+        .Filter { program } => [program.clone(), freemix.confine.CONFINE_COMMAND, freemix.confine.Confinement { profile: .Converter }.word()]
         .Seatbelt => ["/usr/bin/sandbox-exec", "-p", SEATBELT_RULES]
         .SettingsOnly => []
     }

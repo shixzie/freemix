@@ -28,9 +28,9 @@ test "camera timecode: only observed consecutive labels form a run and the share
     let runs = m.files[0].source_timecodes
     assert runs.len() == 4
     assert std.json.encode(runs[0]) == "{\"start\":0,\"end\":3,\"timecode\":{\"label\":\"23:59:59;29\",\"fps_num\":30000,\"fps_den\":1001}}"
-    assert runs[0].mark_at(1) == .Some(camera_at(0)?) && runs[0].mark_at(3).is_none()
+    assert runs[0].mark_at(1, 25, 1) == .Some(camera_at(0)?) && runs[0].mark_at(3, 25, 1).is_none()
     assert runs[1].start == 4 && runs[1].end == 6 && runs[1].timecode.label == "00:00:59;29"
-    assert runs[1].mark_at(5) == .Some(camera_at(1800)?) && camera_at(1800)?.label.format() == "00:01:00;02"
+    assert runs[1].mark_at(5, 25, 1) == .Some(camera_at(1800)?) && camera_at(1800)?.label.format() == "00:01:00;02"
     assert runs[2].start == 7 && runs[2].end == 8
     assert runs[3].start == 9 && runs[3].end == 12 && runs[3].timecode.label == "00:01:00:00"
     let plain = m.clone()

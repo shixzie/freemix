@@ -1,0 +1,36 @@
+namespace freemix.protocol
+
+test "device ceilings: the headphones and the output patch have one exact text on the wire" {
+    for (word, kind) in [("headphones", "Headphones"), ("patch", "Patch")] {
+        let text = "{\"kind\":\"${kind}\"}"
+        let .Some(t) = output_ceiling_target(word) else { return assert false }
+        assert t.word() == word && std.json.encode(t) == text
+        assert (try std.json.decode<OutputCeilingTarget>(text)) == .Ok(t)
+        for (change, wire) in [(OutputCeilingChange.Limit { millidb: -1_000 }, "{\"Limit\":{\"millidb\":-1000}}"), (.Off, "\"Off\"")] {
+            let cmd: MixerCommand = .Ceiling { target: t, change }
+            let whole = "{\"Ceiling\":{\"target\":${text},\"change\":${wire}}}"
+            assert std.json.encode(cmd) == whole && (try std.json.decode<MixerCommand>(whole)) == .Ok(cmd.clone())
+            cmd.validate()?
+        }
+        // There is one of each, so a number names nothing, and there is no kind above it to follow.
+        assert output_ceiling_target("${word}:1").is_none()
+        let numbered: MixerCommand = std.json.decode<MixerCommand>("{\"Ceiling\":{\"target\":{\"kind\":\"${kind}\",\"number\":1},\"change\":\"Off\"}}")?
+        assert (try numbered.validate()).is_err()
+        assert (try MixerCommand.Ceiling { target: t, change: .Follow }.validate()).is_err()
+    }
+    for bad in ["Speakers", "headphones", "patch"] { assert (try std.json.decode<OutputCeilingTarget>("{\"kind\":\"${bad}\"}")).is_err() }
+    assert output_ceiling_target("Headphones").is_none() && output_ceiling_target("speakers").is_none()
+}
+
+test "device ceilings: both kinds are listed after the replay clips, off without a row" {
+    let .Some(ears) = output_ceiling_target("headphones") else { return assert false }
+    let words: Vec<str> = []
+    let levels: Vec<Option<i32>> = []
+    for row in output_ceiling_rows([OutputCeilingState { target: ears, millidb: .Some(-3_000) }]) {
+        words.push(row.target.word())
+        levels.push(row.millidb)
+    }
+    assert words == ["stream", "recording", "iso", "replay", "headphones", "patch"].to_vec()
+    let wanted: Vec<Option<i32>> = [.None, .None, .None, .None, .Some(-3_000), .None]
+    assert levels == wanted
+}

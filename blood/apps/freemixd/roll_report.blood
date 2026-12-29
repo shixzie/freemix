@@ -1,0 +1,15 @@
+namespace freemixd_main
+
+/// The state of the inputs, with the titles on air whose credit rolls have run
+/// through. While the show has a roll that ends, a sample goes out even if
+/// nothing else is worth one, so that a roll which starts again is heard of.
+priv fn availability_with_rolls(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>) -> Option<freemix.protocol.ServerMessage> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let report = availability_report(core, media)
+    if !show.titles.any({ t => t.runtime.scene.rolls_once() }) { return report }
+    let sample = freemix.protocol.InputAvailabilityMessage { server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: [] }
+    if report is .Some(.InputAvailability(known)) { sample = known.clone() }
+    let over = media.with { live => live.video.ended_rolls(show) }
+    for input in over { sample.ended_rolls.push(freemix.protocol.WireInputId { value: input.value }) }
+    .Some(.InputAvailability(move sample))
+}

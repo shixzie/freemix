@@ -1,0 +1,13 @@
+namespace freemix.live_replay
+
+/// `take_turn_beside` for a host without threads for camera folders.
+priv fn take_turn(mut w: Worker) -> u64
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    provide { CameraLanes.Off } { take_turn_beside(mut w) }
+}
+
+/// `stop_worker_beside` for a host without threads for camera folders.
+priv fn stop_worker(mut w: Worker)
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    provide { CameraLanes.Off } { stop_worker_beside(mut w)? }
+}

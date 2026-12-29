@@ -1,0 +1,9 @@
+namespace freemix.routing
+
+test "input sound: the listing tells a live input that is without its sound" {
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 3 }, name: "Stage", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    assert !catalogue_text([row.clone()], []).contains("sound")
+    row.lifecycle.without_sound = .Some(true)
+    assert catalogue_text([row], []).ends_with(" without_sound=true\n")
+}

@@ -206,6 +206,9 @@ pub struct TalkLine {
     pub delay: TalkHealth
     /// As the guest's browser reports it.
     pub echo: TalkHealth
+    /// Ticks of the show that found too little of this guest's voice, on this
+    /// connection and with the microphone on. One pause counts once or twice.
+    @std.Json(omit_empty: true) pub voice_underruns: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -233,6 +236,9 @@ pub struct TalkDeskStatus {
     /// Microphone sound of this lease waiting in the daemon, in samples at
     /// 48 kHz. Every listener hears the producer that much later.
     @std.Json(omit_empty: true) pub mic_frames: Option<u32> = .None
+    /// Ticks of the show in this lease that found too little microphone sound.
+    /// The end of a word is none: the count waits until the sound goes on.
+    @std.Json(omit_empty: true) pub mic_underruns: Option<u64> = .None
 }
 
 @derive(Eq, Show, std.Json)

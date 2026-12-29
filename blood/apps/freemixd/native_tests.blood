@@ -122,7 +122,8 @@ priv fn av_tool(program: str, args: Vec<str>, limit: u64) -> std.sys.BytesOutput
     needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     for arg in args { std.sys.arg(mut cmd, arg) }
-    std.sys.timeout(mut cmd, 10_000_000_000)
+    // For a tool that hangs. On a busy machine the same tool can take many times as long as usual.
+    std.sys.timeout(mut cmd, 120_000_000_000)
     std.sys.run_bytes(cmd, limit)?
 }
 

@@ -1,0 +1,29 @@
+namespace freemix.live_replay
+
+test "replay decks: sound comes up and goes down with the event in every mode, and a new angle leaves no hole" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        for mode in [freemix.replay.VariableSpeedAudio.Mute, .Resample, .PitchCorrect] {
+            let c = test_config("/edges-${mode}")
+            c.variable_audio = .Some(mode)
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                feed(mut w, 0, 30)
+                let range = freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 2_000_000_000 }
+                let _ = save_event(mut w, "goal", range, [cam(1), cam(2)])?
+                assert did(mut w, .CueAngle { deck: .A, event: freemix.replay.EventId { value: 1 }, angle: .Some(cam(1)) })
+                assert did(mut w, .Play { deck: .A, permille: 1000 })
+                let heard: Vec<f32> = []
+                for n in 1..=12 {
+                    // Both cameras send the same constant.
+                    if n == 5 { assert did(mut w, .Angle { deck: .A, camera: cam(2) }) }
+                    play_decks(mut w, n * FRAME)
+                    if ReplayDesk.take(.A) is .Some(o) { if o.moving { for x in o.audio { heard.push(x) } } }
+                }
+                assert w.player_a.ended && heard.len() == 2 * 48_000
+                assert std.f32.abs(heard[0]) < 0.0001 && std.f32.abs(heard[2 * 48_000 - 2]) < 0.0001
+                for i in 960u64..47_040 { assert std.f32.abs(heard[2 * i] - 0.25) < 0.0001 }
+                stop_worker(mut w)?
+            }
+        }
+    }
+}

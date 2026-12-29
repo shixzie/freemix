@@ -1,0 +1,16 @@
+/// The way between two keys of a scene layer's number, as the renderer goes it.
+namespace freemix.animation
+
+/// The whole number at `at`, which is not before `from` and is before `to`.
+/// Studio's preview uses the same `KeyCurve.at`, without the rounding. A curve
+/// that overshoots leaves the range of the two keys.
+pub fn number_on_way(from: KeyPoint, to: KeyPoint, at: ClipPosition) -> i64 {
+    // A straight way keeps the whole-number arithmetic it had before scenes
+    // could save curves, so an old project draws the same pixels.
+    if from.curve == .Linear {
+        let pair: [Keyframe<i64>; 2] = [Keyframe.new<i64>(from.time, from.value, .Linear), Keyframe.new<i64>(to.time, to.value, .Linear)]
+        return sample<i64>(pair, at) ?? from.value
+    }
+    let part = progress_between(at, from.time, to.time).to_f64() / 65_536.0
+    std.f64.round(number_between(from.value, to.value, from.curve.at(part))).to_i64()
+}

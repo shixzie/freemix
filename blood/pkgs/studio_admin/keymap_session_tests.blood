@@ -56,41 +56,39 @@ test "keymap: keys pressed faster than the daemon answers run in order on the sh
     }
 }
 
-test "keymap: a take follows its preview only if nobody came between" {
-    for stolen in [false, true] {
+test "keymap: a take is one command that names its input, whoever changes Preview and however late the answer is" {
+    let four = freemix.protocol.WireInputId { value: 4 }
+    let rows: Vec<(str, freemix.protocol.CommandPayload)> = [("take pointed", .TakeInput { input: four, kind: .None, duration_frames: 0 }),
+        ("fade 12 pointed", .TakeInput { input: four, kind: .Some(.Fade), duration_frames: 12 })]
+    for (text, want) in rows {
         provide { freemix.client.ClientTransport.Memory } {
             let s = ks_start(.Operator)?
-            assert s.act(ks_ask("fade 12 pointed", .Some(4))?, 10)
-            let first = last_command()?
-            assert first.payload == .SelectPreview { input: freemix.protocol.WireInputId { value: 4 } }
-            if !stolen {
-                ks_done(mut s, first.id, 6, 1, 4, 20)?
-                let fade = last_command()?
-                assert fade.payload == .Fade { duration_frames: 12 } && fade.expected_revision == .Some(6)
-                continue
-            }
-            answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
-            inject(batch(6, ks_switch(1, 4)))?
-            inject(batch(7, ks_switch(1, 3)))?
+            assert s.act(ks_ask(text, .Some(4))?, 10)
+            let sent = last_command()?
+            assert sent.payload == want && sent.expected_revision.is_none() && ks_none()
+            // Somebody else's Preview comes first, and the answer after more than KEYMAP_PATIENCE_MS.
+            inject(batch(6, ks_switch(1, 3)))?
             s.step(target()?, 20)
-            assert ks_none() && !s.view().busy && s.view().note == "Take: not sent, somebody else changed Preview"
+            assert ks_none() && s.view().busy
+            ks_done(mut s, sent.id, 7, 4, 1, 1_700)?
+            assert ks_none() && !s.view().busy && s.settled() && s.model.program.value == 4 && s.refused_changes == 0
         }
     }
-    // A refused preview is not followed by a cut of whatever is there.
+    // A refused one leaves nothing behind that could be sent later.
     provide { freemix.client.ClientTransport.Memory } {
         let s = ks_start(.Operator)?
         assert s.act(ks_ask("take 4")?, 10)
         let first = last_command()?
         answer(.Rejected { id: first.id, code: "unavailable", message: "no", fields: [], current_revision: 5, retryable: false, reason: .None })?
         s.step(target()?, 20)
-        while freemix.client.ClientTransport.outbound_take() is .Some(line) { assert !line.contains("Cut") && !line.contains("cut") }
-        assert !s.view().busy
+        while freemix.client.ClientTransport.outbound_take() is .Some(line) { assert !line.contains("Take") && !line.contains("Cut") }
+        assert !s.view().busy && s.model.preview.value == 2
     }
-    // Already on Preview: one command does it.
+    // The same words when the input is on Preview already.
     provide { freemix.client.ClientTransport.Memory } {
         let s = ks_start(.Operator)?
         assert s.act(ks_ask("take 2")?, 10)
-        assert last_command()?.payload == .Cut && ks_none()
+        assert last_command()?.payload == .TakeInput { input: freemix.protocol.WireInputId { value: 2 }, kind: .None, duration_frames: 0 } && ks_none()
     }
 }
 

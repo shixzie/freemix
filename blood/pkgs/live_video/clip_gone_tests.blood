@@ -1,0 +1,31 @@
+namespace freemix.live_video
+
+test "stinger room: a playing clip whose pictures left the memory empties its layer, and the other layers go on" {
+    let (show, project) = camera_show()
+    show.current_frame = 200
+    show.inputs[0].source = .Media { asset_uri: "asset://movie" }
+    let plain = freemix.types.ClipMix {}
+    let setup = freemix.types.ClipGrid { output: 4, layers: [plain, plain, plain, plain], pads: [
+        freemix.types.ClipPad { layer: 1, column: 1, input: 20 }, freemix.types.ClipPad { layer: 2, column: 1, input: 1 },
+    ] }
+    show.clip_grid = .Some(freemix.engine.LiveGrid { setup, deck: freemix.clip_deck.Deck.new(show.frame_rate)?, sources: [
+        freemix.engine.ClipSource { input: 1, generation: 0, pictures: 3 }, freemix.engine.ClipSource { input: 20, generation: 0 },
+    ] })
+    cg_step(mut show, .Press { column: 1 })
+    let cache = Cache.new()
+    let frames: Vec<freemix.types.RawVideo> = []
+    for code in [35u8, 55, 85] { let picture = camera(1, code); frames.push(move picture.frame) }
+    assert cache.install_stinger(vid(1), move frames)
+    assert render_clip_grid(mut cache, show, project, [camera(20, 100)])?.data[2] == 35
+    cache.drop_stinger(vid(1))
+    // The camera below is seen, and its next picture too.
+    for code in [100u8, 173] {
+        show.current_frame += 1
+        assert render_clip_grid(mut cache, show, project, [camera(20, code)])?.data[2] == code
+    }
+    // A lost clip on solo still hides the others.
+    let .Some(g) = show.clip_grid.take() else { assert false; return }
+    g.setup.layers[1].solo = true
+    show.clip_grid = .Some(move g)
+    assert render_clip_grid(mut cache, show, project, [camera(20, 100)])?.data[3] == 0
+}

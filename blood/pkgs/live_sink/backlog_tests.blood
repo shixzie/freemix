@@ -29,7 +29,7 @@ priv layer BlChild: freemix.process.Processes, BlTape {
 }
 
 test "backlog: a slow encoder loses pictures but never a tick or a sample" {
-    provide { BlChild } {
+    provide { BlChild, RecordDesk.Off } {
         let s = bl_sink(30_000, 1001, 3)
         let total: u64 = 0
         for n in 0..60 {
@@ -57,7 +57,7 @@ test "backlog: a slow encoder loses pictures but never a tick or a sample" {
 }
 
 test "backlog: missed ticks repeat the last picture in silence and keep the sample clock" {
-    provide { BlChild } {
+    provide { BlChild, RecordDesk.Off } {
         let s = bl_sink(30_000, 1001, 4)
         assert (try push_tick(mut s, [], [], 0)) is .Err(.BadFrame { .. })
         let ticks = 0u64
@@ -86,7 +86,7 @@ test "backlog: missed ticks repeat the last picture in silence and keep the samp
 }
 
 test "backlog: a push is refused eight seconds behind and memory stays bounded" {
-    provide { BlChild } {
+    provide { BlChild, RecordDesk.Off } {
         let s = bl_sink(30, 1, 5)
         let block: Vec<f32> = Vec.filled(3200, 0.0f32)
         let n = 0u64

@@ -14,6 +14,7 @@ GUARD=""
 pass() { echo "PASS $1"; }
 
 fail() {
+    FAILED=1
     echo "FAIL $1" >&2
     if [ -s "$LOG" ]; then
         echo "--- end of the daemon log" >&2
@@ -28,6 +29,7 @@ need() {
 
 # lacks WHAT: this machine cannot run the script. run_all.sh counts that as skipped, not as failed.
 lacks() { echo "NEEDS $1"; exit 77; }
+. tools/e2e/present.sh
 need_x86() { [ "$(uname -m)" = x86_64 ] || lacks "x86-64: $1"; }
 # need_ffmpeg PROTOCOL...: what the installed FFmpeg was built with.
 need_ffmpeg() {

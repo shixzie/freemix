@@ -1,0 +1,31 @@
+namespace freemix.live_sink
+
+/// A block of sound as the desk keeps it.
+priv fn ds_bytes(sound: [f32]) -> Vec<u8> {
+    let pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    let held = 0u64
+    assert hold_sound(mut pcm, mut held, sound)
+    pcm.pop_front() ?? []
+}
+
+test "recorder desk: more sound goes to the last picture that waits, and to no other recording" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Volume.Unavailable } { provide { RecordDesk.Live } {
+        let one = RecordDesk.begin(rd_spec("/rec/one.mp4"), RecordPlan {})
+        let two = RecordDesk.begin(rd_spec("/rec/two.mp4"), RecordPlan {})
+        let more = Vec.filled(640, 0.25f32)
+        for id in [one, two] { for n in 0..2 { assert RecordDesk.hold(id, rd_sound(n)) } }
+        RecordDesk.extend(one, more)
+        let first = ds_bytes(rd_sound(0))
+        let last = ds_bytes(rd_sound(1))
+        let longer = last.clone()
+        longer.push_bytes(ds_bytes(more))
+        assert first != last && longer.len() == (3200 + 640) * 3
+        // Asked for more than there is: what waits comes, in its order.
+        assert RecordDesk.sounds(one, 3) == [first.clone(), longer]
+        assert RecordDesk.sounds(two, 3) == [first, last]
+        // With no picture waiting there is nothing to make longer.
+        RecordDesk.extend(one, more)
+        assert RecordDesk.sounds(one, 1).is_empty()
+        RecordDesk.close()
+    } }
+}

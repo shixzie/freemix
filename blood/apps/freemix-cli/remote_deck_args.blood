@@ -20,6 +20,7 @@ pub enum RemoteReelEdit {
     /// The reel's ID is chosen from what the daemon lists.
     Build { build: freemix.protocol.ReelBuild }
     Music { reel: u64, music: Option<freemix.protocol.ReelMusic> }
+    Sound { reel: u64, sound: freemix.protocol.ReelSound }
     Undo
     Redo
     Delete { reel: u64 }
@@ -115,7 +116,7 @@ priv fn deck_playlist_entry(text: str) -> freemix.protocol.ReplayPlaylistEntry f
     freemix.protocol.ReplayPlaylistEntry { event: deck_u32(ids, 0, "playlist event")?, angle, speed }
 }
 
-/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,id=N]`
+/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N]`
 priv fn deck_clip(text: str, first: bool) -> freemix.protocol.ReelClip fails { CliUsageError } {
     let parts: Vec<str> = []
     for part in text.split(",") { parts.push(part.clone()) }
@@ -131,6 +132,9 @@ priv fn deck_clip(text: str, first: bool) -> freemix.protocol.ReelClip fails { C
         let part = parts[i].clone()
         if part == "reverse" {
             clip.reverse = true
+        } else if part.starts_with("sound=") {
+            let .Some(on) = freemix.protocol.reel_sound_switch(part[6..part.len()].clone()) else { fail remote_usage("sound is on or off") }
+            clip.sound = .Some(on)
         } else if part.starts_with("speed=") {
             clip.speed_percent = deck_speed(part[6..part.len()].clone())?.percent()
         } else if part.starts_with("trim-in=") {
@@ -143,7 +147,7 @@ priv fn deck_clip(text: str, first: bool) -> freemix.protocol.ReelClip fails { C
         } else if part.starts_with("id=") {
             clip.id = .Some(remote_number(part[3..part.len()].clone(), "clip id", 1, freemix.protocol.MAX_REEL_CLIP_ID)?)
         } else {
-            fail remote_usage("clip settings are speed=P, trim-in=F, trim-out=F, dissolve=F, reverse and id=N")
+            fail remote_usage("clip settings are speed=P, trim-in=F, trim-out=F, dissolve=F, reverse, sound=on|off and id=N")
         }
     }
     if first && clip.dissolve_frames > 0 { fail remote_usage("the first clip cannot dissolve") }
@@ -153,11 +157,11 @@ priv fn deck_clip(text: str, first: bool) -> freemix.protocol.ReelClip fails { C
 priv fn deck_clips(words: Vec<str>, from: u64) -> Vec<freemix.protocol.ReelClip> fails { CliUsageError } {
     let clips: Vec<freemix.protocol.ReelClip> = []
     for i in from..words.len() { clips.push(deck_clip(words[i], i == from)?) }
-    if clips.len() == 0 || clips.len() > freemix.protocol.MAX_REEL_CLIPS { fail remote_usage("a reel needs 1 to 64 clips") }
+    if clips.len() == 0 || clips.len() > freemix.protocol.MAX_REEL_CLIPS { fail remote_usage("a reel needs 1 to 256 clips") }
     clips
 }
 
-/// `<REEL> <id:N|at:N> move <TO> | remove | set <CLIP>`
+/// `<REEL> <id:N|at:N> move <TO> | remove | set <CLIP> | sound on|off`
 priv fn deck_clip_edit(words: Vec<str>) -> RemoteReelEdit fails { CliUsageError } {
     let reel = deck_u64(words, 0, "reel ID")?
     let which = require_arg(words, 1, "clip (id:N or at:N)")?
@@ -170,14 +174,18 @@ priv fn deck_clip_edit(words: Vec<str>) -> RemoteReelEdit fails { CliUsageError 
         position = remote_number(which[3..which.len()].clone(), "clip position", 0, last)?.to_u32()
     } else { fail remote_usage("name a clip as id:N, or at:N for its position from 0") }
     let count: u64 = 4
-    let change: freemix.protocol.ReelClipChange = match require_arg(words, 2, "clip move, remove or set")? {
+    let change: freemix.protocol.ReelClipChange = match require_arg(words, 2, "clip move, remove, set or sound")? {
         "move" => .Move { to: remote_number(require_arg(words, 3, "new position")?, "new position", 0, last)?.to_u32() },
         "remove" => {
             count = 3
             .Remove
         }
         "set" => .Replace { clip: deck_clip(require_arg(words, 3, "clip settings")?, false)? },
-        _ => fail remote_usage("reel clip needs move, remove or set"),
+        "sound" => {
+            let .Some(on) = freemix.protocol.reel_sound_switch(require_arg(words, 3, "on or off")?) else { fail remote_usage("sound is on or off") }
+            .Sound { on }
+        }
+        _ => fail remote_usage("reel clip needs move, remove, set or sound"),
     }
     deck_end(words, count)?
     .Clip { reel, clip, position, change }
@@ -378,6 +386,13 @@ priv fn deck_reel(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteAct
             let reel = deck_u64(words, 0, "reel ID")?
             match freemix.protocol.reel_music_words(rest) { .Ok(music) => .Music { reel, music: music.clone() }, .Err(how) => fail remote_usage(how) }
         }
+        "sound" => {
+            count = 2
+            let .Some(sound) = freemix.protocol.reel_sound_word(require_arg(words, 1, "sound (angle, off or an input ID)")?) else {
+                fail remote_usage("a reel's sound is angle, off or an input ID")
+            }
+            .Sound { reel: deck_u64(words, 0, "reel ID")?, sound }
+        }
         "undo" => {
             count = 0
             .Undo
@@ -512,14 +527,16 @@ priv fn remote_deck_help() -> str {
     out.push("  R replay return <INPUT> <TO>      Take Program from the Replay input to another input.\n")
     out.push("  R reel status\n")
     out.push("  R reel create <NAME> <CLIP>... | replace <REEL> <NAME> <CLIP>... | delete <REEL>\n")
-    out.push("  R reel clip <REEL> <id:N|at:N> move <TO> | remove | set <CLIP>\n")
+    out.push("  R reel clip <REEL> <id:N|at:N> move <TO> | remove | set <CLIP> | sound on|off\n")
     out.push("  R reel build <NAME> [FILTER...] [play=INPUT] [speed=25|50|75|100] [dissolve=F]\n")
     out.push("  R reel build <NAME> bin=<BIN> playlist    preserve event order, main angles and speeds\n")
     out.push("  R reel music <REEL> off | </music/FILE> [level=0-100] [duck=0-100] [in-ms=N] [out-ms=N] [fade-in-ms=N] [fade-out-ms=N] [repeat]\n")
+    out.push("  R reel sound <REEL> angle | off | <INPUT>    whose sound the clips play: each angle's, none, or one input's\n")
+    out.push("                                               counts in exports only; under slow motion it is slowed or muted with the clip\n")
     out.push("  R reel undo | redo                Take back the last change of reels, tags, marks, bins or event names, or a deletion.\n")
     out.push("  R reel export <REEL> </exports/FILE.mp4|.mkv> [--job N] [--wait [--seconds N]]\n")
     out.push("  R reel cancel <JOB> [--wait [--seconds N]] | forget <JOB>\n")
-    out.push("  CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,id=N], in frames.\n\n")
+    out.push("  CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off][,id=N], in frames.\n\n")
     out.push("  FILTER is text=TEXT, tag=TAG, bin=ID, angle=INPUT, rating=1-5, colour=NAME, keeper=on|off, from=FRAME or to=FRAME.\n")
     out.push("  Several must all hold. reel build makes a clip of every event that matches now, oldest first.\n")
     out.push("  Music comes from the daemon's --replay-music-dir and is mixed into exports: level is a percent,\n")

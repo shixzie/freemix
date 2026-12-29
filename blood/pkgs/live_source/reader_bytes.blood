@@ -1,0 +1,4 @@
+namespace freemix.live_source
+
+/// What `Sources.open` sets aside for this source beside the clips, so that a refused caller can wait for that much.
+pub fn reader_bytes(spec: SourceSpec) -> u64 { reserved(spec) }

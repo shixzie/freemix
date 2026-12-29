@@ -304,7 +304,7 @@ def near(a, b, off=24):
 
 def processes():
     """pid -> (parent, CPU seconds, private MiB, shared MiB, command)"""
-    out = {}
+    out, page = {}, os.sysconf("SC_PAGE_SIZE") / 2**20
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
@@ -316,7 +316,7 @@ def processes():
             with open("/proc/%s/cmdline" % name) as f:
                 words = f.read().replace("\0", " ")
             out[int(name)] = (int(row[1]), (int(row[11]) + int(row[12])) / os.sysconf("SC_CLK_TCK"),
-                              (int(pages[1]) - int(pages[2])) / 256, int(pages[2]) / 256, words)
+                              (int(pages[1]) - int(pages[2])) * page, int(pages[2]) * page, words)
         except (OSError, IndexError):
             pass
     return out

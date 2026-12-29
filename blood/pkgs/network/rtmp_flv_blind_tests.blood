@@ -1,0 +1,17 @@
+namespace freemix.network
+
+test "rtmp publisher: pictures that were announced but never come do not keep the sound silent" {
+    let f = RtmpFlv {}
+    let _ = f.accept(.Video { timestamp: 0, packet: rtmp_door_picture()? })?
+    let _ = f.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? } })?
+    assert f.accept(.Audio { timestamp: 4_999, packet: .Raw { data: [1, 2] } })?.start is .None
+    let on = f.accept(.Audio { timestamp: 5_000, packet: .Raw { data: [1, 2] } })?
+    assert on.start == .Some(RtmpFlvShape { video: false, audio: true }) && on.bytes[4] == 4
+    // A picture that needs an earlier one neither enters the file of sound nor ends it.
+    assert f.accept(.Video { timestamp: 5_040, packet: rtmp_door_video(false) })? == RtmpFlvPart {}
+    let more = f.accept(.Audio { timestamp: 5_060, packet: .Raw { data: [1, 2] } })?
+    assert more.start is .None && !more.bytes.is_empty()
+    // The first key frame begins a file with both.
+    let both = f.accept(.Video { timestamp: 5_100, packet: rtmp_door_video(true) })?
+    assert both.start == .Some(RtmpFlvShape { video: true, audio: true })
+}

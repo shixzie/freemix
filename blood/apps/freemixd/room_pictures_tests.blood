@@ -160,3 +160,10 @@ test "web room: Program shows the captured upstream mix even when Preview fails"
     assert sheet.picture.pixels[(90 * 640 + 480) * 4] == 200
     assert live.video.scenes.limit == limit && live.room_big.scenes.limit == 0 && live.room_small.scenes.limit == 0
 }
+
+test "web room: the hand on a T-bar is named by its kind only" {
+    for (actor, web, word) in [(Option<freemix.protocol.Actor>.Some(.Automation(.Surface)), false, "surface"), (.Some(.Automation(.Vmix)), true, "vmix"), (.Some(.Automation(.Osc)), false, "osc"),
+        (.Some(.Automation(.Script(7))), false, "automation"), (.Some(.Person), true, "page"), (.Some(.Person), false, "person"), (.Some(.Agent), false, "agent"), (.None, false, "")] {
+        std.r#test.assert_eq("the hand", room_hand(freemix.control.BarHand { mix: 1, actor, web }), word)
+    }
+}

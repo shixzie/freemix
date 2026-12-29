@@ -1,0 +1,81 @@
+namespace freemix.replay
+
+priv fn rs_from(input: u64) -> ReelTimeline fails { ReelError } {
+    let reel = ReelTimeline.new(ReelFrameRate.new(30, 1)?)
+    ReelTimeline.push(mut reel, pr_clip(1, 1, 1, 1, 1, 0)?)?
+    ReelTimeline.push(mut reel, pr_clip(2, 2, 2, 1, 1, 0)?)?
+    reel.sound = .Some(.Input { input })
+    reel
+}
+
+test "reel sound: the media of the chosen input is kept until the export is done" {
+    let state = pr_state()?
+    let timeline = pr_timeline()?
+    let id = ExportJobId { value: 9 }
+    let reel = ReelTimeline.compile(rs_from(2)?, state.events)?
+    // The second clip is that input's own picture.
+    assert reel.clips[0].sound_angle == .Some(ev_cam(2)) && reel.clips[1].sound_angle.is_none()
+    assert reel.clips[0].sound_camera() == ev_cam(2) && reel.clips[1].sound_camera() == ev_cam(2)
+    RecordExportQueue.submit(mut state.exports, id, "out.mp4", reel, mut state.catalog, timeline)?
+    let _ = EventDatabase.remove_event(mut state.events, ev_event_id(1), mut state.catalog)?
+    let _ = EventDatabase.remove_event(mut state.events, ev_event_id(2), mut state.catalog)?
+    let _ = RollingSegmentCatalog.apply_retention(mut state.catalog, 100_000_000_000, ev_root_id(1), 0)?
+    // 1 and 6 have the pictures, 4 only the sound of the first clip.
+    let left = state.catalog.segments.map { s => s.id.value }
+    assert left == [1u64, 4, 6].to_vec()
+    let _ = RecordExportQueue.prepare(mut state.exports, id, 1_024, mut state.catalog, timeline)?
+    let _ = RecordExportQueue.commit(mut state.exports, id, 60, mut state.catalog)?
+    assert !RollingSegmentCatalog.segment_is_protected(state.catalog, ev_seg_id(4))
+}
+
+test "reel sound: an export is refused where the chosen sound has a hole or is still being written" {
+    let timeline = pr_timeline()?
+    let id = ExportJobId { value: 9 }
+    let state = pr_state()?
+    let reel = ReelTimeline.compile(rs_from(2)?, state.events)?
+    let at = 0u64
+    for i in 0..state.catalog.segments.len() { if state.catalog.segments[i].id == ev_seg_id(4) { at = i } }
+    state.catalog.segments[at].state = .Open
+    assert (try RecordExportQueue.submit(mut state.exports, id, "out.mp4", reel, mut state.catalog, timeline)) is .Err(.SegmentNotFinalized { segment, .. }) && segment == ev_seg_id(4)
+    let _ = state.catalog.segments.try_remove(at)
+    assert (try RecordExportQueue.submit(mut state.exports, id, "out.mp4", reel, mut state.catalog, timeline)) is .Err(.SoundGap { event, input }) && event == ev_event_id(1) && input == 2
+    assert state.exports.jobs.is_empty()
+    // Without that clip's sound nothing is missing.
+    let quiet = rs_from(2)?
+    quiet.clips[0].program_audio = false
+    RecordExportQueue.submit(mut state.exports, id, "out.mp4", ReelTimeline.compile(quiet, state.events)?, mut state.catalog, timeline)?
+}
+
+test "reel sound: the input must be an angle of every event whose clip has sound" {
+    let state = pr_state()?
+    for i in 0..state.events.events.len() { if state.events.events[i].id == ev_event_id(2) { state.events.events[i].angles = [ev_cam(2)] } }
+    assert (try ReelTimeline.compile(rs_from(1)?, state.events)) is .Err(.SoundNotInEvent { event, input }) && event == ev_event_id(2) && input == 1
+    let quiet = rs_from(1)?
+    quiet.clips[1].program_audio = false
+    let reel = ReelTimeline.compile(quiet, state.events)?
+    assert reel.clips[0].program_audio && !reel.clips[1].program_audio && reel.clips[1].sound_angle.is_none()
+    // Off needs no input at all.
+    quiet.sound = .Some(.Off)
+    for clip in ReelTimeline.compile(quiet, state.events)?.clips { assert !clip.program_audio && clip.sound_angle.is_none() }
+    quiet.sound = .Some(.Input { input: 0 })
+    assert (try quiet.validate()) is .Err(.InvalidSound)
+    // In an event from a recording session the same input is another camera.
+    let .Some(recorded) = recorded_camera(2) else { assert false; return }
+    let .Some(event) = EventDatabase.event(state.events, ev_event_id(1)) else { assert false; return }
+    assert event.camera_of(2) == .Some(ev_cam(2)) && event.camera_of(3).is_none()
+    event.angles = [ev_cam(1), recorded]
+    assert event.camera_of(2) == .Some(recorded)
+}
+
+test "reel sound: a reel without a choice keeps the bytes it was saved with" {
+    let reel = rs_from(2)?
+    reel.sound = .None
+    let state = pr_state()?
+    let text = std.json.encode(reel)
+    let built = std.json.encode(ReelTimeline.compile(reel, state.events)?)
+    assert !text.contains("\"sound\"") && !built.contains("sound_angle") && std.json.decode<ReelTimeline>(text)? == reel
+    reel.sound = .Some(.Input { input: 2 })
+    assert std.json.decode<ReelTimeline>(std.json.encode(reel))? == reel
+    let chosen = ReelTimeline.compile(reel, state.events)?
+    assert std.json.decode<CompiledReel>(std.json.encode(chosen))? == chosen
+}

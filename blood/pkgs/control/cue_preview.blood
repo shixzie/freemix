@@ -8,6 +8,7 @@ priv fn cue_wire_picture(p: freemix.engine.CuePicture) -> freemix.protocol.CueGo
     freemix.protocol.CueGoPicture {
         preview: cue_wire_input(p.preview), program: cue_wire_input(p.program),
         overlays: p.overlays.map { o => freemix.protocol.CueGoOverlay { channel: o.channel, input: snapshot_wire_input(o.input) } },
+        black: p.black,
     }
 }
 
@@ -15,9 +16,13 @@ priv fn cue_ran_step(show: freemix.engine.ShowState, ran: freemix.engine.CueRan,
     let row = show.cues[show.cue_list_index(ran.list)?].clone()
     let cue = row.saved?.cue(ran.cue)?
     if ran.step >= cue.actions.len() { return .None }
+    let channel: Option<u8> = match cue.actions[ran.step] {
+        .Overlay { channel, .. } | .OverlayOff { channel } => .Some(channel.to_u8()),
+        _ => .None,
+    }
     .Some(freemix.protocol.CueGoStep {
         in_frames: ran.frame.saturating_sub(frame), list: ran.list, cue: ran.cue, step: ran.step.to_u32(),
-        does: shortcut_public_step(cue.actions[ran.step]), input: cue_wire_input(ran.input),
+        does: shortcut_public_step(cue.actions[ran.step]), input: cue_wire_input(ran.input), channel,
     })
 }
 

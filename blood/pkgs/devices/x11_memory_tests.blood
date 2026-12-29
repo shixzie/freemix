@@ -1,0 +1,17 @@
+namespace freemix.devices
+
+test "x11 memory: a process that has the descriptor can neither shorten nor lengthen what we map" {
+    if !std.os.linux() { return }
+    // 1 is EPERM.
+    provide { PipewireSys } {
+        let fd = pipewire_memory(8_192)?
+        defer pipewire_close(fd)
+        for size in [0i64, 4_096, 16_384] { assert (try PipewireSys.pws_resize(fd, size)) is .Err(e) && e.code == 1 }
+        // Nor take the seal off.
+        assert (try PipewireSys.pws_control(fd, 1033, 8)) is .Err(e) && e.code == 1
+        let map = pipewire_map(fd, 0, 8_192, true)?
+        assert map.write(8_188, [1u8, 2, 3, 4]) && !map.write(8_189, [1u8, 2, 3, 4])
+        map.close()
+        assert !pipewire_unmapped().write(0, [1u8])
+    }
+}

@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-priv const LIGHTING_HELP: str = "  --lighting FILE                Local Art-Net and sACN grants for --native-media. Use a protected absolute\n                                JSON file outside projects. Omit to leave lighting off. Version 1 has rate\n                                (1–40 Hz), picture (program, preview, input:N, scene:N, mix:N, output:N)\n                                and ports. Each port names protocol ArtNet or Sacn, bind and peer (IPv4:port),\n                                receive and send. Send rows name universe, slots and pixels {slot,order,rect}.\n                                Order is Rgb, Grb or Rgbw. Supply a 16-byte cid for sACN output. Receive rows\n                                name universe and controls {channel,target}. Set channel.coarse or learn=true,\n                                plus optional fine. Targets include shortcut.N, mute.master, gain.strip.N and\n                                blackout. Blackout requires a live low channel to pass the picture. Missing\n                                pictures and shutdown send zero on the granted slots only.\n"
+priv const LIGHTING_HELP: str = "  --lighting FILE                Local Art-Net and sACN grants for --native-media. Use a protected absolute\n                                JSON file outside projects. Omit to leave lighting off. Version 1 has rate\n                                (1–40 Hz), picture (program, preview, input:N, scene:N, mix:N, output:N)\n                                and ports. Each port names protocol ArtNet or Sacn, bind and peer (IPv4:port),\n                                receive and send. Send rows name universe, slots and pixels {slot,order,rect}.\n                                Order is Rgb, Grb or Rgbw. Supply a 16-byte cid for sACN output. Receive rows\n                                name universe and controls {channel,target}. Set channel.coarse or learn=true,\n                                plus optional fine. A receive row with peers hears one to four desks by\n                                IPv4 address from any port, best first; multicast=true also joins its sACN\n                                group on the bind interface. Without peers only the port's peer is heard,\n                                address and port. polls names the broadcast address on which granted desks\n                                ask for an Art-Net reply. Targets include shortcut.N, mute.master, gain.strip.N and\n                                blackout. Blackout requires a live low channel to pass the picture. Missing\n                                pictures and shutdown send zero on the granted slots only.\n"
 
 priv fn checked_lighting_file(path: Option<str>, native: bool) -> Option<str> fails { freemix.daemon_arguments.ArgError } {
     if path is .Some(file) && (!native || !valid_data_feeds_path(file)) {
@@ -21,7 +21,10 @@ priv struct LightingFile {
 priv struct LightingGrant {
     protocol: freemix.network.LightingProtocol
     bind: str
-    peer: str
+    /// Where output goes, and the only source of a receive row without `peers`.
+    peer: str = ""
+    /// The broadcast address on which desks ask who is there. Nobody is answered without it.
+    polls: Option<str> = .None
     cid: Vec<u8> = []
     priority: u8 = 100
     receive: Vec<LightingInput> = []
@@ -31,6 +34,10 @@ priv struct LightingGrant {
 @derive(std.Json)
 priv struct LightingInput {
     universe: u64
+    /// The desks by address, best first, whatever port they send from.
+    peers: Vec<str> = []
+    /// Join the group of this universe on the interface of `bind`.
+    multicast: bool = false
     controls: Vec<LightingControl>
 }
 
@@ -58,11 +65,35 @@ priv enum LightingTarget {
 priv struct LightingDesk {
     receiver: freemix.network.LightingReceiver
     targets: Vec<LightingTarget>
+    /// Empty: only the port's `peer`, address and port.
+    peers: Vec<std.sys.Ipv4Addr> = []
+    group: Option<std.sys.SocketAddr> = .None
+    group_socket: Option<i32> = .None
+    shown: LightingShown = LightingShown {}
+    /// The last desk that was live, and how often another one followed it.
+    last: Option<u64> = .None
+    takeovers: u64 = 0
 }
 
 priv struct LightingPort {
     bind: std.sys.SocketAddr
+    /// Port zero when nothing needs it.
     peer: std.sys.SocketAddr
+    polls: Option<std.sys.SocketAddr> = .None
+    poll_socket: Option<i32> = .None
+    callers: Vec<LightingCaller> = []
+    seed: u64 = 0
+    answered: u64 = 0
+    count: LightingCount = LightingCount {}
+    /// The first desk that sent priorities for single channels, and whether it was told.
+    channel_priority: Option<std.sys.Ipv4Addr> = .None
+    channel_priority_told: bool = false
+    /// The first desk that broadcast its levels, and whether it was told.
+    broadcaster: Option<std.sys.Ipv4Addr> = .None
+    broadcaster_told: bool = false
+    /// All since the start that `count` no longer holds.
+    refused: u64 = 0
+    cuts: u64 = 0
     protocol: freemix.network.LightingProtocol
     cid: Vec<u8>
     priority: u8
@@ -82,6 +113,9 @@ priv struct LightingLaunch {
 }
 
 priv const LIGHTING_MAX_UNIVERSES: u64 = 8
+priv const LIGHTING_MAX_PEERS: u64 = 4
+/// The port of every sACN group.
+priv const SACN_PORT: u16 = 5568
 
 priv struct LightingLimits {
     channels: u64 = freemix.automation.SURFACE_GAINS_PER_FRAME
@@ -117,11 +151,39 @@ priv fn lighting_target(name: str) -> Option<LightingTarget> {
     match freemix.automation.surface_action(name)? {
         .Mute(fader) => .Some(.Mute(fader)),
         .Shortcut(id) => .Some(.Shortcut(id)),
-        .Replay(_) | .Visual(_) => .None,
+        .Replay(_) | .Visual(_) | .Camera { .. } => .None,
     }
 }
 
-priv fn lighting_desk(row: LightingInput, protocol: freemix.network.LightingProtocol, mut left: LightingLimits)
+/// A desk by its address alone.
+priv fn lighting_peers(rows: [str], bind: std.sys.SocketAddr) -> Vec<std.sys.Ipv4Addr> fails { MediaError } {
+    if rows.len() > LIGHTING_MAX_PEERS { fail lighting_error("grant at most four peers for one universe") }
+    let out: Vec<std.sys.Ipv4Addr> = []
+    for row in rows {
+        let at = freemix.automation.surface_address("${row}:1", false) ?? fail lighting_error("peers are unicast IPv4 addresses without a port")
+        let .V4 { ip, .. } = at else { fail lighting_error("peers are unicast IPv4 addresses without a port") }
+        if out.contains(ip) { fail lighting_error("duplicate peer of one universe") }
+        if surface_is_local(at) != surface_is_local(bind) { fail lighting_error("peer crosses the loopback boundary") }
+        out.push(ip)
+    }
+    move out
+}
+
+priv fn lighting_group(universe: u64) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_bits(0xEFFF_0000 | universe.to_u32()), port: SACN_PORT }
+}
+
+/// Where polls are broadcast to. It is only listened to.
+priv fn lighting_polls(text: str, bind: std.sys.SocketAddr) -> std.sys.SocketAddr fails { MediaError } {
+    let at = freemix.automation.surface_address("${text}:${bind.port()}", true) ?? fail lighting_error("polls needs an IPv4 broadcast address without a port")
+    let .V4 { ip, .. } = at else { fail lighting_error("polls needs an IPv4 broadcast address without a port") }
+    if (ip.bits() >> 28) == 14 || at == bind || surface_is_local(at) != surface_is_local(bind) {
+        fail lighting_error("polls needs the broadcast address of the network that bind is in")
+    }
+    at
+}
+
+priv fn lighting_desk(row: LightingInput, protocol: freemix.network.LightingProtocol, bind: std.sys.SocketAddr, mut left: LightingLimits)
     -> LightingDesk fails { MediaError } {
     if row.controls.len() > left.channels { fail lighting_error("too many controls") }
     left.channels -= row.controls.len()
@@ -134,7 +196,13 @@ priv fn lighting_desk(row: LightingInput, protocol: freemix.network.LightingProt
     let receiver = freemix.network.LightingReceiver.new(protocol, row.universe, channels) catch {
         _ => fail lighting_error("invalid receive universe or channel assignment")
     }
-    LightingDesk { receiver, targets }
+    let peers = lighting_peers(row.peers, bind)?
+    let desk = LightingDesk { receiver, targets, peers }
+    if row.multicast {
+        if protocol != .Sacn || desk.peers.is_empty() { fail lighting_error("multicast is for sACN universes with peers") }
+        desk.group = .Some(lighting_group(row.universe))
+    }
+    move desk
 }
 
 priv fn lighting_patch(out: LightingOutput, protocol: freemix.network.LightingProtocol, dims: freemix.types.VideoDimensions,
@@ -155,7 +223,18 @@ priv fn lighting_dimensions(dims: freemix.types.VideoDimensions) -> bool {
 priv fn lighting_port(grant: LightingGrant, dims: freemix.types.VideoDimensions, mut left: LightingLimits)
     -> LightingPort fails { MediaError } {
     let bind = freemix.automation.surface_address(grant.bind, false) ?? fail lighting_error("bind needs a unicast IPv4 address and port")
-    let peer = freemix.automation.surface_address(grant.peer, false) ?? fail lighting_error("peer needs a unicast IPv4 address and port")
+    let needed = !grant.send.is_empty()
+    let listed = false
+    for row in grant.receive { if row.peers.is_empty() { needed = true } else { listed = true } }
+    let peer = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }
+    if needed {
+        peer = freemix.automation.surface_address(grant.peer, false) ?? fail lighting_error("peer needs a unicast IPv4 address and port")
+    } else if grant.peer != "" { fail lighting_error("peer is not used, because the port sends nothing and every universe has peers") }
+    let polls: Option<std.sys.SocketAddr> = .None
+    if grant.polls is .Some(text) {
+        if grant.protocol != .ArtNet || !listed { fail lighting_error("polls is for Art-Net universes with peers") }
+        polls = .Some(lighting_polls(text, bind)?)
+    }
     let count = grant.receive.len() + grant.send.len()
     if count == 0 || count > left.universes { fail lighting_error("grant one to eight universes across all ports") }
     left.universes -= count
@@ -169,14 +248,14 @@ priv fn lighting_port(grant: LightingGrant, dims: freemix.types.VideoDimensions,
     for row in grant.receive {
         if seen.contains(row.universe) { fail lighting_error("duplicate universe on one port") }
         seen.push(row.universe)
-        desks.push(lighting_desk(row, grant.protocol, mut left)?)
+        desks.push(lighting_desk(row, grant.protocol, bind, mut left)?)
     }
     for out in grant.send {
         if seen.contains(out.universe) { fail lighting_error("duplicate universe on one port") }
         seen.push(out.universe)
         lighting_patch(out, grant.protocol, dims, mut left)?
     }
-    LightingPort { bind, peer, protocol: grant.protocol, cid: grant.cid.clone(), priority: grant.priority, desks, sends: grant.send.clone() }
+    LightingPort { bind, peer, polls, protocol: grant.protocol, cid: grant.cid.clone(), priority: grant.priority, desks, sends: grant.send.clone() }
 }
 
 priv fn lighting_plan(doc: LightingFile, project: freemix.model.Project, own: [u16], machine: Option<Vec<std.sys.Ipv4Addr>>)
@@ -194,7 +273,14 @@ priv fn lighting_plan(doc: LightingFile, project: freemix.model.Project, own: [u
         reserved.push(port.bind.port())
         plan.ports.push(move port)
     }
+    let groups: Vec<std.sys.SocketAddr> = []
     for port in plan.ports {
+        for desk in port.desks {
+            let .Some(group) = desk.group else { continue }
+            if groups.contains(group) { fail lighting_error("a universe can join its group on one port only") }
+            groups.push(group)
+        }
+        if port.peer.port() == 0 { continue }
         if surface_reaches_daemon(port.peer, reserved, machine) || surface_is_local(port.bind) != surface_is_local(port.peer) {
             fail lighting_error("peer reaches a local listener or crosses the loopback boundary")
         }

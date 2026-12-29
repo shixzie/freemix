@@ -1,0 +1,52 @@
+namespace freemix_cli_main
+
+priv fn lan_report() -> freemix.protocol.LiveLanStatus {
+    freemix.protocol.LiveLanStatus {
+        state: .Live, url: "http://192.168.1.20:8080/", viewers: 2, egress_kbps: 5_900,
+        load: .Some(freemix.protocol.LiveLanLoad {
+            window_ms: 10_000, sent_kbps: 6_020, planned_seat_kbps: 4_128, planned_full_kbps: 8_256, turned_away: 14,
+            viewers: [
+                freemix.protocol.LiveLanViewer { number: 3, sent_kbps: 4_110, skipped: 0, quiet_ms: 210 },
+                freemix.protocol.LiveLanViewer { number: 7, sent_kbps: 1_910, skipped: 9, quiet_ms: 3_400 },
+            ],
+        }),
+    }
+}
+
+test "livelan load: status prints the old keys first, then the figures, and a line for each viewer" {
+    let settings = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true }
+    let status = RemoteStatus {
+        show: "S", revision: 1, live_lan: .Some(RemoteLiveLanRow { settings, runtime: .Some(lan_report()) }),
+        recorders: [], streams: [], next_undo: .None, next_redo: .None,
+    }
+    let text = remote_status_text(status)
+    assert text.contains("pin=set state=live viewers=2 egress_kbps=5900 url=http://192.168.1.20:8080/ sent_kbps=6020 window_ms=10000 planned_seat_kbps=4128 planned_full_kbps=8256 turned_away=14\n")
+    assert text.contains("\nlive-lan viewer 3 sent_kbps=4110 skipped=0 quiet_ms=210\nlive-lan viewer 7 sent_kbps=1910 skipped=9 quiet_ms=3400\n")
+}
+
+test "livelan load: agents read it in outputs.get, without the address of the page" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    s.live_lan = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true }
+    let missing = agent_output_data(s, RemoteReports { live_lan: .None, recorders: [], streams: [], seen: false })?
+    assert missing.get("liveLan")?.get("state")? is .Null && missing.get("liveLan")?.get("load")? is .Null
+    let data = agent_output_data(s, RemoteReports { live_lan: .Some(lan_report()), recorders: [], streams: [], seen: true })?
+    let load = data.get("liveLan")?.get("load")?
+    assert load.get("sentKbps")?.as_u64() == .Some(6_020) && load.get("plannedFullKbps")?.as_u64() == .Some(8_256)
+    assert load.get("turnedAway")?.as_u64() == .Some(14) && load.get("viewers")?.at(1)?.get("skipped")?.as_u64() == .Some(9)
+    assert !data.encode().contains("192.168")
+    assert agt_shown("outputs.get", data) == data.encode()
+}
+
+test "livelan load: agents are offered no more viewers than the daemon takes" {
+    let found = 0u64
+    for spec in agent_catalogue() {
+        if spec.path != "outputs.setLiveLan" { continue }
+        for p in spec.params {
+            if p.name != "maxViewers" { continue }
+            found += 1
+            assert p.kind is .Int { low, high } && low == 1 && high == 32
+        }
+    }
+    assert found == 1
+}

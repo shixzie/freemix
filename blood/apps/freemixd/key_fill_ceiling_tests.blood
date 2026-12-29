@@ -1,0 +1,32 @@
+namespace freemixd_main
+
+priv fn kfc_key(kind: freemix.live_sink.SinkCeilingKind, number: u64 = 0) -> Option<freemix.live_sink.SinkCeilingKey> {
+    .Some(freemix.live_sink.SinkCeilingKey { kind, number })
+}
+
+test "key fill: both files keep the ceiling of recordings, and later takes too" {
+    let p = kf_project()?
+    p.output_ceilings = [freemix.model.OutputCeiling { kind: .Stream, millidb: .Some(-2_000) }, freemix.model.OutputCeiling { kind: .Recording, millidb: .Some(-3_000) },
+        freemix.model.OutputCeiling { kind: .Recording, number: .Some(1), millidb: .Some(-9_000) }].to_vec()
+    let .Some(plan) = plan_key_fill(p, kf_config(p), kf_files(p), [], [], IsoReserved {})? else { return assert false }
+    for spec in [plan.fill.clone(), plan.key.clone(), kf_take_spec(plan.fill, 2), kf_take_spec(plan.key, 2)] {
+        // Not that of recorder 1, whose number a file here does not have.
+        assert spec.ceiling_millidb == .Some(-3_000) && spec.ceiling_for == kfc_key(.Recording)
+    }
+}
+
+test "key fill: a stream keeps its own ceiling before that of all streams, and off is a ceiling of its own" {
+    let p = kf_project()?
+    p.output_ceilings = [freemix.model.OutputCeiling { kind: .Recording, millidb: .Some(-3_000) }, freemix.model.OutputCeiling { kind: .Stream, millidb: .Some(-2_000) },
+        freemix.model.OutputCeiling { kind: .Stream, number: .Some(6), millidb: .Some(-6_000) }].to_vec()
+    let .Some(plan) = plan_key_fill(p, kf_config(p), kf_streams(p), [], [], IsoReserved {})? else { return assert false }
+    assert plan.fill.ceiling_millidb == .Some(-2_000) && plan.fill.ceiling_for == kfc_key(.Stream, 5)
+    assert plan.key.ceiling_millidb == .Some(-6_000) && plan.key.ceiling_for == kfc_key(.Stream, 6)
+    p.output_ceilings[2].millidb = .None
+    let .Some(off) = plan_key_fill(p, kf_config(p), kf_streams(p), [], [], IsoReserved {})? else { return assert false }
+    assert off.fill.ceiling_millidb == .Some(-2_000) && off.key.ceiling_millidb.is_none() && off.key.ceiling_for == kfc_key(.Stream, 6)
+    // Without a row there is none, but a later one finds both.
+    p.output_ceilings = []
+    let .Some(bare) = plan_key_fill(p, kf_config(p), kf_streams(p), [], [], IsoReserved {})? else { return assert false }
+    assert bare.fill.ceiling_millidb.is_none() && bare.fill.ceiling_for == kfc_key(.Stream, 5) && bare.key.ceiling_for == kfc_key(.Stream, 6)
+}

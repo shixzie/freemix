@@ -16,7 +16,7 @@ priv fn issue(line: u64, detail: str, problem: IsfProblem = .Invalid) -> IsfIssu
     IsfIssue { problem, line, detail: detail.clone() }
 }
 
-// Preserve the location of every member, including repeated names in different inputs.
+// Preserve the location of every member, including repeated names. `isf_fields` judges those.
 // This cursor only indexes containers; the Blood JSON decoder reads scalar values.
 priv struct IsfNode { key: str, line: u64, raw: str, children: Vec<u64> = [] }
 priv struct IsfIndex { nodes: Vec<IsfNode> = [], at: u64 = 0, line: u64 = 1 }
@@ -58,7 +58,6 @@ priv fn IsfIndex.container(mut j: IsfIndex, b: [u8], id: u64, c: u8, depth: u64)
     let close: u8 = if c == '{' { '}' } else { ']' }
     j.space(b)
     if j.consume(b, close) { return }
-    let names: Map<str, bool> = Map.new()
     loop {
         j.space(b)
         let here = j.line
@@ -66,8 +65,6 @@ priv fn IsfIndex.container(mut j: IsfIndex, b: [u8], id: u64, c: u8, depth: u64)
         if c == '{' {
             name = j.quoted(b)?
             if name.len() > 64 { fail issue(here, "header key exceeds 64 bytes", .Limit) }
-            if names.contains(name) { fail issue(here, "duplicate key ${name}") }
-            names.insert(name.clone(), true)
             j.space(b)
             if !j.consume(b, ':') { fail issue(j.line, "expected colon") }
         }
@@ -115,11 +112,31 @@ priv fn isf_required(j: IsfIndex, id: u64, key: str) -> u64 fails { IsfIssue } {
     isf_member(j, id, key) ?? { fail issue(j.nodes[id].line, "missing ${key}") }
 }
 
+/// Text for people. Repeating it changes nothing in the picture, and published files do.
+priv fn isf_remark(key: str) -> bool {
+    key == "DESCRIPTION" || key == "CREDIT" || key == "CATEGORIES" || key == "VSN" || key == "IDENTITY"
+}
+
+/// A field that decides something may be there once only. Others are for `isf_unused`.
 priv fn isf_fields(j: IsfIndex, id: u64, known: [str]) fails { IsfIssue } {
     if j.nodes[id].raw != "{}" { fail issue(j.nodes[id].line, "expected an object") }
+    let seen: Vec<str> = []
     for child in j.nodes[id].children {
-        let n = j.nodes[child]
-        if !(known.any { k => k == n.key }) { fail issue(n.line, "unsupported field ${n.key}", .Unsupported) }
+        let key = j.nodes[child].key.clone()
+        if isf_remark(key) || !(known.any { k => k == key }) { continue }
+        if seen.any({ k => k == key }) { fail issue(j.nodes[child].line, "duplicate key ${key}") }
+        seen.push(key)
+    }
+}
+
+pub const MAX_ISF_IGNORED: u64 = 32
+
+/// ISF is open for more fields. Name each one that has no effect here, with its line, instead of refusing the file.
+priv fn isf_unused(j: IsfIndex, id: u64, known: [str], mut out: Vec<str>) {
+    for child in j.nodes[id].children {
+        let key = j.nodes[child].key.clone()
+        if isf_remark(key) || (known.any { k => k == key }) || out.len() >= MAX_ISF_IGNORED { continue }
+        out.push("${key} (line ${j.nodes[child].line})")
     }
 }
 
@@ -140,7 +157,11 @@ priv fn isf_text(j: IsfIndex, id: u64, limit: u64 = 256) -> str fails { IsfIssue
 
 priv fn isf_flag(j: IsfIndex, id: u64) -> bool fails { IsfIssue } {
     let n = j.nodes[id]
-    if (n.key == "PERSISTENT" || n.key == "FLOAT") && (n.raw == "0" || n.raw == "1") { return n.raw == "1" }
+    // Published files write 0, 1, 0.0 and 1.0. For a pass the format allows any positive number.
+    if (try std.json.decode<f64>(n.raw)) is .Ok(number) {
+        if number == 0.0 || number == 1.0 { return number == 1.0 }
+        if number > 0.0 && (n.key == "PERSISTENT" || n.key == "FLOAT") { return true }
+    }
     std.json.decode<bool>(n.raw) catch { _ => fail issue(n.line, "expected boolean for ${n.key}") }
 }
 
@@ -154,6 +175,7 @@ priv fn isf_identifier(j: IsfIndex, id: u64, mut names: Map<str, bool>) -> str f
 priv fn check_isf_name(name: str, line: u64, mut names: Map<str, bool>) fails { IsfIssue } {
     if name.is_empty() || name.starts_with("gl_") || name.contains("__") { fail issue(line, "invalid shader name") }
     for reserved in ["TIME", "TIMEDELTA", "DATE", "FRAMEINDEX", "PASSINDEX", "RENDERSIZE", "isf_FragNormCoord", "main",
+        "isf_vertShaderInit", "vv_FragNormCoord", "vv_vertShaderInit",
         "freemix_Level", "freemix_Envelope", "freemix_Bands", "freemix_Onset", "freemix_FragColor"] {
         if name == reserved { fail issue(line, "reserved name ${name}") }
     }
@@ -172,9 +194,45 @@ pub struct IsfPlan {
     pub imports: Vec<IsfImport>
     pub passes: Vec<IsfPass>
     pub target_bytes: u64
+    /// The part of `target_bytes` for the output, where the last pass draws into a target of its own.
+    priv output_bytes: u64 = 0
+    /// Fields that have no effect here, each with its line.
+    pub ignored: Vec<str> = []
     /// Offset immediately after the closing comment, and its one-based line in the original source.
     pub body_offset: u64
     pub body_line: u64
+}
+
+/// Everything in a checked header that the reader does not use.
+priv fn isf_ignored(j: IsfIndex, root: u64) -> Vec<str> fails { IsfIssue } {
+    let out: Vec<str> = []
+    isf_unused(j, root, HEADER_FIELDS, mut out)
+    if isf_member(j, root, "INPUTS") is .Some(list) {
+        for id in isf_array(j, list, 64)? {
+            let spelling = isf_text(j, isf_required(j, id, "TYPE")?)?
+            isf_unused(j, id, input_fields(spelling), mut out)
+        }
+    }
+    if isf_member(j, root, "PASSES") is .Some(list) {
+        for id in isf_array(j, list, 16)? { isf_unused(j, id, PASS_FIELDS, mut out) }
+    }
+    if isf_member(j, root, "IMPORTED") is .Some(list) {
+        for id in j.nodes[list].children { isf_unused(j, id, ["PATH"], mut out) }
+    }
+    out
+}
+
+priv const HEADER_FIELDS: [str; 4] = ["ISFVSN", "INPUTS", "PASSES", "IMPORTED"]
+
+/// "2", "2.0" or "2.1.1". One published file has the bare number.
+priv fn isf_two(j: IsfIndex, id: u64) -> bool fails { IsfIssue } {
+    let raw = j.nodes[id].raw.clone()
+    let text = if raw.starts_with("2") { raw } else { isf_text(j, id)? }
+    if text == "2" { return true }
+    if !text.starts_with("2.") || text.ends_with(".") { return false }
+    let b = std.bytes.of_str(text)
+    for i in 0..b.len() { if b[i] != '.' && (b[i] < '0' || b[i] > '9') { return false } }
+    true
 }
 
 pub fn parse_isf(source: str, width: u64, height: u64) -> IsfPlan fails { IsfIssue } {
@@ -199,10 +257,10 @@ pub fn parse_isf(source: str, width: u64, height: u64) -> IsfPlan fails { IsfIss
     j.space(header)
     if j.at != end { fail issue(j.line, "extra text after header object") }
     if source[end + 2..source.len()].trim().is_empty() { fail issue(j.line, "missing shader body") }
-    isf_fields(j, root, ["ISFVSN", "DESCRIPTION", "CREDIT", "CATEGORIES", "INPUTS", "PASSES", "IMPORTED"])?
-    let version = isf_required(j, root, "ISFVSN")?
-    let v = isf_text(j, version)?
-    if v != "2" && v != "2.0" { fail issue(j.nodes[version].line, "expected ISF 2", .Unsupported) }
+    isf_fields(j, root, HEADER_FIELDS)?
+    // The format says that a file without it was written for ISF 1.
+    let .Some(version) = isf_member(j, root, "ISFVSN") else { fail issue(root_line, "missing ISFVSN: this is an ISF 1 file", .Unsupported) }
+    if !isf_two(j, version)? { fail issue(j.nodes[version].line, "expected ISF 2", .Unsupported) }
     for key in ["CREDIT", "DESCRIPTION"] { if isf_member(j, root, key) is .Some(id) { let _ = isf_text(j, id, 2048)? } }
     if isf_member(j, root, "CATEGORIES") is .Some(id) { for category in isf_array(j, id, 16)? { let _ = isf_text(j, category)? } }
     let names: Map<str, bool> = Map.new()
@@ -212,5 +270,6 @@ pub fn parse_isf(source: str, width: u64, height: u64) -> IsfPlan fails { IsfIss
     }
     let imports = isf_imports(j, root, mut names)?
     let (passes, target_bytes) = isf_passes(j, root, width, height, inputs, mut names)?
-    IsfPlan { inputs, imports, passes, target_bytes, body_offset: end + 2, body_line: j.line }
+    let output_bytes = if passes[passes.len() - 1].target.is_some() { width * height * 4 } else { 0u64 }
+    IsfPlan { inputs, imports, passes, target_bytes, output_bytes, ignored: isf_ignored(j, root)?, body_offset: end + 2, body_line: j.line }
 }

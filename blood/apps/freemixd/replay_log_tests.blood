@@ -1,0 +1,27 @@
+namespace freemixd_main
+
+test "replay roots: the log says what else lies in a camera directory, and once why a camera is not recorded" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/disk/lost+found")?
+        let c = freemix.live_replay.LiveReplayConfig {
+            store: freemix.replay_io.ReplayStoreConfig {
+                dir: "/store", cameras: [replay_camera(3)], max_bytes: 1_000_000, segment_bytes: 400_000,
+                camera_dirs: [freemix.replay_io.ReplayCameraDir { camera: replay_camera(3), dir: "/disk" }]
+            }
+            export: freemix.replay_io.ReplayExportSettings { width: 64, height: 48 }
+            export_dir: "/out", fps_num: 30, fps_den: 1
+        }
+        let mount = freemix.replay_io.mount_replay(c.store)?.report
+        provide { freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+            freemix.live_replay.ReplayFeed.publish(freemix.live_replay.ReplayView { mount: .Some(mount) })
+            freemix.live_replay.ReplayFeed.enter(.Running)
+            assert replay_ready()
+            // A camera that stopped is named with its reason, once.
+            for _ in 0..3 { freemix.live_replay.ReplayFeed.fault("input 3 is not recorded for replay") }
+            tell_replay_lines(freemix.live_replay.ReplayDesk.take_faults())
+            tell_replay_lines(freemix.live_replay.ReplayDesk.take_faults())
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "replay camera directory, left alone: input 3: lost+found\nfreemixd: replay: input 3 is not recorded for replay\n"
+    }
+}

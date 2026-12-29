@@ -1,0 +1,42 @@
+namespace freemix.control
+
+priv fn crc_long(last: str) -> str {
+    let out = ""
+    for _ in 0..4_096 { out.push("a") }
+    "${out}${last}"
+}
+
+test "credit roll: a client reads both kinds of roll and puts them back unchanged" {
+    let (show, first) = tdc_show(.NewsTicker)
+    let .Some(record) = first else { assert false; return }
+    for roll in [freemix.model.SavedDesignRoll { once: false }, freemix.model.SavedDesignRoll { once: true }] {
+        for element in mut record.elements {
+            if element.kind.clone() is .Ticker { field, speed, gap_px, starts_at_ms, .. } {
+                element.kind = .Ticker { field, right: false, speed, gap_px, starts_at_ms, roll: .Some(roll) }
+            }
+        }
+        let (sheet, _) = tdc_read(show, .Some(record.clone()))
+        assert sheet.is_complete()
+        let edits: Vec<freemix.protocol.WireDesignEdit> = []
+        for e in sheet.elements { if e.kind is .Ticker { roll: .Some(r), .. } && r.once == roll.once { edits.push(.PutElement { element: e.clone() }) } }
+        assert edits.len() == 1
+        let .Ok(.Put { design, .. }) = title_design_plan(show, tdc_caller(.Graphics, false), 7, .Some(7), tdc_edit(edits), .Some(record.clone())) else {
+            assert false
+            return
+        }
+        assert freemix.engine.live_title_design(record) == .Some(design)
+    }
+}
+
+test "title text: a value and a default over the limit are refused with the limit in the sentence" {
+    let show = tk_show()
+    assert tk_refusal(show, tk_edit(0, .OffAir, 1, crc_long("")), false).is_empty()
+    for web in [false, true] {
+        let .Err(why) = title_plan(show, tk_edit(0, .OffAir, 1, crc_long("a")), web) else { assert false; return }
+        assert why.issue == "text_too_long" && why.field == "fields" && why.message.contains("at most 4096 characters")
+    }
+    let (designed, record) = tdc_show(.LowerThird)
+    let put = tdc_edit([.PutField { field: freemix.protocol.WireDesignField { id: 1, name: "Name", exposed: true, value: .Text { text: crc_long("a") } } }])
+    let .Err(why) = title_design_plan(designed, tdc_caller(.Graphics, false), 7, .Some(7), put, record) else { assert false; return }
+    assert why.issue == "text_too_long" && why.message.contains("at most 4096 characters")
+}

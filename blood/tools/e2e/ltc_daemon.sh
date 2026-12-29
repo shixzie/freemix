@@ -8,6 +8,6 @@ need_binary freemixd
 need_binary freemix-cli
 LTC_TOOLS=${LTC_TOOLS:-/root/ltc-tools/bin}
 export LTC_TOOLS
-[ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || sh tools/e2e/ltc_tools.sh || fail "ltcgen and ltcdump cannot be built"
+[ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || sh tools/e2e/ltc_tools.sh || exit $?
 [ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || fail "ltcgen and ltcdump are not in $LTC_TOOLS"
 python3 -B tools/e2e/ltc_daemon.py "$@"

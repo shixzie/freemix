@@ -15,9 +15,10 @@ test "color keys: key text takes #RRGGBBAA and comes back exactly" {
         "5,#FF0000FF,0;5,#FF0000FF,0", "3600001,#FF0000FF,0", "0,,0"] {
         assert pck_points(title, "FillColor", keys).is_none()
     }
-    // Numbers are as strict as before.
-    for keys in ["0,#FF0000FF,0", "0,0,20"] { assert pck_points(title, "OffsetX", keys).is_none() && pck_points(scene, "x", keys).is_none() }
-    assert pck_points(scene, "x", "0,0,1").is_none() && !scene.has_property("FillColor") && !title.has_property("key_color")
+    // Numbers take no color. Those of a title may not hold; those of a scene may.
+    for keys in ["0,#FF0000FF,0", "0,0,20"] { assert pck_points(title, "OffsetX", keys).is_none() }
+    for keys in ["0,#FF0000FF,0", "0,0,21"] { assert pck_points(scene, "x", keys).is_none() }
+    assert pck_points(scene, "x", "0,0,20").is_some() && !scene.has_property("FillColor") && !title.has_property("key_color")
     let long: Vec<AnimationKey> = []
     for i in 0..1_024u32 { long.push(AnimationKey { time: i, value: 0, curve: 20, color: .Some(0xFFFFFFFF) }) }
     assert pck_points(title, "FillColor", pack_animation_keys(long)) == .Some(long.clone())

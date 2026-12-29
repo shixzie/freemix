@@ -348,10 +348,10 @@ priv fn paint_clock_tempo(mut p: ClockPagePane, s: ClockPageState) needs { Outpu
     if s.sheet != .Tempo { return }
     put(mut p.tempo, clock_beat_readout(s).pick(p.lang))
     put(mut p.source, clock_beat_source(s).pick(p.lang))
-    put(mut p.syntax, "20–300 BPM    beats=1–16    bars=1–64    midi=in | out | off")
+    put(mut p.syntax, if s.tempo_conflict { clock_tempo_elsewhere(s).pick(p.lang) } else { "20–300 BPM    beats=1–16    bars=1–64    midi=in | out | off" })
     put_field(p.setup, s.tempo_text)
     p.setup_shown = exact_text(p.setup)
-    OutputKit.enable(p.setup, clock_page_edits(s.role))
+    OutputKit.enable(p.setup, clock_page_edits(s.role) && !s.tempo_conflict)
     put(mut p.pending, clock_launch_readout(s).pick(p.lang))
     put_field(p.launch, s.launch_text)
     p.launch_shown = exact_text(p.launch)

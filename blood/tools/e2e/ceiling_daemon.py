@@ -65,7 +65,7 @@ def run(name, sounds, limit=None, forget=False, file="take.mp4", more=()):
     with open(show + "/project.json") as f:
         whole = json.load(f)
     p = whole["project"]
-    check("%s: a new show has a ceiling for streams, recordings and replay clips" % name, len(p.get("output_ceilings", [])) == 3, p.get("output_ceilings"))
+    check("%s: a new show has a ceiling for streams, recordings, replay clips and both sound devices" % name, len(p.get("output_ceilings", [])) == 5, p.get("output_ceilings"))
     if forget:
         del p["output_ceilings"]
     one = next(i for i in p["inputs"] if i["id"]["value"] == 1)

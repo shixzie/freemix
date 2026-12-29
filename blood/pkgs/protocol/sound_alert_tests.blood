@@ -1,0 +1,11 @@
+namespace freemix.protocol
+
+test "sound alert: only a stopped sound with the value of a slow show blames the frame rate, and both values raise it" {
+    let alert = HealthAlert { rule: .SoundStopped, severity: .Critical, since_ms: 1, value_milli: .Some(SOUND_STOPPED_SLOW_SHOW), acknowledged_until_ms: .None }
+    assert alert.slow_show()
+    for other in [HealthAlert { value_milli: .Some(SOUND_STOPPED_STAGE), ..alert }, HealthAlert { value_milli: .None, ..alert }, HealthAlert { rule: .FramesDropped, ..alert }] {
+        assert !other.slow_show()
+    }
+    let first = default_alert_rule(.SoundStopped).trigger_milli
+    assert SOUND_STOPPED_STAGE >= first && SOUND_STOPPED_SLOW_SHOW >= first
+}

@@ -9,6 +9,15 @@ MODULES = os.environ["FM_MODULES"]
 TITLE, CUTTER, BOMB, LAPS, SPIN = 11, 12, 13, 15, 21      # script numbers; wasm_load.py uses SPIN and the seven after it
 
 
+ENDS = "done", "failed", "stopped"
+
+
+def ended(log):
+    """Whether the log, as log_of gives it, says how the last run in it ended."""
+    last = max((i for i, (kind, _) in enumerate(log) if kind == "started"), default=0)
+    return any(kind in ENDS for kind, _ in log[last:])
+
+
 def passed(text): print("PASS " + text, flush=True)
 
 
@@ -54,6 +63,15 @@ class Show(Daemon):
             rows += page["lines"]
             if not page["more"]: return [(r["kind"], r["text"]) for r in rows]
             after = page["lines"][-1]["line"]
+
+    def ended_log(self, script, seconds=40):
+        """The log of a script once it says how the last run ended. The state is there at once, that line only when
+        the disk has the end: whoever judges how a run ended reads the log with this."""
+        end = time.monotonic() + seconds
+        while not ended(log := self.log_of(script)):
+            expect(time.monotonic() < end, "in %d s the log of script %s does not say how its run ended: %s" % (seconds, script, log[-5:]))
+            time.sleep(0.05)
+        return log
 
     def row(self, script):
         for row in self.asked("scripts")["rows"]:
@@ -228,9 +246,10 @@ def from_catalogue(show):
     about, example = schema["properties"]["wat"]["description"], schema["examples"][0]
     # "(INPUT, i64, TEXT): title_text[edit]; ..." gives the type of each host function.
     types = {}
-    for shape, answer, names in re.findall(r"\(([^()]*)\)( \(result i32\))?: ([a-z_\[\] ]+)", about.split("Functions by parameters: ")[1].split(". Limits")[0]):
+    for shape, answer, names in re.findall(r"\(([^()]*)\)( \(result i32\))?: ([a-z_\[\] ]+)", about.split(". Limits")[0]):
         words = [w for part in shape.split(", ") if part for w in (["i64"] if part == "i64" else ["i32", "i32"])]
         for name in names.split(): types[name.split("[")[0]] = (" (param %s)" % " ".join(words) if words else "") + answer
+    expect({"title_text", "program_input", "log"} <= set(types), "the catalogue gives no types for these functions: %s" % about)
     space = re.search(r'\(import "(\w+)"', about).group(1)
     use = lambda *names: "".join('  (import "%s" "%s" (func $%s%s))\n' % (space, n, n, types[n]) for n in names)
     says = "On air: input "
@@ -356,7 +375,7 @@ def main():
     show.script("script", "create", "--wasm", module("bomb"), str(BOMB), "Bomb")
     show.script("script", "run", str(BOMB))
     show.until("the bomb fails", lambda: show.run_state(BOMB) == "faulted")
-    log = show.log_of(BOMB)
+    log = show.ended_log(BOMB)
     expect(("said", "pages 16") in log and log[-1][0] == "failed" and "out of bounds" in log[-1][1], "log of the bomb: %s" % log)
     passed("a memory bomb gets 16 pages and fails: " + log[-1][1])
 
@@ -364,7 +383,7 @@ def main():
     show.script("script", "create", "--wasm", module("spin"), str(SPIN), "Spin")
     show.script("script", "run", str(SPIN))
     show.until("the endless loop ends", lambda: show.run_state(SPIN) == "faulted", 60)
-    log = show.log_of(SPIN)
+    log = show.ended_log(SPIN)
     expect(log[-1][0] == "failed" and "without a wait" in log[-1][1], "log of an endless loop: %s" % log)
     passed("an endless loop is ended by its budget: " + log[-1][1])
 

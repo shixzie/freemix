@@ -10,9 +10,9 @@ need_binary freemix-cli
 LTC_TOOLS=${LTC_TOOLS:-/root/ltc-tools/bin}
 MTC_TOOLS=${MTC_TOOLS:-/root/mtc-tools/lib}
 export LTC_TOOLS MTC_TOOLS
-[ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || sh tools/e2e/ltc_tools.sh || fail "ltcgen and ltcdump cannot be built"
+[ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || sh tools/e2e/ltc_tools.sh || exit $?
 [ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || fail "ltcgen and ltcdump are not in $LTC_TOOLS"
-[ -f "$MTC_TOOLS/mtc_reference.py" ] || sh tools/e2e/mtc_tools.sh || fail "the MIDI timecode reference cannot be installed"
+[ -f "$MTC_TOOLS/mtc_reference.py" ] || sh tools/e2e/mtc_tools.sh || exit $?
 [ -f "$MTC_TOOLS/mtc_reference.py" ] || fail "the MIDI timecode reference is not in $MTC_TOOLS"
 if [ -e /proc/asound ]; then echo "  this kernel has ALSA; the script still uses its own devices"; else echo "  this kernel has no ALSA: no real or virtual MIDI port"; fi
 mkdir "$FM_WORK/snd" "$FM_WORK/asound" "$FM_WORK/realproc"

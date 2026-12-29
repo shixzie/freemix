@@ -181,6 +181,14 @@ priv fn list_due(
     remaining.saturating_sub(1).saturating_mul(rate.num) <= transition.blend_frames().to_u64() * rate.den * 1000
 }
 
+/// The change of item was not sent. Its last picture stands until it is.
+priv fn ask_again_at_once(mut feed: Feed) {
+    if feed.list.take() is .Some(reader) {
+        reader.retry_frame = 0
+        feed.list = .Some(move reader)
+    }
+}
+
 priv fn list_block(
     mut reader: ListReader, mut feed: Feed, show: freemix.engine.ShowState, input_paused: bool, samples: u64,
     frames: [freemix.render.SourceFrame], mut feedback: Vec<MediaStep>,
@@ -224,7 +232,8 @@ priv fn list_block(
         if list_due(reader, status, slot.list) {
             feedback.push(.Advance { input: feed.id, from: reader.active })
             // A failed append leaves the current item active. Avoid retrying
-            // every frame when the journal is unavailable.
+            // every frame when the journal is unavailable. One that was only
+            // busy is asked on the next frame: see `ask_again_at_once`.
             reader.retry_frame = show.current_frame.saturating_add(reader.canvas.rate.fps_nominal())
         } else if status.state == .Ended && !list_awaits(reader, slot.list) {
             feedback.push(.ListEnded(feed.id))

@@ -96,6 +96,8 @@ priv struct PhonePerson {
     mark: u64 = 0
     turn: u64 = 0
     sound_ms: u64 = 0
+    /// Until then nothing that comes is taken for sound of the present permission.
+    deaf_ms: u64 = 0
     /// Only for Opus; the switch keeps the rest.
     voice: Vec<f32> = []
     /// Their telephone sends a picture, as the lobby was told, and the last one that was not handed on yet.
@@ -237,6 +239,16 @@ priv fn phone_ask(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, talking: boo
     true
 }
 
+/// The microphone was switched, perhaps off and on again since the last time. What the telephone's
+/// buffer and the decoder still hold was said before that and would come with the new term.
+priv fn phone_muted(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, now: freemix.guest.LobbyMedia, now_ms: u64) {
+    let .Some(old) = p.media else { return }
+    if old.audio_term == now.audio_term && old.audio_in == now.audio_in { return }
+    p.voice = []
+    s.drop_sound(p.call)
+    p.deaf_ms = now_ms + PHONE_LATE_MS
+}
+
 /// The caller's voice to the show, and the show without it back. False when it is over.
 priv fn phone_talk(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, opus: bool, now: u64, mut turn: PhoneTurn) -> bool
     needs { freemix.guest.MediaLinks } {
@@ -245,9 +257,11 @@ priv fn phone_talk(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, opus: bool,
     let frames = std.num.min((now - p.sound_ms) * 48, freemix.guest.MAX_MEDIA_SAMPLES)
     p.sound_ms = now
     let voice = if opus { std.mem.replace(mut p.voice, []) } else { s.hear(p.call, frames) }
+    if now < p.deaf_ms { voice = [] }
     p.turn += 1
     let sound = freemix.guest.MediaLinks.receive_sound(key, freemix.guest.MediaStamp { seq: p.turn, term: p.term }, voice) catch { e => return e == .RateLimited }
     p.term = sound.media.audio_term
+    phone_muted(mut p, mut s, sound.media, now)
     phone_media(mut p, sound.media)
     if sound.mark != p.mark {
         p.mark = sound.mark

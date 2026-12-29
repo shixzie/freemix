@@ -1,0 +1,268 @@
+namespace freemix.studio_admin
+
+// Camera keys on the way to the daemon (IN-028). They do not wait behind other
+// commands: a stop must go out at once, also while a cut has no answer yet.
+// What a held key asks for is decided by `freemix.automation.CameraHands`; the
+// daemon's desk checks the role, the grant and who holds the camera.
+
+/// A window must say this often that a key is held, or the camera stops.
+priv const KEYMAP_SILENCE_MS: u64 = 400
+
+/// `key` is any number that tells the held keys of one window apart.
+@derive(Copy, Eq, Show)
+pub enum KeymapHold {
+    /// Pressed, and nobody will hear of a release.
+    Once
+    Down(u64)
+    /// Still held. Say it every 100 ms or so; it starts nothing.
+    Still(u64)
+    Up(u64)
+}
+
+/// A request that has no answer yet. `turn` is that of a push, `usb` what a
+/// USB camera lacks for it.
+priv struct CameraSent { id: str, input: u64, turn: Option<u64>, quiet: bool, usb: str, at: u64 }
+
+priv struct KeymapCameras {
+    hands: freemix.automation.CameraHands = freemix.automation.CameraHands.new(.Some(KEYMAP_SILENCE_MS))
+    asked: Option<(str, u64)> = .None
+    sent: Vec<CameraSent> = []
+    /// The last key for each camera, for the text of a refusal.
+    named: Vec<(u64, freemix.automation.KeymapAction)> = []
+    news: Option<freemix.protocol.PtzDeskStatus> = .None
+}
+
+/// Something of a camera key is not finished: held, waiting or unanswered.
+pub fn OutputSession.camera_keys_busy(s: OutputSession, now_ms: u64) -> bool {
+    s.keys.cameras.hands.busy(now_ms) || !s.keys.cameras.sent.is_empty()
+}
+
+/// A renewed connection would end the push, so it waits, but not when another
+/// key or button needs the refreshed show.
+priv fn camera_holds_line(s: OutputSession, now_ms: u64) -> bool {
+    s.keys.cameras.hands.busy(now_ms) && s.keys.waiting.is_empty() && s.queued.is_none()
+}
+
+priv fn camera_row(s: OutputSession, input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
+    for row in s.model.inputs {
+        if row.input.value != input { continue }
+        let place: Option<freemix.protocol.WireCameraPlace> = if row.look is .Some(look) { look.camera } else { .None }
+        return .Some((if row.shows is .Some(source) { source.value } else { input }, place))
+    }
+    .None
+}
+
+priv fn camera_refuse(mut s: OutputSession, input: u64, why: str) {
+    for row in s.keys.cameras.named.clone() {
+        if row.0 == input { return keymap_warn(mut s, row.1, why) }
+    }
+    s.refused_changes = s.refused_changes.saturating_add(1)
+    say(mut s, .Warn, "Camera of input ${input}: not sent, ${why}")
+}
+
+/// Takes a camera key. False: it does nothing, and the note says why.
+priv fn ask_camera(mut s: OutputSession, ask: KeymapAsk, act: freemix.automation.CameraAct, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    match ask.hold {
+        .Still(key) => {
+            s.keys.cameras.hands.still(key, now_ms)
+            return true
+        }
+        .Up(key) => {
+            s.keys.cameras.hands.up(key, true)
+            drive_cameras(mut s, now_ms)
+            return true
+        }
+        .Once | .Down(_) => ()
+    }
+    if s.phase != .Live {
+        keymap_warn(mut s, ask.action, "the show is refreshing; try again")
+        return false
+    }
+    // Keeping a position is an edit. The rest needs what a cut needs.
+    if editor_gate(s, if act is .Store { freemix.ui.ControlPermission.EditProject } else { .Transition }) is .Some(why) {
+        keymap_warn(mut s, ask.action, why)
+        return false
+    }
+    let show = s.keymap_show(ask.selected, ask.pointed, now_ms)
+    let input: u64 = 0
+    match freemix.automation.keymap_order(ask.action, show) {
+        .Ok(.Camera { input: found, .. }) => input = found
+        .Ok(_) => return false
+        .Err(why) => {
+            keymap_warn(mut s, ask.action, why.message())
+            return false
+        }
+    }
+    let (camera, place) = camera_row(s, input) ?? (input, .None)
+    if act is .Store && camera == input {
+        keymap_warn(mut s, ask.action, "only a virtual input keeps a camera position")
+        return false
+    }
+    if act is .Go && !(place is .Some(.At { .. })) {
+        keymap_warn(mut s, ask.action, "this input keeps no camera position yet")
+        return false
+    }
+    s.keys.cameras.named.retain { row => row.0 != camera }
+    s.keys.cameras.named.push((camera, ask.action.clone()))
+    let taken = true
+    if !act.moves() { taken = s.keys.cameras.hands.once(camera, act, input) }
+    else if ask.hold is .Down(key) { taken = s.keys.cameras.hands.down(camera, key, act, now_ms) }
+    else { s.keys.cameras.hands.nudge(camera, act) }
+    if !taken {
+        keymap_warn(mut s, ask.action, "too many keys wait already")
+        return false
+    }
+    drive_cameras(mut s, now_ms)
+    true
+}
+
+/// Sends one order to the desk. A stop is never tied to a revision.
+priv fn camera_send(mut s: OutputSession, command: freemix.protocol.PtzCommand, turn: Option<u64>, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.wall.serial += 1
+    let id = "${s.nonce}-p${s.wall.serial}"
+    let input = command.input().value
+    let quiet = turn.is_some() || command is .Stop { .. }
+    let usb: str = if command is .Home { .. } { "a USB camera has no home position" } else if command is .Recall { .. } { "a USB camera has no presets" } else { "" }
+    let line = freemix.protocol.encode_client_line(.PtzControlRequest(freemix.protocol.PtzControlRequest {
+        request_id: id.clone(), expected_revision: .None, deadline_ms: .None, command,
+    })) catch { _ => return camera_refuse(mut s, input, "the order is invalid") }
+    s.keys.cameras.sent.push(CameraSent { id, input, turn, quiet, usb, at: now_ms })
+    if !deliver(mut s, line) { offline(mut s, "the control connection was lost", now_ms) }
+}
+
+/// Sends what the held keys need now. Call it in every step.
+priv fn drive_cameras(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live { return }
+    if s.keys.cameras.sent.any({ row => now_ms.saturating_sub(row.at) >= ANSWER_MS }) {
+        return offline(mut s, "the daemon did not answer in time", now_ms)
+    }
+    while s.phase == .Live {
+        let .Some(step) = s.keys.cameras.hands.next(now_ms) else { return }
+        camera_step(mut s, step, now_ms)
+    }
+}
+
+priv fn camera_step(mut s: OutputSession, step: freemix.automation.CameraStep, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match step {
+        .Read(number) => {
+            s.wall.serial += 1
+            let id = "${s.nonce}-p${s.wall.serial}"
+            let line = freemix.protocol.encode_client_line(.PtzDeskRequest(freemix.protocol.PtzDeskRequest { request_id: id.clone() })) catch { _ => return }
+            s.keys.cameras.asked = .Some((id, number))
+            if !deliver(mut s, line) { offline(mut s, "the control connection was lost", now_ms) }
+        }
+        .Stop { input, why } => {
+            if why == .TooLong { camera_refuse(mut s, input, "the key was held for a minute, so the camera was stopped; press it again") }
+            if why == .Silent { camera_refuse(mut s, input, "nothing confirmed that the key is still held, so the camera was stopped") }
+            camera_send(mut s, .Stop { input: freemix.protocol.WireInputId { value: input } }, .None, now_ms)
+        }
+        .Drive { input, turn, aim, pan, tilt, zoom, hold_ms } =>
+            camera_send(mut s, .Drive { target: camera_target(input, aim), serial: aim.serial, pan, tilt, zoom, focus: 0, hold_ms }, .Some(turn), now_ms)
+        .Late { input, moving } => camera_refuse(mut s, input, if moving { "the camera has not come to rest yet; press again once it rests" } else { "the camera was not ready in time" })
+        .Once { input, aim, act, kept } => {
+            let target = camera_target(input, aim)
+            match act {
+                .Home => camera_send(mut s, .Home { target }, .None, now_ms)
+                .Recall(slot) => camera_send(mut s, .Recall { target, slot }, .None, now_ms)
+                .Go => {
+                    // As it is now, not as it was at the press.
+                    if camera_row(s, kept) is .Some((_, .Some(.At { pan, tilt, zoom }))) { camera_send(mut s, .Place { target, pan, tilt, zoom }, .None, now_ms) }
+                    else { camera_refuse(mut s, input, "this input keeps no camera position yet") }
+                }
+                .Store => camera_keep(mut s, input, kept, now_ms)
+                .Move { .. } | .Stop => ()
+            }
+        }
+    }
+}
+
+priv fn camera_target(input: u64, aim: freemix.automation.CameraAim) -> freemix.protocol.PtzTarget {
+    freemix.protocol.PtzTarget { input: freemix.protocol.WireInputId { value: input }, run: aim.run, generation: aim.generation, epoch: aim.epoch }
+}
+
+/// Where the camera rests now becomes the position of the virtual input. The
+/// rest of its look is absent, and so stays as it is.
+priv fn camera_keep(mut s: OutputSession, input: u64, kept: u64, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let at: Option<freemix.protocol.PtzDeskPosition> = .None
+    if s.keys.cameras.news is .Some(news) {
+        for row in news.cameras { if row.input.value == input { at = row.position } }
+    }
+    let .Some(place) = at else { return camera_refuse(mut s, input, "the camera has not told its position") }
+    let look = freemix.protocol.WireInputLook { camera: .Some(.At { pan: place.pan, tilt: place.tilt, zoom: place.zoom }) }
+    let _ = s.act(.Inputs { operation: .Look { input: freemix.protocol.WireInputId { value: kept }, look }, revision: s.model.revision }, now_ms)
+}
+
+// ---------------------------------------------------------------- answers
+
+priv fn camera_news(mut s: OutputSession, status: freemix.protocol.PtzDeskStatus, now_ms: u64) {
+    let .Some((id, number)) = s.keys.cameras.asked.clone() else { return }
+    if status.request_id != id || s.server != .Some(status.server.clone()) { return }
+    s.keys.cameras.asked = .None
+    let rows = status.cameras.map { row => freemix.automation.CameraNews {
+        input: row.input.value, rests: row.settled == .Some(true) && !row.held, taken: row.held && !row.yours,
+        // A USB camera tells no position before it has arrived.
+        blocked: row.held && row.yours && row.position.is_none(),
+        aim: if row.state == .Connecting { .None } else {
+            .Some(freemix.automation.CameraAim { run: status.run, generation: row.generation, epoch: row.epoch, serial: row.serial })
+        },
+    } }
+    s.keys.cameras.news = .Some(status.clone())
+    for (input, lack) in s.keys.cameras.hands.told(number, rows, now_ms) {
+        let why = if lack == .Taken { freemix.protocol.PtzFault.Busy } else { freemix.protocol.PtzFault.NotGranted }
+        camera_refuse(mut s, input, why.message())
+    }
+}
+
+/// Whether this request was one of ours that the daemon would not carry out.
+priv fn camera_refused(mut s: OutputSession, id: str, why: str) -> bool {
+    if s.keys.cameras.asked.clone() is .Some((asked, number)) && asked == id {
+        s.keys.cameras.asked = .None
+        for input in s.keys.cameras.hands.unread(number) { camera_refuse(mut s, input, why) }
+        return true
+    }
+    let .Some(at) = s.keys.cameras.sent.find_index({ row => row.id == id }) else { return false }
+    let input = s.keys.cameras.sent[at].input
+    let turn = s.keys.cameras.sent[at].turn
+    let usb = s.keys.cameras.sent[at].usb.clone()
+    let unable = !usb.is_empty() && (why == freemix.protocol.PtzFault.Invalid.message() || why == freemix.protocol.PtzFault.Slot.message())
+    let _ = s.keys.cameras.sent.try_remove(at)
+    // One text for a push, although several of its renewals may be on their way.
+    let told = if turn is .Some(number) { s.keys.cameras.hands.refused(input, number) } else { true }
+    if told { camera_refuse(mut s, input, if unable { "${why}; ${usb}" } else { why }) }
+    true
+}
+
+/// Whether the result answers a camera key.
+priv fn camera_result(mut s: OutputSession, result: freemix.protocol.CommandResult) -> bool {
+    let id = freemix.client.command_result_id(result).clone()
+    if result is .Rejected { message, .. } { return camera_refused(mut s, id, message) }
+    let .Some(at) = s.keys.cameras.sent.find_index({ row => row.id == id }) else { return false }
+    let input = s.keys.cameras.sent[at].input
+    let quiet = s.keys.cameras.sent[at].quiet
+    let _ = s.keys.cameras.sent.try_remove(at)
+    if quiet { return true }
+    for row in s.keys.cameras.named.clone() {
+        if row.0 == input { say(mut s, .Good, "${freemix.automation.keymap_action_text(row.1)}: accepted") }
+    }
+    true
+}
+
+/// The answer to a camera key, or to anything else.
+priv fn keymap_result(mut s: OutputSession, result: freemix.protocol.CommandResult) {
+    if !camera_result(mut s, result) { session_receipt(mut s, result) }
+}
+
+/// Before this side closes the connection: the daemon would only notice at the
+/// end of the lease.
+priv fn camera_leave(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live { return }
+    for input in s.keys.cameras.hands.moving(now_ms) {
+        s.wall.serial += 1
+        let line = freemix.protocol.encode_client_line(.PtzControlRequest(freemix.protocol.PtzControlRequest {
+            request_id: "${s.nonce}-p${s.wall.serial}", expected_revision: .None, deadline_ms: .None,
+            command: .Stop { input: freemix.protocol.WireInputId { value: input } },
+        })) catch { _ => continue }
+        if !deliver(mut s, line) { break }
+    }
+    s.keys.cameras = KeymapCameras {}
+}

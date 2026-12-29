@@ -37,10 +37,10 @@ def numbered(path, source, size, fps, seconds=20, bits="8M"):
 
 
 def green(path, size, fps):
-    """A person-sized thing that moves in front of a green cloth."""
+    """A person-sized thing that moves in front of a green cloth. FFmpeg's sources paint in BT.601, which HD has to say."""
     w, h = size
     return made(path, lambda part: run("-f", "lavfi", "-i", "color=c=0x10c020:s=%dx%d:r=%d:d=10" % (w, h, fps), "-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d:d=10" % (w // 3, h * 3 // 4, fps),
-                                       "-filter_complex", "[0][1]overlay=x='W/3+W/12*sin(t)':y=H/4,noise=alls=4:allf=t", *FAST, "-b:v", "8M", part))
+                                       "-filter_complex", "[0][1]overlay=x='W/3+W/12*sin(t)':y=H/4,noise=alls=4:allf=t,setparams=colorspace=smpte170m", *FAST, "-b:v", "8M", part))
 
 
 def stinger(path, size, fps, tint):

@@ -1,8 +1,8 @@
 /// Curves of the keyframe editor, and their reduction to what a file can hold.
 namespace freemix.animation
 
-/// The shape between one key and the next. Titles save the first twenty by
-/// name, with these formulas. Scenes save straight lines only.
+/// The shape between one key and the next. Titles and scenes save the first
+/// twenty by name, with these formulas. Scenes save `Hold` too.
 @derive(Copy, Eq, Show)
 pub enum KeyCurve {
     Linear
@@ -83,18 +83,17 @@ pub fn key_curve_saved(name: str) -> Option<KeyCurve> {
 
 /// Whether files of `kind` can hold this curve as it is.
 pub fn KeyCurve.is_saved(c: KeyCurve, kind: KeyKind) -> bool {
-    if kind == .Scene { return c == .Linear }
     match c {
-        .Hold | .BounceIn | .BounceOut | .BounceInOut | .Custom(_) => false
+        .Hold => kind == .Scene
+        .BounceIn | .BounceOut | .BounceInOut | .Custom(_) => false
         _ => true
     }
 }
 
-/// Whether a file of `kind` can hold this curve for this property. Color and
-/// grade keys name their curve in both kinds of file, and may hold until the next key.
+/// Whether a file of `kind` can hold this curve for this property. Colors may
+/// stay until the next key in both kinds of file.
 pub fn KeyChannel.saves_curve(channel: KeyChannel, c: KeyCurve, kind: KeyKind) -> bool {
-    if channel.keeps_curves() { return c == .Hold || c.is_saved(.Title) }
-    c.is_saved(kind)
+    (c == .Hold && channel.is_color()) || c.is_saved(kind)
 }
 
 priv const DESK_BACK: f64 = 1.25

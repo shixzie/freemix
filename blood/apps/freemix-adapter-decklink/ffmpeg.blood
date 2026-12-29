@@ -139,7 +139,8 @@ pub fn capture_command(card: Card, input: str, code: str, c: freemix.io.BridgeCo
     if !input.is_empty() { put(mut out, ["-video_input", input.clone()]) }
     if c.channels > 0 { put(mut out, ["-audio_input", "embedded", "-channels", "${c.channels}"]) }
     put(mut out, ["-i", card.name.clone()])
-    let into = if c.pixel == .Nv12 { ":out_color_matrix=bt709:out_range=tv" } else { "" }
+    // NV12 keeps the card's chroma columns; the way to RGB has to know them.
+    let into = if c.pixel == .Nv12 { ":out_color_matrix=bt709:out_range=tv" } else { ":in_h_chr_pos=0" }
     put(mut out, ["-map", "0:v:0", "-vf", "scale=in_color_matrix=${wire_matrix(c.mode)}:in_range=tv${into},format=${raw_name(c.pixel)}",
         "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"])
     if c.channels > 0 { put(mut out, ["-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"]) }
@@ -155,7 +156,8 @@ pub fn playout_command(card: Card, key: Option<Card>, c: freemix.io.BridgeConfig
     if c.channels > 0 {
         put(mut out, ["-f", "f32le", "-ar", "48000", "-ac", "${c.channels}", "-probesize", "32", "-thread_queue_size", "64", "-i", "pipe:3"])
     }
-    let from = if c.pixel == .Nv12 { "in_color_matrix=bt709:in_range=tv:" } else { "" }
+    // 4:2:2 on a wire has its chroma on the even columns, where NV12 has it already.
+    let from = if c.pixel == .Nv12 { "in_color_matrix=bt709:in_range=tv:" } else { "flags=bilinear+full_chroma_inp:out_h_chr_pos=0:" }
     let fill = "scale=${from}out_color_matrix=${wire_matrix(m)}:out_range=tv,format=uyvy422"
     let graph = if key.is_some() {
         "[0:v]split=2[a][b];[a]${fill}[fill];[b]alphaextract,scale=in_range=full:out_range=tv,format=uyvy422[key]"

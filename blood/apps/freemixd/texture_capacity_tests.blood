@@ -102,12 +102,17 @@ test "texture capacity: a completed draw supplies a measured row and a different
         live.frames.push(freemix.render.SourceFrame { input: n, frame: rmp_frame(16, 8, n.to_u8(), 255) })
     }
     provide { freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
-        // Only the last sample goes through the actual local draw.
-        for i in 0..119 { live.texture.meter.sample(i * 16_666_666, 9_000_000, 16_666_666, 63, 6) }
         let picture = render_route(mut live, show, project, .Bus(.Program))?
-        texture_draw(mut live.texture, show, project, .Bus(.Program), 1, picture)
-        assert live.texture.visible == 63
-        let _ = frame_peaks(mut live, .Some(tx_timing(119)))
+        // The first draw of a route starts the measurement, whatever was counted before it. So every frame has its draw
+        // here, and one after the other is counted. The times are given: nothing reads a clock.
+        live.texture.meter.sample(1, 9_000_000, 16_666_666, 63, 6)
+        for i in 1..=120 {
+            assert !(show_facts(live, describe_media(live)).texture.any { r => r.metric == "texture.sustained" })
+            texture_draw(mut live.texture, show, project, .Bus(.Program), 1, picture)
+            assert live.texture.visible == 63
+            let _ = frame_peaks(mut live, .Some(tx_timing(i)))
+            assert live.texture.meter.reading().frames == i
+        }
         let rows = show_facts(live, describe_media(live)).texture
         assert rows.len() == 2 && rows[0].metric == "texture.sustained" && rows[0].value == .Some(6)
         assert rows[0].subject == "HAP 16x8 60/1" && rows[1].metric == "texture.work_p99" && rows[1].value == .Some(9_000)

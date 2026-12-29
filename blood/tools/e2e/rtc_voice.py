@@ -1,5 +1,5 @@
 """Compare guest return audio through Chromium's actual WebRTC decoder."""
-import os, shlex, shutil, time
+import ctypes, os, platform, shlex, shutil, sys, time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -101,9 +101,31 @@ def call(mode, camera, mic):
     return before, during, after
 
 
+def no_direct():
+    """Why the daemon does not use the Opus library here, by the rule of pkgs/av/ffi.blood; empty if it must."""
+    host = platform.system(), platform.machine()
+    if host == ("Linux", "x86_64"):
+        names, want = ("libavcodec.so.61", "libavutil.so.59"), ("7.1.6", 61 << 16 | 19 << 8 | 101, 59 << 16 | 39 << 8 | 100)
+    elif host == ("Darwin", "arm64"):
+        names, want = ["/opt/homebrew/opt/ffmpeg/lib/" + n for n in ("libavcodec.63.dylib", "libavutil.61.dylib")], ("9.1", 0x3f1864, 0x3d1364)
+    else:
+        return "this is %s on %s" % host
+    try:
+        codec, util = (ctypes.CDLL(n) for n in names)
+    except OSError as why:
+        return str(why)
+    util.av_version_info.restype = ctypes.c_char_p
+    have = util.av_version_info().decode().split("-")[0], codec.avcodec_version(), util.avutil_version()
+    return "" if have == want else "its FFmpeg libraries are %s (%#x, %#x)" % have
+
+
 if __name__ == "__main__":
     camera, mic = devices()[0]
     fallback = call("ffmpeg", camera, mic)
+    lacks = no_direct()
+    if lacks:
+        print("NEEDS the FFmpeg 7.1.6 libraries on Linux x86-64, or 9.1 of Homebrew on macOS arm64, for the direct encoder; %s. The half with a separate FFmpeg passed." % lacks, flush=True)
+        sys.exit(77)
     native = call("native", camera, mic)
     check("matching audio duration per second", all(abs(a - b) < 0.12 for a, b in zip(fallback, native)),
           "%s vs %s" % (fallback, native))

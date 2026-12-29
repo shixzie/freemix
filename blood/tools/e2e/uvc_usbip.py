@@ -5,12 +5,17 @@ Its descriptors follow the USB Video Class 1.1 papers. Pictures: YUYV 320x180 at
 or, with `iso`, over an isochronous one, as nearly every camera does it: 8000 packets a second of at most 3 KiB, of which each is
 delivered once or never.
 
-Usage: uvc_usbip.py DIR [iso]. DIR holds a.yuyv and b.jpg; while DIR/mute exists no picture is sent. SIGTERM pulls the plug.
+Usage: uvc_usbip.py DIR [iso] [cached|live]. DIR holds a.yuyv and b.jpg; while DIR/mute exists no picture is sent. SIGTERM pulls
+the plug. With `cached` or `live` the camera has motors for pan, tilt, zoom and focus. A `live` one tells the kernel that its values
+change by themselves, so each reading comes from the motor; of a `cached` one the kernel repeats the last value written. Orders go
+to DIR/orders and the motors' true places to DIR/motors, a line of JSON each. DIR/motor.json may set `speed` (the units a second of
+pan and tilt), `short` (they rest so many units before the place) and `answer_ms` (the time that each request takes).
 """
-import os, select, signal, socket, struct, sys, time
+import json, os, select, signal, socket, struct, sys, time
 
 DIR = sys.argv[1]
-ISO = sys.argv[2:] == ["iso"]
+ISO = "iso" in sys.argv[2:]
+MOTORS = next((x for x in sys.argv[2:] if x in ("cached", "live")), None)
 PORT, PAYLOAD = 0, 3072 if ISO else 16384
 YUYV, JPEG = open(DIR + "/a.yuyv", "rb").read(), open(DIR + "/b.jpg", "rb").read()
 FORMATS = {1: (320, 180, 666666, YUYV), 2: (160, 120, 2000000, JPEG)}
@@ -22,7 +27,9 @@ def cs(sub, body): return bytes([len(body) + 3, 0x24, sub]) + body
 def frame(sub, w, h, interval, size): return cs(sub, struct.pack("<BBHHIIIIBI", 1, 0, w, h, size * 80, size * 8 * 10000000 // interval, size, interval, 1, interval))
 
 
-units = cs(2, struct.pack("<BHBBHHHB3s", 1, 0x0201, 0, 0, 0, 0, 0, 3, b"\0\0\0")) + cs(3, struct.pack("<BHBBB", 2, 0x0101, 0, 1, 0))
+# Which controls the camera terminal has: focus, zoom, pan with tilt, and autofocus.
+HAS = (1 << 5 | 1 << 9 | 1 << 11 | 1 << 17 if MOTORS else 0).to_bytes(3, "little")
+units = cs(2, struct.pack("<BHBBHHHB3s", 1, 0x0201, 0, 0, 0, 0, 0, 3, HAS)) + cs(3, struct.pack("<BHBBB", 2, 0x0101, 0, 1, 0))
 control = cs(1, struct.pack("<HHIBB", 0x0110, 13 + len(units), 48000000, 1, 1)) + units
 color = cs(13, bytes([1, 1, 4]))
 kinds = cs(4, struct.pack("<BB16sBBBBBB", 1, 1, b"YUY2\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71", 16, 1, 0, 0, 0, 0)) + frame(5, 320, 180, 666666, 115200) + color
@@ -43,6 +50,52 @@ def probe():
     return struct.pack("<HBBIHHHHHIIIBBBB", 1, chosen[0], 1, interval, 0, 0, 0, 0, 0, w * h * 2, PAYLOAD, 48000000, 3, 0, 0, 0)
 
 
+class Motor:
+    """One axis. It travels to the last place asked for at its own speed; `now` is where it truly is."""
+    def __init__(self, low, high, step, at, speed=None):
+        self.low, self.high, self.step, self.first, self.speed = low, high, step, at, speed
+        self.start = self.goal = at; self.since = 0.0
+
+    def now(self):
+        if self.speed is None: return self.goal
+        way = self.goal - self.start
+        gone = int(min(abs(way), (time.monotonic() - self.since) * tuning("speed", self.speed)))
+        return self.start + (gone if way > 0 else -gone)
+
+    def go(self, place):
+        self.start, self.since = self.now(), time.monotonic()
+        short = tuning("short", 0) if self.speed else 0
+        self.goal = place - max(-short, min(short, place - self.start))
+
+
+def tuning(name, usual):
+    try: return json.load(open(DIR + "/motor.json")).get(name, usual)
+    except (OSError, ValueError): return usual
+
+
+# Selector: the format of its data and its motors. Pan and tilt are ONE control of the USB Video Class, in seconds of arc.
+AXES = {0x0D: ("<ii", [Motor(-360000, 360000, 3600, 0, 36000), Motor(-108000, 108000, 3600, 0, 36000)]), 0x0B: ("<H", [Motor(100, 500, 1, 100)]),
+        0x06: ("<H", [Motor(0, 250, 5, 50)]), 0x08: ("<B", [Motor(0, 1, 1, 0)])} if MOTORS else {}
+
+
+def note(name, row):
+    with open(DIR + "/" + name, "a") as f: f.write(json.dumps(dict(row, at=round(time.monotonic(), 4))) + "\n")
+
+
+def motors(request, selector, data):
+    if selector not in AXES: return None
+    form, axes = AXES[selector]
+    time.sleep(tuning("answer_ms", 0) / 1000)
+    if request == 1:
+        note("orders", {"selector": selector, "to": list(struct.unpack(form, data[:struct.calcsize(form)])), "from": [a.now() for a in axes]})
+        for axis, place in zip(axes, struct.unpack(form, data[:struct.calcsize(form)])): axis.go(place)
+        return b""
+    if request == 0x86: return bytes([3 | (8 if MOTORS == "live" else 0)])   # GET and SET, and "changes by itself"
+    if request == 0x85: return struct.pack("<H", struct.calcsize(form))
+    pick = {0x81: Motor.now, 0x82: lambda a: a.low, 0x83: lambda a: a.high, 0x84: lambda a: a.step, 0x87: lambda a: a.first}.get(request)
+    return struct.pack(form, *map(pick, axes)) if pick else None
+
+
 def answer(kind, request, value, index, length, data):
     """The data of a control request, or None for a stall."""
     if kind == 0x80 and request == 6:
@@ -52,6 +105,7 @@ def answer(kind, request, value, index, length, data):
         if what == 3 and n in STRINGS: return bytes([len(STRINGS[n]) + 2, 3]) + STRINGS[n]
         return None
     if kind & 0x60 == 0: return {0: b"\0\0", 8: b"\1", 10: b"\0"}.get(request, b"" if not kind & 0x80 else None)
+    if kind & 0x60 == 0x20 and index == 0x0100: return motors(request, value >> 8, data)
     if kind & 0x60 == 0x20 and index & 255 == 1 and value >> 8 in (1, 2):
         if request == 1:
             if data[2] in FORMATS: chosen[0] = data[2]
@@ -113,9 +167,13 @@ def isochronous(seq, packets, start):
     mine.sendall(struct.pack(">IIIII iIIII 8x", 3, seq, 0, 0, 0, 0, len(data), start, len(packets), 0) + data + table)
 
 
-clock = 0.0
+clock, shown = 0.0, 0.0
 while True:
     now = time.monotonic()
+    if MOTORS and now >= shown:
+        shown = now + 0.05
+        with open(DIR + "/motors.new", "w") as f: json.dump({"%02x" % k: [a.now() for a in v[1]] for k, v in AXES.items()}, f)
+        os.replace(DIR + "/motors.new", DIR + "/motors")
     if ISO:
         # The bus keeps the time: a request of n packets lasts n times 125 microseconds.
         clock = max(clock, now - 0.05)

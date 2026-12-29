@@ -76,6 +76,29 @@ pub enum LiveWebError {
 @derive(Copy, Eq, Show)
 pub enum LiveLanPhase { Off, Unavailable, Starting, Live }
 
+/// One viewer who is watching. The number is all that is told of who it is.
+@derive(Copy, Eq, Show)
+pub struct LiveWebViewer {
+    pub number: u64
+    pub sent_kbps: u64
+    /// Segments it jumped over, which it never showed.
+    pub skipped: u64
+    /// Since it last asked for something or took a byte.
+    pub quiet_ms: u64
+}
+
+/// What LiveLAN sent over the last ten seconds or so. Media only, as given to the system for sending.
+@derive(Eq, Show)
+pub struct LiveWebLoad {
+    /// The time that the rates are averaged over. A viewer who came later is averaged over its own time.
+    pub window_ms: u64 = 0
+    /// To all together, those who have left since included.
+    pub sent_kbps: u64 = 0
+    /// Addresses that found every seat taken since LiveLAN was switched on.
+    pub turned_away: u64 = 0
+    pub viewers: Vec<LiveWebViewer> = []
+}
+
 @derive(Eq, Show)
 pub struct LiveWebStatus {
     pub phase: LiveLanPhase
@@ -87,4 +110,6 @@ pub struct LiveWebStatus {
     pub live_lan_bytes: u64
     pub hls_bytes: u64
     pub connections: u64
+    /// As of the last whole second. Empty while LiveLAN is off.
+    pub load: LiveWebLoad = LiveWebLoad {}
 }

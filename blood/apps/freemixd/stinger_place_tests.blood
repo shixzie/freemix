@@ -1,0 +1,97 @@
+namespace freemixd_main
+
+// All eight places are taken by pads, and a Stinger that may not come to anything wants one. The rig is that of
+// stinger_room_tests.blood: clips of three small pictures, and six in the ninth. Its files claim sixty of 1080p.
+
+/// A frame of the daemon with image sequences. The worker is quick: eight slices are done before the next frame.
+priv fn place_tick(mut r: ReelRig) needs { StingerPasses, Vetting, TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
+    reel_tick(mut r, 1)
+    reconcile_sting_images(mut r.live.sting_images, mut r.live.stingers, mut r.live.video, r.live.images, r.show)
+    for _ in 0..8 { let _ = seq_io(mut r.live) }
+}
+
+test "stinger place: a sequence without its files costs no pad its clip, and one with them takes the last pad's place once" {
+    for lost in [true, false] {
+        provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+            let r = reel_rig(8)?
+            room_unslot(mut r.show)
+            let all = [0u64, 1, 2, 3, 4, 5, 6, 7]
+            room_pads(mut r.show, all)
+            room_ticks(mut r, 20)
+            assert room_all_but(r, all, .None)
+            if !lost {
+                put_timed("f_1.png", 10, 0)?
+                put_timed("f_2.png", 20, 0)?
+            }
+            let row = r.project.inputs[3].clone()
+            row.kind = timed_sequence(.Loop)
+            r.show.inputs[3].source = .Bars
+            r.show.inputs[3].saved_kind = .Some(row.kind.clone())
+            let canvas = freemix.live_source.Canvas { width: 2, height: 2, rate: r.show.frame_rate }
+            register_timed_image(mut r.live.images, row, input_ticket(r.show.inputs[3]), canvas)?
+            sting_slot(mut r.show, 0, row.id)
+            for _ in 0..20 {
+                place_tick(mut r)
+                if lost { assert room_all_but(r, all, .None) }
+            }
+            assert r.live.sting_images.loads.len() == 1 && r.live.stingers.recalled != lost
+            assert r.live.sting_images.loads[0].report.state == (if lost { "failed" } else { "ready" })
+            // It was read once, not finished without a place and read again.
+            assert r.live.sting_images.next == 1
+            if !lost { assert room_all_but(r, all, .Some(7)) && r.live.video.stinger_count() == freemix.live_video.STINGER_PLACES }
+            close_sting_images(mut r.live.sting_images, mut r.live.stingers, mut r.live.video)
+            close_stingers(mut r.live.stingers, mut r.live.video)
+            assert r.live.stingers.bytes == 0
+        } }
+    }
+}
+
+test "stinger place: a movie that could not stay costs no pad its clip while it is read" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(9)?
+        room_unslot(mut r.show)
+        let all = [0u64, 1, 2, 3, 4, 5, 6, 7]
+        room_pads(mut r.show, all)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, all, .None)
+        // Not a byte is free, and every pad but the last is about to play.
+        let others = freemix.live_video.STINGER_PICTURE_LIMIT - 8 * SMALL_CLIP
+        r.live.stingers.bytes += others
+        r.live.stingers.promised = [0u64, 1, 2, 3, 4, 5, 6].to_vec().map { n => reel_input(n).value }
+        let opened = ReelBench.opened()
+        room_slot(mut r.show, 0, 8)
+        for _ in 0..40 {
+            room_ticks(mut r, 1)
+            assert room_all_but(r, all, .None)
+        }
+        assert ReelBench.opened() == opened + 1 && !r.live.stingers.recalled
+        assert r.live.stingers.loads.any { clip => clip.input == reel_input(8) && clip.report.state == "failed" && clip.needs == 2 * SMALL_CLIP }
+        // With a second pad idle there are bytes enough.
+        let _ = r.live.stingers.promised.try_pop()
+        assert reel_settle(mut r, 1)
+        assert room_all_but(r, [0, 1, 2, 3, 4, 5], .None) && room_pad(r, 6) is .Err(.Capacity) && room_pad(r, 7) is .Err(.Capacity)
+        assert ReelBench.opened() == opened + 2
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == others
+    } }
+}
+
+test "stinger place: a file that claims more than it has is measured once and then takes its place" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(9)?
+        room_unslot(mut r.show)
+        let all = [0u64, 1, 2, 3, 4, 5, 6, 7]
+        room_pads(mut r.show, all)
+        room_ticks(mut r, 20)
+        // Room for what the clip is, and not for what its file claims.
+        let others = freemix.live_video.STINGER_PICTURE_LIMIT - 10 * SMALL_CLIP
+        r.live.stingers.bytes += others
+        let opened = ReelBench.opened()
+        room_slot(mut r.show, 0, 8)
+        assert reel_settle(mut r, 1)
+        room_ticks(mut r, 20)
+        assert ReelBench.opened() == opened + 2 && room_all_but(r, all, .Some(7))
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == others
+    } }
+}

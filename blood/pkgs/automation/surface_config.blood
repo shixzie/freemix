@@ -36,6 +36,8 @@ pub enum SurfaceAction {
     Mute(SurfaceFader)
     Shortcut(u64)
     Replay(SurfaceReplayAction)
+    /// Handled by `SurfaceCameras`, which also needs the release.
+    Camera { act: CameraAct, input: freemix.types.InputId }
 }
 
 /// What a lamp or display follows.
@@ -87,6 +89,15 @@ pub fn SurfaceDevice.may_replay(d: SurfaceDevice) -> bool { d.operator || d.repl
 /// Whether it may move the mixer and be told its levels.
 pub fn SurfaceDevice.may_mix(d: SurfaceDevice) -> bool { !d.replay && !d.graphics }
 
+/// Whether it may have this button, as far as pictures and cameras go.
+priv fn SurfaceDevice.may_show(d: SurfaceDevice, action: SurfaceAction) -> bool {
+    match action {
+        .Visual(_) => d.graphics
+        .Camera { act, .. } => surface_camera_allowed(d, act)
+        _ => true
+    }
+}
+
 /// `device` is an index into the layout's devices.
 pub struct SurfaceFaderRow {
     pub device: u64
@@ -117,6 +128,8 @@ pub struct SurfaceLayout {
     pub faders: Vec<SurfaceFaderRow>
     pub buttons: Vec<SurfaceButtonRow>
     pub lamps: Vec<SurfaceLampRow>
+    /// Faders of the file that are a T-bar. They have no level.
+    pub bars: Vec<SurfaceBarRow> = []
 }
 
 pub fn SurfaceLayout.visual_press(layout: SurfaceLayout, device: u64, button: u64) -> Option<freemix.types.VisualParameter> {
@@ -126,7 +139,7 @@ pub fn SurfaceLayout.visual_press(layout: SurfaceLayout, device: u64, button: u6
 }
 
 @derive(Copy, Eq, Show)
-pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission, Brightness, Refresh }
+pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission, Brightness, Refresh, Bar }
 
 /// Rows are numbered from 1. No message repeats anything from the file.
 @derive(Copy, Eq, Show)
@@ -156,6 +169,7 @@ pub fn SurfaceProblem.message(p: SurfaceProblem) -> str {
         .Permission => "the role of the device does not allow this"
         .Refresh => "refresh_ms needs a local OSC device and 500 to 5000 milliseconds"
         .Brightness => "the brightness must be 1 to 100, and only a Stream Deck has one"
+        .Bar => "a T-bar needs a device with the operator role, and takes no motor and no touch"
     }
 }
 
@@ -320,6 +334,7 @@ pub fn surface_action(text: str) -> Option<SurfaceAction> {
     if words[0] == "replay" {
         return match surface_replay_action(words.view_of()[1..words.len()]) { .Some(action) => .Some(.Replay(action)), .None => .None }
     }
+    if words[0] == "camera" { return surface_camera(words.view_of()[1..words.len()]) }
     if words[0] != "mute" { return .None }
     match surface_fader(words.view_of()[1..words.len()]) { .Some(target) => .Some(.Mute(target)), .None => .None }
 }
@@ -477,7 +492,21 @@ priv fn surface_lamp_moves(layout: SurfaceLayout, device: u64, output: str) -> b
         if surface_same_control(row.control, control) { return true }
         if row.touch is .Some(touch) && surface_same_control(touch, control) { return true }
     }
+    for row in layout.bars { if row.device == device && surface_same_control(row.control, control) { return true } }
     false
+}
+
+/// The contact that feels a hand on the fader, if the file names one.
+priv fn surface_file_touch(mut uses: Vec<SurfaceUse>, saved: SurfaceFileFader, row: u64, device: u64) -> Option<ControlId> fails { SurfaceConfigError } {
+    let touch: Option<ControlId> = .None
+    if saved.touch is .Some(word) {
+        let .Some(found) = surface_control(word) else { fail SurfaceConfigError.Fader { row, problem: .Control } }
+        if !(found is .MidiNote { .. }) { fail SurfaceConfigError.Fader { row, problem: .Control } }
+        if surface_taken(uses, device, found) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
+        uses.push(SurfaceUse { device, control: found.clone() })
+        touch = .Some(found)
+    }
+    touch
 }
 
 /// Reads the whole file or refuses it.
@@ -519,13 +548,12 @@ pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
         if control is .MidiNote { .. } { fail SurfaceConfigError.Fader { row, problem: .Control } }
         if surface_taken(uses, device, control) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
         uses.push(SurfaceUse { device, control: control.clone() })
-        let touch: Option<ControlId> = .None
-        if saved.touch is .Some(word) {
-            let .Some(found) = surface_control(word) else { fail SurfaceConfigError.Fader { row, problem: .Control } }
-            if !(found is .MidiNote { .. }) { fail SurfaceConfigError.Fader { row, problem: .Control } }
-            if surface_taken(uses, device, found) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
-            uses.push(SurfaceUse { device, control: found.clone() })
-            touch = .Some(found)
+        let touch = surface_file_touch(mut uses, saved, row, device)?
+        if surface_bar_target(saved.target) is .Some((mix, effect)) {
+            // Taking a picture to Program is more than the mixer's role allows.
+            if !layout.devices[device].operator || saved.motor || touch.is_some() { fail SurfaceConfigError.Fader { row, problem: .Bar } }
+            layout.bars.push(SurfaceBarRow { device, control, mix, effect })
+            continue
         }
         let .Some(target) = surface_fader(std.text.split(saved.target, ".").view_of()) else { fail SurfaceConfigError.Fader { row, problem: .Target } }
         if !surface_range_ok(saved.low_millidb, saved.high_millidb) { fail SurfaceConfigError.Fader { row, problem: .Range } }
@@ -547,7 +575,7 @@ pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
         if surface_taken(uses, device, control) { fail SurfaceConfigError.Button { row, problem: .Taken } }
         uses.push(SurfaceUse { device, control: control.clone() })
         let .Some(action) = surface_action(saved.action) else { fail SurfaceConfigError.Button { row, problem: .Target } }
-        if action is .Visual(_) && !layout.devices[device].graphics { fail SurfaceConfigError.Button { row, problem: .Permission } }
+        if !layout.devices[device].may_show(action) { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Shortcut(_) && !layout.devices[device].operator { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Mute(_) && !layout.devices[device].may_mix() { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Replay(replay) {

@@ -51,6 +51,7 @@ priv fn guide_window_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "screen.save", SAVE_SCREEN, 1, .Edit, "Save display", "Guardar pantalla", "Applies this fullscreen assignment at once.", "Aplica esta asignación de pantalla al instante.")
     guide_add(mut o, "screen.clear", CLEAR_SCREEN, 1, .Edit, "Clear display", "Quitar pantalla", "Press twice to remove the assignment.", "Pulsa dos veces para quitar la asignación.")
     guide_add(mut o, "screen.load", LOAD_SCREEN, 1, .Open, "Reload display", "Recargar pantalla", "Drops your changes and loads the saved assignment.", "Descarta tus cambios y carga la asignación guardada.")
+    guide_add(mut o, "fade.set", SET_FADE, 1, .Edit, "Set Fade to Black", "Ajustar fundido a negro", "Applies the chosen change at once. A running fade keeps its length and curve.", "Aplica el cambio al instante. Un fundido en curso conserva su duración y su curva.")
 }
 
 priv fn guide_mix_entries(mut o: Vec<GuideEntry>) {

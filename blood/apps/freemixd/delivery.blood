@@ -224,6 +224,7 @@ priv fn update_publications(mut live: MediaState, now_ms: u64) needs { freemix.l
     if !has_listeners(live.delivery) { return }
     let routes: Vec<freemix.live_web.HlsRoute> = []
     let failed = false
+    let seat_kbps: u64 = 0
     for d in live.destinations {
         match d.spec.target {
             .Hls { dir, .. } => {
@@ -237,6 +238,7 @@ priv fn update_publications(mut live: MediaState, now_ms: u64) needs { freemix.l
             .Cmaf { dir } => {
                 publish_viewer(mut live.delivery, d, dir)
                 failed = d.latched || d.status.state == "failed"
+                seat_kbps = d.spec.video_kbps + d.spec.main_audio_kbps()
             }
             _ => (),
         }
@@ -271,6 +273,32 @@ priv fn update_publications(mut live: MediaState, now_ms: u64) needs { freemix.l
             .Live => if summary.url.is_empty() { .Unavailable } else { .Live },
         } },
         url: summary.url.clone(), viewers: summary.viewers.to_u8(),
-        egress_kbps: std.num.min<u64>(summary.egress_kbps, 4_294_967_295).to_u32(),
+        egress_kbps: viewer_number(summary.egress_kbps),
+    }
+    add_viewer_load(mut live.delivery, summary.load, seat_kbps)
+}
+
+/// The figures belong to a live stream only.
+priv fn add_viewer_load(mut d: Delivery, load: freemix.live_web.LiveWebLoad, seat_kbps: u64) {
+    if d.status.state != .Live { return }
+    let seats = match d.requested { .Some(config) => config.max_viewers.to_u64(), .None => 0 }
+    d.status.load = .Some(viewer_load(load, seat_kbps, seats))
+}
+
+priv fn viewer_number(n: u64) -> u32 { std.num.min<u64>(n, 4_294_967_295).to_u32() }
+
+/// What the listener measured, beside what the encoder's rates come to for one place and for all of them.
+priv fn viewer_load(load: freemix.live_web.LiveWebLoad, seat_kbps: u64, seats: u64) -> freemix.protocol.LiveLanLoad {
+    let viewers: Vec<freemix.protocol.LiveLanViewer> = []
+    for row in load.viewers {
+        viewers.push(freemix.protocol.LiveLanViewer {
+            number: viewer_number(row.number), sent_kbps: viewer_number(row.sent_kbps),
+            skipped: viewer_number(row.skipped), quiet_ms: viewer_number(row.quiet_ms),
+        })
+    }
+    freemix.protocol.LiveLanLoad {
+        window_ms: viewer_number(load.window_ms), sent_kbps: viewer_number(load.sent_kbps),
+        planned_seat_kbps: viewer_number(seat_kbps), planned_full_kbps: viewer_number(seat_kbps * seats),
+        turned_away: viewer_number(load.turned_away), viewers,
     }
 }

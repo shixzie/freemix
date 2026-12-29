@@ -1,5 +1,9 @@
 namespace freemix.tempo
 
+/// A Start is sent as Start with the clocks since the press: the two seconds
+/// that a press can be late are 240 of them at the fastest tempo.
+priv const MAX_START_PULSES: i64 = 264
+
 // A sender on the granted device, polled between video frames. Each pulse
 // comes from the absolute beat count, so rounding never accumulates.
 @derive(Copy, Eq, Show)
@@ -19,8 +23,16 @@ pub fn MidiSender.end(mut s: MidiSender) -> Vec<MidiPulse> {
     if stop { [.Stop] } else { [] }
 }
 
-priv fn send_location(mut s: MidiSender, mut out: Vec<MidiPulse>, pulse: i64, run: bool) {
+priv fn send_location(mut s: MidiSender, mut out: Vec<MidiPulse>, pulse: i64, run: bool, begun: bool) {
     if s.running { out.push(.Stop) }
+    s.running = run
+    if begun {
+        // Equipment that knows no song position would go on from where it
+        // stopped after a Continue. The caller sends the clocks from the first.
+        out.push(.Start)
+        s.next = 0
+        return
+    }
     let per_step = PULSES / 4
     let sixteenths = pulse / per_step
     s.next = pulse
@@ -35,7 +47,6 @@ priv fn send_location(mut s: MidiSender, mut out: Vec<MidiPulse>, pulse: i64, ru
         }
         if run { out.push(.Continue) }
     }
-    s.running = run
 }
 
 pub fn MidiSender.due(mut s: MidiSender, t: Transport, now_ms: u64) -> Vec<MidiPulse> {
@@ -48,7 +59,9 @@ pub fn MidiSender.due(mut s: MidiSender, t: Transport, now_ms: u64) -> Vec<MidiP
     let pulse = (std.num.max<i64>(at, 0) * PULSES + PULSES - 1) / BEAT
     let out: Vec<MidiPulse> = []
     if s.epoch != .Some(f.epoch) || s.running != f.running || pulse > s.next + 12 {
-        send_location(mut s, mut out, pulse, f.running)
+        // A device that is new since then is told the place.
+        let begun = f.running && s.epoch.is_some() && s.epoch != .Some(f.epoch) && f.begun == .Some(f.epoch) && pulse <= MAX_START_PULSES
+        send_location(mut s, mut out, pulse, f.running, begun)
         s.epoch = .Some(f.epoch)
     }
     if !s.running { return out }

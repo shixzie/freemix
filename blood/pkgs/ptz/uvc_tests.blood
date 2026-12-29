@@ -16,3 +16,38 @@ test "UVC PTZ: exact numbered nodes are grants, with one camera per input and ei
     for n in 1..=9 { many.push("--ptz-uvc=${n}=/dev/video${n}") }
     assert (try take_ptz_options(many)).is_err()
 }
+
+test "UVC PTZ: a rebind at rest ends the grant without an order, and during a move only a stop is still owed" {
+    for moving in [false, true] {
+        let desk = PtzDeskState.new(5, [PtzGrant { input: 3, endpoint: .Uvc(7), presets: 0 }])
+        let row = PtzInput { input: 3, generation: 6 }
+        let cue = CameraCue { input: 10, camera: 3, place: CameraStand { pan: 3, tilt: 0 }, on_air: false }
+        let range = AxisLimits { min: -100, max: 100 }
+        let rest = UvcReading { at: CameraStand { pan: 0, tilt: 0 }, pan: range, tilt: range, stable: true }
+        ptz_bind(mut desk, [row], .None, 0)
+        ptz_follow(mut desk, .None, .None, 0)
+        let .Some(first) = uvc_request(mut desk, 3, 1) else { assert false; return }
+        assert first.motion == .Stop
+        uvc_observed(mut desk, 3, first.ticket, .Ok(rest), 200)
+        assert uvc_request(mut desk, 3, 201) is .Some(idle) && idle.motion == .Idle
+        if moving {
+            ptz_bind(mut desk, [row], .Some(cue), 210)
+            ptz_follow(mut desk, .Some(10), .Some(cue), 210)
+            assert uvc_request(mut desk, 3, 211) is .Some(order) && order.motion == .Place(cue.place)
+        }
+        row.generation = 7
+        ptz_bind(mut desk, [row], .None, 220)
+        ptz_follow(mut desk, .None, .None, 220)
+        assert ptz_state(desk.cameras[0]) == .Replaced
+        if moving {
+            let .Some(stop) = uvc_request(mut desk, 3, 221) else { assert false; return }
+            assert stop.motion == .Stop
+            uvc_observed(mut desk, 3, stop.ticket, .Ok(rest), 421)
+        }
+        assert uvc_request(mut desk, 3, 422).is_none()
+        // The place comes to Preview again, for the source that is there now.
+        ptz_bind(mut desk, [row], .Some(cue), 500)
+        ptz_follow(mut desk, .Some(10), .Some(cue), 500)
+        assert uvc_request(mut desk, 3, 501).is_none()
+    }
+}

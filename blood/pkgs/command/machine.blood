@@ -77,6 +77,11 @@ pub fn PreparedCommit.draft<S: Clone + std.Storable, R, E>(prepared: PreparedCom
     prepared.draft.clone()
 }
 
+/// The same without a copy.
+pub fn PreparedCommit.draft_view<S, R, E>(prepared: PreparedCommit<S, R, E>) -> view S from { prepared } {
+    prepared.draft
+}
+
 pub fn PreparedCommit.events<S, R, E: Clone>(prepared: PreparedCommit<S, R, E>) -> Vec<DurableEvent<E>> {
     prepared.events.clone()
 }

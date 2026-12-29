@@ -234,6 +234,7 @@ priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, RoomP
 // --------------------------- cameras and statistics ---------------------------
 //
 //   GET  /api/monitor/room/desk
+//   GET  /api/monitor/room/desk?bars=1   only the T-bars that are held, without reading the show
 //   POST /api/monitor/room/desk?input=&slot=&run=&generation=&epoch=   recalls a preset
 //
 // The same reads and the same command as a session of Studio, with its checks.
@@ -251,9 +252,14 @@ pub struct RoomDeskCamera {
     pub recalling: Option<u64>
 }
 
+/// A T-bar that is held: who moved it last, the revisions that began and moved it, and where it is, up to 10,000.
+@derive(std.Json)
+pub struct RoomDeskBar { pub mix: u64, pub by: str, pub began: u64, pub moved: u64, pub at: u64 }
+
 @derive(std.Json)
 pub struct RoomDeskPage {
     pub cameras: Vec<RoomDeskCamera> = []
+    pub bars: Vec<RoomDeskBar> = []
     pub rows: Vec<freemix.protocol.StatisticsRow> = []
     /// Whether the pictures are in time. It names parts of the show and nothing of the machine.
     pub picture: Option<freemix.protocol.PictureFitRow> = .None
@@ -267,6 +273,24 @@ priv fn room_figures(rows: Vec<freemix.protocol.StatisticsRow>) -> Vec<freemix.p
     let out: Vec<freemix.protocol.StatisticsRow> = []
     for row in rows { if row.subject.is_empty() { out.push(row.clone()) } }
     out
+}
+
+/// A kind of sender, and never which one. Empty if this run of the daemon does not know it.
+priv fn room_hand(hand: freemix.control.BarHand) -> str {
+    match hand.actor {
+        .Some(.Automation(.Surface)) => "surface",
+        .Some(.Automation(.Vmix)) => "vmix",
+        .Some(.Automation(.Osc)) => "osc",
+        .Some(.Automation(_)) => "automation",
+        _ if hand.web => "page",
+        .Some(.Agent) => "agent",
+        .Some(.Person) => "person",
+        .None => "",
+    }
+}
+
+priv fn room_desk_bars(core: freemix.control.ControlCore) -> Vec<RoomDeskBar> {
+    core.bar_hands().map { hand => RoomDeskBar { mix: hand.mix.to_u64(), by: room_hand(hand), began: hand.began, moved: hand.moved, at: hand.at.to_u64() } }
 }
 
 priv fn room_desk_page(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage
@@ -309,6 +333,9 @@ priv fn room_desk_answer(mut req: http.Request) -> http.Response needs { DaemonM
     if req.method() != .Get && req.method() != .Post { return http.Response.wrong_method("GET, POST") }
     let .Some(token) = req.bearer() else { return http.Response.status(401) }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
+    if req.method() == .Get && room_number(std.bytes.to_str(req.query()) ?? "", "bars") == .Some(1) {
+        return http.Response.json(200, RoomDeskPage { bars: DaemonMaintenance.room_bars() }).with_header("Cache-Control", "private, no-store")
+    }
     let recall: Option<freemix.protocol.PtzCommand> = .None
     if req.method() == .Post {
         recall = room_recall(std.bytes.to_str(req.query()) ?? "")

@@ -21,6 +21,12 @@ test "alerts: sound that stops has one word on the wire and one in the alert fil
     assert HealthAlertRule.SoundStopped.token() == "sound_stopped" && HealthAlertRule.from_token("sound_stoppe") is .None
 }
 
+test "alerts: a stuck T-bar is a count that fires at one, at once, and resolves at none" {
+    let .Some(rule) = HealthAlertRule.from_token("tbar_stuck") else { assert false; return }
+    assert rule == .TBarStuck && HealthAlertRule.all()[HEALTH_ALERT_RULE_COUNT - 1] == .TBarStuck
+    assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Critical, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+}
+
 test "alerts: statistics cross the wire whole and a value never hides a missing counter" {
     let row = StatisticsRow { metric: "memory.container_used", unit: "bytes", value: .Some(5) }
     let page = StatisticsPage { at_ms: 1, cost_us: 2, rows: [row.clone(), StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }].to_vec(),
@@ -79,5 +85,23 @@ test "statistics: whether pictures are in time crosses the wire word for word, a
     for bad in [PictureChangeRow { remove: "", ..change.clone() }, PictureChangeRow { remove: "An effect", ..change.clone() }, PictureChangeRow { name: "a\nb", ..change.clone() }] {
         let wrong = StatisticsPage { picture: .Some(PictureFitRow { change: .Some(bad.clone()), ..fit.clone() }), ..page.clone() }
         assert (try StatisticsMessage { body: .Page(wrong), ..message.clone() }.validate()).is_err()
+    }
+}
+
+test "statistics: only the notice of a visual effect may be a whole sentence" {
+    let text = ""
+    for _ in 0..MAX_VISUAL_NOTICE_BYTES { text.push("w") }
+    let notice = StatisticsRow { metric: "show.visual_notice", unit: "slot", subject: text.clone(), value: .Some(1) }
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let page = StatisticsPage { at_ms: 1, cost_us: 2, rows: [notice.clone()].to_vec(), extra: ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    let message = StatisticsMessage { server, request_id: "a", body: .Page(page.clone()) }
+    let line = encode_server_line(.Statistics(message.clone()))?
+    assert decode_server_line(line)? == .Statistics(message.clone())
+    let name = "a name that is one byte too long."
+    assert name.len() == MAX_STATISTICS_SUBJECT + 1
+    for wrong in [StatisticsRow { subject: "${text}w", ..notice.clone() }, StatisticsRow { subject: "two\nlines", ..notice.clone() },
+        StatisticsRow { subject: name.clone(), metric: "show.visual_state", ..notice.clone() }] {
+        let bad = StatisticsMessage { body: .Page(StatisticsPage { rows: [wrong.clone()].to_vec(), ..page.clone() }), ..message.clone() }
+        assert (try bad.validate()).is_err()
     }
 }

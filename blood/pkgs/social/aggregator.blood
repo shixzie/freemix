@@ -178,7 +178,7 @@ pub struct SocialAggregator {
     priv pending: Vec<MessageKey>
     priv blocked_authors: Set<BlockedAuthor>
     /// What blocked authors called themselves, for the list. Not in the
-    /// document, so a restored desk shows their ids.
+    /// desk's document: `SocialArchive` keeps them beside it.
     priv blocked_names: Map<BlockedAuthor, str>
     priv providers: Map<ProviderId, ProviderState>
     priv rate_records: Vec<ProviderRateRecord>

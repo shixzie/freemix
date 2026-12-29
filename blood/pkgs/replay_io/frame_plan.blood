@@ -1,0 +1,274 @@
+namespace freemix.replay_io
+
+// A picture is stored in three parts: the store decides where it goes, the file is written, and the store enters it. Only
+// the second one waits for a disk, and it does not need the store. So a camera's own folder can have a thread that does
+// it, while the store takes the pictures of the other cameras. One picture of a camera is on its way at a time.
+
+/// A folder as it was at the mount.
+pub struct FolderPlace {
+    path: str
+    identity: std.sys.FileId
+}
+
+/// Fails if the folder is not there or is another one now.
+pub fn FolderPlace.check(p: FolderPlace) needs { std.sys.Fs } fails { ReplayIoError } { check_media_dir(p.path, p.identity)? }
+
+/// Where a picture goes.
+pub struct FramePlan {
+    camera: freemix.replay.CameraId
+    folder: u64
+    /// Of the folder, if there are several.
+    place: Option<FolderPlace>
+    /// The store has not looked at the folder itself.
+    unseen: bool
+    path: str
+    segment: u64
+    /// The head of a new file.
+    start: Option<FileHead>
+    offset: u64
+    head: FrameHead
+    /// Bytes of its picture.
+    pixels: u64
+    sample: i64
+    sound: Vec<u8>
+}
+
+/// What became of the file.
+pub struct FrameWritten {
+    error: Option<ReplayIoError> = .None
+    /// The folder is gone or was exchanged, and nothing was written.
+    away: bool = false
+    /// The file was opened, so there may be something of the picture in it.
+    opened: bool = false
+    /// That could not be taken away again.
+    left: bool = false
+    video_crc: u32 = 0
+    audio_crc: u32 = 0
+}
+
+/// Why the folder is not the one of the mount, or does not answer.
+pub fn FrameWritten.folder_trouble(w: FrameWritten) -> Option<ReplayIoError> { if w.away { w.error.clone() } else { .None } }
+
+/// Bytes that it takes on the disk.
+pub fn FramePlan.bytes(p: FramePlan) -> u64 { p.record() + if p.start is .Some(_) { BLOCK } else { 0 } }
+
+/// Writes the picture. What a failure leaves in the file is taken away again.
+pub fn FramePlan.write(p: FramePlan, pixels: [u8]) -> FrameWritten needs { std.sys.Fs } {
+    if p.unseen && p.place is .Some(place) {
+        if (try place.check()) is .Err(e) { return FrameWritten { error: .Some(e.clone()), away: true } }
+    }
+    let head = p.head
+    head.video_crc = std.hash.crc32c(pixels)
+    head.audio_crc = std.hash.crc32c(p.sound.view_of())
+    let out = FrameWritten { video_crc: head.video_crc, audio_crc: head.audio_crc }
+    let opened = false
+    if (try write_frame(p.path, p.offset, head, pixels, p.sound.view_of(), p.start, mut opened)) is .Err(e) {
+        out.error = .Some(io_error(if p.start is .Some(_) { "create segment" } else { "write frame" }, e))
+        out.opened = opened
+        // A failed exclusive open never made this file.
+        if opened { out.left = !takes_back(p) }
+    }
+    out
+}
+
+priv fn takes_back(p: FramePlan) -> bool needs { std.sys.Fs } {
+    if p.start is .None { return (try cut_file(p.path, p.offset)).is_ok() }
+    if p.place is .Some(place) { if (try place.check()).is_err() { return false } }
+    match (try std.sys.Fs.remove(p.path)) {
+        .Ok(_) => true,
+        .Err(e) => e.kind == .NotFound,
+    }
+}
+
+priv fn place_of(s: ReplayStore, folder: u64) -> Option<FolderPlace> {
+    if s.roots.len() == 1 { return .None }
+    .Some(FolderPlace { path: s.roots[folder].path.clone(), identity: s.roots[folder].identity })
+}
+
+/// The folder of a camera that has its own.
+pub fn ReplayStore.camera_place(s: ReplayStore, camera: freemix.replay.CameraId) -> Option<FolderPlace> {
+    let folder = root_index(s.roots, camera.value)
+    if folder == 0 { .None } else { place_of(s, folder) }
+}
+
+/// From now on the store does not look at the cameras' own folders. Whoever writes there tells it with `folder_told`, and
+/// takes the files that are to go from `take_removals`.
+pub fn ReplayStore.keep_apart(mut s: ReplayStore, apart: bool) {
+    for i in 1..s.roots.len() {
+        s.roots[i].apart = apart
+        s.roots[i].trouble = .None
+    }
+}
+
+/// How a camera's own folder was found: well, or why not.
+pub fn ReplayStore.folder_told(mut s: ReplayStore, camera: freemix.replay.CameraId, trouble: Option<ReplayIoError>) {
+    let folder = root_index(s.roots, camera.value)
+    if folder > 0 { s.roots[folder].trouble = trouble.clone() }
+}
+
+/// What a folder that does not answer is told as.
+pub fn folder_hangs() -> ReplayIoError { .Io { operation: "wait for the replay disk", path: "", kind: .TimedOut } }
+
+/// Finds a place for a frame of so many bytes and makes room for it. Nothing if there is none.
+///
+/// `FramePlan.write` has to follow, and then `frame_written`, before the camera's next frame.
+pub fn ReplayStore.plan_frame(mut s: ReplayStore, info: ReplayFrameInfo, pixels: u64, audio: [f32]) -> Option<FramePlan>
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    plan_media(mut s, info, pixels, audio, false)?
+}
+
+/// `plan_frame` for what `capture_vmx` takes.
+pub fn ReplayStore.plan_vmx(mut s: ReplayStore, info: ReplayFrameInfo, frame: freemix.network.OmtReplayFrame) -> Option<FramePlan>
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    if !info.matches_vmx(frame, s.config.audio_channels) { bad_frame("VMX picture or sound does not match its camera frame")? }
+    plan_media(mut s, info, frame.wire().len(), frame.audio(), true)?
+}
+
+priv fn plan_media(mut s: ReplayStore, info: ReplayFrameInfo, pixels: u64, audio: [f32], vmx: bool) -> Option<FramePlan>
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    let (source_index, epoch) = check_frame(s, info, pixels, audio, vmx)?
+    let camera = info.camera.value
+    let folder = root_index(s.roots, camera)
+    verify_folder(s, folder)?
+    let record = BLOCK + pixels + audio.len() * 4
+    let (at_ns, previous, current) = join_segment(mut s, info, record, epoch)?
+    let was = s.evicted
+    if !reserve_frame(mut s, folder, at_ns, record, current.is_none())? {
+        s.lost += 1
+        if keeps_files(s, folder) { fail ReplayIoError.State { detail: "the disk does not delete old replay media" } }
+        return .None
+    }
+    // Making room may have moved the open segment to another index.
+    if s.evicted != was && current.is_some() { current = newest(s, camera) }
+    let head = FrameHead {
+        at_ns, duration_ns: info.duration_ns, sequence: info.source_sequence, frame: info.source_frame, epoch,
+        packet: if vmx { pixels } else { 0 }, samples: audio.len() / s.config.audio_channels, video_crc: 0, audio_crc: 0
+    }
+    let plan = FramePlan {
+        camera: info.camera, folder, place: place_of(s, folder), unseen: s.roots[folder].apart, path: "", segment: 0, start: .None
+        offset: BLOCK, head, pixels, sample: place_audio(previous, head), sound: audio_bytes(audio)
+    }
+    if current is .Some(i) {
+        plan.path = media_path(s, s.media[i])
+        plan.segment = s.media[i].id
+        plan.offset = s.media[i].bytes
+        s.media[i].flying = true
+    } else {
+        let file = FileHead {
+            camera, segment: s.next_segment, source_index, width: info.width, height: info.height, channels: s.config.audio_channels
+            origin: camera_origin(s.config, camera)
+        }
+        s.next_segment += 1
+        plan.path = "${s.roots[folder].path}/${segment_name(camera, file.segment)}"
+        plan.segment = file.segment
+        plan.start = .Some(file)
+    }
+    if s.roots[folder].apart { s.flying.push((camera, record)) }
+    .Some(move plan)
+}
+
+/// Enters a frame that `write` has been at. It is playable from then on. Nothing if its segment was ended meanwhile: then
+/// the same picture has to be planned again.
+///
+/// A failed write ends the segment at its last good frame, and the next frame starts a new one.
+pub fn ReplayStore.frame_written(mut s: ReplayStore, p: FramePlan, w: FrameWritten) -> Option<CaptureOutcome>
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    s.flying.retain { x => x.0 != p.camera.value }
+    let head = p.head
+    head.video_crc = w.video_crc
+    head.audio_crc = w.audio_crc
+    if p.start is .Some(file) {
+        if w.error is .Some(e) {
+            s.lost += 1
+            if w.left { s.undeleted.push(Undeleted { folder: p.folder, name: segment_name(file.camera, file.segment), bytes: p.record() + BLOCK }) }
+            fail e.clone()
+        }
+        let m = Media {
+            id: file.segment, folder: p.folder, head: file, entries: [Entry { head, offset: BLOCK, sample: p.sample }], end_ns: frame_end(head),
+            bytes: BLOCK + p.record(), open: true, marked: false
+        }
+        let root = s.roots[p.folder].id
+        try { freemix.replay.RollingSegmentCatalog.insert_segment(mut s.state.catalog, metadata_of(m, root))? } catch {
+            error => fail ReplayIoError.Replay { error }
+        }
+        s.media.push(move m)
+    } else if !extend_segment(mut s, p, head, w)? { return .None }
+    try {
+        let _ = freemix.replay.SourceTimeline.observe(mut s.timeline, p.camera, head.at_ns, head.sequence, head.frame)?
+    } catch { error => fail ReplayIoError.Replay { error } }
+    s.stored += 1
+    .Some(.Stored { segment: freemix.replay.SegmentId { value: p.segment } })
+}
+
+/// Forgets a camera's planned frame that nobody could write.
+pub fn ReplayStore.frame_dropped(mut s: ReplayStore, camera: freemix.replay.CameraId) {
+    s.flying.retain { x => x.0 != camera.value }
+    s.lost += 1
+    if newest(s, camera.value) is .Some(i) { s.media[i].flying = false }
+}
+
+/// Bytes of the frame itself.
+priv fn FramePlan.record(p: FramePlan) -> u64 { p.pixels + BLOCK + p.sound.len() }
+
+/// False if the segment was ended while the frame was on its way.
+priv fn extend_segment(mut s: ReplayStore, p: FramePlan, head: FrameHead, w: FrameWritten) -> bool needs { std.sys.Fs } fails { ReplayIoError } {
+    let .Some(i) = segment_index(s, p.segment) else { fail ReplayIoError.State { detail: "the segment of a frame is gone" } }
+    s.media[i].flying = false
+    let ended = !s.media[i].open
+    if w.left || (ended && w.error.is_none()) { s.media[i].torn = true }
+    if w.error is .Some(e) {
+        s.lost += 1
+        if ended { finish_segment(mut s, i, s.media[i].end_ns)? } else if w.opened { finish_segment(mut s, i, frame_end(media_last(s.media[i]).head))? }
+        fail e.clone()
+    }
+    if ended {
+        finish_segment(mut s, i, s.media[i].end_ns)?
+        return false
+    }
+    s.media[i].entries.push(Entry { head, offset: p.offset, sample: p.sample })
+    s.media[i].bytes = p.offset + p.record()
+    s.media[i].end_ns = frame_end(head)
+    sync_catalog(mut s, i)?
+    true
+}
+
+priv fn segment_index(s: ReplayStore, segment: u64) -> Option<u64> {
+    let index = s.media.len()
+    while index > 0 {
+        index -= 1
+        if s.media[index].id == segment { return .Some(index) }
+    }
+    .None
+}
+
+/// A file that is to go from a camera's own folder.
+pub struct Removal {
+    pub camera: freemix.replay.CameraId
+    place: FolderPlace
+    name: str
+    bytes: u64
+}
+
+/// False if it is still there.
+pub fn Removal.run(r: Removal) -> bool needs { std.sys.Fs } {
+    if (try r.place.check()).is_err() { return false }
+    match (try std.sys.Fs.remove("${r.place.path}/${r.name}")) {
+        .Ok(_) => true,
+        .Err(e) => e.kind == .NotFound,
+    }
+}
+
+priv fn remove_later(mut s: ReplayStore, folder: u64, name: str, bytes: u64) {
+    let .Some(place) = place_of(s, folder) else { return }
+    s.removals.push(Removal { camera: freemix.replay.CameraId { value: s.roots[folder].camera }, place, name: name.clone(), bytes })
+}
+
+/// Files that are to go, in their order. `removal_done` tells what became of each. They no longer count as used, and one
+/// that nobody comes to remove is taken back at the next mount.
+pub fn ReplayStore.take_removals(mut s: ReplayStore) -> Vec<Removal> { std.mem.take(mut s.removals) }
+
+pub fn ReplayStore.removal_done(mut s: ReplayStore, r: Removal, gone: bool) {
+    let folder = root_index(s.roots, r.camera.value)
+    s.undeleted.retain { u => u.folder != folder || u.name != r.name }
+    if !gone { s.undeleted.push(Undeleted { folder, name: r.name.clone(), bytes: r.bytes }) }
+}

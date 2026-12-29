@@ -1,0 +1,71 @@
+namespace freemix_studio_main
+
+// Keys and buttons of this console that move a camera for as long as they are
+// held. The session stops the camera by itself if this side falls silent, for
+// example in a menu that is open. Here a hold ends with the release, with the
+// front window, or when the Mac says that the key is up.
+
+/// How often the session hears that a key is still held.
+priv const KEYS_STILL_MS: u64 = 100
+// Numbers that tell apart what is held: key codes, buttons, and the system's
+// names of its keys.
+priv const KEYS_BUTTONS: u64 = 1_000
+priv const KEYS_SYSTEM: u64 = 10_000
+
+@derive(Eq, Show)
+priv struct KeysDown {
+    id: u64
+    ask: freemix.studio_admin.KeymapAsk
+    /// Its place on the keyboard; none for a button.
+    code: Option<u16> = .None
+    told_ms: u64
+    /// The Mac has said once that it is down, so its No can be trusted.
+    seen: bool = false
+}
+
+/// Takes what a press asks for. None if it is held already.
+priv fn keys_hold(mut s: KeysPage, id: u64, code: Option<u16>, ask: freemix.studio_admin.KeymapAsk, now_ms: u64) -> Option<freemix.studio_admin.KeymapAsk> {
+    if !freemix.automation.keymap_holds(ask.action) { return .Some(ask.clone()) }
+    if s.held.any({ row => row.id == id }) { return .None }
+    s.held.push(KeysDown { id, ask: ask.clone(), code, told_ms: now_ms })
+    .Some(freemix.studio_admin.KeymapAsk { hold: .Down(id), ..ask.clone() })
+}
+
+/// What went up. None if it moved no camera.
+priv fn keys_lift(mut s: KeysPage, id: u64) -> Option<freemix.studio_admin.KeymapAsk> {
+    let .Some(at) = s.held.find_index({ row => row.id == id }) else { return .None }
+    let ask = s.held[at].ask.clone()
+    let _ = s.held.try_remove(at)
+    .Some(freemix.studio_admin.KeymapAsk { hold: .Up(id), ..ask })
+}
+
+/// Once per pass. `front`: this window has the keys. `downs` says for each of
+/// `s.held` whether the Mac calls it down.
+priv fn keys_keep(mut s: KeysPage, front: bool, downs: [bool], now_ms: u64) -> Vec<freemix.studio_admin.KeymapAsk> {
+    let out: Vec<freemix.studio_admin.KeymapAsk> = []
+    let over: Vec<u64> = []
+    for i in 0..s.held.len() {
+        let down = i < downs.len && downs[i]
+        if down { s.held[i].seen = true }
+        // Other programs may be in front of a system-wide key.
+        if (!front && s.held[i].id < KEYS_SYSTEM) || (s.held[i].seen && !down) { over.push(s.held[i].id); continue }
+        if now_ms.saturating_sub(s.held[i].told_ms) < KEYS_STILL_MS { continue }
+        s.held[i].told_ms = now_ms
+        let ask = s.held[i].ask.clone()
+        out.push(freemix.studio_admin.KeymapAsk { hold: .Still(s.held[i].id), ..ask })
+    }
+    for id in over { if keys_lift(mut s, id) is .Some(ask) { out.push(ask) } }
+    out
+}
+
+/// Which number an event of a press or a release has. None for the wheel and
+/// for everything else.
+priv fn keys_event_id(kind: u64, code: u16, button: i64) -> Option<u64> {
+    match kind {
+        EVENT_KEY | EVENT_KEY_UP => .Some(code.to_u64())
+        EVENT_LEFT | EVENT_LEFT_UP => .Some(KEYS_BUTTONS)
+        EVENT_RIGHT | EVENT_RIGHT_UP => .Some(KEYS_BUTTONS + 1)
+        EVENT_OTHER | EVENT_OTHER_UP => if button >= 0 && button < 64 { .Some(KEYS_BUTTONS + button.to_u64()) } else { .None }
+        _ => .None
+    }
+}

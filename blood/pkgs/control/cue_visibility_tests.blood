@@ -105,7 +105,7 @@ test "cue visibility: timers come back held and run with the rights of whoever c
                 assert ack is .Accepted { .. } && back.show().cues[0].public_only == web
                 // Sending it again, from anywhere, neither restarts nor frees it.
                 assert cx_send(mut back, "confirm", confirm, !web)? == ack && back.show().cues[0].public_only == web
-                let _ = tick_control(mut back, 23, 759)
+                let _ = tick_control(mut back, 24, 792)
                 assert cx_hidden(back) == (if web { "secret" } else { "leak" })
             }
         }

@@ -37,6 +37,9 @@ priv fn hap_args(plan: HapPlan, quicktime: bool) -> Vec<str> fails { HapFault } 
     // silent truncation would change the pad's exact frame addresses.
     args.append_cloned(["-i", hap_fd(0), "-map", "0:V:0", "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1",
         "-fps_mode", "passthrough"])
+    // The same colours as the movie itself has in a show, see `missing_matrix`.
+    let label = matrix_label(plan.matrix)
+    if !plan.copy_video && !label.is_empty() { args.append_cloned(["-vf", "${label}format=rgba"]) }
     if plan.copy_video { args.append_cloned(["-c:v", "copy"]) }
     else { args.append_cloned(["-c:v", "hap", "-pix_fmt", "rgba", "-format", fmt, "-compressor", "none", "-threads:v", "2"]) }
     args.append_cloned(["-c:a", "pcm_s24le", "-frames:v", "${plan.frames+1}", "-fs", "${plan.maximum_bytes}", "-f", "mov", hap_fd(1)])

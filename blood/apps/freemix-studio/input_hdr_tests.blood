@@ -1,0 +1,15 @@
+namespace freemix_studio_main
+
+test "input hdr: a row says that HDR is converted, or that it is not and why, in both languages" {
+    let view = input_check_view()
+    let row = view.catalogue[3].clone()
+    assert !input_state_text(view, row).contains("HDR")
+    let seen: Vec<str> = []
+    for hdr in [freemix.protocol.InputHdr.Mapped, .FilterMissing, .TableFailed, .CodingUnsupported] {
+        row.lifecycle.set_hdr(.Some(hdr))
+        let words = input_hdr_text(hdr)
+        assert input_state_text(view, row).contains(words.en) && words.en != words.es && !seen.contains(words.en)
+        assert words.en.starts_with("HDR not converted: ") == (hdr != .Mapped) && words.es.starts_with("HDR sin convertir: ") == (hdr != .Mapped)
+        seen.push(words.en.clone())
+    }
+}

@@ -120,6 +120,11 @@ pub struct SessionFile {
     pub gaps_known_to: u64
     /// ISO only. Offsets outside the observed runs have no known camera label.
     @std.Json(omit_empty: true) pub source_timecodes: Vec<SourceTimecodeRun> = []
+    /// Set when the file goes on after the last camera label that could be
+    /// listed: later frames may have had more. Without it every label is listed
+    /// that came before the file's end and before `gaps_known_to`. A file whose
+    /// `frames` are not known yet makes no claim about labels at all.
+    @std.Json(omit_empty: true) pub source_timecodes_known_to: Option<u64> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -162,6 +167,10 @@ pub struct SessionManifest {
     @std.Json(omit_empty: true) pub copies: Vec<SessionCopy> = []
     /// Set when the session has more recordings than a manifest lists. It is incomplete then, whatever `state` says.
     @std.Json(omit_empty: true) pub unlisted: Option<SessionUnlisted> = .None
+    /// Sound devices that ran dry, in the order of the frames.
+    @std.Json(omit_empty: true) pub dry: Vec<SessionDrySpell> = []
+    /// Set when there were more. Every one before this offset is listed.
+    @std.Json(omit_empty: true) pub dry_known_to: Option<u64> = .None
 }
 
 /// What was recorded in the session and is not in its manifest. The files themselves are whole.
@@ -294,7 +303,7 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
             if g.kind == .Restarted { if f.start != .Some(g.end) { wrong("a restart is not before its file")? } }
             else if g.start < start { wrong("a gap is outside its file")? }
         }
-        check_source_runs(f)?
+        check_source_runs(f, m.fps_num, m.fps_den)?
         if f.end is .Some(end) {
             if end < start { wrong("a file ends before it starts")? }
             if f.frames is .Some(n) && f.gaps_known_to >= end && n + session_missing(f.gaps, start, end) != end - start {
@@ -302,6 +311,7 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
             }
         }
     }
+    check_dry(m)?
     for i in 1..m.switches.len() { if m.switches[i].at < m.switches[i - 1].at { wrong("switches are out of order")? } }
 }
 

@@ -1,0 +1,140 @@
+namespace freemix.presenter
+
+// A picture as an X11 window shows it. macOS scales in its compositor; core X11
+// does not scale at all, so it happens here, on the worker that owns the
+// connection. The placement is the one of every other output
+// (`freemix.video.output_scaling_viewport`); the filter is linear, and as wide
+// as the reduction, in whole numbers that keep an even colour exactly.
+
+priv const RASTER_HALF: u64 = 0x0080_0080_0080_0080
+priv const RASTER_LOW: u64 = 0x00ff_00ff_00ff_00ff
+
+/// What one line of target pixels takes from the source: `taps` neighbours each, whose weights add up to 256.
+priv struct RasterAxis {
+    first: Vec<u64> = []
+    weights: Vec<u64> = []
+    taps: u64 = 1
+}
+
+/// `count` target pixels from `start` on, of a source that is stretched to `placed`.
+priv fn raster_axis(source: u64, placed: u64, start: u64, count: u64) -> RasterAxis {
+    let scale = source.to_f64() / placed.to_f64()
+    let radius = if scale > 1.0 { scale } else { 1.0 }
+    let taps = std.num.min<u64>(std.f64.ceil(radius * 2.0).to_u64() + 1, source)
+    let out = RasterAxis { taps }
+    let shares: Vec<f64> = Vec.filled(taps, 0.0f64)
+    for i in 0..count {
+        let center = ((start + i).to_f64() + 0.5) * scale
+        let from = std.f64.floor(center - radius)
+        let first = std.num.min<u64>(if from < 0.0 { 0u64 } else { from.to_u64() }, source - taps)
+        let sum = 0.0
+        for k in 0..taps {
+            let away = ((first + k).to_f64() + 0.5 - center).abs() / radius
+            shares[k] = if away < 1.0 { 1.0 - away } else { 0.0 }
+            sum += shares[k]
+        }
+        // The running sum is rounded, not each share: so the weights add up to 256 also when there are more of them
+        // than that, and none can fall below zero.
+        let running = 0.0
+        let given = 0u64
+        for k in 0..taps {
+            running += shares[k]
+            let until = if k + 1 == taps { 256u64 } else { std.num.min<u64>((running / sum * 256.0 + 0.5).to_u64(), 256) }
+            until = std.num.max<u64>(until, given)
+            out.weights.push(until - given)
+            given = until
+        }
+        out.first.push(first)
+    }
+    move out
+}
+
+// Blends the rows of one target line into `line`, two pixels at a time, each channel in 16 bits.
+@overflow(wrap)
+priv fn raster_rows(source: [u8], stride: u64, first: u64, weights: [u64], from: u64, pairs: u64, mut line: Vec<u8>) {
+    for i in 0..pairs {
+        let at = from * 4 + i * 8
+        let even = RASTER_HALF
+        let odd = RASTER_HALF
+        for k in 0..weights.len() {
+            let both = std.bytes.load_u64_le(source, (first + k) * stride + at)
+            even += (both & RASTER_LOW) * weights[k]
+            odd += ((both >> 8) & RASTER_LOW) * weights[k]
+        }
+        line.put_u64_le(i * 8, ((even >> 8) & RASTER_LOW) | (odd & ~RASTER_LOW))
+    }
+}
+
+// The odd pixel at the end of a line.
+@overflow(wrap)
+priv fn raster_last(source: [u8], stride: u64, first: u64, weights: [u64], from: u64, i: u64, mut line: Vec<u8>) {
+    let sum = RASTER_HALF
+    for k in 0..weights.len() { sum += raster_spread(std.bytes.load_u32_le(source, (first + k) * stride + (from + i) * 4)) * weights[k] }
+    let p = (sum >> 8) & RASTER_LOW
+    line.put_u32_le(i * 4, ((p | (p >> 24)) & 0xffff_ffff).to_u32())
+}
+
+/// The four channels of a pixel in 16 bits each: red, blue, green, alpha from below.
+@inline(always)
+priv fn raster_spread(pixel: u32) -> u64 {
+    let p = pixel.to_u64()
+    (p & 0x00ff_00ff) | ((p & 0xff00_ff00) << 24)
+}
+
+@overflow(wrap)
+priv fn raster_columns(line: [u8], from: u64, axis: RasterAxis, mut out: Vec<u8>, at: u64) {
+    let taps = axis.taps
+    for i in 0..axis.first.len() {
+        let first = (axis.first[i] - from) * 4
+        let sum = RASTER_HALF
+        for k in 0..taps { sum += raster_spread(std.bytes.load_u32_le(line, first + k * 4)) * axis.weights[i * taps + k] }
+        let p = (sum >> 8) & RASTER_LOW
+        // Blue lies lowest in an X11 pixel.
+        out.put_u32_le(at + i * 4, ((p >> 16 & 0xff) | (p >> 32 & 0xff) << 8 | (p & 0xff) << 16).to_u32())
+    }
+}
+
+// The bars are black in every picture, whatever the buffer held before.
+priv fn raster_bars(mut out: Vec<u8>, width: u64, height: u64, left: u64, top: u64, columns: u64, rows: u64) {
+    let black = Vec.zeroed_u8(width * 4)
+    for y in 0..height {
+        if y < top || y >= top + rows { out.copy_from_slice(y * width * 4, black, 0, width * 4); continue }
+        out.copy_from_slice(y * width * 4, black, 0, left * 4)
+        out.copy_from_slice((y * width + left + columns) * 4, black, 0, (width - left - columns) * 4)
+    }
+}
+
+/// Fills `out` with `width` x `height` pixels of blue, green, red and an unused byte, black where the picture does not
+/// reach. The picture's alpha does not count: it is composed over black already. False for a picture without pixels.
+priv fn x11_raster(frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling, width: u64, height: u64, mut out: Vec<u8>) -> bool {
+    let d = frame.format.dims
+    let .Some(at) = freemix.video.output_scaling_viewport(scaling, d.width, d.height, width, height) else { return false }
+    let left = std.num.max<i64>(at.x, 0).to_u64()
+    let top = std.num.max<i64>(at.y, 0).to_u64()
+    let skip_x = std.num.max<i64>(-at.x, 0).to_u64()
+    let skip_y = std.num.max<i64>(-at.y, 0).to_u64()
+    let columns = std.num.min<u64>(at.width - skip_x, width - left)
+    let rows = std.num.min<u64>(at.height - skip_y, height - top)
+    if out.len() != width * height * 4 { out = Vec.zeroed_u8(width * height * 4) }
+    else if columns < width || rows < height { raster_bars(mut out, width, height, left, top, columns, rows) }
+    if at.width == d.width && at.height == d.height {
+        for y in 0..rows {
+            out.copy_from_slice(((top + y) * width + left) * 4, frame.data, ((skip_y + y) * d.width + skip_x) * 4, columns * 4)
+        }
+        freemix.video.swap_rb_inplace(mut out)
+        return true
+    }
+    let across = raster_axis(d.width, at.width, skip_x, columns)
+    let down = raster_axis(d.height, at.height, skip_y, rows)
+    // Only the part of the source that is seen.
+    let from = across.first[0]
+    let count = across.first[columns - 1] + across.taps - from
+    let line = Vec.zeroed_u8(count * 4)
+    for y in 0..rows {
+        let weights = down.weights[y * down.taps..(y + 1) * down.taps]
+        raster_rows(frame.data, d.width * 4, down.first[y], weights, from, count / 2, mut line)
+        if count % 2 == 1 { raster_last(frame.data, d.width * 4, down.first[y], weights, from, count - 1, mut line) }
+        raster_columns(line, from, across, mut out, ((top + y) * width + left) * 4)
+    }
+    true
+}

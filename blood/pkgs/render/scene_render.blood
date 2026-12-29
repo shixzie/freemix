@@ -124,6 +124,10 @@ pub struct TitleRenderCacheEntry {
     pub drawing_warnings: Vec<freemix.titles.TitleDrawingWarning> = []
     /// Set once the picture is used again. See `TitleRenderCache.picture_key`.
     pub content: Option<freemix.compositor.PictureKey> = .None
+    /// Set when the credit rolls that run once were over: how far each had
+    /// come. Further on they change nothing. `steady` is what may still change.
+    priv over: Option<Vec<u64>> = .None
+    priv steady: str = ""
     /// The pixels are with a caller that will give them back.
     priv lent: bool = false
     /// Wanted twice at once before, so it is copied from then on.
@@ -300,9 +304,9 @@ pub fn render_title_overlay_with(
 priv fn draw_title_overlay(
     scene: freemix.titles.TitleScene, assets: freemix.titles.TitleAssets, time_ms: u64, phase: freemix.titles.AnimationPhase,
     width: u64, height: u64, mut drawings: freemix.titles.DrawingCache,
-    phase_elapsed_ms: Option<u64> = .None,
+    phase_elapsed_ms: Option<u64> = .None, parts: freemix.titles.TitleParts = freemix.titles.TitleParts {},
 ) -> freemix.titles.TitleFrame fails { RenderError } {
-    let options = freemix.titles.RenderOptions { time_ms, phase, phase_elapsed_ms }
+    let options = freemix.titles.RenderOptions { time_ms, phase, phase_elapsed_ms, parts }
     let rendered = try {
         freemix.titles.render_scene_cached(scene, assets, options, mut drawings)?
     } catch { e => fail RenderError.Title(e) }
@@ -328,6 +332,14 @@ pub fn render_title_cached(
     (move frame.video, hit)
 }
 
+/// Whether each roll has come at least as far as when all were over.
+priv fn rolls_past(over: Option<Vec<u64>>, now: [u64]) -> bool {
+    let .Some(from) = over else { return false }
+    if from.len() != now.len() { return false }
+    for i in 0..now.len() { if now[i] < from[i] { return false } }
+    true
+}
+
 /// The owner increments asset_revision whenever the picture or font set changes.
 /// The same warnings must reach the operator on a hit and on a fresh render.
 pub fn render_title_cached_with(
@@ -335,20 +347,23 @@ pub fn render_title_cached_with(
     assets: freemix.titles.TitleAssets, asset_revision: u64,
     time_ms: u64, phase: freemix.titles.AnimationPhase, width: u64, height: u64,
     clock_readings: str = "",
-    phase_elapsed_ms: Option<u64> = .None,
+    phase_elapsed_ms: Option<u64> = .None, parts: freemix.titles.TitleParts = freemix.titles.TitleParts {},
 ) -> (freemix.titles.TitleFrame, bool) fails { RenderError } {
     // Time passes for a title that stands still too, but does not change it.
-    let moment = scene.moment(time_ms, phase, phase_elapsed_ms)
+    let moment = scene.moment(time_ms, phase, phase_elapsed_ms, parts)
     let key = title_render_key(scene, moment.time_ms, moment.phase, width, height)
     key.asset_revision = asset_revision
     let known = find_title_source(cache, scene)
     key.animation = known ?? 0
-    let readings = if moment.live.is_empty() { clock_readings.clone() } else { "${clock_readings}\n\n${moment.live}" }
+    let steady = if moment.live.is_empty() { clock_readings.clone() } else { "${clock_readings}\n\n${moment.live}" }
+    let readings = if moment.rolls.is_empty() { steady.clone() } else { "${steady}\n\n${std.text.join(moment.rolls.map { px => "${px}" }, "\n")}" }
     cache.picture_key = .None
     let lend = std.mem.replace(mut cache.lend, false)
     let popular = false
     for i in 0..cache.entries.len() {
-        if known.is_none() || cache.entries[i].key != key || cache.entries[i].clock_readings != readings { continue }
+        if known.is_none() || cache.entries[i].key != key { continue }
+        let over = rolls_past(cache.entries[i].over, moment.rolls) && cache.entries[i].steady == steady
+        if !over && cache.entries[i].clock_readings != readings { continue }
         if cache.entries[i].lent {
             popular = true
             continue
@@ -362,20 +377,21 @@ pub fn render_title_cached_with(
         let entry = cache.entries[i]
         let frame = freemix.titles.TitleFrame {
             video: move video, diagnostics: entry.diagnostics.clone(), shape_warnings: entry.shape_warnings.clone(),
-            drawing_warnings: entry.drawing_warnings.clone(),
+            drawing_warnings: entry.drawing_warnings.clone(), rolls_over: entry.over.is_some(),
         }
         frame.video.pts_ns = (time_ms % 1_000_000_000).to_i64() * 1_000_000
         cache.picture_key = entry.content
         cache.hits += 1u64
         return (move frame, true)
     }
-    let frame = draw_title_overlay(scene, assets, time_ms, phase, width, height, mut cache.drawings, phase_elapsed_ms)?
+    let frame = draw_title_overlay(scene, assets, time_ms, phase, width, height, mut cache.drawings, phase_elapsed_ms, parts)?
     cache.renders += 1u64
     if cache.max_entries > 0 {
         if known.is_none() { key.animation = keep_title_source(mut cache, scene) }
         store_title(mut cache, TitleRenderCacheEntry {
             key, popular, clock_readings: readings, frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
             shape_warnings: frame.shape_warnings.clone(), drawing_warnings: frame.drawing_warnings.clone(),
+            over: if frame.rolls_over { .Some(moment.rolls.clone()) } else { .None }, steady: move steady,
         })
         drop_unused_title_sources(mut cache)
     }

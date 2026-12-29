@@ -203,6 +203,9 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         ffv1_422: ffv1 && encodes_format(config.ffmpeg, "ffv1", "yuv422p")
         dnxhr_hq: listed(encoders.text, "dnxhd") && encodes_format(config.ffmpeg, "dnxhd", "yuv422p", "dnxhr_hq")
         mpeg2_422: listed(encoders.text, "mpeg2video") && encodes_format(config.ffmpeg, "mpeg2video", "yuv422p")
+        prores: listed(encoders.text, "prores_ks") && prores_profiles(config.ffmpeg)
+        dnxhr_hqx: listed(encoders.text, "dnxhd") && encodes_format(config.ffmpeg, "dnxhd", "yuv422p10le", "dnxhr_hqx")
+        mov: listed(muxers.text, "mov")
         pcm24
         pcm_rechunk: named_line(bitstream, "pcm_rechunk")
         setts: named_line(bitstream, "setts")
@@ -246,7 +249,10 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceler
         if tracks.codec == .Ac3 { require(caps.ac3, "the ac3 encoder")? }
     }
     match spec.target {
-        .File { .. } => require(caps.files, "file output")?,
+        .File { container, .. } => {
+            require(caps.files, "file output")?
+            if container == .Mov { require(caps.mov, "the mov muxer")? }
+        }
         .Segments { .. } => require(caps.files && caps.segments, "segmented output")?,
         .Hls { .. } | .Cmaf { .. } => require(caps.files && caps.hls, "HLS output")?,
         .Rtmp { url, .. } => if url.starts_with("rtmps://") {

@@ -1,0 +1,42 @@
+namespace freemix.control
+
+test "journal flight: a failed check that another flush made good does not refuse a later command" {
+    for late in [false, true] {
+        provide { SlowDisk } {
+            let core = ControlCore.from_project(jf_config(), scheduled_project()?)?
+            let _ = save_control_project(mut core)?
+            assert jf_send(mut core, "first", .Cut) is .Ok(.Accepted { .. })
+            let _ = tick_control(mut core, 9000, 300_000)
+            let .Some(mark) = core.idle_position()? else { assert false; return }
+            freemix.persistence.write_journal_progress(JF_ROOT, mark)?
+            let .Some(stage) = freemix.persistence.stage_idle_checkpoint(JF_ROOT, mark)? else { assert false; return }
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            assert (try core.publish_idle(stage)) is .Err(.Pending)
+            jf_disk(mut disk, 1)
+            core.land_journal(0)
+            assert core.idle_outcome() == .Some(true) && core.pending_manifest_sync
+            // A command has the writer flush the folder while the progress worker flushes it too. Only the worker succeeds.
+            assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+            let _ = jf_fail(false)
+            if late {
+                core.idle_flushed(stage)
+                core.land_journal(0)
+            } else {
+                core.land_journal(0)
+                core.idle_flushed(stage)
+            }
+            assert !core.pending_manifest_sync && !core.journal_busy()
+            // Five minutes later, right after the next idle rename: the disk is well.
+            core.pending_manifest_sync = true
+            assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+            jf_disk(mut disk, 1)
+            core.land_journal(0)
+            assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+            jf_disk(mut disk, 1)
+            core.land_journal(0)
+            assert core.revision() == 2 && jf_after_crash(jf_config())?.revision() == 2
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}

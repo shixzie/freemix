@@ -40,6 +40,11 @@ priv fn avformat_major(version: str) -> u64 {
     n
 }
 
+/// Runs FFmpeg once, for at most ten seconds.
+priv fn avformat_of(ffmpeg: str) -> u64 needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    if (try query(ffmpeg, ["-hide_banner", "-version"])) is .Ok(run) && run.ok { avformat_major(run.text) } else { 0 }
+}
+
 /// From `ffmpeg -version` and `ffmpeg -h demuxer=rtsp`.
 priv fn tls_checks_of(version: str, rtsp_help: str) -> TlsChecks {
     let major = avformat_major(version)

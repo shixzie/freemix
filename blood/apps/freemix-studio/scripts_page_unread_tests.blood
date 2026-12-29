@@ -1,0 +1,8 @@
+namespace freemix_studio_main
+
+test "script page: a module that cannot be read now is not called gone or damaged" {
+    let said = scripts_page_issue("script_module_unread")
+    assert said.en.contains("at the moment") && said.es.contains("ahora")
+    assert said != scripts_page_issue("script_module_missing") && said != scripts_page_issue("script_module_damaged")
+    assert scripts_page_dropped("script_module_unread") == said
+}

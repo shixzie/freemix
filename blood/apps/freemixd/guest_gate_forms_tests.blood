@@ -19,6 +19,9 @@ priv layer GgfOne: freemix.api.TokenAuthenticator, GgfTokens {
 /// The large forms, each just below the limit of its route.
 priv const GGF_FORMS: [(str, u64); 3] = [("/titles/action?input=3", 90_000), ("/titles/preview", 90_000), ("/desk/do", 8_000)]
 
+/// Forms just above the limit of their route.
+priv const GGF_TOO_LONG: [(str, u64); 5] = [("/action", 5_000), ("/login", 5_000), ("/titles/action?input=3", 98_400), ("/titles/preview", 98_400), ("/desk/do", 8_300)]
+
 priv fn ggf_form(path: str, bytes: u64, jar: str, host: str = "localhost") -> http.TestReq {
     let req = http.TestReq.post(path).header("Host", host).header("Origin", "https://${host}")
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -60,9 +63,14 @@ test "guest gate: a large form is asked for only from a browser that is signed i
                         let answer = server.call(ggf_form(row.0, row.1, jar))
                         assert answer.saw_continue && answer.status != 401 && answer.status != 413
                     }
-                    // Other forms are as small for a guest of the pages as they were.
-                    let other = server.call(ggf_form("/action", 5_000, jar))
-                    assert other.status == 401 && !other.saw_continue
+                    // What is longer than its route takes is refused by its length, before the gate and unread. So the answer
+                    // is the same with a sign-in and without, and tells a stranger nothing about either.
+                    for row in GGF_TOO_LONG {
+                        for who in ["", jar.clone()] {
+                            let long = server.call(ggf_form(row.0, row.1, who))
+                            assert long.status == 413 && !long.saw_continue && long.closed
+                        }
+                    }
                     // A small one goes to its route, which says the same.
                     assert server.call(ggf_form("/desk/do", 400, "")).status == 401
                     // The token is taken back while the session is still in the table.

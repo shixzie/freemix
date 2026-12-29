@@ -50,7 +50,8 @@ priv struct ClockLinkFrame { data: ClockPageData, answers: Vec<ClockLinkAnswer> 
 @derive(Copy, Eq, Show)
 priv enum ClockLinkPhase { Idle, Greeting, Live }
 
-priv struct ClockLinkSent { token: u64, id: str, until_ms: u64 }
+/// `arm`: the first try of an Arm, which may go out once more.
+priv struct ClockLinkSent { token: u64, id: str, until_ms: u64, arm: Option<ClockPageOrder> = .None, whole_ms: u64 = 0 }
 
 priv struct ClockLinkAsk { id: str, offset: u64, at_ms: u64 }
 
@@ -88,6 +89,9 @@ priv struct ClockLink {
     ask: Option<ClockLinkAsk> = .None
     poll_at: u64 = 0
     sent: Option<ClockLinkSent> = .None
+    held: Option<ClockLinkHeld> = .None
+    /// The last revision that can have changed what an Arm launches.
+    arm_since: u64 = 0
     last_token: u64 = 0
     named: ClockLinkNamed = ClockLinkNamed {}
     // Kept until the window took them.
@@ -130,6 +134,7 @@ priv fn clock_link_offline(mut s: ClockLink, en: str, es: str, now_ms: u64, stop
     s.pages = .None
     s.ask = .None
     s.sent = .None
+    s.held = .None
     s.answers = []
     s.attempts += 1
     s.stopped = stop || s.attempts >= CLOCK_LINK_ATTEMPTS
@@ -162,6 +167,12 @@ priv fn clock_link_greet(mut s: ClockLink, target: DeckTarget, now_ms: u64) need
     if !clock_link_write(s, "Bearer ${target.token}\n") || !clock_link_write(s, hello) { clock_link_lost(mut s, now_ms) }
 }
 
+/// Nobody knows the outcome of a command that has had no answer in its time.
+priv fn clock_link_expire(mut s: ClockLink, now_ms: u64) {
+    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
+    if late { clock_link_settle(mut s, .Unknown) }
+}
+
 /// Advances the session without waiting for answers. Call it every few
 /// milliseconds.
 priv fn clock_link_step(mut s: ClockLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
@@ -191,9 +202,9 @@ priv fn clock_link_step(mut s: ClockLink, target: DeckTarget, now_ms: u64) needs
         return clock_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
     }
     if s.phase != .Live { return }
-    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
-    if late { clock_link_settle(mut s, .Unknown) }
-    if s.sent.is_some() { return }
+    clock_link_expire(mut s, now_ms)
+    clock_arm_step(mut s, now_ms)
+    if s.phase != .Live || s.sent.is_some() { return }
     if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= CLOCK_LINK_HIDDEN_MS {
         clock_link_offline(mut s, "", "", now_ms)
         s.attempts = 0
@@ -214,6 +225,7 @@ priv fn ClockLink.close(mut s: ClockLink) needs { freemix.client.ClientTransport
     s.picture = .None
     s.pages = .None
     s.sent = .None
+    s.held = .None
     s.answers = []
 }
 
@@ -293,6 +305,8 @@ priv fn clock_link_finish(mut s: ClockLink, pages: ClockLinkPages, page: freemix
     // The answer has no identity of its own: it is that of the connection.
     let .Some(server) = s.server.clone() else { return }
     let next = ClockPagePicture { server, tempo: page.tempo.clone(), launches: page.launches.clone(), clip_grid: page.clip_grid.clone(), revision: std.num.max(pages.revision, s.revision), rows: pages.rows.clone(), zones: pages.zones.clone() }
+    if s.picture is .Some(old) && clock_arm_other(old, next) { s.arm_since = std.num.max(s.arm_since, next.revision) }
+    next.arm_since = s.arm_since
     let same = s.picture is .Some(old) && old == next
     if !same || s.stale || !s.problem.en.is_empty() { s.changed = true }
     s.picture = .Some(next)
@@ -310,6 +324,11 @@ priv fn clock_link_commit(mut s: ClockLink, batch: freemix.protocol.DurableEvent
     }
     if revision <= s.revision { return }
     s.revision = revision
+    if clock_arm_moved(batch, clock_arm_named(s.picture)) {
+        s.arm_since = revision
+        if s.picture is .Some(held) { s.picture = .Some(ClockPagePicture { arm_since: revision, ..held.clone() }) }
+        s.changed = true
+    }
     let apart = true
     // What leaves the plugin chains and inputs alone leaves the clocks alone:
     // `clock_changed` and unknown events are not on that list.
@@ -339,7 +358,7 @@ priv fn clock_link_accept(mut s: ClockLink, line: str, now_ms: u64) needs { free
         }
     }
     match move frame {
-        .CommandResult(result) => clock_link_result(mut s, result),
+        .CommandResult(result) => clock_link_result(mut s, result, now_ms),
         .Server(message) => match move message {
             .HandshakeResponse(response) => {
                 if response.outcome is .Rejected { .. } {
@@ -359,6 +378,7 @@ priv fn clock_link_accept(mut s: ClockLink, line: str, now_ms: u64) needs { free
                 let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
                 if !known || s.revision != snapshot.revision { return clock_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
                 s.phase = .Live
+                s.arm_since = snapshot.revision
                 s.problem = freemix.ui.guide_text("", "")
                 clock_link_stale(mut s, snapshot.revision)
             }
@@ -412,11 +432,12 @@ priv fn clock_link_settle(mut s: ClockLink, outcome: ClockPageOutcome) {
     clock_link_report(mut s, sent.token, outcome)
 }
 
-priv fn clock_link_result(mut s: ClockLink, result: freemix.protocol.CommandResult) {
+priv fn clock_link_result(mut s: ClockLink, result: freemix.protocol.CommandResult, now_ms: u64) {
     let .Some(sent) = s.sent.clone() else { return }
     // Late answers to a first try find another ID here, and are dropped.
     if sent.id != freemix.client.command_result_id(result) { return }
     let outcome = clock_link_outcome(result)
+    if outcome == .Stale && clock_arm_again(mut s, sent, now_ms) { return }
     clock_link_settle(mut s, outcome)
 }
 
@@ -465,15 +486,11 @@ priv fn clock_link_send(mut s: ClockLink, epoch: u64, order: ClockPageOrder, now
     // Sent already. Only the operator's own repeat may use a token again.
     if !order.again && token <= s.last_token { return }
     s.last_token = std.num.max(s.last_token, token)
-    if s.phase != .Live || s.sent.is_some() || s.resync { return clock_link_report(mut s, token, .Unsent) }
+    if s.phase != .Live || s.sent.is_some() || s.held.is_some() || s.resync { return clock_link_report(mut s, token, .Unsent) }
     if !clock_page_may(s.role, order.command) { return clock_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
-    let key = clock_link_key(s, token)
-    let id = key.clone()
+    if !order.again && clock_arms(order.command) { return clock_arm_take(mut s, order, now_ms) }
     let expected = order.revision
     if order.again {
-        // Its own ID, so that a late first answer is not taken for this one.
-        s.serial += 1
-        id = "${key}-r${s.serial}"
         // The server knows a repeat by its whole content.
         if s.named.token == token { expected = s.named.revision }
     } else {
@@ -481,13 +498,27 @@ priv fn clock_link_send(mut s: ClockLink, epoch: u64, order: ClockPageOrder, now
         let .Some(now) = clock_link_basis(s, order.command) else { return clock_link_report(mut s, token, .Stale) }
         if order.command.needs_revision() && now != order.revision { return clock_link_report(mut s, token, .Stale) }
         expected = now
-        s.named = ClockLinkNamed { token, revision: now }
     }
+    clock_link_put(mut s, order, expected, now_ms, now_ms.saturating_add(CLOCK_LINK_COMMAND_MS), order.again)
+}
+
+/// Writes the command with the revision it is sent for, for an answer until `whole_ms`. `repeated`: not its first try.
+priv fn clock_link_put(mut s: ClockLink, order: ClockPageOrder, expected: u64, now_ms: u64, whole_ms: u64, repeated: bool) needs { freemix.client.ClientTransport } {
+    let token = order.token
+    let key = clock_link_key(s, token)
+    let id = key.clone()
+    if repeated {
+        // Its own ID, so that a late first answer is not taken for this one.
+        s.serial += 1
+        id = "${key}-r${s.serial}"
+    }
+    if !order.again { s.named = ClockLinkNamed { token, revision: expected } }
     let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key,
         expected_revision: .Some(expected), deadline_ms: .None, payload: .ProductionClock { operation: order.command.clone() },
     })) catch { _ => return clock_link_report(mut s, token, .Unsent) }
-    s.sent = .Some(ClockLinkSent { token, id, until_ms: now_ms.saturating_add(CLOCK_LINK_COMMAND_MS) })
+    let arm: Option<ClockPageOrder> = if repeated || !clock_arms(order.command) { .None } else { .Some(order.clone()) }
+    s.sent = .Some(ClockLinkSent { token, id, until_ms: std.num.min(now_ms.saturating_add(CLOCK_LINK_COMMAND_MS), whole_ms), arm, whole_ms })
     // Part of the line may have left.
     if !clock_link_write(s, line) { clock_link_lost(mut s, now_ms) }
 }

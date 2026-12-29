@@ -5,7 +5,7 @@ control link (freemix-web-probe --admin; Studio itself runs only on macOS), free
 A stall is a stopped process, a crash is SIGKILL.
 """
 import http.client, json, os, re, secrets, signal, ssl, subprocess, threading, time
-from web_cdp import BIN, MORE, WORK, Failed, free_port
+from web_cdp import AGAIN, BIN, MORE, ORDERS, WORK, Failed, free_port
 
 NAME = "mixer.local"        # what the certificate and the browser call this machine
 
@@ -112,7 +112,21 @@ class Daemon:
     def switch(self, what, body=None):
         self.serial += 1
         at = time.time_ns() // 1000
-        code, got = self.api("POST", "/api/switch/" + what, dict(body or {}, idempotency_key="web-%d-%d" % (os.getpid(), self.serial)))
+        order = dict(body or {}, idempotency_key="web-%d-%d" % (os.getpid(), self.serial))
+        # 503: the project's disk is slow and the order may still be carried out. The same key asks how it ended and
+        # does nothing twice. The daemon gives up after ten seconds. `at` stays the first request, so no limit gets wider.
+        asked, end = 0, time.monotonic() + 12
+        while True:
+            code, got = self.api("POST", "/api/switch/" + what, order)
+            asked += 1
+            if code != 503 or time.monotonic() > end:
+                break
+            time.sleep(0.1)
+        ORDERS[0] += 1
+        if asked > 1:
+            took = time.time() - at / 1e6
+            AGAIN.append((took, code))
+            print("NOTE %s was asked %d times in %.2f s: 503 until then, at last %d" % (what, asked, took, code), flush=True)
         self.last = (code, got)
         return at, code == 200
 
@@ -138,7 +152,9 @@ class Daemon:
                 # Another cut would swap it out again.
                 return {"ok": True, "at_us": time.time_ns() // 1000}
             if words[0] == "cut":
-                self.switch("preview", {"input": number})
+                # What is on Preview already is refused with 409.
+                if not self.switch("preview", {"input": number})[1] and self.status()["realized_preview"] != number:
+                    raise Failed("the daemon did not take %d on Preview: %s" % (number, self.last))
             at, _ = self.switch("cut") if words[0] == "cut" else self.switch("preview", {"input": number})
             more = {"at_us": at}
             if words[0] == "cut" and self.status()["realized_program"] != number:

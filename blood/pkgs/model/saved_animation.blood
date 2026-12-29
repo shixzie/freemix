@@ -38,7 +38,8 @@ pub enum SavedTitleEasing {
     ElasticIn
     ElasticOut
     ElasticInOut
-    /// Stays until the next key. Only color tracks may use it.
+    /// Stays until the next key. Every key of a scene may use it, and the color
+    /// keys of a title.
     Hold
 }
 

@@ -29,11 +29,15 @@ pub struct FxInfo {
     pub role: str
     pub parameters: Vec<FfglParameter> = []
     pub uniforms: Vec<IsfInput> = []
+    /// Header fields without an effect, each with its line.
+    pub ignored: Vec<str> = []
 }
 
 pub fn FxInfo.valid(info: FxInfo) -> bool {
     if info.name.len() > 255 || info.id.len() > 16 || info.version.len() > 32 { return false }
     if info.role != "effect" && info.role != "source" && info.role != "mixer" { return false }
+    // A name of at most 64 bytes, and its line.
+    if info.ignored.len() > MAX_ISF_IGNORED || (info.ignored.any { text => text.len() > 96 }) { return false }
     if info.format == "ISF" { return info.parameters.is_empty() && info.uniforms.len() <= 64 }
     if info.format != "FFGL" || info.parameters.len() > MAX_VALUES || !info.uniforms.is_empty() { return false }
     !(info.parameters.any { p => !p.valid() })

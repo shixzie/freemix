@@ -252,6 +252,7 @@ priv fn doctor_look(call: DoctorCli) -> Vec<DoctorRow> needs { freemix.vetting.F
     doctor_web(mut out)
     doctor_slides(mut out)
     doctor_desktop(own, mut out)
+    doctor_effects(own, mut out)
     doctor_fonts(mut out)
     doctor_sound(own, mut out)
     doctor_data(manifest.is_some(), mut out)

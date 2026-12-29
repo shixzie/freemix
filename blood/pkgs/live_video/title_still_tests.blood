@@ -27,7 +27,7 @@ test "title cache: a still lower third is drawn once on an overlay and in a scen
         assert first.data[(140 * 320 + 100) * 4 + 3] == 255 && first.data[(140 * 320 + 100) * 4] > 60
         for _ in 0..50 {
             show.current_frame += 1
-            let _ = show.titles[0].runtime.advance(40)
+            let _ = show.titles[0].runtime.advance_frames(40, TITLE_TEST_MS)
             assert render(mut cache, show, project, [], bus, 320, 180)?.data == first.data
         }
         assert cache.titles.renders == 1 && cache.title_hits() == 50

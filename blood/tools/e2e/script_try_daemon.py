@@ -69,7 +69,7 @@ def play(show, script, trial):
     """Compare the saved run with the frame numbers and messages of its trial."""
     expect(not show.log_of(script), "the script ran before")
     show.script("script", "run", str(script))
-    show.until("the run ends", lambda: show.run_state(script) in ("idle", "faulted"), 30)
+    show.ended_log(script)
     rows = show.asked("script", "log", str(script), "after:0")["log"]["lines"]
     acted = [r["frame"] for r in rows if r["kind"] == "acted"]
     want = sorted({at for at, _ in commands(trial)})

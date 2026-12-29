@@ -87,7 +87,7 @@ class Show:
         time.sleep(1.5)
 
     def ask(self, path, body=None):
-        q = urllib.request.Request("http://127.0.0.1:%d%s" % (self.http, path), data=json.dumps(body).encode() if body else None,
+        q = urllib.request.Request("http://127.0.0.1:%d%s" % (self.http, path), data=None if body is None else json.dumps(body).encode(),
                                    headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
         with urllib.request.urlopen(q, timeout=10) as r:
             said = r.read().decode()

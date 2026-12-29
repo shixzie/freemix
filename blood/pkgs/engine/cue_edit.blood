@@ -134,6 +134,7 @@ priv fn cue_step_input(show: ShowState, action: freemix.model.CueAction) -> Opti
     if action.is_media() && !cue_edit_media(show.inputs[at]) {
         return .Some(reject_invalid("input", "not_media", "input ${input.value} is not a media file"))
     }
+    if action.is_page() && !has_pages(show.inputs[at]) { return .Some(reject_no_pages(input)) }
     let field: Option<u64> = match action {
         .TitleText { field, .. } | .TitleNumber { field, .. } => .Some(field),
         _ => .None,
@@ -151,10 +152,9 @@ priv fn cue_new_step(show: ShowState, lists: Vec<freemix.model.CueList>, cue: u6
     if cue_step_input(show, action) is .Some(why) { return .Some(why) }
     let .Some(why) = cue_action_problem(show, lists, cue, at, action) else { return .None }
     .Some(match why {
-        // Neither runs from a cue yet, and one such step would stop the whole
-        // list. So no edit can hand a script to whoever fires the cue.
+        // It does not run from a cue yet, and one such step would stop the
+        // whole list. So no edit can hand a script to whoever fires the cue.
         .Script { .. } => reject_unavailable("steps", "script_unsupported", "a cue cannot run a script"),
-        .Page { .. } => reject_unavailable("steps", "page_unsupported", "a cue cannot turn pages"),
         .MissingStream { target, .. } => reject_not_found("target", "unknown_stream", "stream target ${target} does not exist"),
         .MissingCue { list, target, .. } => reject_not_found("cue", "missing_cue", "cue ${target} of list ${list} does not exist"),
         _ => reject_invalid("steps", why.token(), "step ${at + 1} of cue ${cue} cannot run"),

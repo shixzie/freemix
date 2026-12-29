@@ -1,0 +1,18 @@
+namespace freemix.ui
+
+test "studio: project guides need an editor and an unlocked project, and follow the event" {
+    let model = t_studio_ready()
+    let guides = freemix.protocol.ProjectGuides { title: true, center_9_16: true }
+    let edit = StudioMsg.ConfigureProjectGuides(guides.clone())
+    assert update(model, edit).refused
+    model = update(model, .RoleGranted { role: .Graphics }).model
+    let sent = update(model, edit)
+    assert !sent.refused && sent.commands[0].expected_revision == .Some(3) && sent.model.project_guides != guides
+    assert sent.commands[0].payload == .SetProjectGuides { guides: guides.clone() }
+    let next = apply_server_message(sent.model, .Event(t_event(4, .ProjectGuidesChanged { guides: guides.clone() })), 1001).model
+    assert next.project_guides == guides && update(next, edit).refused
+    let empty = freemix.protocol.ProjectGuides { custom: [freemix.protocol.ProjectGuideBox { x: 0, y: 0, width: 0, height: 5 }] }
+    assert update(next, .ConfigureProjectGuides(empty)).refused
+    next.edit_locks_project = true
+    assert update(next, .ConfigureProjectGuides(freemix.protocol.ProjectGuides {})).refused
+}

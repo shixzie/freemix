@@ -53,3 +53,68 @@ test "output rows: the key becomes the fourth byte, and one pixel above it is fo
     assert !key_into_alpha(mut shaped, key, true) && key_into_alpha(mut fill, key, false) && fill[at * 4 + 3] == 7
     assert !key_into_alpha(mut fill, key[0..n * 4 - 4], false)
 }
+
+/// Left-sited NV12 one sample at a time, from the definition.
+priv fn rgba8_to_nv12_left_scalar(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    let out = rgba8_to_nv12_scalar(rgba, width, height, meta)?
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let (cw, ch) = chroma_size(width, height)
+    for cy in 0..ch { for cx in 0..cw {
+        let (u, v) = (4u64, 4u64)
+        for y in [cy * 2, std.num.min<u64>(cy * 2 + 1, h - 1)] {
+            let x = cx * 2
+            for (at, weight) in [(if x > 0 { x - 1 } else { x }, 1u64), (x, 2), (std.num.min<u64>(x + 1, w - 1), 1)] {
+                let i = (y * w + at) * 4
+                let p = rgb_to_yuv(Rgba8 { r: rgba[i], g: rgba[i + 1], b: rgba[i + 2], a: 255 }, color_matrix_of(meta), color_range_of(meta))
+                u += p.u.to_u64() * weight
+                v += p.v.to_u64() * weight
+            }
+        }
+        out[w * h + (cy * cw + cx) * 2] = (u / 8).to_u8()
+        out[w * h + (cy * cw + cx) * 2 + 1] = (v / 8).to_u8()
+    } }
+    out
+}
+
+test "output rows: left-sited NV12 of any size, matrix and range equals the scalar reference" (seed: u64, mut t: std.Tape) {
+    let w = (1 + t.uint_span(0u64, 69)).to_u32()
+    let h = (1 + t.uint_span(0u64, 5)).to_u32()
+    let data = rows_noise(w.to_u64() * h.to_u64() * 4, 1 + t.uint_span(0u64, 999_999_999))
+    for matrix in [ColorMatrix.Bt601, .Bt709] { for range in [ColorRange.Limited, .Full] {
+        let m = output_meta(matrix, range)
+        assert rgba8_to_nv12(data, w, h, m, .Left)? == rgba8_to_nv12_left_scalar(data, w, h, m)?
+    } }
+}
+
+test "output rows: a left-sited colour edge lies where the 10-bit writer puts it, and a centred one half a column later" {
+    // Blue, then red from column 32 on, which has a sample of its own.
+    let data: Vec<u8> = []
+    for _ in 0..4 { for x in 0..64u64 { if x < 32 { data.push_bytes([0u8, 0, 255, 255]) } else { data.push_bytes([255u8, 0, 0, 255]) } } }
+    let left = rgba8_to_nv12(data, 64, 4, freemix.types.BT709_LIMITED, .Left)?
+    let middle = rgba8_to_nv12(data, 64, 4, freemix.types.BT709_LIMITED)?
+    // Three quarters red at its own column; the block of two is all red.
+    for (cx, sited, centred) in [(14u64, 118u8, 118u8), (15, 118, 118), (16, 210, 240), (17, 240, 240)] {
+        let cr = 64 * 4 + cx * 2 + 1
+        assert left[cr] == sited && middle[cr] == centred
+    }
+    let format = freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: 64, height: 4 }, pixel: .P010, rate: freemix.types.FPS_25, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+    let writer = FloatWriter.new(format, .Left)?
+    for y in 0..4u64 {
+        let row: Vec<f32> = []
+        for x in 0..64u64 {
+            let i = (y * 64 + x) * 4
+            let p = rgb_to_yuv(Rgba8 { r: data[i], g: data[i + 1], b: data[i + 2], a: 255 }, .Bt709, .Limited)
+            row.push((p.y.to_f32() - 16.0) / 219.0)
+            row.push((p.u.to_f32() - 128.0) / 224.0)
+            row.push((p.v.to_f32() - 128.0) / 224.0)
+            row.push(1.0)
+        }
+        writer.push(row)?
+    }
+    let deep = writer.finish(0, 40_000_000)?
+    for i in 0..64u64 {
+        let code = std.bytes.load_u16_le(deep.data, (64 * 4 + i) * 2).to_u64() / 64
+        // Four 10-bit codes make one of 8 bits.
+        assert code <= left[64 * 4 + i].to_u64() * 4 + 2 && left[64 * 4 + i].to_u64() * 4 <= code + 2
+    }
+}

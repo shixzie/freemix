@@ -12,11 +12,11 @@ priv layer TestWall: ShowHost {
         })
     }
 
-    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels> {
-        if request.slot == 2 { return .None }
+    fn picture(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewFrameRequest) -> MultiviewSight {
+        if request.slot == 2 { return .Unavailable }
         let qoi: Vec<u8> = []
         for i in 0..65_539 { qoi.push((i % 256).to_u8()) }
-        .Some(MultiviewPixels { frame: 15, qoi: move qoi })
+        .Ready(MultiviewPixels { frame: 15, qoi: move qoi })
     }
 }
 

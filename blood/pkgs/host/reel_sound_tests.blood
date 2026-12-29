@@ -1,0 +1,8 @@
+namespace freemix.host
+
+test "reel sound: a choice of sound needs the right to edit, and an export the right to replay" {
+    let sound = freemix.protocol.CommandPayload.Reel { operation: .Sound { edit: freemix.protocol.ReelSoundEdit { reel: 7, fingerprint: 1, sound: .Off } } }
+    assert command_required_action(sound) == .EditProject
+    assert command_required_action(.Reel { operation: .Delete { reel: 7 } }) == .EditProject
+    assert command_required_action(.Reel { operation: .Export { job: 1, reel: 7, destination: "/exports/a.mp4" } }) == .ReplayLive
+}

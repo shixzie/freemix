@@ -80,8 +80,8 @@ test "portal: no ending of the dialog makes it open again by itself, and x11 sta
     for fault in [freemix.io.PortalFault.Cancelled, .Rejected, .Missing, .Ended, .Refused { stage: .Starting }, .Wire(.Truncated)] {
         assert portal_ending(fault) is .Denied | .Gone | .Unsupported
     }
-    assert x11_place(":7.1") is .Some(p) && p.path == "/tmp/.X11-unix/X7" && p.screen == 1
-    for bad in ["7", "host:0", ":", ":0/../x", ":1.2.3", ":999999"] { assert x11_place(bad).is_none() }
+    assert freemix.devices.x11_place(":7.1") is .Some(p) && p.path == "/tmp/.X11-unix/X7" && p.screen == 1
+    for bad in ["7", "host:0", ":", ":0/../x", ":1.2.3", ":999999"] { assert freemix.devices.x11_place(bad).is_none() }
 }
 
 test "portal: a permission is kept for this user alone, and an empty answer forgets it" {

@@ -6,6 +6,7 @@
  *   SLOW_GATE   a file of 16 bytes: the CLOCK_MONOTONIC time in ns until which calls wait, then
  *               1 = syncs only, 2 = also writes, renames, links, unlinks and creating files
  *   SLOW_EVEN   every sync takes this many microseconds longer, for a disk that is as fast in every run
+ *   SLOW_READ   every read below SLOW_ROOT takes this many microseconds longer; without it reads are not logged
  *   SLOW_LOG    one line for each call: op, thread, start in ns, time in us, path */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -23,7 +24,7 @@ static volatile unsigned long long *gate;
 static int out = -1;
 static char root[1024], see[1024], spare[1024];
 static size_t root_len, see_len, spare_len;
-static unsigned even;
+static unsigned even, reads;
 
 __attribute__((constructor)) static void begin(void) {
     const char *r = getenv("SLOW_ROOT"), *g = getenv("SLOW_GATE"), *l = getenv("SLOW_LOG"), *e = getenv("SLOW_SEE");
@@ -34,6 +35,7 @@ __attribute__((constructor)) static void begin(void) {
     if (getenv("SLOW_SPARE")) snprintf(spare, sizeof spare, "%s", getenv("SLOW_SPARE"));
     spare_len = strlen(spare);
     if (getenv("SLOW_EVEN")) even = atoi(getenv("SLOW_EVEN"));
+    if (getenv("SLOW_READ")) reads = atoi(getenv("SLOW_READ"));
     int fd = open(g, O_RDONLY | O_CLOEXEC);
     void *p = fd < 0 ? MAP_FAILED : mmap(0, 16, PROT_READ, MAP_SHARED, fd, 0);
     if (p != MAP_FAILED) gate = p;
@@ -85,6 +87,10 @@ int fdatasync(int fd) { REAL(fdatasync); ON_FD(1, "sync", real(fd)); }
 ssize_t write(int fd, const void *b, size_t n) { REAL(write); if (fd == out) return real(fd, b, n); ON_FD(2, "write", real(fd, b, n)); }
 ssize_t pwrite(int fd, const void *b, size_t n, off_t at) { REAL(pwrite); ON_FD(2, "write", real(fd, b, n, at)); }
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) { REAL(pwrite64); ON_FD(2, "write", real(fd, b, n, at)); }
+#define ON_READ(call) char path[1100]; if (!reads || !ours_fd(fd, path, sizeof path) || strncmp(path, root, root_len)) return call; \
+    unsigned long long from = now(); usleep(reads); ssize_t got = call; told("read", from, path); return got
+ssize_t pread(int fd, void *b, size_t n, off_t at) { REAL(pread); ON_READ(real(fd, b, n, at)); }
+ssize_t pread64(int fd, void *b, size_t n, off64_t at) { REAL(pread64); ON_READ(real(fd, b, n, at)); }
 int rename(const char *a, const char *b) { REAL(rename); ON_PATH(2, "rename", b, real(a, b)); }
 int renameat(int x, const char *a, int y, const char *b) { REAL(renameat); ON_PATH(2, "rename", b, real(x, a, y, b)); }
 int unlink(const char *a) { REAL(unlink); ON_PATH(2, "unlink", a, real(a)); }

@@ -246,13 +246,26 @@ pub fn process_tree(rows: Vec<ProcessRow>, root: u64) -> Vec<u64> {
     out
 }
 
-/// Pages a process holds alone, and pages it shares, from `/proc/ID/statm`.
-pub fn process_pages(statm: str) -> Option<(u64, u64)> {
-    let words = split_char(statm.trim().clone(), 32)
-    if words.len() < 3 { return .None }
-    let .Some(resident) = parse_u64_opt(words[1]) else { return .None }
-    let .Some(shared) = parse_u64_opt(words[2]) else { return .None }
-    .Some((resident.saturating_sub(shared), shared))
+/// KiB a process holds alone, and KiB it shares, from `/proc/ID/status`. `/proc/ID/statm` has the same counters in
+/// pages, whose size differs between machines: 4 KiB on x86-64, but 4, 16 or 64 on AArch64.
+pub fn process_memory(status: str) -> Option<(u64, u64)> {
+    let alone: Option<u64> = .None
+    let file: Option<u64> = .None
+    let shared: Option<u64> = .None
+    for line in split_char(status, 10) {
+        if strip_prefix_opt(line, "RssAnon:") is .Some(rest) { alone = status_kib(rest) }
+        if strip_prefix_opt(line, "RssFile:") is .Some(rest) { file = status_kib(rest) }
+        if strip_prefix_opt(line, "RssShmem:") is .Some(rest) { shared = status_kib(rest) }
+    }
+    let .Some(own) = alone else { return .None }
+    let .Some(mapped) = file else { return .None }
+    let .Some(common) = shared else { return .None }
+    .Some((own, mapped.saturating_add(common)))
+}
+
+priv fn status_kib(text: str) -> Option<u64> {
+    let words = split_char(text.trim().clone(), 32)
+    if words.len() == 2 && words[1] == "kB" { parse_u64_opt(words[0]) } else { .None }
 }
 
 /// How far Chromium's sandbox holds a page's process.

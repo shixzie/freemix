@@ -10,11 +10,7 @@ need_binary freemixd
 need_binary freemix-cli
 need_binary freemix-web-probe
 have() { command -v inspircd openssl ip runuser && /usr/bin/python3 -c 'import numpy, PIL'; }
-have >/dev/null 2>&1 || {
-    { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        inspircd openssl ca-certificates iproute2 python3-numpy python3-pil procps; } >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; fail "the packages could not be installed"; }
-}
-have >/dev/null || fail "a program is missing after the installation"
+have >/dev/null 2>&1 || lacks_packages inspircd openssl ca-certificates iproute2 python3-numpy python3-pil procps
 # The daemon reads social messages from public addresses only, and nothing can switch that off.
 ADDR=11.22.33.45
 ROOTS=/etc/ssl/certs/ca-certificates.crt

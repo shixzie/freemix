@@ -1,15 +1,17 @@
-"""The cases of replay_stall.sh. usage: replay_stall.py CASE...   CASE = healthy | sync | all | all-idle
+"""The cases of replay_stall.sh. usage: replay_stall.py CASE...   CASE = healthy | sync | all | all-idle, and healthy+folders | sync+folders
 
 `sync` holds every sync below the replay's own folders for 2 s in every 5 s, `all` also writes, renames and creating
 files. The disk of the show's recordings is not held. What a preload cannot model is said in slow_disk.py.
 A disk that takes no writes for 2 s holds the cameras' own pictures too, and with them the deck, whether anything is
 exported or not. That is a KNOWN LIMIT: `all-idle` is the same play without exports, and the pictures of both are printed,
 not judged. All that is said of the exports is judged in every case.
+`+folders` gives each camera a --replay-camera-dir on the same slow disk. Then the log must not name a refused read or a disk.
 """
 import mmap, os, shutil, struct, subprocess, sys, threading, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
+import replay_folders
 import replay_speed as rs
 from url_lib import server
 
@@ -18,8 +20,17 @@ CANCEL_WITHIN = 1.0  # From the command to an export that is told as cancelled, 
 
 
 class Daemon(rs.Daemon):
+    @property
+    def slow(self):
+        return f"{self.dir}/slow"
+
+    def __init__(self, name, folders):
+        self.folders = folders
+        super().__init__(name)
+
     def launch(self):
-        self.slow = f"{self.dir}/slow"
+        if self.folders:
+            replay_folders.give_folders(self, f"{self.slow}/disks")
         for d in ("store", "out"):
             os.makedirs(f"{self.slow}/{d}", exist_ok=True)
         self.args = [a.replace(f"{self.dir}/store", f"{self.slow}/store").replace(f"{self.dir}/out", f"{self.slow}/out") for a in self.args]
@@ -77,7 +88,8 @@ class Export:
 
 
 def one(case):
-    d, over = Daemon("stall-" + case), threading.Event()
+    kind, _, folders = case.partition("+")
+    d, over = Daemon("stall-" + case, bool(folders)), threading.Event()
     idle = case == "all-idle"
     disk = threading.Thread(target=d.hold, args=(2 if case.startswith("all") else 1, over))
     try:
@@ -92,7 +104,7 @@ def one(case):
         d.switch("preview", input=rs.DECK)
         d.switch("cut")
         time.sleep(0.5)
-        if case != "healthy":
+        if kind != "healthy":
             disk.start()
         begun = time.monotonic()
         d.do("replay", "play", rs.DECK, "--speed", 100)
@@ -141,6 +153,8 @@ def one(case):
     print(f"  {case}: first export {first.told[0][0] - begun:.2f} to {ended[0] - begun:.2f}, cancel {asked - begun:.2f} s of the play")
     for thread, w in sorted(waits.items(), key=lambda x: -len(x[1]))[:4]:
         print(f"  {case}: thread {thread} waited {len(w)} times over 50 ms, longest {sorted(w, reverse=True)[:3]}")
+    if folders:
+        replay_folders.no_blame(case, d)
     pictures(case, d)
 
 

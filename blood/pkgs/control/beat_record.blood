@@ -1,0 +1,121 @@
+namespace freemix.control
+
+// A launch changes the show on the frame of its beat, without the disk. The
+// journal and every connected client learn of it from the next revision,
+// whatever that is: any commit tells what the launch did before its own
+// events. If none comes first, the show makes one of its own, on the next
+// frame that finds the journal free. That one sends the arm's own command
+// again, whose reducer only keeps a receipt, so it can neither take again nor
+// be undone. The buses that are told are those of the show at the commit.
+
+priv const BEAT_RECORD_QUICK_RETRIES: u64 = 4
+priv const BEAT_RECORD_SLOW_RETRY_FRAMES: u64 = 25
+
+@derive(Eq, Show)
+priv struct FiredBeat {
+    owner: freemix.ingress.CallerContext
+    notice: freemix.types.BeatNotice
+    /// What the launch did, for the clients. The input triggers and the tick have had it.
+    events: Vec<freemix.engine.EngineEvent>
+}
+
+priv struct BeatRecord {
+    /// On the show, and in no revision yet.
+    owed: Option<FiredBeat> = .None
+    /// The key of the show's own commit while its append is under way.
+    sent: Option<str> = .None
+    next_frame: u64 = 0
+    /// Attempts in a row that failed. The first is reported. Zero again as soon as a revision has told the launch.
+    failures: u64 = 0
+}
+
+/// The voices of the clip grid are neither saved nor in a client's copy of the
+/// show, so a launch that only pressed a pad has nothing to record.
+priv fn beat_fired(mut core: ControlCore, job: BeatReservation, move events: Vec<freemix.engine.EngineEvent>) {
+    if (events.all { event => event is .ClockChanged { .. } }) { return }
+    core.beat_record.owed = .Some(FiredBeat {
+        owner: job.owner, events: move events,
+        notice: freemix.types.BeatNotice { state: .Fired, frame: core.now_frame, ..job.notice },
+    })
+    // The disk is not asked on the beat itself.
+    core.beat_record.next_frame = core.now_frame.saturating_add(1)
+}
+
+/// The launch first, as it happened. The event of the tempo ends its part, so that a client can tell a take
+/// of the launch from one of the command that tells it. The engine and the triggers do not see these events a
+/// second time. A command that changed nothing has no events, and tells the launch all the same.
+priv fn after_fired_beat(core: ControlCore, events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>, fired: FiredBeat, revision: u64)
+    -> Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>> {
+    let out: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>> = []
+    let launch = fired.events.clone()
+    launch.push(.ClockChanged { name: "tempo" })
+    for payload in launch {
+        // A batch has only the revision and the payload of these.
+        out.push(freemix.command.DurableEvent {
+            state_epoch: freemix.command.StateEpoch.new(core.server.state_epoch), sequence: freemix.command.EventSequence.new(0),
+            revision: freemix.command.Revision.new(revision), payload: payload.clone(),
+        })
+    }
+    for event in events { out.push(event.clone()) }
+    move out
+}
+
+/// A revision that tells of the launch is published.
+priv fn beat_told(mut core: ControlCore) {
+    core.beat_record.owed = .None
+    core.beat_record.failures = 0
+}
+
+/// What became of an attempt. The show keeps the launch either way.
+priv fn beat_record_failed(mut core: ControlCore, mut tick: freemix.engine.FrameTick, why: str) {
+    let frame = core.now_frame
+    if core.beat_record.failures == 0 {
+        tick.diagnostics.push(.RefusedWork { frame, detail: "beat launch is on the show but not saved: ${why}" })
+    }
+    core.beat_record.failures = core.beat_record.failures.saturating_add(1)
+    let wait = if core.beat_record.failures <= BEAT_RECORD_QUICK_RETRIES { 1u64 } else { BEAT_RECORD_SLOW_RETRY_FRAMES }
+    core.beat_record.next_frame = frame.saturating_add(wait)
+}
+
+priv fn beat_record_answer(mut core: ControlCore, mut tick: freemix.engine.FrameTick,
+    result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, landed: bool) {
+    match result {
+        .Ok(.Accepted { .. }) => {},
+        .Ok(.Rejected { code, .. }) => {
+            beat_record_failed(mut core, mut tick, code)
+            // The disk has this record. Sent again, it would be there twice.
+            if landed { beat_told(mut core) }
+        },
+        .Err(_) => beat_record_failed(mut core, mut tick, "journal append failed"),
+    }
+}
+
+priv fn record_beat(mut core: ControlCore, mut tick: freemix.engine.FrameTick) needs { freemix.persistence.ProjectPersistence } {
+    if core.beat_record.sent.clone() is .Some(key) {
+        if core.take_landing(key) is .Some(landing) {
+            core.beat_record.sent = .None
+            beat_record_answer(mut core, mut tick, landing.result, true)
+        } else if core.in_flight(key) { return }
+        else { core.beat_record.sent = .None }
+    }
+    let frame = core.now_frame
+    if core.journal_busy() || frame < core.beat_record.next_frame { return }
+    let .Some(fired) = core.beat_record.owed.clone() else { return }
+    let revision = core.revision()
+    let action = freemix.types.BeatAction.Arm { quantum: fired.notice.quantum, target: fired.notice.target }
+    let plan = ControlCommandPlan {
+        commands: [.ControlBeat { action, principal: fired.owner.principal_id, received_ms: core.now_ms, scheduled_frame: .Some(fired.notice.frame) }],
+    }
+    // In the name of whoever armed it. No client can send a key with a space.
+    let key = fired.owner.scoped_key("beat launch ${revision} ${frame}")
+    let intent = Submission { id: key.clone(), idempotency_key: key.clone(), expected_revision: .Some(revision),
+        origin: .BeatLaunch(fired.notice), actor: .Some(fired.owner.actor()) }
+    let now = core.now_ms
+    let sent = try submit_plan(mut core, intent, plan, now)
+    if sent is .Err(.Pending) {
+        // The disk may have to be checked first. Then this was not taken, no landing will come and it stays due.
+        if core.in_flight(key) { core.beat_record.sent = .Some(key.clone()) }
+        return
+    }
+    beat_record_answer(mut core, mut tick, sent, false)
+}

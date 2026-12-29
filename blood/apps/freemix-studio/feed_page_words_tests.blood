@@ -1,0 +1,14 @@
+namespace freemix_studio_main
+
+test "data live: Studio says when a wrong value gives the fallback instead" {
+    let wrong = feed_page_field(fpt_value(2, "Score", "fallback_not_number", .Some("–"), .Some("3")))
+    std.test.assert_eq("English", wrong.en, "Score: “–” instead, the value is not a number")
+    std.test.assert_eq("Spanish", wrong.es, "Score: “–” en su lugar, el valor no es un número")
+    assert feed_page_field(fpt_value(2, "Day", "fallback", .Some("soon"), .None)).en == "Day: “soon” instead, the source has no value for it"
+    assert feed_page_field(fpt_value(2, "Day", "rule_not_date", .None, .None)).en == "Day: PROBLEM, the value is not a date in the expected form"
+    // The words that `TitleRuleError` of freemix.data has, with and without a fallback.
+    for word in ["not_text", "not_number", "fraction", "out_of_range", "not_date"] {
+        assert !feed_page_field(fpt_value(2, "Day", "rule_${word}", .None, .None)).en.contains("cannot be used")
+        assert !feed_page_field(fpt_value(2, "Day", "fallback_${word}", .Some("x"), .None)).en.contains("cannot be used")
+    }
+}

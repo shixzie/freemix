@@ -16,13 +16,21 @@ priv const X11_MOD_CONTROL: u16 = 4
 pub enum X11KeysStage { Setup, Reading, Asking, Ready }
 
 @derive(Copy, Eq, Show)
-priv enum X11KeysAsk { Symbols, Modifiers, Grab(u64), Release, Settled }
+priv enum X11KeysAsk { Symbols, Modifiers, Grab(u64), Release, Settled, Down }
 
 @derive(Copy, Eq, Show)
 priv struct X11Grab { key: u64, code: u8, state: u16 }
 
 @derive(Copy, Eq, Show)
-priv struct X11Held { code: u8, down: bool, released: u32 }
+priv struct X11Held {
+    code: u8
+    down: bool
+    released: u32
+    /// The key that was pressed with it, until its release was told.
+    key: Option<u64> = .None
+    /// It went up. A press of the same moment would show that it only repeats.
+    owed: bool = false
+}
 
 pub struct X11Keys {
     pub stage: X11KeysStage = .Setup
@@ -66,6 +74,8 @@ priv fn X11Keys.request(mut c: X11Keys, ask: X11KeysAsk, opcode: u8, detail: u8,
 priv fn X11Keys.read_keyboard(mut c: X11Keys) {
     c.stage = .Reading
     c.symbols.clear()
+    // The server forgets what was held together with the old layout.
+    for h in c.held { if h.key is .Some(key) { c.events.push(.Release(key)) } }
     c.held.clear()
     c.request(.Symbols, 101, 0, [c.first, c.last - c.first + 1, 0, 0])
     c.request(.Modifiers, 119, 0, [])
@@ -120,7 +130,7 @@ priv fn X11Keys.answer(mut c: X11Keys, wrong: bool, size: u64) fails { X11Fault 
     if place == c.asked.len() { fail X11Fault.Malformed }
     let ask = c.asked[place].1
     // Everything asked before this one went without an error.
-    for i in 0..place { if c.asked[i].1 is .Symbols | .Modifiers | .Settled { fail X11Fault.Malformed } }
+    for i in 0..place { if c.asked[i].1 is .Symbols | .Modifiers | .Settled | .Down { fail X11Fault.Malformed } }
     c.asked = c.asked[place + 1..].to_vec()
     match ask {
         .Grab(key) => {
@@ -146,6 +156,9 @@ priv fn X11Keys.answer(mut c: X11Keys, wrong: bool, size: u64) fails { X11Fault 
         .Settled => {
             if wrong { fail X11Fault.Unsupported }
             c.settle()
+        },
+        .Down => {
+            c.look(wrong, size)?
         },
     }
 }
@@ -234,6 +247,34 @@ priv fn X11Keys.settle(mut c: X11Keys) {
     c.events.push(.Ready)
 }
 
+/// The server's answer has one bit for each key that is down.
+priv fn X11Keys.look(mut c: X11Keys, wrong: bool, size: u64) fails { X11Fault } {
+    if wrong { fail X11Fault.Unsupported }
+    if size != 40 { fail X11Fault.Malformed }
+    for i in 0..c.held.len() {
+        let code = c.held[i].code
+        if c.inbox[8 + code.to_u64() / 8] & (1u8 << (code % 8)) == 0 { c.let_go(i) }
+    }
+}
+
+priv fn X11Keys.let_go(mut c: X11Keys, i: u64) {
+    if c.held[i].key is .Some(key) { c.events.push(.Release(key)) }
+    c.held[i].key = .None
+    c.held[i].down = false
+    c.held[i].owed = false
+}
+
+/// A key is held or has just gone up: call `quiet` soon.
+pub fn X11Keys.holding(c: X11Keys) -> bool { c.stage == .Ready && c.held.any { h => h.key.is_some() } }
+
+/// Nothing arrived for some milliseconds, so a key that went up does not
+/// repeat. Asks which of the others are down: with two keys held, the server
+/// sends us nothing more once the first of them went up.
+pub fn X11Keys.quiet(mut c: X11Keys) {
+    for i in 0..c.held.len() { if c.held[i].owed { c.let_go(i) } }
+    if c.holding() && c.outbox.is_empty() && !c.asked.any({ a => a.1 == .Down }) { c.request(.Down, 44, 0, []) }
+}
+
 priv fn X11Keys.event(mut c: X11Keys) {
     let kind = c.inbox[0] & 0x7f
     // MappingNotify: another layout or other modifiers. 2 is the mouse.
@@ -253,13 +294,20 @@ priv fn X11Keys.event(mut c: X11Keys) {
     for i in 0..c.held.len() { if c.held[i].code == code { place = i } }
     if place == c.held.len() { c.held.push(X11Held { code, down: false, released: time - std.num.min<u32>(time, 1) }) }
     if kind == 3 {
-        c.held[place] = X11Held { code, down: false, released: time }
+        c.held[place].down = false
+        c.held[place].released = time
+        c.held[place].owed = c.held[place].key.is_some()
         return
     }
     // A held key comes as a release and a press at the same moment.
     let repeated = c.held[place].down || c.held[place].released == time
+    if repeated { c.held[place].owed = false } else { c.let_go(place) }
     c.held[place].down = true
     let counts = X11_MOD_SHIFT | X11_MOD_CONTROL | c.alt | c.meta
     let state = std.bytes.load_u16_le(c.inbox, 28) & counts
-    for g in c.grabs { if g.code == code && g.state == state { c.events.push(.Press { key: g.key, repeated }); return } }
+    for g in c.grabs { if g.code == code && g.state == state {
+        c.held[place].key = .Some(g.key)
+        c.events.push(.Press { key: g.key, repeated })
+        return
+    } }
 }

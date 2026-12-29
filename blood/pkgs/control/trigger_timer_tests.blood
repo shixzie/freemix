@@ -77,7 +77,8 @@ test "trigger timer: an independent GO on the same frame or a new run of the sam
             }
             assert control_submit_at(mut core, caller, sc_fire("own", 2), 35)? is .Accepted { .. }
             let _ = tick_control_in_place(mut core, 2, 66)
-            let due = if scripts { 37u64 } else { 36u64 }
+            // The operator's wait begins with the picture of frame 2.
+            let due = 37u64
             let _ = tick_control_in_place(mut core, due, due * 33)
             let reports = core.input_triggers.reports()
             // An inherited hit would be held back until the next frame.

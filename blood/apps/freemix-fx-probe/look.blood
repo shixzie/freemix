@@ -1,0 +1,63 @@
+namespace freemix_fx_probe
+
+// One picture of a chosen file for somebody else to judge: HOST --look FOLDER LEAF INPUTS FRAMES [IMAGE]...
+// writes 64x32 RGBA, the top row first, to the output. The inputs never move, so only the effect makes a difference
+// between its pictures. A slow computer is no fault here, and warm-up does not matter.
+
+priv const LOOK_US: u64 = 40_000_000
+
+priv struct Look { folder: str, leaf: str, inputs: u64, frames: u64, images: Vec<str> }
+
+priv fn look_order(args: [str]) -> Option<Look> {
+    if args.len() < 6 || args.len() > 6 + freemix.effects.MAX_ISF_IMAGES { return .None }
+    let inputs = std.num.parse_u64(args[4]) ?? 3
+    let frames = std.num.parse_u64(args[5]) ?? 0
+    if inputs > 2 || frames == 0 || frames > 100 { return .None }
+    .Some(Look { folder: args[2].clone(), leaf: args[3].clone(), inputs, frames, images: args[6..].to_vec() })
+}
+
+priv fn look_slot(program: str, order: Look) -> freemix.effects.FxSlot needs { std.sys.Fs } fails { freemix.effects.FxFault } {
+    let grant = freemix.effects.grant_effect(order.folder, order.leaf, order.images)?
+    let plug = freemix.effects.FxPlug { path: grant.path() }
+    freemix.effects.FxSlot.new(program.clone(), move plug, 1, 64, 32, PICTURE_BUDGET_US, .Some(move grant), true, order.inputs)?
+}
+
+priv fn look_picture(mut slot: freemix.effects.FxSlot, order: Look) -> Option<Vec<u8>>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    let deadline = now_us() + LOOK_US
+    let left: Vec<u8> = if order.inputs > 0 { ramp(0, .Plain) } else { [] }
+    let right: Vec<u8> = if order.inputs == 2 { ramp(40, .Plain) } else { [] }
+    let sent = 0u64
+    while now_us() < deadline {
+        let _ = slot.turn(now_us())
+        if slot.report().fault is .Some(fault) { std.sys.Stdio.eprintln("effect: ${std.text.show(fault)}"); return .None }
+        if slot.take() is .Some((picture, _)) && picture.number == order.frames { return .Some(picture.pixels.clone()) }
+        if slot.free() && sent < order.frames {
+            sent += 1
+            let controls = freemix.effects.FxControls { moment: freemix.effects.FxMoment { seconds: sent.to_f64() / 16.0 } }
+            if !slot.offer(sent, left, controls, now_us(), right) { std.sys.Stdio.eprintln("picture ${sent} was not accepted"); return .None }
+        }
+        std.sys.Clock.sleep(std.time.nanos(200_000))
+    }
+    std.sys.Stdio.eprintln("no picture in time")
+    .None
+}
+
+priv fn look(args: [str]) -> u8 needs { std.sys.Host, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    let .Some(order) = look_order(args) else { std.sys.Stdio.eprintln("usage: HOST --look FOLDER LEAF INPUTS FRAMES [IMAGE]..."); return 2 }
+    let slot = look_slot(args[0], order) catch { fault => { std.sys.Stdio.eprintln("effect: ${std.text.show(fault)}"); return 2 } }
+    let picture = look_picture(mut slot, order)
+    let end = now_us() + 3_000_000
+    while !slot.close() && now_us() < end { std.sys.Clock.sleep(std.time.millis(5)) }
+    let .Some(pixels) = picture else { return 1 }
+    std.sys.Stdio.write_out(pixels) catch { _ => return 1 }
+    0
+}
+
+test "fx look: the order names a folder, a file, its inputs and a picture that comes" {
+    let .Some(order) = look_order(["/host", "--look", "/fx", "wash.fs", "1", "6", "card.png"]) else { return assert false }
+    assert order.leaf == "wash.fs" && order.inputs == 1 && order.frames == 6 && order.images == ["card.png"]
+    for (inputs, frames) in [("3", "6"), ("x", "6"), ("1", "0"), ("1", "101"), ("1", "")] {
+        assert look_order(["/host", "--look", "/fx", "wash.fs", inputs.clone(), frames.clone()]).is_none()
+    }
+}

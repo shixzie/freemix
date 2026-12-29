@@ -3,7 +3,14 @@
  * Declare only what you call: every import is a right the script asks for.
  * Text is an address and a length in bytes, without a final zero. An input is
  * a name, or a number: FM_INPUT(3). FM_ANY leaves an input out, where that
- * is allowed. A call that the show refuses ends the script. */
+ * is allowed.
+ *
+ * Every action has two forms. fm_cut ends the script when the show refuses
+ * it. fm_try_cut returns 1 when the show accepted it and 0 when the show is
+ * in the way, such as a transition that still runs; the script goes on. Then
+ * wait a frame or more before the same command or another fm_try_ call. A
+ * missing right or input, a wrong argument and a spent budget end the script
+ * in both forms. */
 #ifndef FREEMIX_V1_H
 #define FREEMIX_V1_H
 
@@ -11,6 +18,10 @@ typedef long long fm_i64;
 typedef struct { int at; int len; } fm_text;
 
 #define FM_IMPORT(name) __attribute__((import_module("freemix_v1"), import_name(#name))) extern
+/* fm_NAME and fm_try_NAME */
+#define FM_ACTION(name, ...) \
+    __attribute__((import_module("freemix_v1"), import_name(#name))) extern void fm_##name(__VA_ARGS__); \
+    __attribute__((import_module("freemix_v1"), import_name("try_" #name))) extern int fm_try_##name(__VA_ARGS__)
 #define FM_INPUT(n) (n), 0
 #define FM_ANY 0, 0
 #define FM_TEXT(s) (int)(s), (int)(sizeof(s) - 1)
@@ -24,45 +35,46 @@ FM_IMPORT(wait) void fm_wait(fm_i64 frames);
 /* no right needed; at most 200 bytes */
 FM_IMPORT(log) void fm_log(int text, int len);
 /* switch */
-FM_IMPORT(preview) void fm_preview(int input, int len);
-FM_IMPORT(cut) void fm_cut(int input_or_any, int len);
-FM_IMPORT(transition) void fm_transition(int effect, int effect_len, fm_i64 frames, int input_or_any, int len);
-FM_IMPORT(stinger) void fm_stinger(fm_i64 slot, fm_i64 frames, int input_or_any, int len);
-FM_IMPORT(ftb) void fm_ftb(fm_i64 frames);
-FM_IMPORT(ftb_off) void fm_ftb_off(fm_i64 frames);
+FM_ACTION(preview, int input, int len);
+FM_ACTION(cut, int input_or_any, int len);
+FM_ACTION(transition, int effect, int effect_len, fm_i64 frames, int input_or_any, int len);
+FM_ACTION(stinger, fm_i64 slot, fm_i64 frames, int input_or_any, int len);
+FM_ACTION(ftb, fm_i64 frames);
+FM_ACTION(ftb_off, fm_i64 frames);
 /* overlays */
-FM_IMPORT(overlay) void fm_overlay(fm_i64 channel, int input, int len);
-FM_IMPORT(overlay_off) void fm_overlay_off(fm_i64 channel);
-FM_IMPORT(title_on) void fm_title_on(int input, int len, fm_i64 channel);
-FM_IMPORT(title_off) void fm_title_off(int input, int len);
+FM_ACTION(overlay, fm_i64 channel, int input, int len);
+FM_ACTION(overlay_off, fm_i64 channel);
+FM_ACTION(title_on, int input, int len, fm_i64 channel);
+FM_ACTION(title_off, int input, int len);
 /* scores */
-FM_IMPORT(title_number) void fm_title_number(int input, int len, fm_i64 field, fm_i64 value);
-FM_IMPORT(title_add) void fm_title_add(int input, int len, fm_i64 field, fm_i64 amount);
+FM_ACTION(title_number, int input, int len, fm_i64 field, fm_i64 value);
+FM_ACTION(title_add, int input, int len, fm_i64 field, fm_i64 amount);
 /* edit; at most 256 bytes */
-FM_IMPORT(title_text) void fm_title_text(int input, int len, fm_i64 field, int text, int text_len);
+FM_ACTION(title_text, int input, int len, fm_i64 field, int text, int text_len);
 /* audio; gain in thousandths of a decibel */
-FM_IMPORT(gain) void fm_gain(int input, int len, fm_i64 millidb);
-FM_IMPORT(mute) void fm_mute(int input, int len);
-FM_IMPORT(unmute) void fm_unmute(int input, int len);
+FM_ACTION(gain, int input, int len, fm_i64 millidb);
+FM_ACTION(mute, int input, int len);
+FM_ACTION(unmute, int input, int len);
 /* playback */
-FM_IMPORT(playlist_start) void fm_playlist_start(void);
-FM_IMPORT(playlist_stop) void fm_playlist_stop(void);
-FM_IMPORT(play) void fm_play(int input, int len);
-FM_IMPORT(pause) void fm_pause(int input, int len);
-FM_IMPORT(restart) void fm_restart(int input, int len);
-FM_IMPORT(seek) void fm_seek(int input, int len, fm_i64 frame);
-FM_IMPORT(page_next) void fm_page_next(int input, int len);
-FM_IMPORT(page_previous) void fm_page_previous(int input, int len);
-FM_IMPORT(page_first) void fm_page_first(int input, int len);
-FM_IMPORT(page_last) void fm_page_last(int input, int len);
-FM_IMPORT(page_goto) void fm_page_goto(int input, int len, fm_i64 page);
+FM_ACTION(playlist_start, void);
+FM_ACTION(playlist_stop, void);
+FM_ACTION(play, int input, int len);
+FM_ACTION(pause, int input, int len);
+FM_ACTION(restart, int input, int len);
+FM_ACTION(seek, int input, int len, fm_i64 frame);
+/* pages of a slideshow, counted from 0; a turn past either end stays there */
+FM_ACTION(page_next, int input, int len);
+FM_ACTION(page_previous, int input, int len);
+FM_ACTION(page_first, int input, int len);
+FM_ACTION(page_last, int input, int len);
+FM_ACTION(page_goto, int input, int len, fm_i64 page);
 /* record, stream */
-FM_IMPORT(record_start) void fm_record_start(fm_i64 recorder);
-FM_IMPORT(record_stop) void fm_record_stop(fm_i64 recorder);
-FM_IMPORT(stream_start) void fm_stream_start(fm_i64 target);
-FM_IMPORT(stream_stop) void fm_stream_stop(fm_i64 target);
-/* clocks: "start", "pause", "reset", or "set", "adjust", "preset" with
- * nanoseconds; the others ignore the number */
-FM_IMPORT(clock) void fm_clock(int name, int len, int operation, int operation_len, fm_i64 nanoseconds);
+FM_ACTION(record_start, fm_i64 recorder);
+FM_ACTION(record_stop, fm_i64 recorder);
+FM_ACTION(stream_start, fm_i64 target);
+FM_ACTION(stream_stop, fm_i64 target);
+/* clocks: "start", "pause" or "reset", which ignore the number, or "set" or
+ * "adjust" with nanoseconds */
+FM_ACTION(clock, int name, int len, int operation, int operation_len, fm_i64 nanoseconds);
 
 #endif

@@ -37,7 +37,7 @@ priv struct KeyframesLink {
 
 // ---- Keys as text ---------------------------------------------------------
 
-// The number of a curve on the wire. Only colors and grades may hold.
+// The number of a curve on the wire. Numbers of a title may not hold.
 priv fn link_curve(curve: freemix.animation.KeyCurve, holds: bool) -> Option<u32> {
     if curve == .Hold { return if holds { Option.Some(freemix.protocol.ANIMATION_HOLD_CURVE) } else { Option.None } }
     for i in 0..freemix.animation.KEY_CURVES_SAVED { if freemix.animation.KEY_CURVES[i] == curve { return .Some(i.to_u32()) } }
@@ -51,7 +51,7 @@ priv fn link_color_value(text: Option<str>) -> Option<i64> {
 }
 
 // None: a value or curve the records do not have.
-priv fn link_pack(channel: freemix.animation.KeyChannel, keys: [freemix.animation.KeyPoint]) -> Option<str> {
+priv fn link_pack(kind: freemix.animation.KeyKind, channel: freemix.animation.KeyChannel, keys: [freemix.animation.KeyPoint]) -> Option<str> {
     let out: Vec<freemix.protocol.AnimationKey> = []
     for k in keys {
         if channel.is_color() {
@@ -60,7 +60,7 @@ priv fn link_pack(channel: freemix.animation.KeyChannel, keys: [freemix.animatio
             continue
         }
         if k.value > 2_147_483_647 || k.value < -2_147_483_648 { return .None }
-        let .Some(curve) = link_curve(k.curve, channel.keeps_curves()) else { return .None }
+        let .Some(curve) = link_curve(k.curve, channel.saves_curve(.Hold, kind)) else { return .None }
         out.push(freemix.protocol.AnimationKey { time: k.time, value: k.value.to_i32(), curve })
     }
     .Some(freemix.protocol.pack_animation_keys(out))
@@ -289,7 +289,7 @@ priv fn link_change(owner: freemix.protocol.AnimationOwner, old: freemix.animati
     for t in after.tracks {
         if before.track_of(t.target, t.channel) == .Some(t.clone()) { continue }
         let .Some(property) = t.channel.saved_name(after.kind) else { return .Err("That property cannot be saved.") }
-        let .Some(keys) = link_pack(t.channel, t.keys) else { return .Err("That curve cannot be saved.") }
+        let .Some(keys) = link_pack(after.kind, t.channel, t.keys) else { return .Err("That curve cannot be saved.") }
         tracks.push(freemix.protocol.AnimationTrack { target: t.target, property, keys })
     }
     for t in before.tracks {

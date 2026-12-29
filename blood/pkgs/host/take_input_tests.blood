@@ -1,0 +1,11 @@
+namespace freemix.host
+
+test "take input: the action is the one of the cut, the fade or the transition that it makes" {
+    let input = freemix.protocol.WireInputId { value: 3 }
+    let rows: Vec<(Option<freemix.protocol.AutoTransitionKind>, u32, freemix.auth.Action)> = [(.None, 0, .Cut), (.Some(.Fade), 5, .Fade), (.Some(.Wipe), 5, .AutoTransition)]
+    for (kind, duration_frames, action) in rows {
+        let payload = freemix.protocol.CommandPayload.TakeInput { input, kind, duration_frames }
+        assert command_required_action(payload) == action
+        assert command_required_class(payload) is freemix.auth.CommandClass.Transition
+    }
+}

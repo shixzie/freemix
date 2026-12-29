@@ -1,0 +1,146 @@
+namespace freemix.live_replay
+
+/// Two more disks in `/one` and `/two`, besides that of the library.
+priv layer ThreeDisks: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let s = std.sys.Fs.stat(path)?
+        s.dev = disk_number(path)
+        s
+    }
+    ..
+}
+
+priv fn disk_number(path: str) -> u64 {
+    if path.starts_with("/one") { return 1 }
+    if path.starts_with("/two") { return 2 }
+    0
+}
+
+/// The file `/free-N` says how much is free on disk N.
+priv layer ThreeVolumes: freemix.live_sink.Volume needs { std.sys.Fs } {
+    fn available(directory: str) -> Option<u64> {
+        let text = try { std.sys.Fs.read_text("/free-${disk_number(directory)}")? } catch { _ => return .None }
+        try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+    }
+}
+
+priv fn room(disk: u64, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("/free-${disk}", std.bytes.of_str("${bytes}"))?
+}
+
+/// Camera 1 has a disk of its own, 2 and 3 have two folders on one, and 4 is with the library.
+priv fn three_disks() -> LiveReplayConfig {
+    let c = test_config("/t")
+    c.store.cameras = [cam(1), cam(2), cam(3), cam(4)]
+    c.store.camera_dirs = [
+        freemix.replay_io.ReplayCameraDir { camera: cam(1), dir: "/one/a" }
+        freemix.replay_io.ReplayCameraDir { camera: cam(2), dir: "/two/a" }
+        freemix.replay_io.ReplayCameraDir { camera: cam(3), dir: "/two/b" }
+    ]
+    c
+}
+
+priv fn make_three_disks() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/one/a", "/two/a", "/two/b"] { std.sys.Fs.make_dir_all(dir)? }
+    for disk in 0u64..3 { room(disk, 900_000_000)? }
+}
+
+/// Picture `n` of each camera: which ones are stored.
+priv fn stored_by(mut w: Worker, n: u64) -> Vec<u64> needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    let out: Vec<u64> = []
+    for c in 1u64..5 { if record_frame(mut w, picture(c, n, n * FRAME)) == .Stored { out.push(c) } }
+    out
+}
+
+test "replay disks: a full disk stops the cameras that are on it and no others, and they come back when it has room to spare" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { ThreeDisks } { provide { ThreeVolumes } {
+        let c = three_disks()
+        c.minimum_free_bytes = 1_000_000
+        make_three_disks()?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let all: Vec<u64> = [1, 2, 3, 4]
+            let others: Vec<u64> = [1, 4]
+            assert stored_by(mut w, 0) == all
+            room(2, 999_999)?
+            measure_store(mut w)
+            for n in 1u64..12 { assert stored_by(mut w, n) == others }
+            assert stop_of(w, cam(2)) == .Some(.Full) && stop_of(w, cam(3)) == .Some(.Full) && stop_of(w, cam(1)).is_none()
+            // Neither the show's storage nor what is reported of it is low.
+            report_view(mut w, 0, true)
+            let v = ReplayDesk.health().view
+            assert !v.storage_low && v.free_bytes == .Some(900_000_000)
+            let told = ReplayDesk.take_faults()
+            assert told.len() == 2 && told[0].contains("input 2") && told[1].contains("input 3") && told[0].contains("disk is full")
+            assert did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [cam(1), cam(4)] })
+            // A little room would soon be used up again.
+            room(2, 100_000_000)?
+            measure_store(mut w)
+            assert stored_by(mut w, 12) == others
+            room(2, 300_000_000)?
+            measure_store(mut w)
+            assert stored_by(mut w, 13) == all && stop_of(w, cam(2)).is_none() && w.floor.free == .Some(300_000_000)
+            assert ReplayDesk.take_faults() == ["input 2 is recorded for replay again", "input 3 is recorded for replay again"].to_vec()
+            // Now that much is enough.
+            room(2, 100_000_000)?
+            measure_store(mut w)
+            assert stored_by(mut w, 14) == all
+            stop_worker(mut w)?
+        }
+    } } }
+}
+
+test "replay disks: a disk that cannot be measured stops its own cameras, and the disk of the library stops all" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { ThreeDisks } { provide { ThreeVolumes } {
+        let c = three_disks()
+        c.minimum_free_bytes = 1_000_000
+        make_three_disks()?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            std.sys.Fs.remove("/free-1")?
+            measure_store(mut w)
+            let others: Vec<u64> = [2, 3, 4]
+            assert stored_by(mut w, 0) == others && stop_of(w, cam(1)) == .Some(.Fails) && !w.floor.low
+            assert ReplayDesk.health().last_fault.contains("cannot be measured")
+            room(0, 999_999)?
+            measure_store(mut w)
+            assert stored_by(mut w, 1).is_empty() && w.floor.low && w.floor.free == .Some(999_999)
+            // A start still needs room on every disk.
+            assert (try mount_worker(c)) is .Err(.Refused { .. })
+        }
+    } } }
+}
+
+/// The disk of camera 2 takes nothing for want of room, which its free space does not show.
+priv layer QuotaDisk: std.sys.Fs needs { std.sys.Fs } {
+    let under: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        under.with { mut x => { x = path.starts_with("/two/") } }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if (under.with { x => x }) { fail std.sys.io(.Other { code: 28 }, "/two") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "replay disks: a disk that refuses a picture for want of room is asked again every ten seconds and not with every picture" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = split_live("/t")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            provide { QuotaDisk } {
+                assert record_frame(mut w, picture(2, 0, 0)) == .Failed && stop_of(w, cam(2)) == .Some(.Full)
+                for n in 1u64..100 {
+                    assert record_frame(mut w, picture(1, n, n * FRAME)) == .Stored
+                    assert record_frame(mut w, picture(2, n, n * FRAME)) == .Full
+                }
+                assert record_frame(mut w, picture(2, 100, 100 * FRAME)) == .Failed
+                assert ReplayDesk.health().faults == 1 && ReplayDesk.health().last_fault.contains("has no room")
+            }
+            assert record_frame(mut w, picture(2, 101, 101 * FRAME)) == .Full
+            assert record_frame(mut w, picture(2, 200, 200 * FRAME)) == .Stored && stop_of(w, cam(2)).is_none()
+        }
+    }
+}

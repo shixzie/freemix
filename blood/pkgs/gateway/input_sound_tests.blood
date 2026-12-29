@@ -1,0 +1,18 @@
+namespace freemix.gateway
+
+test "input sound: the web page of inputs says in both languages that a live input is without its sound" {
+    let lifecycle = freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 1 }, name: "Stage", lifecycle }
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    state.inputs = [freemix.api.api_input_view(row)]
+    assert !std.json.encode(state).contains("without_sound")
+    for es in [false, true] {
+        let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+        let words = if es { "En vivo sin su sonido" } else { "Live without its sound" }
+        assert !inputs(ctx, state, "", false, false, []).contains(words)
+        let silent = state.clone()
+        silent.inputs[0].without_sound = .Some(true)
+        assert inputs(ctx, silent, "", false, false, []).contains(words) && std.json.encode(silent).contains("\"without_sound\":true")
+    }
+}
