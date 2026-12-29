@@ -621,7 +621,9 @@ test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows
     provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         assert xt_run(.Follow, xt_pair())? == ""
         let log = xt_said()
-        assert log.contains("another program closed the window of display output 1; it opens again") && !log.contains("output 2")
+        assert log.contains("another program closed the window of display output 1; it opens again") && !log.contains("window of display output 2")
+        // This server has no MIT-SHM. Said once for each output, over closed windows, a lost monitor and a new connection.
+        for output in 1..3u64 { assert log.split("display output ${output} shares no memory with the X11 server: the server does not offer it").len() == 2 }
         assert log.contains("lost: the X11 server ended the connection") && log.contains("the display outputs are back")
     }
 }
@@ -671,4 +673,28 @@ test "x11 pictures: every size from one pixel up has weights of 256 and keeps an
     let out: Vec<u8> = Vec.filled(40 * 10 * 4, 77u8)
     assert x11_raster(picture(1, 1, [9, 9, 9, 255]), .Fit, 40, 10, mut out)
     for i in 0..400u64 { assert xt_at(out, 40, i % 40, i / 40) == (if i % 40 < 15 || i % 40 >= 25 { (0u8, 0u8, 0u8) } else { (9u8, 9u8, 9u8) }) }
+}
+
+test "x11 output: memory that this system does not give is told once, and again only after it was shared in between" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.Stdio.Capture } {
+        let hand = X11Hand { map: freemix.devices.pipewire_unmapped() }
+        assert x11_apart(hand, true) == .None
+        // Nothing can be mapped for a window without a pixel.
+        let c = freemix.io.x11_display(0, .None)
+        x11_offer(mut c, mut hand, 0, freemix.io.X11Rect { x: 0, y: 0, width: 0, height: 0 })?
+        assert hand.offered && hand.without == .Some(.Memory) && c.fds.is_empty()
+        assert x11_apart(hand, true) == .Some("this system had no memory for it")
+        hand.without = .Some(.System { code: 24 })
+        assert x11_apart(hand, true) == .Some("this system refused it with error 24")
+        assert x11_apart(hand, false) == .Some("the server does not offer it (MIT-SHM 1.2) or has refused it")
+        let tale = X11Tale {}
+        for _ in 0..3 { x11_say_apart(mut tale, 1, "a reason") }
+        assert xt_said().split("display output 2 shares no memory with the X11 server: a reason. Its pictures").len() == 2
+        x11_say_apart(mut tale, 0, "another")
+        assert xt_said().split("display output 1 shares no memory").len() == 2
+        tale.apart[1] = false
+        x11_say_apart(mut tale, 1, "a reason")
+        assert xt_said().split("display output 2 shares no memory").len() == 3
+    }
 }

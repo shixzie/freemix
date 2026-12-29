@@ -14,6 +14,8 @@ priv const X11_SAY_NS: u64 = 10_000_000_000
 priv struct X11Hand {
     map: freemix.devices.PipewireMap
     offered: bool = false
+    /// Why this system gave no memory to offer.
+    without: Option<freemix.devices.PipewireSysError> = .None
     raster: Vec<u8> = []
     raised: u64 = 0
     /// What the server had answered by then.
@@ -32,6 +34,8 @@ priv struct X11Tale {
     at: u64 = 0
     closed_at: [u64; 2] = [0u64; 2]
     vast: Option<freemix.io.X11Rect> = .None
+    /// Outputs that share no memory with the server, once said.
+    apart: [bool; 2] = [false, false]
 }
 
 /// Serves the outputs until `X11Desk.finish`, and looks for the server again after a loss: a desktop that starts anew
@@ -80,6 +84,32 @@ priv fn x11_say_back(mut tale: X11Tale, now: u64) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("freemixd: the display outputs are back")
 }
 
+// Why the pictures of an output cannot lie in memory that the server reads. None also while that is still open.
+priv fn x11_apart(hand: X11Hand, shares: bool) -> Option<str> {
+    if !shares { return .Some("the server does not offer it (MIT-SHM 1.2) or has refused it") }
+    match hand.without {
+        .None => .None,
+        .Some(.System { code }) => .Some("this system refused it with error ${code}"),
+        .Some(_) => .Some("this system had no memory for it"),
+    }
+}
+
+// Once for an output, however often its window opens anew. Again only after it did share memory in between.
+priv fn x11_say_apart(mut tale: X11Tale, output: u64, why: str) needs { std.sys.Stdio } {
+    if tale.apart[output] { return }
+    tale.apart[output] = true
+    let effect = "Its pictures go through the connection, which is slower: a large display may show fewer of them"
+    std.sys.Stdio.eprintln("freemixd: display output ${output + 1} shares no memory with the X11 server: ${why}. ${effect}")
+}
+
+priv fn x11_tell_apart(mut tale: X11Tale, c: freemix.io.X11Display, hands: [X11Hand; 2]) needs { std.sys.Stdio } {
+    for i in 0..2 {
+        if c.window(i).is_none() { continue }
+        if c.attached(i) { tale.apart[i] = false }
+        else if x11_apart(hands[i], c.shares(i)) is .Some(why) { x11_say_apart(mut tale, i, why) }
+    }
+}
+
 priv fn x11_trouble(f: freemix.io.X11Fault) -> X11Trouble {
     match f { .Refused => .Refused, .Unsupported | .Gone => .Unsupported, .Malformed | .Oversized => .Broken }
 }
@@ -110,6 +140,7 @@ priv fn x11_serve(port: freemix.devices.PipewirePort, patience: u64, mut c: free
     while !X11Desk.finished() {
         let now = std.sys.Clock.now()
         if c.stage == .Ready {
+            x11_tell_apart(mut tale, c, hands)
             x11_obey(mut c, mut hands, now)?
             if now >= checked + X11_SECOND_NS { checked = now; c.check(); x11_say_back(mut tale, now) }
         }
@@ -198,6 +229,7 @@ priv fn x11_obey(mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], now: u64
         if !same {
             hands[i].map.close()
             hands[i].offered = false
+            hands[i].without = .None
         }
         match wanted {
             .Some(rect) => {
@@ -227,8 +259,14 @@ priv fn x11_offer(mut c: freemix.io.X11Display, mut hand: X11Hand, output: u64, 
     needs { freemix.devices.PipewireSys } fails { X11Trouble } {
     hand.offered = true
     let bytes = size.width * size.height * 4
-    let fd = freemix.devices.pipewire_memory(bytes) catch { _ => return }
-    hand.map = freemix.devices.pipewire_map(fd, 0, bytes, true) catch { _ => { freemix.devices.pipewire_close(fd); return } }
+    let fd = freemix.devices.pipewire_memory(bytes) catch { e => { hand.without = .Some(e); return } }
+    hand.map = freemix.devices.pipewire_map(fd, 0, bytes, true) catch {
+        e => {
+            freemix.devices.pipewire_close(fd)
+            hand.without = .Some(e)
+            return
+        }
+    }
     let asked = try c.share(output, fd)
     if asked != .Ok(true) { freemix.devices.pipewire_close(fd) }
     if asked is .Err(f) { fail x11_trouble(f) }

@@ -505,6 +505,9 @@ A display keeps its ID (`edid:...`, or `x11:` and the name of its socket) over
 a restart. The mode is the one that the desktop has set; another `mode=` is
 reported as `mode_fallback`. The windows take no key and no click. There is no
 output on Wayland alone; under Xwayland the compositor decides what is seen.
+The pictures lie in memory that the X11 server reads (MIT-SHM 1.2). Where that
+is not to be had, the log says so once for the output and why: the pictures then
+go through the connection, and a large display may show fewer of them.
 `tools/e2e/x11_output.sh` shows all of this on Xvfb.
 ## Title data: rules, numbers and dates
 
