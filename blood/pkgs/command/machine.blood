@@ -556,15 +556,15 @@ priv fn CommandState.finish_accepted<S: Clone + std.Storable, R, E>(
     }
 }
 
-/// An accepted decision for a state that stays as it is now: the receipt and the events of `prepared` under the next
-/// revision, without its draft. For a command that is on the disk already and that the state no longer takes.
+/// An accepted decision that leaves `draft` behind and not its own draft: the receipt and the events of `prepared` under
+/// the next revision. For a command that is on the disk already and that the state no longer takes as it was prepared.
 /// None if `prepared` was refused.
 pub fn CommandState.keep_state<S: Clone + std.Storable, R: Clone, E: Clone>(
     state: CommandState<S, R>,
     prepared: PreparedCommit<S, R, E>,
+    move draft: S,
 ) -> Option<PreparedCommit<S, R, E>> {
     let .Accepted { command_id, acceptance } = prepared.receipt() else { return .None }
-    let draft = state.state.clone()
     let payloads: Vec<E> = []
     for event in prepared.events { payloads.push(event.payload.clone()) }
     let result = acceptance.result.clone()

@@ -23,3 +23,27 @@ priv fn leave_part_out(mut show: ShowState, mut events: Vec<EngineEvent>, start:
     events.truncate(before.told)
     true
 }
+
+/// A timed step whose record says that it has failed. It is not tried again: what refused it, as a transition that ran, can
+/// be over by now, and then Program would change while the disk says that the list has stopped.
+@derive(Copy, Eq)
+pub enum FailedStep {
+    CueList(u64)
+    ScriptRun(u64)
+}
+
+/// Whether the timed step that left `made` behind did nothing but change the row of its list: it failed, or there was
+/// nothing in it to do. Every step that did something is counted here.
+pub fn cue_step_did_nothing(made: ShowState) -> bool { made.action_budget_used == 0 }
+
+/// A failed step changes only the row that says so.
+priv fn put_failed(mut show: ShowState, made: ShowState, step: FailedStep) {
+    match step {
+        .CueList(list) => if show.cue_list_index(list) is .Some(now) && made.cue_list_index(list) is .Some(then) {
+            show.cues[now] = made.cues[then].clone()
+        },
+        .ScriptRun(run) => if show.script_run_index(run) is .Some(now) && made.script_run_index(run) is .Some(then) {
+            show.script_runs[now] = made.script_runs[then].clone()
+        },
+    }
+}

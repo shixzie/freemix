@@ -184,11 +184,15 @@ pub fn prepare_batch(
 
 /// A prepared command whose record is on the disk, for a show that refuses it now: the show stays as it is, and the
 /// command keeps its events and its result. None if it was refused when it was prepared.
+/// `failed`: its record says that this step has failed, so its list or its script ends here too.
 pub fn keep_show(
     state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
     prepared: freemix.command.PreparedCommit<ShowState, Vec<EngineOutcome>, EngineEvent>,
+    failed: Option<FailedStep> = .None,
 ) -> Option<freemix.command.PreparedCommit<ShowState, Vec<EngineOutcome>, EngineEvent>> {
-    state.keep_state(prepared)
+    let show = state.state()
+    if failed is .Some(step) { put_failed(mut show, prepared.draft_view(), step) }
+    state.keep_state(prepared, move show)
 }
 
 pub fn apply_batch(

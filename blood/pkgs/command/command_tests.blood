@@ -1110,21 +1110,21 @@ test "a decision that keeps the state has its own receipt and events under the n
     let made = first.prepared().get()?
     // The state went on by itself in the meantime.
     commands.runtime_update { mut state => state.value = 7 }
-    let kept = commands.keep_state(made).get()?
+    let kept = commands.keep_state(made, commands.state()).get()?
     assert kept.draft().value == 7 && kept.receipt() == made.receipt() && kept.events() == made.events()
-    let other = commands.keep_state(made).get()?
+    let other = commands.keep_state(made, commands.state()).get()?
     let applied: ApplyOutcome<i32, TestEvent> = commands.commit(kept)?
     assert applied.events.len() == 2 && !applied.replayed
     assert commands.state().value == 7 && commands.revision() == Revision.new(1) && commands.event_sequence() == EventSequence.new(2)
     // Made again after another commit it follows that one; the older one is refused.
     let after: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("second", 9), 0, { state, value => set_value(state, value) })
     let _second: ApplyOutcome<i32, TestEvent> = commands.commit(after.prepared().get()?)?
-    let again = commands.keep_state(made).get()?
+    let again = commands.keep_state(made, commands.state()).get()?
     assert again.events()[0].sequence == EventSequence.new(5) && again.base_revision() == Revision.new(2)
     // The same key has its receipt already.
     let replay: ApplyOutcome<i32, TestEvent> = commands.commit(other)?
     assert replay.replayed && commands.state().value == 9
     // What was rejected is not kept.
     let refused: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("same", 9), 0, { state, value => set_value(state, value) })
-    assert commands.keep_state(refused.prepared().get()?).is_none()
+    assert commands.keep_state(refused.prepared().get()?, commands.state()).is_none()
 }
