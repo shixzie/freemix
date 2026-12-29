@@ -149,12 +149,37 @@ def asc(c, rgb):
     return tuple(255 * min(1., max(0., y + c[3] * (x - y))) for x in v)
 
 
-def asc_open(c, rgb):
-    """The same without its clamps, as a show in linear light grades: only what is recorded is held to 0..1."""
+def asc_free(c, rgb):
+    """The same without its clamps."""
     v = [x / 255 * s + o for x, s, o in zip(rgb, *c[:2])]
     v = [x ** p if x > 0 else x for x, p in zip(v, c[2])]
     y = .2126 * v[0] + .7152 * v[1] + .0722 * v[2]
-    return tuple(255 * min(1., max(0., y + c[3] * (x - y))) for x in v)
+    return tuple(255 * (y + c[3] * (x - y)) for x in v)
+
+
+def asc_open(c, rgb):
+    """As a show in linear light grades: only what is recorded is held to 0..1."""
+    return tuple(min(255., max(0., x)) for x in asc_free(c, rgb))
+
+
+# Three for three places in a row. Rounding between them in 8 bits costs at most 1.4 codes, by calculation, and in any
+# other order the chart is 2.0 to 6.5 codes off on average and 9 to 45 at most.
+MILD = [((.8, 1.1, 1.), (.05, 0., -.04), (1., 1.2, 1.), 1.1), ((1., .85, 1.1), (0., .08, -.05), (.9, 1., 1.), 1.2), CDLS[0]]
+
+
+def in_turn(*row):
+    """The chart after each of these CDLs, the first one first."""
+    step, out = asc_free if "--linear" in sys.argv else asc, []
+    for p in PATCHES:
+        for c in row: p = step(c, p)
+        out.append(tuple(min(255., max(0., float(x))) for x in p))
+    return out
+
+
+def black_white(p):
+    """The built-in look `bw` (builtin_presets in pkgs/color/grade_model.blood): contrast 1.1 about the middle, then no colour."""
+    y = .2126 * p[0] + .7152 * p[1] + .0722 * p[2]
+    return (min(255., max(0., (y - 127.5) * 1.1 + 127.5)),) * 3
 
 
 def ocio(c):
@@ -266,6 +291,10 @@ def stored(): return sorted(os.listdir(BUNDLE + "/assets/luts")) if os.path.isdi
 def sample(d, n, values):
     """Sample `n`: the grade first, then the marker that says it is there."""
     write(d, "grades.set", dict(layer_of(HAND), **values))
+    mark(d, n)
+
+
+def mark(d, n):
     write(d, "scenes.setGeometry", {"scene": str(HAND), "layer": "4", "geometry": {"x": 8 * n, "y": LOW + 26, "width": 10, "height": 10, "quarterTurns": 0, "tiltMillidegrees": 0, "anchorX": 5000, "anchorY": 5000}})
     time.sleep(.35)
 
@@ -385,6 +414,7 @@ def main(linear):
     need(len(plan) <= 74, "too many samples for the marker")
     for n, (_, values) in enumerate(plan): sample(d, n, values)
     steps = [still(d, values) for _, values in plan[:len(times)]] if LARGE else []
+    keyed_values(d)
     preview(d, ids, plan)
     # What stays on through the restarts.
     write(d, "grades.set", dict(layer_of(HAND), **dict(NEUTRAL, lut=ids["three-33"])))
@@ -439,6 +469,7 @@ def main(linear):
             other, version = ocio(c)
             say("%s against OpenColorIO %s: mean %.3f, at most %.2f" % ((name, version) + judge(name, picture, other)))
     passed("every LUT looks as in FFmpeg, 3D ones tetrahedral, and every CDL as the ASC formula")
+    places(more, ids)
     restarts(more, hashes, ids)
 
 
@@ -496,6 +527,96 @@ def preview(d, ids, plan):
     a, b = ask(wipe=1000)[1], ask(wipe=0)[1]
     for y in range(h): need(both[y * w * 3:(y * w + w // 2) * 3] == a[y * w * 3:(y * w + w // 2) * 3] and both[(y * w + w // 2) * 3:(y + 1) * w * 3] == b[(y * w + w // 2) * 3:(y + 1) * w * 3], "the wipe joins other pictures")
     passed("an agent's split still is saved left and draft right, and its histogram, waveform, parade and levels are those of the picture")
+
+
+def keyed_values(d):
+    """What a preview says of a grade with keys: the values of one frame of the show, and nothing for a grade without."""
+    ask = lambda scene: d.agent("grades.preview", dict(layer_of(scene), **NEUTRAL)).get("keyed")
+    time.sleep(.15)
+    need(ask(HAND) is None, "a layer without keys has keyed values")
+    time.sleep(.15)
+    k = ask(KEYED)
+    need(k, "a layer with keys has no keyed values")
+    got = {"grade_exposure": k["exposure"], "grade_saturation": k["saturation"], "grade_temperature": k["temperature"], "grade_lut_mix": k.get("lutMix", 1000),
+           "grade_gain": k["wheels"]["gain"]["master"], "grade_power_red": k["wheels"]["power"]["red"], "grade_lift_green": k["wheels"]["lift"]["green"], "grade_offset_blue": k["wheels"]["offset"]["blue"]}
+    # The keys are in thousandths, in kelvin and, for the wheels, in millionths.
+    fits = [f for f in range(F0, LAST + 1) if all(abs(got[name] - value(name, f)) <= (20 if name in ("grade_gain", "grade_power_red", "grade_lift_green", "grade_offset_blue") else 1) for name in TRACKS)]
+    need(fits, "no frame of the show has the keyed values %r" % got)
+    passed("a preview tells the values that the keys give, those of show frame %d%s, and none for a grade without keys" % (fits[0], " or before" if fits[0] == F0 else ""))
+
+
+def places(more, ids):
+    """Every other place that a grade can have, alone and in a row, and the library.
+
+    The order is the product's: an input's grade, the layer's, that of the Scene input, Program's
+    (docs/spec/server-client-protocol.md; pkgs/live_video/live.blood and float.blood draw it)."""
+    chart, scene, program, layer = {"target": "input", "input": "3"}, {"target": "input", "input": str(HAND)}, {"target": "program"}, layer_of(HAND)
+    a, b, c = MILD
+    for other in ((a, c, b), (b, a, c), (b, c, a), (c, a, b), (c, b, a), (a, b), (a, c), (b, c)):
+        m, x = off(in_turn(*other), in_turn(a, b, c))
+        need(m > 1.5 * MEAN and x > 1.5 * MOST, "the chart cannot tell the three grades from another order, or from two of them (%.2f, %.2f)" % (m, x))
+    values = lambda cdl: dict(NEUTRAL, cdl=cdl_xml(cdl))
+    clip, again, plan = RUN + "/rec/places.mkv", RUN + "/rec/kept.mkv", []
+    d = Daemon(P, BUNDLE, "--record-program", clip, "--record-on-start", *more)
+    put = lambda place, cdl: write(d, "grades.set", dict(place, **values(cdl)))
+    use = lambda place, grade: write(d, "grades.use", dict(place, grade=grade))
+
+    def clear(*places):
+        for place in places: write(d, "grades.clear", place)
+
+    def shot(name, *row, want=None):
+        mark(d, len(plan)); plan.append((name, want or in_turn(*row)))
+
+    def library(): return {row["name"]: row for row in d.agent("grades.library", {})["grades"]}
+    take(d, HAND)
+    clear(layer); shot("no grade")
+    put(chart, a); shot("the input's", a)
+    put(layer, b); shot("the input's and the layer's", a, b)
+    put(program, c); shot("the input's, the layer's and Program's", a, b, c)
+    clear(chart, layer); shot("Program's alone", c)
+    put(layer, b); put(scene, a); shot("the layer's, the Scene input's and Program's", b, a, c)
+    clear(layer, scene, program); shot("none again")
+    passed("grades of an input, a layer, a Scene input and Program are taken and taken off")
+
+    write(d, "grades.addLibrary", dict(name="Evening", **values(a)))
+    grade = library()["Evening"]["grade"]
+    use(chart, grade); use(program, grade); shot("one library grade on the input and on Program", a, a)
+    write(d, "grades.editLibrary", dict(grade=grade, **values(b))); shot("the same after the library's values changed", b, b)
+    row = library()["Evening"]
+    need(row["uses"] == 2 and row["name"] == "Evening", "the library says %r" % row)
+    why = refused(d, "grades.removeLibrary", {"grade": grade})
+    need(why == "grade_in_use", "a library grade in use was refused with %r" % why)
+    put(chart, a); shot("values of its own on the input, the library's on Program", a, b)
+    write(d, "grades.editLibrary", dict(grade=grade, **values(c))); shot("the same after the library's values changed again", a, c)
+    need(library()["Evening"]["uses"] == 1, "an input with values of its own still counts as a follower")
+    clear(chart); write(d, "grades.applyPreset", dict(program, preset="bw")); shot("the built-in black and white on Program", want=[black_white(p) for p in PATCHES])
+    use(chart, grade); put(program, a); shot("the library's on the input, values of its own on Program", c, a)
+    d.stop()
+
+    # The same show again: what follows the library still does, and Program has its values.
+    d, kept = Daemon(P, BUNDLE, "--record-program", again, "--record-on-start", *more), len(plan)
+    take(d, HAND); time.sleep(1); mark(d, kept)
+    rows = {(r["target"], r.get("input")): r for r in d.agent("grades.targets", {})["targets"]}
+    need(rows["input", "3"].get("grade") == grade and rows["program", None]["graded"] and rows["program", None].get("grade") is None and not rows["input", str(HAND)]["graded"], "after the restart the targets are %r" % rows)
+    write(d, "grades.editLibrary", dict(grade=grade, **values(b))); mark(d, kept + 1)
+    # The show as it was before.
+    clear(chart, program); write(d, "grades.removeLibrary", {"grade": grade})
+    need(not library(), "the library still has %r" % library())
+    write(d, "grades.set", dict(layer, **dict(NEUTRAL, lut=ids["three-33"])))
+    d.stop()
+
+    def shots(name, wanted):
+        by, n = {}, 0
+        for i, _, n in recording(name):
+            if n is not None: by.setdefault(n, []).append(i)
+        for n in wanted: need(len(by.get(n, [])) >= 4, "%s has no picture of sample %d" % (name, n))
+        got = patches(name, [by[n][2] for n in wanted])
+        return [got[by[n][2]] for n in wanted]
+    for (name, want), picture in zip(plan, shots(clip, range(kept))):
+        say("%s: mean %.3f, at most %.2f from the formula" % ((name,) + judge(name, picture, want)))
+    for name, want, picture in zip(("after a restart", "after a restart and another change of the library"), (in_turn(c, a), in_turn(b, a)), shots(again, (kept, kept + 1))):
+        say("%s: mean %.3f, at most %.2f from the formula" % ((name,) + judge(name, picture, want)))
+    passed("grades of an input, a layer, a Scene input and Program apply in that order, a library grade changes on everything that follows it and on nothing else, and all of it is there after a restart")
 
 
 def restarts(more, hashes, ids):

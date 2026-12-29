@@ -1,8 +1,9 @@
 #!/bin/sh
 # Grades of a real daemon on a real disk (SW-019): .cube files of every kind come in through the agent CLI, a
 # scene's layer is graded by keyframes with every curve, and what FFmpeg recorded is judged against the same
-# grade set by hand, FFmpeg's own LUT filters and the ASC formula. Then the daemon is started again, with its
-# LUT file whole, damaged and gone.
+# grade set by hand, FFmpeg's own LUT filters and the ASC formula. Grades of an input, a Scene input and Program are
+# judged alone and in a row, and so is a library grade that changes under what follows it. Then the daemon is
+# started again, with its LUT file whole, damaged and gone.
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe
 need_binary freemixd
