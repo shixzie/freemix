@@ -6095,6 +6095,10 @@ msgctxt "guest.72021eb70e91"
 msgid "Connecting…"
 msgstr "جارٍ الاتصال…"
 
+msgctxt "guest.b890be5cbb7c"
+msgid "The studio page does not answer. Your call goes on, and you may be on air."
+msgstr "صفحة الاستوديو لا تستجيب. مكالمتك مستمرة وقد تكون على الهواء."
+
 msgctxt "guest.2d6d723c0f37"
 msgid "No connection. Trying again…"
 msgstr "لا يوجد اتصال. تجري المحاولة مرة أخرى…"
