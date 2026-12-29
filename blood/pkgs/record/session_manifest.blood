@@ -269,11 +269,29 @@ pub fn SessionManifest.add_copy(mut m: SessionManifest, input: u64, path: str, h
     }
 }
 
+/// Sums of all frame numbers of a manifest always fit with this one as the largest: 37,000 years at 120 a second.
+pub const SESSION_FRAMES_MOST: u64 = 0x7FFF_FFFF_FFFF
+/// In the year 2255. In nanoseconds that is still a number with a sign, with room for a few years of recording.
+pub const SESSION_START_MOST_MS: u64 = 9_000_000_000_000
+
+/// Recovery, replay and the EDL add these up, and a sum without room ends the process.
+priv fn numbers_fit(m: SessionManifest) -> bool {
+    if (m.start_unix_ms ?? 0) > SESSION_START_MOST_MS { return false }
+    let most = std.num.max<u64>(m.switches_known_to, m.dry_known_to ?? 0)
+    for s in m.switches { most = std.num.max<u64>(most, std.num.max<u64>(s.at, s.duration)) }
+    for d in m.dry { most = std.num.max<u64>(most, std.num.max<u64>(d.start, d.end)) }
+    for f in m.files {
+        for n in [f.end ?? 0, f.gaps_known_to, f.frames ?? 0, f.behind ?? 0] { most = std.num.max<u64>(most, n) }
+        for g in f.gaps { most = std.num.max<u64>(most, std.num.max<u64>(g.start, g.end)) }
+    }
+    most <= SESSION_FRAMES_MOST
+}
+
 pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
     if m.schema != SESSION_SCHEMA { fail SessionManifestError.Schema { found: m.schema } }
     if !valid_session_id(m.session) { wrong("session ID")? }
     let day = timecode_day(m.fps_num, m.fps_den)
-    if day == 0 || m.drop_frame != timecode_drops(m.fps_num, m.fps_den) { wrong("frame rate")? }
+    if day == 0 || m.fps_num < m.fps_den || m.drop_frame != timecode_drops(m.fps_num, m.fps_den) { wrong("frame rate")? }
     let .Some(zero) = timecode_number(m.start_timecode, m.fps_num, m.fps_den) else { return wrong("start timecode")? }
     if m.copies.len() > MAX_SESSION_TAKES { wrong("too many copies")? }
     for c in m.copies {
@@ -283,12 +301,13 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
         }
     }
     if m.files.len() > MAX_SESSION_TAKES * 4 || m.switches.len() > MAX_SESSION_SWITCHES { wrong("too many entries")? }
+    if !numbers_fit(m) { wrong("a number is out of range")? }
     for f in m.files {
         if f.file.is_empty() || f.file.starts_with("/") { wrong("a file name is not relative")? }
         for b in std.bytes.of_str(f.file) { if b < 32 || b == 127 { wrong("a file name has a control character")? } }
         let .Some(label) = timecode_number(f.start_timecode, m.fps_num, m.fps_den) else { return wrong("a file's timecode")? }
         let start = f.start ?? 0
-        if start > 0x7FFF_FFFF_FFFF { wrong("a start is out of range")? }
+        if start > SESSION_FRAMES_MOST { wrong("a start is out of range")? }
         if f.start is .Some(_) && (zero + start % day + day - (f.behind ?? 0) % day) % day != label {
             wrong("a file's timecode is not at its start")?
         }
