@@ -179,3 +179,21 @@ test "replay disks: a damaged library is told in plain words, and the log has it
         assert words.contains("damaged") && !words.contains("/") && raw.contains("/t/replay")
     }
 }
+
+test "replay disks: a deck that fails in every tick leaves the log room for the fault of another input" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(test_config("/t")) } {
+        let w = mount_worker(test_config("/t"))?
+        for _ in 0..2 {
+            for n in 0..30 {
+                tell_deck(mut w, .A, "deck audio: late", "")
+                tell_deck(mut w, .A, "deck picture: late", "")
+                if n == 20 { ReplayFeed.fault("input 1 is not recorded") }
+                w.seen_ns += FRAME
+            }
+            assert ReplayDesk.take_faults() == ["deck audio: late", "deck picture: late", "input 1 is not recorded"].to_vec()
+            // After ten seconds without it, it is news.
+            w.seen_ns += DECK_FAULT_NS
+        }
+        assert ReplayDesk.health().faults == 6
+    }
+}

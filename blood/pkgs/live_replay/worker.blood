@@ -44,6 +44,8 @@ priv struct Worker {
     /// Cameras whose own disk does not take their pictures, and the last two times that each such disk went on.
     stops: Vec<StopNote> = []
     ends: Vec<(freemix.replay.CameraId, u64)> = []
+    /// What was told of the decks lately.
+    deck_faults: Vec<DeckFault> = []
     /// The cameras' own folders while they have threads, in the order of `camera_dirs`. See folders.blood.
     own: Vec<OwnFolder> = []
     /// Then the next second of their waiting begins.
@@ -423,6 +425,26 @@ priv fn refuse_picture(mut w: Worker, camera: freemix.replay.CameraId, at_ns: u6
 /// After so long a deck asks again for a picture that its disk did not give in time.
 priv const PICTURE_AGAIN_NS: u64 = 250_000_000
 
+/// A fault of a deck, and when it was last seen.
+priv struct DeckFault { deck: freemix.replay.ReplayChannelId, words: str, seen_ns: u64 }
+
+/// Told again after so long without it.
+priv const DECK_FAULT_NS: u64 = 10_000_000_000
+
+/// A deck that plays from a folder that does not answer fails with its sound and its picture in every tick. Each is told
+/// once, and only what is told is counted, or the log would have no room for the fault of another input.
+priv fn tell_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId, words: str, raw: str) needs { ReplayFeed } {
+    let now = w.seen_ns
+    w.deck_faults.retain { x => now < x.seen_ns + DECK_FAULT_NS }
+    for i in 0..w.deck_faults.len() {
+        if w.deck_faults[i].deck != deck || w.deck_faults[i].words != words { continue }
+        w.deck_faults[i].seen_ns = now
+        return
+    }
+    w.deck_faults.push(DeckFault { deck, words: words.clone(), seen_ns: now })
+    ReplayFeed.fault_of(words, raw)
+}
+
 priv fn desk_position(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> DeckPosition {
     if p.live { return DeckPosition { live: .Some(c.angle), live_audio: sound_camera(c), live_gain: c.audio.gain_milli_db } }
     if cued(c) is .Some((event, _)) {
@@ -457,7 +479,7 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
     }
     let heard = if id == .A { try deck_audio(w.store, c, clip, mut p, mut w.voice_a, count, mut out.audio, ends) }
         else { try deck_audio(w.store, c, clip, mut p, mut w.voice_b, count, mut out.audio, ends) }
-    if heard is .Err(e) { ReplayFeed.fault_of("deck audio: ${e.words()}", "${e}") }
+    if heard is .Err(e) { tell_deck(mut w, id, "deck audio: ${e.words()}", "${e}") }
     if picture {
         // Reading the same picture again, or the same broken one, would only load the disk.
         let shown = match (try freemix.replay.SourceTimeline.resolve(w.store.timeline, c.angle, c.cursor_ns)) {
@@ -477,7 +499,7 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
                 }
                 .Err(e) => {
                     if e.is_late() { p.again_ns = .Some(w.seen_ns + PICTURE_AGAIN_NS) }
-                    if news { ReplayFeed.fault_of("deck picture: ${e.words()}", "${e}") }
+                    if news { tell_deck(mut w, id, "deck picture: ${e.words()}", "${e}") }
                 }
             }
         }

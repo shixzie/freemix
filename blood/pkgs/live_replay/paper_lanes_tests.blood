@@ -786,3 +786,26 @@ test "paper lanes: a deck that is cued while its disk stands still gets its pict
         }
     }
 }
+
+test "paper lanes: a deck that plays from a disk that hangs is told once for its sound and once for its picture" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
+        PaperWriter.Live } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+            let w = open_show(two_disks())?
+            ReplayFeed.disk_writer(true)
+            PaperShow.send(w.host_ns, 0, 110, FRAME)
+            paper_rounds(mut w, 11_500)
+            assert did(mut w, .SaveLast { seconds: 10, name: "goal", angles: [cam(2)] })
+            assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } }) && did(mut w, .Play { deck: .A, permille: 1000 })
+            let _ = ReplayDesk.take_faults()
+            let before = ReplayDesk.health().faults
+            PaperTime.slow(2, PAPER_MINUTE)
+            let _ = paper_show(mut w, 5_000)
+            let told = deck_faults()
+            assert told.filter { x => x.starts_with("deck audio") }.len() == 1 && told.filter { x => x.starts_with("deck picture") }.len() == 1
+            // Fifty ticks. Beside those two only the disk itself is told.
+            assert ReplayDesk.health().faults - before <= 4
+        }
+    }
+}
