@@ -161,8 +161,8 @@ priv fn settings_desk_press(mut s: SettingsDesk, d: SettingsDeskData, tag: i64) 
             settings_desk_opened(mut s, d, freemix.studio.settings_starter(s.choice.source, d.inputs))
         }
         SX_EXPORT => {
-            let rows: Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)> = []
-            for row in d.rows { rows.push((row.name.clone(), .None, "the daemon does not send what a shortcut does; export it from the closed project")) }
+            let rows: Vec<(u64, str, Option<freemix.protocol.ShortcutSpec>, str)> = []
+            for row in d.rows { rows.push((row.id, row.name.clone(), .None, "the daemon does not send what a shortcut does; export it from the closed project")) }
             s.plan = .None
             match freemix.studio.settings_export_lines(s.choice.name, .Some(d.prefs.clone()), rows) {
                 .Err(why) => s.note = freemix.ui.guide_text("Not exported: ${why}", "No se ha exportado: ${why}"),

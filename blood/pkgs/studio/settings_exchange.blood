@@ -281,16 +281,16 @@ pub fn SettingsImport.text(plan: SettingsImport) -> str {
     out
 }
 
-/// Text for a file, and what had to stay behind. A row without a spec comes
-/// with the reason, as `freemix.control` gives it.
-pub fn settings_export_text(name: str, console: Vec<freemix.preset.SettingsEntry>, rows: Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)>)
+/// Text for a file, and what had to stay behind. A row is the shortcut's ID in the
+/// show, its name and its spec; without a spec it comes with the reason, as `freemix.control` gives it.
+pub fn settings_export_text(name: str, console: Vec<freemix.preset.SettingsEntry>, rows: Vec<(u64, str, Option<freemix.protocol.ShortcutSpec>, str)>)
     -> (str, Vec<str>) fails { freemix.preset.PresetError } {
-    let specs: Vec<freemix.preset.ShortcutSpec> = []
+    let specs: Vec<(u64, freemix.preset.ShortcutSpec)> = []
     let left: Vec<str> = []
     for row in rows {
-        let made: Option<freemix.preset.ShortcutSpec> = if row.1 is .Some(spec) { settings_file_spec(spec) } else { .None }
-        if made is .Some(spec) { specs.push(spec) }
-        else { left.push("skip ${row.0}: ${if row.2.is_empty() { "a settings file cannot hold it" } else { row.2.clone() }}") }
+        let made: Option<freemix.preset.ShortcutSpec> = if row.2 is .Some(spec) { settings_file_spec(spec) } else { .None }
+        if made is .Some(spec) { specs.push((row.0, spec)) }
+        else { left.push("skip ${row.1}: ${if row.3.is_empty() { "a settings file cannot hold it" } else { row.3.clone() }}") }
     }
     let export = freemix.preset.settings_export(name, console, specs)?
     for row in export.left_out { left.push(row.text()) }
@@ -490,7 +490,7 @@ pub fn SettingsImport.preferences(plan: SettingsImport, prefs: StudioPreferences
 }
 
 /// The text of a new file, and the lines about what stays behind.
-pub fn settings_export_lines(name: str, prefs: Option<StudioPreferences>, rows: Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)>)
+pub fn settings_export_lines(name: str, prefs: Option<StudioPreferences>, rows: Vec<(u64, str, Option<freemix.protocol.ShortcutSpec>, str)>)
     -> Result<(str, Vec<str>), str> {
     let console: Vec<freemix.preset.SettingsEntry> = if prefs is .Some(p) { settings_console(p) } else { [] }
     try { .Ok(settings_export_text(name, console, rows)?) } catch { e => .Err(e.message()) }

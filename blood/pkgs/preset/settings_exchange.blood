@@ -211,15 +211,15 @@ pub fn settings_private(spec: ShortcutSpec) -> Option<str> {
     .None
 }
 
-/// Builds a file and lists what was left out of it.
-pub fn settings_export(name: str, console: Vec<SettingsEntry>, shortcuts: Vec<ShortcutSpec>) -> SettingsExport fails { PresetError } {
+/// Builds a file and lists what was left out of it. Each shortcut comes with its ID in the show.
+pub fn settings_export(name: str, console: Vec<SettingsEntry>, shortcuts: Vec<(u64, ShortcutSpec)>) -> SettingsExport fails { PresetError } {
     let kept: Vec<ShortcutSpec> = []
     let left_out: Vec<SettingsRow> = []
     for i in 0..shortcuts.len() {
-        let spec = shortcuts[i].clone()
+        let (id, spec) = shortcuts[i].clone()
         if settings_private(spec) is .Some(why) {
-            // Such a name is not repeated either.
-            let label = if settings_name_is_place(spec.name) { "shortcut ${i + 1}" } else { spec.name.clone() }
+            // Such a name is not repeated either. The ID finds it in the list of shortcuts.
+            let label = if settings_name_is_place(spec.name) { "shortcut ${id}" } else { spec.name.clone() }
             left_out.push(settings_row(.Skip, label, why))
             continue
         }

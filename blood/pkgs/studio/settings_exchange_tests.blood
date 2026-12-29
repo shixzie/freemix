@@ -128,3 +128,13 @@ test "visual cue: a settings file preserves the selection and exact absolute val
         assert exchange_wire_step(bad).is_none()
     }
 }
+
+test "settings exchange: a shortcut whose name stays hidden is named by its ID in the show" {
+    let action: freemix.protocol.WireShortcutAction = .Actions([.Take { input: .None, effect: .Cut, duration_frames: 0 }])
+    let spec = freemix.protocol.ShortcutSpec { name: "Go", enabled: true, key: .None, osc: .None, action }
+    let hidden = freemix.protocol.ShortcutSpec { name: "smb://desk/show", ..spec.clone() }
+    // Shortcut 11 has no form in a file, so 12 is the second of those that have one.
+    let (text, left) = settings_export_text("A", [], [(3, "Go", .Some(spec), ""), (11, "On air", .None, ""), (12, "smb://desk/show", .Some(hidden), "")])?
+    assert left.len() == 2 && left[0].starts_with("skip On air: ") && left[1].starts_with("skip shortcut 12: ")
+    assert !text.contains("smb") && !left[1].contains("smb")
+}
