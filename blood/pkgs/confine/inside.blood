@@ -29,9 +29,9 @@ priv const NETWORK_SHOWN: [str; 9] = [
 ]
 /// A converter is many programs, and they and their libraries may lie in any of these.
 priv const PROGRAMS_SHOWN: [str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/nix/store", "/gnu/store"]
-/// Its settings, whose name the user has, the size of paper, and which fonts there are.
-priv const CONVERTER_SHOWN: [str; 8] = [
-    "/etc/libreoffice", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/papersize", "/etc/paperspecs", "/etc/timezone", "/var/cache/fontconfig",
+/// Its settings, whose name the user has, the size of paper, and which fonts there are. Debian's installation leads into `/var`.
+priv const CONVERTER_SHOWN: [str; 10] = [
+    "/etc/libreoffice", "/var/lib/libreoffice", "/var/spool/libreoffice", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/papersize", "/etc/paperspecs", "/etc/timezone", "/var/cache/fontconfig",
 ]
 /// Where LibreOffice puts the socket on which it waits for a second one of itself. Without it, it does not start.
 priv const OFFICE_SOCKETS: [str; 2] = ["/tmp", "/var/tmp"]
@@ -261,11 +261,18 @@ priv fn show_paths(rules: u64, want: Confinement, program: str, all: u64) needs 
 priv fn converter_home(program: str) -> Option<str> {
     let parts = program.split("/")
     let keep = if parts.len() >= 2 && parts[parts.len() - 2] == "program" { parts.len() - 2 } else { parts.len() - 1 }
-    // The first part is empty. `/opt/libreoffice25.8` is enough of a name, and `/home/somebody` is not.
-    if keep < 3 || (keep == 3 && parts[1] is "home" | "root" | "Users") { return .None }
     let out = ""
     for part in parts[1..keep] { out.push("/${part}") }
-    .Some(out)
+    // `/opt/libreoffice25.8` is enough of a name.
+    if keep < 3 || home_folder(out) { .None } else { .Some(out) }
+}
+
+/// Somebody's home, or a folder that holds homes, by its name. Fedora's fixed images keep them in `/var/home`.
+pub fn home_folder(folder: str) -> bool {
+    let parts = folder.split("/")
+    // The first part is empty.
+    let from: u64 = if parts.len() > 2 && parts[1] == "var" && parts[2] == "home" { 2 } else { 1 }
+    parts.len() > from && parts.len() <= from + 2 && parts[from] is "home" | "root" | "Users"
 }
 
 /// Those that this machine has.

@@ -74,6 +74,7 @@ test "hostile: a converter is shown its own installation and never a whole home"
         ("/home/ana/LibreOffice/program/soffice", .Some("/home/ana/LibreOffice")), ("/home/ana/bin/pdftoppm", .Some("/home/ana/bin")),
         ("/usr/bin/pdftoppm", .Some("/usr/bin")), ("/home/ana/soffice", .None), ("/home/ana/program/soffice", .None), ("/home/program/soffice", .None),
         ("/root/bin/soffice", .None), ("/opt/soffice", .None), ("/opt/program/soffice", .None), ("/soffice", .None), ("/program/soffice", .None),
+        ("/var/home/ana/soffice", .None), ("/var/home/ana/program/soffice", .None), ("/var/home/soffice", .None), ("/var/home/ana/bin/pdftoppm", .Some("/var/home/ana/bin")), ("/var/lib/office/program/soffice", .Some("/var/lib/office")),
     ]
     for (program, home) in rows { assert converter_home(program) == home }
 }
