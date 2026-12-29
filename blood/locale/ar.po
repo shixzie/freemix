@@ -10211,6 +10211,14 @@ msgctxt "web.6e2cf95f244b"
 msgid "The server stopped taking data. Lower the bitrate if the upload is too slow for it."
 msgstr "توقف الخادم عن استقبال البيانات. اخفض معدل البت إن كان الرفع أبطأ من اللازم."
 
+msgctxt "web.8962808a5cd2"
+msgid "Could not send for longer than its limit and lost the connection ({times}x since its start). Check the network and the server. If the receiver asks for a longer latency than this output's {latency_ms} ms, set this output's to at least the receiver's."
+msgstr "تعذّر الإرسال مدة أطول من الحد المسموح فانقطع الاتصال ({times}x منذ البدء). تحقق من الشبكة والخادم. إذا كان المستقبِل يطلب زمن تأخير أطول من {latency_ms} ms لهذا الإخراج، فاضبط زمن تأخير هذا الإخراج على زمن المستقبِل على الأقل."
+
+msgctxt "studio.8962808a5cd2"
+msgid "Could not send for longer than its limit and lost the connection ({times}x since its start). Check the network and the server. If the receiver asks for a longer latency than this output's {latency_ms} ms, set this output's to at least the receiver's."
+msgstr "تعذّر الإرسال مدة أطول من الحد المسموح فانقطع الاتصال ({times}x منذ البدء). تحقق من الشبكة والخادم. إذا كان المستقبِل يطلب زمن تأخير أطول من {latency_ms} ms لهذا الإخراج، فاضبط زمن تأخير هذا الإخراج على زمن المستقبِل على الأقل."
+
 msgctxt "web.61069b3be1d4"
 msgid "The server answered in a way that is not understood. Check that the address is for streaming."
 msgstr "أجاب الخادم بما لا يُفهم. تحقق من أن العنوان مخصص للبث."
