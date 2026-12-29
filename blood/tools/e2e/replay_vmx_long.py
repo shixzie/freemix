@@ -26,6 +26,9 @@ CASES = {"stall": (50, 60, (0, 0, 0, 0)), "drift": (25, 150, (0.016, -0.016))}
 # that waited when it stopped. More than that was lost to a machine with too much other work, and drift has no stop.
 MOST_LOST = {"stall": -(-STALL_MS * 50 // 1000) + 1, "drift": 0}
 BUSY = []
+# What the daemon says of a machine whose disk takes long to flush. It names no camera, and nothing is lost by it.
+SLOW_DISK = "freemixd: replay: the disk is slow: what was recorded 2 s ago is not safe from a power cut yet"
+NOTICES = []
 
 
 def prepare(root, fps, cameras):
@@ -163,6 +166,12 @@ def judge(name, camera, rows, fps, sent, fast, told, check):
     return max(gone, told // 2) if rows and not odd and gone <= counted else None
 
 
+def camera_faults(log):
+    """The replay lines of a daemon's log that are a fault, and how many notices of a slow disk there were."""
+    lines = [line.strip() for line in log.splitlines() if "freemixd: replay:" in line]
+    return [line for line in lines if line != SLOW_DISK], lines.count(SLOW_DISK)
+
+
 def whose(name, camera, rows, fps, late, held):
     """Said and not judged: a picture that was lost because the sender stood still and then sent many at once was itself sent
     late. One that the daemon did not get to was sent on time."""
@@ -218,8 +227,9 @@ def run(name):
                  "latest send ms: " + ", ".join(f"{s.latest * 1000:.0f}" for s in senders.values()))
     for connection in (*peers.values(), *servers.values()):
         connection.close()
-    faults = [line for line in Path(daemon.log).read_text(errors="replace").splitlines() if "freemixd: replay:" in line]
-    rx.check(f"{name}: the log has no fault of a replay camera", not faults, faults[:3])
+    faults, slow = camera_faults(Path(daemon.log).read_text(errors="replace"))
+    NOTICES.append(f"{name}: {slow} slow-disk notice{'' if slow == 1 else 's'}")
+    rx.check(f"{name}: the log has no fault of a replay camera", not faults, f"{NOTICES[-1]} {faults[:3]}")
     rows = recorded(root / "store", fps, body)
     for camera in servers:
         whose(name, camera, rows.get(camera, []), fps, senders[camera].late, senders[camera].held)
@@ -296,6 +306,17 @@ def self_test():
         jump = [(at, n + (5 if fast > 0 else -5) * (n > 1000)) for at, n in film(count, 25, **way)]
         expect(f"a {word} sender with a slip of five pictures at once", "drift", jump, 0, "FAIL", "in order", fast)
         expect(f"a {word} sender of which 200 were dropped", "drift", film(count, 25, some, **way), 400, "busy", fast=fast)
+    camera = "freemixd: replay: input 101 is not recorded for replay: its replay disk does not answer"
+    for what, log, want in (
+        ("a log with one slow-disk notice", f"freemixd: serving\n{SLOW_DISK}\n", ([], 1)),
+        ("a camera's fault beside the notice", f"{SLOW_DISK}\n{camera}\n{SLOW_DISK}\n", ([camera], 2)),
+        ("the notice with more words", f"{SLOW_DISK} for input 101\n", ([f"{SLOW_DISK} for input 101"], 0)),
+        ("another sentence of a slow disk", "freemixd: replay: the disk is slow\n", (["freemixd: replay: the disk is slow"], 0)),
+    ):
+        got = camera_faults(log)
+        print(f"{'PASS' if got == want else 'FAIL'} self-test: {what}: {len(got[0])} faults, {got[1]} notices", flush=True)
+        if got != want:
+            wrong.append(what)
     # Pictures 41 to 50 are lost: by a sender that was late with them, or by a daemon that stood still.
     for what, slow, want in (("a sender that stood still", 0.4, (10, 10)), ("a daemon that stood still", 0.0, (0, 10))):
         late = [slow if 40 < n <= 50 else 0.0 for n in range(101)]
@@ -315,6 +336,7 @@ if __name__ == "__main__":
         sys.exit("no case to run")
     for case in sys.argv[1:]:
         run(case)
+    print("replay_vmx_long judged. " + "; ".join(NOTICES), flush=True)
     if rx.FAILED:
         sys.exit(1)
     if BUSY:
