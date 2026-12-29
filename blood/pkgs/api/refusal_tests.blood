@@ -105,3 +105,32 @@ test "http refusal: the daemon's own pages get the same status as before from th
         std.test.assert_eq("the status behind the code ${error.code()}", refusal_status(error.code()), http.status_of(error.clone()))
     }
 }
+
+/// The show refuses every take because one still runs.
+priv layer RunningShow: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        .Rejected { id: cmd.id.clone(), code: "conflict", message: "a transition is in progress; wait for it to finish", current_revision: 7, retryable: true, reason: .Some(.Conflict),
+            fields: [freemix.protocol.FieldIssue.new("switcher", "transition_in_progress", "a transition is in progress; wait for it to finish")] }
+    }
+    ..
+}
+
+test "http refusal: a take during a transition says that one runs, to a program by its reason and to a vMix client in words" {
+    provide { std.sys.Random.Live, RecordingAuthority, RunningShow, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for (path, body) in TYPED_COMMANDS {
+            let got = rf_ask(.Post, path, body)
+            std.test.assert_eq_str("the answer", rf_wrong(path, got, 409, "conflict", "a transition is in progress; wait for it to finish", "not_done", true), "")
+            std.test.assert_eq("the reason of ${path}", match got { .Ok((_, said)) => said.reason, .Err(_) => .None }, .Some("transition_in_progress"))
+        }
+        for path in ["/api", "/vmix"] {
+            let said = response_body(http.call(http.Method.Get, "${path}?Function=Cut", "Authorization: Bearer test-token"))
+            std.test.assert_eq("${path} says: ${said}", said.contains("a transition is in progress; wait for it to finish"), true)
+        }
+        // A page of the daemon gets the reason through the same answer.
+        let page = api_error_of(api_refused(ApiError.CommandRejected { code: "conflict", message: "m", current_revision: 7, retryable: true, reason: .Some("transition_in_progress") }).answer)
+        std.test.assert_eq("the reason for a page", page is .CommandRejected { reason: .Some(why), .. } && why == "transition_in_progress", true)
+    }
+    // A function that sends more than one command names the refused one, and keeps the reason.
+    let named = vmix_named_refusal("overlay 2", ApiError.CommandRejected { code: "conflict", message: "m", current_revision: 7, retryable: true, reason: .Some("transition_in_progress") })
+    std.test.assert_eq("the named refusal", named, ApiError.CommandRejected { code: "conflict", message: "overlay 2: m", current_revision: 7, retryable: true, reason: .Some("transition_in_progress") })
+}

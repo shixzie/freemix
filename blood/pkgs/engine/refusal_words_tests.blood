@@ -1,0 +1,10 @@
+namespace freemix.engine
+
+test "refusal words: a take during a transition is refused in a sentence for the operator, and by the same code as before" {
+    let refused = reject_switcher_refusal(.TransitionInProgress { mix: 1 })
+    std.test.assert_eq_str("the sentence", refused.message, "a transition is in progress; wait for it to finish")
+    std.test.assert_eq_str("the code", refused.fields[0].code, "transition_in_progress")
+    std.test.assert_eq_str("the sentence of the field", refused.fields[0].message, refused.message)
+    // The others still say their code.
+    std.test.assert_eq_str("no T-bar", reject_switcher_refusal(.NoTBar { mix: 1 }).message, "switcher refused: no_tbar")
+}

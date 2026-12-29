@@ -92,9 +92,13 @@ pub fn reject_unknown_input(input: freemix.types.InputId) -> freemix.command.Rej
         })
 }
 
+/// What an operator is told of a take while the one before it still runs. Studio and the web pages know this very
+/// sentence in their languages (`switching_refusal_text`).
+pub const TRANSITION_RUNS_WORDS: str = "a transition is in progress; wait for it to finish"
+
 pub fn reject_switcher_refusal(reason: freemix.switcher.Refusal) -> freemix.command.Rejection {
     let token = switcher_refusal_token(reason)
-    let message = "switcher refused: ${token}"
+    let message = if reason is .TransitionInProgress { .. } { TRANSITION_RUNS_WORDS.clone() } else { "switcher refused: ${token}" }
     freemix.command.Rejection.new(freemix.command.RejectionCode.Conflict, message.clone())
         .with_field(freemix.command.FieldIssue.new("switcher", token, message))
 }

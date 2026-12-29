@@ -16,7 +16,8 @@ pub enum ApiError {
     /// It may have been done, or may still be.
     OutcomeUnknown { detail: str }
     Internal { detail: str }
-    CommandRejected { code: str, message: str, current_revision: u64, retryable: bool }
+    /// `reason` is the code of the first field issue: which conflict it is.
+    CommandRejected { code: str, message: str, current_revision: u64, retryable: bool, reason: Option<str> = .None }
 }
 
 pub fn ApiError.message(error: ApiError) -> str {
@@ -34,6 +35,10 @@ pub fn ApiError.message(error: ApiError) -> str {
         .Internal { detail } => detail.clone()
         .CommandRejected { code, message, .. } => "${code}: ${message}"
     }
+}
+
+fn refusal_reason(fields: Vec<freemix.protocol.FieldIssue>) -> Option<str> {
+    if fields.is_empty() || fields[0].code.is_empty() { .None } else { .Some(fields[0].code.clone()) }
 }
 
 pub fn refusal_status(code: str) -> u16 {

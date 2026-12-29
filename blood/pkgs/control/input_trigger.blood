@@ -166,7 +166,7 @@ priv fn take_trigger_answer(mut core: ControlCore, mut triggers: InputTriggers, 
             triggers.note(item.rule, frame, .Fired { revision })
             true
         },
-        .Ok(.Rejected { code, retryable, .. }) => {
+        .Ok(.Rejected { code, message, retryable, .. }) => {
             triggers.journal_failures = 0
             // A landing that is no error has its record on the disk. Sent again, the action would be there twice.
             let again = !landed && (retryable || code == "conflict" || code == "resource_exhausted") &&
@@ -177,7 +177,7 @@ priv fn take_trigger_answer(mut core: ControlCore, mut triggers: InputTriggers, 
             } else {
                 let _ = triggers.pending.try_remove(at)
                 triggers.note(item.rule, frame, .Refused { code: code.clone() })
-                tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger ${item.rule}: ${code}" })
+                tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger ${item.rule}: ${code}, ${message}" })
             }
             true
         },

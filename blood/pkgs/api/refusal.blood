@@ -13,6 +13,8 @@ pub struct ApiRefusal {
     /// `detail` is the reason in words.
     @std.Json(flatten: true) pub problem: http.ProblemDetails
     pub code: str
+    /// Which one of the refusals with that code, where the show says so: `transition_in_progress`.
+    @std.Json(omit_empty: true) pub reason: Option<str> = .None
     /// `not_done` or `unknown`.
     pub outcome: str
     /// Whether the same request may succeed later, as on a control session.
@@ -45,17 +47,19 @@ pub fn ApiError.refusal(error: ApiError) -> ApiRefusal {
     let detail = error.message()
     let retryable = error is .Conflict { .. } | .TooManyRequests { .. } | .Unavailable { .. }
     let current_revision: Option<u64> = .None
+    let reason: Option<str> = .None
     let code = error.code()
     // Where the fault is the daemon's own, nobody can say how far the request came.
     let unsure = error is .Internal { .. } || code == "outcome_unknown"
-    if error is .CommandRejected { message, current_revision: revision, retryable: again, .. } {
+    if error is .CommandRejected { message, current_revision: revision, retryable: again, reason: issue, .. } {
         detail = message.clone()
+        reason = issue.clone()
         retryable = again
         if revision > 0 { current_revision = .Some(revision) }
     }
     let problem = http.ProblemDetails.from_status(status)
     problem.detail = detail
-    ApiRefusal { problem, code, outcome: if unsure { OUTCOME_UNKNOWN } else { OUTCOME_NOT_DONE }, retryable, current_revision }
+    ApiRefusal { problem, code, reason, outcome: if unsure { OUTCOME_UNKNOWN } else { OUTCOME_NOT_DONE }, retryable, current_revision }
 }
 
 /// The answer of a typed route that refuses.
@@ -72,7 +76,8 @@ priv fn api_error_of(answer: http.Response) -> ApiError {
         .Empty | .SizedEmpty(_) => "",
     }
     match (try std.json.decode<ApiRefusal>(text)) {
-        .Ok(said) => ApiError.CommandRejected { code: said.code, message: said.problem.detail, current_revision: said.current_revision ?? 0, retryable: said.retryable },
+        .Ok(said) => ApiError.CommandRejected { code: said.code, message: said.problem.detail, current_revision: said.current_revision ?? 0, retryable: said.retryable,
+            reason: said.reason },
         .Err(_) => ApiError.Internal { detail: "the API refused without a reason" },
     }
 }

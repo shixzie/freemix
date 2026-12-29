@@ -199,14 +199,17 @@ class Desk:
             self.plan.append(("fade", "HTTP", a, b, LONG_FADE))
             self.settle()
         taken = {k: v[:300] for k, v in refused.items() if not self.reason(k, v)}
-        check("a cut during a running fade is refused by every surface, because of the fade", not taken and len(refused) == len(DOORS), taken or "the reason transition_in_progress from key, agent and vMix; 409 from HTTP, which names none; OSC has no answer, the order after it was carried out and it was not")
+        check("a cut during a running fade is refused by every surface, because of the fade", not taken and len(refused) == len(DOORS), taken or "the reason transition_in_progress from the agent and with 409 from HTTP; its sentence from key and vMix; OSC has no answer, the order after it was carried out and it was not")
         self.long_fades = fades
 
     @staticmethod
     def reason(door, said):
-        """Whether this is the refusal that was asked for. HTTP says no more than 409; the order named no revision, so the show
-        cannot have moved on from the one it was meant for."""
-        return said == "" if door == "OSC" else ": 409 " in said if door == "HTTP" else "transition_in_progress" in said
+        """Whether this is the refusal that was asked for. HTTP and the agent give its code, a console the sentence for the operator."""
+        if door == "OSC":
+            return said == ""
+        if door == "HTTP":
+            return ": 409 " in said and '"reason":"transition_in_progress"' in said.replace(" ", "")
+        return ("transition_in_progress" if door == "agent" else "a transition is in progress; wait for it to finish") in said
 
     def osc_refused(self, revision, free):
         """OSC never answers, and a lost packet looks like a refused one. So the cut is sent three times, and after it, from the

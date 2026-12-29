@@ -183,6 +183,15 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mute
     res
 }
 
+/// Whether the show refused a take because the one before it still runs.
+priv fn transition_runs(error: freemix.api.ApiError) -> bool { error is .CommandRejected { reason: .Some(why), .. } && why == "transition_in_progress" }
+
+/// What a page says of a refusal beyond its status. "" where that is enough.
+priv fn refusal_said(es: bool, error: freemix.api.ApiError) -> str {
+    if transition_runs(error) { return tr(es, "A transition is running. Wait for it to end.", "Hay una transición en curso. Espera a que termine.") }
+    look_words(es, error)
+}
+
 priv fn submit_form(caller: freemix.ingress.CallerContext, payload: freemix.protocol.CommandPayload, id: str, revision: u64)
     needs { freemix.ingress.Authority } fails { freemix.api.ApiError } {
     if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, id, revision)? } else { let _ = freemix.api.submit_api_command(caller, payload, id, .Some(revision))? }
@@ -230,7 +239,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
         dashboard(ctx, state, who, levels, TallyDesk.alerts(), choices)
     } catch {
-        error => problem(http.status_of(error), es, back, false, look_words(es, error))
+        error => problem(http.status_of(error), es, back, false, refusal_said(es, error))
     }
 }
 

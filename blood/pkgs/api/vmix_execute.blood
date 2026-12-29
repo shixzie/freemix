@@ -60,11 +60,12 @@ pub fn api_command_ack(said: Result<freemix.protocol.CommandResult, freemix.ingr
             revision,
             scheduled_frame,
         },
-        .Rejected { code, message, current_revision, retryable, .. } => fail ApiError.CommandRejected {
+        .Rejected { code, message, current_revision, retryable, fields, .. } => fail ApiError.CommandRejected {
             code,
             message,
             current_revision,
             retryable,
+            reason: refusal_reason(fields),
         },
     }
 }

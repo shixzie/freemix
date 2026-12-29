@@ -326,6 +326,8 @@ test "input trigger: a fixed operator fires, and rights it lacks are refused wit
         assert rig.triggers.reports()[0] == InputTriggerReport { rule: 1, frame: 2, outcome: .Refused { code: "forbidden" } }
         assert it_last(rig) == .Some(.Fired { revision: 2 }) && rig.core.revision() == 2
         assert tick.diagnostics.len() == 1 && rig.triggers.pending_len() == 0
+        let line = match tick.diagnostics[0] { .RefusedWork { detail, .. } => detail.clone(), _ => "" }
+        std.test.assert_eq("the log says why: ${line}", line.starts_with("input trigger 1: forbidden, ") && line.len() > "input trigger 1: forbidden, ".len(), true)
         // A role written into the document changes nothing.
         let text = std.json.encode(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .TransitionIn, 6)] })
         let forged = "{\"role\":\"Admin\",${text[1..text.len()]}"
