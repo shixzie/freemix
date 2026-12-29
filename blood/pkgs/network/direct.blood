@@ -164,6 +164,8 @@ pub struct RtmpDirect {
     pub pictured: bool = false
     /// Packets that came before a usable key frame and are in no file.
     pub skipped: u64 = 0
+    /// Sound that waited for pictures and then was given up, in milliseconds. What still waits is not in it.
+    pub left_ms: u64 = 0
 }
 
 /// Describes the stream again at the next key frame, for a new file. Sound that is alone goes on at once.
@@ -173,6 +175,10 @@ pub fn RtmpDirect.restart(mut d: RtmpDirect) {
 }
 
 priv fn rtmp_direct_forget(mut d: RtmpDirect) {
+    if d.sound is .Some(c) {
+        let rate = rtmp_direct_rate(c.sample_rate_index)
+        if rate > 0 { d.left_ms += d.held.len() * 1024 * 1000 / rate }
+    }
     d.held = []
     d.held_bytes = 0
 }

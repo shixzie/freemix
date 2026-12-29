@@ -40,12 +40,21 @@ pub struct RtmpRecordReport {
     pub complete: bool = true
     /// Files that hold sound and no pictures, with the one being written. Replay cannot use those.
     @std.Json(omit_empty: true) pub sound_only: Option<u64> = .None
+    /// Sound that came and is in no file, because it waited for pictures in vain, in all connections.
+    @std.Json(omit_empty: true) pub sound_left_out_ms: Option<u64> = .None
     /// What an operator should know of these files, in words.
     @std.Json(omit_empty: true) pub note: Option<str> = .None
 }
 
 priv const RTMP_NOTE_SOUND: str = "sound alone: the file is stored and plays, but replay cannot use it, because replay goes by pictures"
 priv const RTMP_NOTE_WAITING: str = "no file yet: it begins with the first key frame, or with the sound if no pictures come"
+
+/// Less of it belongs to every start: sound from before the first key frame.
+priv const RTMP_LEFT_TOLD_MS: u64 = 2_000
+
+priv fn rtmp_left_note(ms: u64) -> str {
+    "${(ms + 500) / 1000} s of sound are in no file: they waited for pictures, and then the sound broke off or changed, the disk was too slow, or the pictures came too soon after"
+}
 
 /// Every call holds one short lock and never waits for a disk.
 pub shareable service RtmpTape {
@@ -373,6 +382,7 @@ priv fn rtmp_record_item(mut row: RtmpRecordRow, item: RtmpTapeItem) needs { std
                     row.report.reason = .Some(if revoked { "source_revoked" } else if d.packets.pictured { "keyframe" } else { "no_media" })
                 }
             }
+            rtmp_left_out(mut row.report, d.packets.left_ms)
             row.report.state = if revoked { "ended" } else { "waiting" }
             return
         }
@@ -381,22 +391,28 @@ priv fn rtmp_record_item(mut row: RtmpRecordRow, item: RtmpTapeItem) needs { std
     row.push = .Some(move d)
 }
 
-priv fn rtmp_record_reports(rows: Vec<RtmpRecordRow>) -> Vec<RtmpRecordReport> {
-    let out: Vec<RtmpRecordReport> = []
-    for row in rows {
-        let r = row.report.clone()
-        if row.push is .Some(d) && d.file is .Some(f) {
-            let s = f.status()
-            r.pictures += s.pictures
-            r.bytes += s.bytes
-            // It is on the disk with its first piece.
-            if s.fragments > 0 && s.codecs is .Some(c) && c.sound_alone() { r.sound_only = .Some((r.sound_only ?? 0) + 1) }
-        }
-        if r.sound_only is .Some(_) { r.note = .Some(RTMP_NOTE_SOUND.clone()) }
-        else if row.push is .Some(d) && d.file is .None && !d.ended { r.note = .Some(RTMP_NOTE_WAITING.clone()) }
-        out.push(move r)
+priv fn rtmp_left_out(mut r: RtmpRecordReport, ms: u64) { if ms > 0 { r.sound_left_out_ms = .Some((r.sound_left_out_ms ?? 0) + ms) } }
+
+priv fn rtmp_record_reports(rows: Vec<RtmpRecordRow>) -> Vec<RtmpRecordReport> { rows.map { row => rtmp_record_told(row) } }
+
+/// With what is being written now.
+priv fn rtmp_record_told(row: RtmpRecordRow) -> RtmpRecordReport {
+    let r = row.report.clone()
+    if row.push is .Some(d) && d.file is .Some(f) {
+        let s = f.status()
+        r.pictures += s.pictures
+        r.bytes += s.bytes
+        // It is on the disk with its first piece.
+        if s.fragments > 0 && s.codecs is .Some(c) && c.sound_alone() { r.sound_only = .Some((r.sound_only ?? 0) + 1) }
     }
-    out
+    if r.sound_only is .Some(_) { r.note = .Some(RTMP_NOTE_SOUND.clone()) }
+    else if row.push is .Some(d) && d.file is .None && !d.ended { r.note = .Some(RTMP_NOTE_WAITING.clone()) }
+    if row.push is .Some(d) { rtmp_left_out(mut r, d.packets.left_ms) }
+    if r.sound_left_out_ms is .Some(ms) && ms >= RTMP_LEFT_TOLD_MS {
+        let more = rtmp_left_note(ms)
+        r.note = .Some(if r.note is .Some(words) { "${words}; ${more}" } else { more })
+    }
+    move r
 }
 
 /// Hands on when each stored part came, for the file's place in the recording session.

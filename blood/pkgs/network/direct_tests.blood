@@ -142,5 +142,13 @@ test "direct ingest: sound that waited between two files gets one of its own bef
     // Less than two seconds make no file.
     d.restart()
     for at in [22_000u32, 23_900] { assert d.accept(direct_sound(at, 5))?.is_empty() }
+    assert d.left_ms == 0
     assert d.accept(direct_picture(23_950, true, [0x65, 1]))?.len() == 2 && d.skipped == 2
+    assert d.left_ms == 42
+    // Nor does sound that breaks off itself, or that the encoder goes on to code another way.
+    d.restart()
+    for at in [25_000u32, 26_900, 28_800] { assert d.accept(direct_sound(at, 5))?.is_empty() }
+    assert d.accept(direct_sound(31_000, 5))?.is_empty() && d.left_ms == 106
+    let _ = d.accept(.Audio { timestamp: 31_010, packet: .SequenceHeader { config: RtmpAacConfig.lc(44_100, 2)? } })?
+    assert d.left_ms == 127
 }

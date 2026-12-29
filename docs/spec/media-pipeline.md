@@ -289,6 +289,10 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   come for twelve seconds, or have stopped for that long. The next key frame begins a new
   file, with both. Sound that waited two seconds or more between two files, because the pictures
   stopped and came back, is stored in a file of its own first; less than that is in no file.
+  Up to 12 s of sound that waits for the pictures are also in no file if in that time the sound
+  itself breaks off for more than two seconds, the encoder changes its sound settings, or the
+  recorder's queue overflows. All of it is counted in `publishers.recordings[].sound_left_out_ms`,
+  and from two seconds on `note` says it.
   Each input gets at most 99 files in one launch, and files of sound alone count among them:
   after that nothing more of it is recorded, and its status says `storage`, as for a full disk. A file of sound alone plays anywhere, but replay and the recording
   session go by pictures and cannot use it: the media status counts such files in
