@@ -216,13 +216,16 @@ def run(browser, held):
         # The probe has two events; here the first input makes them.
         probe.cli("remote", "127.0.0.1:%d" % probe.control, "replay", "set", "--sources", "1")
 
-        def capture():
+        def capture(n):
             try:
                 return probe.cli("remote", "127.0.0.1:%d" % probe.control, "replay", "capture-last", "5")
             except Failed:
-                return None  # Five seconds must have been recorded first.
+                # Five seconds must have been recorded first. On a slow disk the answer can be "outcome unknown; inspect status":
+                # the event may be there, and another command would make a second one.
+                events = json.loads(probe.cli("remote", "127.0.0.1:%d" % probe.control, "replay", "status", "--json")).get("events") or []
+                return len(events) >= n
         for n in (1, 2):
-            wait("replay has event %d" % n, 30, capture, 0.5)
+            wait("replay has event %d" % n, 30, lambda: capture(n), 0.5)
     # A wide window, where the pages show everything at once.
     def desk(role=None):
         page = browser.page(browser.context(), 1280, 900, False)
