@@ -640,6 +640,10 @@ MCP client entry (the token comes from the client's environment, never from a to
   end
   ```
 
+  A number is an input's place in the input list, counted from 1, and not its ID, which the command line, cues and
+  shortcuts take. Places move when an input is removed or moved, so a saved script can then mean another input without
+  a refusal. An exact name in quotes does not move: `preview "Camera 3"`. `program` and `preview` as values are places too.
+
   `true` means the draft accepted the command. Saving the part and completing playback happen separately.
   A handled conflict or unavailable action returns `false` and still costs one action. You can use a different
   ordinary command immediately. Wait at least one frame before repeating that command or using `try` again.

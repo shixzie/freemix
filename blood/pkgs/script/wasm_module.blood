@@ -29,7 +29,7 @@ priv const WASM_MANIFEST_HEAD: str = "# freemix-wasm 1 sha256="
 @derive(Copy, Eq, Show)
 pub enum WasmArg {
     /// Two i32: the address and length of a UTF-8 name. With length 0 the
-    /// first one is the input's number instead.
+    /// first one is the input's place in the list instead.
     Input
     /// The same. Both 0 leave it out.
     MaybeInput

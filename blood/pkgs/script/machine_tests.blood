@@ -229,14 +229,14 @@ test "runtime failures report typed messages and spans" {
 test "action argument validation produces typed runtime errors" {
     provide { ScriptHost.Memory } {
         let input_zero = mt_failure(mt_report("preview 0", Limits.default()))
-        assert input_zero.message == "there is no input number 0"
+        assert input_zero.message == "there is no input at place 0: a script counts places in the input list from 1. A name in quotes works too"
         assert input_zero.at == Span.new(1u32, 9u32)
 
         let input_neg = mt_failure(mt_report("preview -2", Limits.default()))
-        assert input_neg.message == "there is no input number -2"
+        assert input_neg.message == "there is no input at place -2: a script counts places in the input list from 1. A name in quotes works too"
 
         let input_bool = mt_failure(mt_report("overlay 1, true", Limits.default()))
-        assert input_bool.message == "overlay needs an input number or name, not true or false"
+        assert input_bool.message == "overlay needs an input's place in the list or its name, not true or false"
 
         let gain_range = mt_failure(mt_report("gain 1, 99999999999", Limits.default()))
         assert gain_range.message.contains("out of range for a gain in millidecibels")

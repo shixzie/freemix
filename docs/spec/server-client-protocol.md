@@ -1968,6 +1968,10 @@ stored in the project and run on the authority.
   and including the refused one. A session lacking one is refused
   `permission_denied` (reason `permission_denied`, the message naming the
   missing permission) and nothing runs.
+- A script names an input by its place in the input list, counted from 1, or
+  by its exact name in quotes, and never by its ID. Places move when an input
+  is removed or reordered; a name does not. In a WebAssembly module a name is
+  an address and a length, and a place is the number and a length of 0.
 - `event=script_changed` carries `script`, `name`, and `source`;
   `event=script_removed` carries `script`; `event=script_ran` carries
   `script`, `frame`, `actions`, `instructions`, and the desired show state

@@ -1,0 +1,27 @@
+namespace freemix.engine
+
+priv fn sip_found(show: ShowState, input: freemix.script.InputRef) -> str {
+    match resolve_script_input(show, input) { .Ok(id) => "ID ${id.value}", .Err(why) => "${why.message}" }
+}
+
+test "script inputs: a number past the list is told that scripts count places, and where the input with that ID is" {
+    // The IDs 1, 2, 3, 4 and 50.
+    let show = ok(ShowState.demo(), us_add(50)).show
+    let counts = "a script counts places in the input list, and the list has 5."
+    std.test.assert_eq("place 5", sip_found(show, .Number(5)), "ID 50")
+    std.test.assert_eq("an ID", sip_found(show, .Number(50)), "there is no input at place 50: ${counts} The input with the ID 50 is at place 5. A name in quotes works too")
+    std.test.assert_eq("no ID", sip_found(show, .Number(6)), "there is no input at place 6: ${counts} A name in quotes works too")
+    // The longest that it can be fits in a line of a trial, `MAX_SCRIPT_TRIAL_TEXT` of the protocol.
+    let most = std.u32.MAX
+    assert sip_found(ok(show, us_add(most.to_u64())).show, .Number(most)).len() <= 240
+}
+
+test "script inputs: places move when the list changes, and names do not" {
+    let show = ok(ok(ShowState.demo(), us_add(20)).show, us_add(21)).show
+    assert sip_found(show, .Number(5)) == "ID 20" && sip_found(show, .Name("In 21")) == "ID 21"
+    let fewer = ok(show, .RemoveInput { input: tee_in(20) }).show
+    // Nothing is refused: the script now means another input.
+    assert sip_found(fewer, .Number(5)) == "ID 21" && sip_found(fewer, .Name("In 21")) == "ID 21"
+    let moved = ok(fewer, .ReorderInputs { inputs: [tee_in(21), input1(), input2(), input3(), input4()] }).show
+    assert sip_found(moved, .Number(5)) == "ID 4" && sip_found(moved, .Name("In 21")) == "ID 21"
+}

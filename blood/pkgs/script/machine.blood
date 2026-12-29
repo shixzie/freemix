@@ -866,7 +866,7 @@ priv fn input_of(verb: str, value: ScriptValue, at: Span) -> Result<InputRef, Sc
     match value {
         .Int(number) => {
             if number <= 0i64 || number > std.u32.MAX.to_i64() {
-                Result.Err(runtime(at, "there is no input number ${number}"))
+                Result.Err(runtime(at, "there is no input at place ${number}: a script counts places in the input list from 1. A name in quotes works too"))
             } else {
                 Result.Ok(InputRef.Number(number.to_u32()))
             }
@@ -874,7 +874,7 @@ priv fn input_of(verb: str, value: ScriptValue, at: Span) -> Result<InputRef, Sc
         .Str(name) => Result.Ok(InputRef.Name(name.clone())),
         .Bool(_) => Result.Err(runtime(
             at,
-            "${verb} needs an input number or name, not true or false",
+            "${verb} needs an input's place in the list or its name, not true or false",
         )),
     }
 }

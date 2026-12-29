@@ -1,0 +1,23 @@
+namespace freemix_cli_main
+
+test "script places: the refusal of a number is in Spanish too, with and without an input of that ID" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let counts = "un guion cuenta puestos en la lista de entradas, y la lista tiene 5."
+        for (en, es) in [
+            ("there is no input at place 50: a script counts places in the input list, and the list has 5. The input with the ID 50 is at place 5. A name in quotes works too",
+                "no hay ninguna entrada en el puesto 50: ${counts} La entrada con el ID 50 está en el puesto 5. También sirve un nombre entre comillas"),
+            ("there is no input at place 6: a script counts places in the input list, and the list has 5. A name in quotes works too",
+                "no hay ninguna entrada en el puesto 6: ${counts} También sirve un nombre entre comillas"),
+            ("there is no input at place -2: a script counts places in the input list from 1. A name in quotes works too",
+                "no hay ninguna entrada en el puesto -2: un guion cuenta los puestos de la lista de entradas desde 1. También sirve un nombre entre comillas")] {
+            // As a line of `script try` has it.
+            std.r#test.assert_eq("in Spanish", cli_translate("+30  refused: cut 50  unknown_input  ${en}\n", "es"), "+30  rechazado: cut 50  unknown_input  ${es}\n")
+        }
+    }
+}
+
+test "script places: agents are told that a number is a place and not an ID" {
+    let about = agent_wat_about()
+    assert about.contains("its place in the input list from 1 (not its ID)") && about.contains("Places move when an input is removed or moved, names do not")
+    assert !about.contains("TEXT or ID") && about.len() <= 2_400
+}

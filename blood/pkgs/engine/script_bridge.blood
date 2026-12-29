@@ -22,6 +22,15 @@ pub struct ScriptRunResult {
     pub diagnostic: Option<EngineDiagnostic>
 }
 
+/// A script counts places, and everything around it takes IDs, so the number may be one.
+priv fn no_input_at(show: ShowState, number: u32) -> freemix.command.Rejection {
+    let id = freemix.types.InputId { value: number.to_u64() }
+    let there = if show.has_input(id) { " The input with the ID ${number} is at place ${show.input_number(id)}." } else { "" }
+    reject_not_found("input", "unknown_input",
+        "there is no input at place ${number}: a script counts places in the input list, and the list has ${show.inputs.len()}.${there} A name in quotes works too")
+}
+
+/// The one way from what a script writes to an input: its place in the list, from 1, or its exact name.
 fn resolve_script_input(
     show: ShowState,
     reference: freemix.script.InputRef,
@@ -29,7 +38,7 @@ fn resolve_script_input(
     match reference {
         .Number(number) => match show.input_by_number(number) {
             .Some(id) => .Ok(id),
-            .None => .Err(reject_not_found("input", "unknown_input", "input number ${number} does not exist")),
+            .None => .Err(no_input_at(show, number)),
         },
         .Name(name) => match show.input_by_name(name.clone()) {
             .Some(id) => .Ok(id),

@@ -1101,6 +1101,18 @@ msgctxt "cli.d7e233eb58b2"
 msgid "the show has no cue list {a}; nothing was changed"
 msgstr "ليس في العرض قائمة إشارات {a}؛ لم يتغير شيء"
 
+msgctxt "cli.897d6cfb64f4"
+msgid "there is no input at place {a}: a script counts places in the input list, and the list has {b}. A name in quotes works too"
+msgstr "لا يوجد مدخل في الموضع {a}: يعدّ البرنامج النصي المواضع في قائمة المدخلات، وفي القائمة {b}. يمكن أيضًا استخدام الاسم بين علامتي اقتباس"
+
+msgctxt "cli.50cbb440c7e9"
+msgid "there is no input at place {a}: a script counts places in the input list, and the list has {b}. The input with the ID {c} is at place {d}. A name in quotes works too"
+msgstr "لا يوجد مدخل في الموضع {a}: يعدّ البرنامج النصي المواضع في قائمة المدخلات، وفي القائمة {b}. المدخل ذو المعرّف {c} في الموضع {d}. يمكن أيضًا استخدام الاسم بين علامتي اقتباس"
+
+msgctxt "cli.18aa7c74e732"
+msgid "there is no input at place {a}: a script counts places in the input list from 1. A name in quotes works too"
+msgstr "لا يوجد مدخل في الموضع {a}: يعدّ البرنامج النصي المواضع في قائمة المدخلات بدءًا من 1. يمكن أيضًا استخدام الاسم بين علامتي اقتباس"
+
 msgctxt "cli.d894b59289c4"
 msgid "the show has no input {a}"
 msgstr "ليس في العرض مدخل {a}"
@@ -35679,9 +35691,9 @@ msgctxt "studio.431b437bd699"
 msgid "File to save as a script"
 msgstr "الملف المراد حفظه كبرنامج نصي"
 
-msgctxt "studio.a68ed490ceae"
-msgid "The full path on this computer of a text script or a .wasm module."
-msgstr "المسار الكامل على هذا الحاسوب لبرنامج نصي أو وحدة .wasm."
+msgctxt "studio.e1c47661c9b3"
+msgid "The full path on this computer of a text script or a .wasm module. In a script a number is an input's place in the list, not its ID. Places move when an input is removed or moved; a name in quotes does not."
+msgstr "المسار الكامل على هذا الحاسوب لبرنامج نصي أو وحدة .wasm. الرقم في البرنامج النصي هو موضع المدخل في القائمة وليس معرّفه. تتغيّر المواضع عند إزالة مدخل أو نقله، ولا يتغيّر الاسم المكتوب بين علامتي اقتباس."
 
 msgctxt "studio.02b659269220"
 msgid "Preview first. Nothing changes until you apply."
