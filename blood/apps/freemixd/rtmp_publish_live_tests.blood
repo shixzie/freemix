@@ -366,6 +366,22 @@ test "rtmp publisher: pictures that stay away for twenty seconds cost no sound" 
     }
 }
 
+test "rtmp publisher: a disk that refuses the first piece leaves no file, and the report claims none" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/none.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    // Room when the file is begun, and none any more when its first piece comes.
+    provide { std.sys.MemFs, StorageReadings([.Some(SPACE_FLOOR * 8)]) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        rtmp_record_item(mut row, .Begin)
+        rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+        for i in 0..200u64 { rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: (i * 1024 / 48).to_u32(), packet: .Raw { data: [1, 2, 3] } } }) }
+        let told = rtmp_record_reports([row])[0].clone()
+        assert told.files == 0 && !told.complete && told.reason == .Some("storage") && told.sound_only is .None && told.note is .None
+        assert !std.sys.Fs.exists("/rec/none.mp4")?
+    }
+}
+
 test "rtmp publisher: a connection that leaves no file says why, and shows with pictures report what they did" {
     let row = RtmpRecordRow {
         plan: RtmpRecordPlan { input: 3, path: "/rec/none.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }

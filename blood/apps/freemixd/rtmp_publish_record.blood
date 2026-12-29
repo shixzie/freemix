@@ -272,7 +272,7 @@ priv fn rtmp_record_settle(mut row: RtmpRecordRow, mut d: DirectPush) needs { st
         write_sync(mut row.sync, true, 0)
     }
     row.report.files += s.outputs.len()
-    if s.codecs is .Some(c) && c.sound_alone() { row.report.sound_only = .Some((row.report.sound_only ?? 0) + s.outputs.len()) }
+    if s.outputs.len() > 0 && s.codecs is .Some(c) && c.sound_alone() { row.report.sound_only = .Some((row.report.sound_only ?? 0) + s.outputs.len()) }
     row.report.pictures += s.pictures
     row.report.bytes += s.bytes
     if s.backup { row.report.backup = true }
@@ -389,7 +389,8 @@ priv fn rtmp_record_reports(rows: Vec<RtmpRecordRow>) -> Vec<RtmpRecordReport> {
             let s = f.status()
             r.pictures += s.pictures
             r.bytes += s.bytes
-            if s.codecs is .Some(c) && c.sound_alone() { r.sound_only = .Some((r.sound_only ?? 0) + 1) }
+            // It is on the disk with its first piece.
+            if s.fragments > 0 && s.codecs is .Some(c) && c.sound_alone() { r.sound_only = .Some((r.sound_only ?? 0) + 1) }
         }
         if r.sound_only is .Some(_) { r.note = .Some(RTMP_NOTE_SOUND.clone()) }
         else if row.push is .Some(d) && d.file is .None && !d.ended { r.note = .Some(RTMP_NOTE_WAITING.clone()) }
