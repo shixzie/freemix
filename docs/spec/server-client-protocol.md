@@ -5755,6 +5755,8 @@ implementation). Each part adds its sentence here when it lands.
   does not change for it. `CueGoStep.cut` and `ShortcutEntry.cuts` tell everybody. A
   shortcut in a settings file ends its overlay tokens with `.cut` or `.play`; without
   either they mean what they meant.
+  The number is 2.202 since `cut`: a client that does not know it would write a cue
+  back without it, and the steps that cut would play.
 - A saved or wire scene layer can carry `modulation`, edited with
   `WireLayerChange.Modulation { settings }` (null clears it) and returned
   in scene order as optional `modulations` entries with `layer` and
