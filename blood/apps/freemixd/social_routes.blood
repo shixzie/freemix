@@ -34,12 +34,16 @@ priv fn social_status(refusal: SocialRefusal) -> u16 {
         .Denied => 403
         .Malformed => 400
         .Gone => 404
-        .Conflict | .Full | .NotHeld | .ListNotLoaded => 409
+        .Conflict | .Full | .NotHeld | .ListNotLoaded | .AuthorUnchecked => 409
         .Unavailable => 503
     }
 }
 
+/// For whoever wrote the program that asked. The codes alone say what is wrong, not that there is a way on.
+priv const SOCIAL_UNAWARE: str = "The saved list of blocked authors is not loaded, and this author may be on it. Nothing was approved. To approve the message all the same, send the field unchecked as true."
+
 priv fn social_refused(refusal: SocialRefusal) -> http.Response {
+    if refusal == .AuthorUnchecked { return social_json(social_status(refusal), "{\"refusal\":\"${refusal.token()}\",\"reason\":\"${SOCIAL_UNAWARE}\"}") }
     social_json(social_status(refusal), "{\"refusal\":\"${refusal.token()}\"}")
 }
 
@@ -96,10 +100,13 @@ priv fn social_problem(status: u16, text: str) -> http.Response {
 
 priv fn social_button(op: str, label: str, csrf: str, row: Option<SocialRow>) -> str {
     let target: str = ""
+    let aware: str = ""
     if row is .Some(r) {
+        // Whoever presses it has read the warning, which stands above it: `social_unread_note`.
+        if op == "approve" && r.author_unchecked { aware = "<input type='hidden' name='unchecked' value='1'>" }
         target = "<input type='hidden' name='platform' value='${social_esc(r.platform)}'><input type='hidden' name='source' value='${social_esc(r.source)}'><input type='hidden' name='message' value='${social_esc(r.message)}'>"
     }
-    "<form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='${op}'>${target}<button data-guide='social.${op}'>${label}</button></form>"
+    "<form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='${op}'>${aware}${target}<button data-guide='social.${op}'>${label}</button></form>"
 }
 
 priv fn social_blocked_item(row: SocialBlockedRow, csrf: str) -> str {
@@ -232,7 +239,7 @@ priv fn social_marked(req: http.Request, path: str, key: Vec<u8>, tls: bool, lan
         let ask = SocialAsk {
             op: freemix.api.form_field(form, "op") ?? "", platform: freemix.api.form_field(form, "platform") ?? ""
             source: freemix.api.form_field(form, "source") ?? "", message: freemix.api.form_field(form, "message") ?? ""
-            author: freemix.api.form_field(form, "author") ?? ""
+            author: freemix.api.form_field(form, "author") ?? "", unchecked: freemix.api.form_field(form, "unchecked") == .Some("1")
         }
         match (try SocialDesk.act(who, ask, social_ms())) {
             .Ok(_) => return social_guard(http.Response.empty(303).with_header("Location", "${SOCIAL_PAGE}?lang=${lang}"))
@@ -246,6 +253,7 @@ priv fn social_marked(req: http.Request, path: str, key: Vec<u8>, tls: bool, lan
                     .NotHeld => social_tr("The title does not need to be taken back.", "No hace falta recuperar el título.")
                     .Unavailable => social_tr("Social messages are not available right now.", "Los mensajes de redes sociales no están disponibles ahora.")
                     .ListNotLoaded => social_tr("The saved list of blocked authors is not loaded, so nobody on it can be unblocked.", "La lista guardada de autores bloqueados no está cargada, así que no se puede desbloquear a nadie de ella.")
+                    .AuthorUnchecked => social_tr("The saved list of blocked authors is not loaded, and this author may be on it. Go back and read the warning beside the message.", "La lista guardada de autores bloqueados no está cargada, y este autor puede estar en ella. Vuelve atrás y lee el aviso junto al mensaje.")
                 }
                 return social_problem(social_status(why), text)
             }

@@ -221,7 +221,7 @@ priv fn sst_start(launch: SocialLaunch, id: str) -> Option<Vec<str>>
     let had = resume_social(SST_ROOT, launch)
     SocialDesk.open(1_900_000_000_000, 0)
     SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message(id, "", "")] }, 0)
-    SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 10)?
+    SocialDesk.act(social_caller(.Operator), su_approve(id), 10)?
     SocialDesk.close()
     social_store_lane(SST_ROOT, had)
     had

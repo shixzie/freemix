@@ -1,0 +1,81 @@
+namespace freemixd_main
+
+// While the saved list of blocked authors is unread, an approval can put somebody on air who was blocked. The person at the page
+// has the warning beside the button. A program must say that it knows.
+
+priv fn sk_known(id: str) -> SocialAsk { SocialAsk { unchecked: true, ..social_ask("approve", id) } }
+
+test "social list: while it is unread nobody approves without saying that they know, and nothing else asks for it" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    // The list of the last run, then an older file beside the list in use, then a list that is loaded.
+    for (file, unread) in [("desk.private", true), ("desk.damaged", true), ("", false)] {
+        provide { SocialDesk.Live(launch) } {
+            if unread { SocialDesk.not_loaded(.SetAside, file, file == "desk.private") }
+            SocialDesk.open(1_900_000_000_000, 0)
+            let messages: Vec<freemix.social.IncomingMessage> = []
+            for i in 1..6u64 { messages.push(social_incoming("m${i}", "Text ${i}", i)) }
+            SocialDesk.take(0, freemix.social.SocialRead { messages }, 0)
+            let plain = try SocialDesk.act(social_caller(.Operator), social_ask("approve", "m1"), 10)
+            assert plain.is_ok() == !unread
+            if unread {
+                assert plain is .Err(why) && why.token() == "block_list_not_loaded" && social_status(why) == 409
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 20)?
+                assert seen.waiting == 5 && seen.approved.is_empty() && seen.pending.all { row => row.author_unchecked }
+                // Administrators and Graphics are asked as well. Whoever may not approve hears that first.
+                for role in [freemix.protocol.Role.Admin, .Graphics] { assert (try SocialDesk.act(social_caller(role), social_ask("approve", "m1"), 30)) is .Err(.AuthorUnchecked) }
+                assert (try SocialDesk.act(social_caller(.Viewer), sk_known("m1"), 30)) is .Err(.Denied)
+                SocialDesk.act(social_caller(.Operator), sk_known("m1"), 40)?
+            }
+            // On a loaded list the word changes nothing.
+            SocialDesk.act(social_caller(.Operator), sk_known("m2"), 50)?
+            SocialDesk.act(social_caller(.Operator), social_ask("reject", "m3"), 60)?
+            SocialDesk.act(social_caller(.Operator), social_ask("block", "m4"), 70)?
+            for op in ["hide", "unhide"] { SocialDesk.act(social_caller(.Operator), social_ask(op, "m1"), 80)? }
+            for op in ["rotate", "feature"] { SocialDesk.act(social_caller(.Graphics), social_ask(op, "m1"), 90)? }
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 100)?
+            assert seen.waiting == 1 && seen.approved.len() == 2 && seen.blocked.len() == 1
+        }
+    }
+}
+
+test "social list: over the API an approval on an unread list is refused with a sentence, and the page's own button goes through" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let graphics = social_device("g")
+    let tokens = [freemix.api.TokenBinding { token: graphics.clone(), caller: social_caller(.Graphics) }].to_vec()
+    for unread in [true, false] {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens) } {
+            provide { SocialRoutes(true) } { provide { http.Exchange.FromApp } {
+                if unread { SocialDesk.not_loaded(.SetAside, "desk.damaged", true) }
+                SocialDesk.open(1_900_000_000_000, 0)
+                SocialDesk.take(0, freemix.social.SocialRead { messages: [social_incoming("m1", "One", 1), social_incoming("m2", "Two", 2)] }, 0)
+                let server = http.TestServer.new()?
+                let act = http.TestReq.post("/v1/social/action").header("Authorization", "Bearer ${graphics}")
+                let ask = "\"op\":\"approve\",\"platform\":\"youtube\",\"source\":\"yt\",\"message\":\"m1\""
+                if unread {
+                    let refused = server.call(act.clone().body_text("{${ask}}"))
+                    assert refused.status == 409
+                    assert refused.body_text()? == "{\"refusal\":\"block_list_not_loaded\",\"reason\":\"The saved list of blocked authors is not loaded, and this author may be on it. Nothing was approved. To approve the message all the same, send the field unchecked as true.\"}"
+                    assert server.call(act.clone().body_text("{${ask},\"unchecked\":false}")).status == 409
+                }
+                assert server.call(act.clone().body_text("{${ask},\"unchecked\":\"yes\"}")).status == 400
+                assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.waiting == 2
+                assert server.call(act.clone().body_text("{${ask},\"unchecked\":true}")).status == 200
+
+                let html = server.call(http.TestReq.get("/social").header("Host", "studio.local").header("Cookie", "__Host-freemix-device=${graphics}")).body_text()?
+                // One message waits. Of its buttons only "Approve" says it, and only while the warning stands there.
+                assert su_count(html, "name='unchecked' value='1'") == if unread { 1u64 } else { 0u64 }
+                assert html.contains("name='op' value='approve'><input type='hidden' name='unchecked' value='1'>") == unread
+                let start = std.text.find(html, "name='csrf' value='")? + 19
+                let form = "op=approve&platform=youtube&source=yt&message=m2&csrf=${html[start..start + 64]}"
+                if unread {
+                    let refused = server.call(social_post(form, graphics, "https://studio.local"))
+                    assert refused.status == 409 && refused.body_text()?.contains("Go back and read the warning beside the message.")
+                    assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.waiting == 1
+                    form.push("&unchecked=1")
+                }
+                assert server.call(social_post(form, graphics, "https://studio.local")).status == 303
+                assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.approved.len() == 2
+            } }
+        }
+    }
+}

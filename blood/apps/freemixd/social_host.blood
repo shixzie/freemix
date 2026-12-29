@@ -21,7 +21,7 @@ priv const SOCIAL_BATCH_BASE: u64 = 4_503_599_627_370_496
 pub struct SocialJob { source: u64, cursor: Option<str>, at: freemix.social.Timestamp }
 
 @derive(Copy, Eq, Show)
-pub enum SocialRefusal { Denied, Malformed, Gone, Conflict, Full, NotHeld, Unavailable, ListNotLoaded }
+pub enum SocialRefusal { Denied, Malformed, Gone, Conflict, Full, NotHeld, Unavailable, ListNotLoaded, AuthorUnchecked }
 
 pub fn SocialRefusal.token(r: SocialRefusal) -> str {
     match r {
@@ -32,7 +32,7 @@ pub fn SocialRefusal.token(r: SocialRefusal) -> str {
         .Full => "rotation_full"
         .NotHeld => "title_not_held"
         .Unavailable => "unavailable"
-        .ListNotLoaded => "block_list_not_loaded"
+        .ListNotLoaded | .AuthorUnchecked => "block_list_not_loaded"
     }
 }
 
@@ -47,6 +47,8 @@ pub struct SocialAsk {
     message: str = ""
     /// For `unblock` only, in place of `message`.
     author: str = ""
+    /// For `approve` only: the caller knows that the saved list of blocked authors is not loaded.
+    unchecked: bool = false
 }
 
 /// Redacted: codes and counts, never an address, chat name or server text.
@@ -462,6 +464,12 @@ priv fn social_unmark(mut m: SocialState, command: freemix.social.DeskCommand) {
     m.restored.retain { a => a.provider_id != provider_id || a.account_id != account_id || a.author_id != author_id }
 }
 
+/// An approval by somebody who has not said that the list of blocked authors is unread. The page's form says it, because the
+/// warning stands beside its button.
+priv fn social_unaware(m: SocialState, command: freemix.social.DeskCommand, ask: SocialAsk) -> bool {
+    command is .Approve(_) && !ask.unchecked && m.older.unread.is_some()
+}
+
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     let state: std.sync.Mutex<SocialState> = social_state(launch)
 
@@ -633,6 +641,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             let who = freemix.social.OperatorId.new("principal-${caller.principal_id}")
             state.with { mut m =>
                 if m.closed || m.opened is .None { return Option<SocialRefusal>.Some(.Unavailable) }
+                if social_unaware(m, command, ask) { return Option<SocialRefusal>.Some(.AuthorUnchecked) }
                 let now = social_now(mut m, now_ms)
                 match (try m.desk.execute_as(who, role, command, now)) {
                     .Ok(_) => {

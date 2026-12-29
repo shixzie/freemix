@@ -1,7 +1,7 @@
 namespace freemixd_main
 
 // A list of blocked authors that was not loaded must never look like an empty one, and following our own words must never lose
-// one. These tests name nothing that is newer than the pages, so they also run, and fail, on a tree without that warning.
+// one.
 
 priv const SU_NOTE: str = "The saved list of blocked authors is not loaded. This author may be on it."
 
@@ -35,12 +35,15 @@ priv fn su_faults(words: str, spanish: str, code: str, file: str) -> Vec<str> ne
     out
 }
 
+/// An approval by somebody who has read the warning.
+priv fn su_approve(id: str) -> SocialAsk { SocialAsk { unchecked: true, ..pic_do("approve", id) } }
+
 /// A start of the desk in which one message waits and one is approved. What `resume_social` said.
 priv fn su_start(launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } fails { SocialRefusal } {
     let had = resume_social(SST_ROOT, launch)
     SocialDesk.open(1_900_000_060_000, 0)
     SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("n1", "", ""), pic_message("n2", "", "")] }, 0)
-    SocialDesk.act(social_caller(.Operator), pic_do("approve", "n1"), 10)?
+    SocialDesk.act(social_caller(.Operator), su_approve("n1"), 10)?
     had
 }
 
@@ -115,7 +118,7 @@ test "social list: a damaged file that is repaired where it lies gives its block
             let one = pic_message("n3", "", "")
             one.author_id = freemix.social.AuthorId.new("a-old")
             SocialDesk.take(0, freemix.social.SocialRead { messages: [one] }, 30)
-            SocialDesk.act(social_caller(.Operator), pic_do("approve", "n3"), 40)?
+            SocialDesk.act(social_caller(.Operator), su_approve("n3"), 40)?
             SocialDesk.act(social_caller(.Graphics), pic_do("rotate", "n3"), 50)?
             assert social_store_once(SST_ROOT, mut stored)
         }
