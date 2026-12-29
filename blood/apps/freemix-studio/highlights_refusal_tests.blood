@@ -24,7 +24,7 @@ test "highlights refusal: each reason of the replay worker is said with what to 
         (true, "conflict", "sound_missing", "An event has no sound of the input that gives the reel its sound. Turn off Clip sound for it.", "Un evento no tiene audio de la entrada que da el audio al resumen. Desactiva su Audio del clip."),
         (true, "conflict", "dissolve_too_long", "A dissolve is longer than its clips allow, or the first clip has one. Shorten it.", "Un fundido dura más de lo que permiten sus clips, o lo tiene el primero. Acórtalo."),
         (true, "conflict", "limit_reached", "The reel is too long. Trim clips, or play them faster.", "El resumen es demasiado largo. Recorta clips o reprodúcelos más rápido."),
-        (true, "conflict", "needs_editor", "This save would lose settings of the reel, as after a change of the show's frame rate. Make a new reel.", "Este guardado perdería ajustes del resumen, como tras cambiar los fotogramas por segundo. Haz un resumen nuevo."),
+        (true, "conflict", "needs_editor", "This save would lose settings of the reel, as after a change of the show's frame rate. Make a new reel.", "Este guardado perdería ajustes del resumen, como tras cambiar los fotogramas por segundo. Crea otro."),
         (false, "conflict", "nothing_cued", "Cue a clip on this deck first.", "Carga antes un clip en este reproductor."),
         (false, "conflict", "no_replay_inputs", "No input is recorded for replay. Choose first which inputs to record.", "No se graba ninguna entrada para repetición. Elige antes qué entradas grabar."),
         (true, "conflict", "reel_changed", "The reel or the show changed first, so nothing was saved. Look again.", "El resumen o el proyecto cambió antes, así que no se guardó nada. Revísalo."),
