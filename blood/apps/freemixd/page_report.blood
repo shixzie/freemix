@@ -49,7 +49,9 @@ priv fn note_pages(mut timed: TimedImages, sample: Option<freemix.protocol.Serve
         timed.told = PagesTold {}
         return
     }
-    timed.told = PagesTold { again: said.pages != timed.told.rows, rows: said.pages.clone(), frame: said.frame }
+    // A second report of one frame, which the clients drop, is no repetition.
+    let again = said.pages != timed.told.rows || (timed.told.again && said.frame == timed.told.frame)
+    timed.told = PagesTold { again, rows: said.pages.clone(), frame: said.frame }
 }
 
 /// The state of the inputs, and what it says of the pages is told from now on.

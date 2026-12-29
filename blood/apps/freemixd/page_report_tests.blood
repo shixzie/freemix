@@ -31,6 +31,8 @@ test "page report: a turned page is news on the next picture, is told twice, and
             note_pages(mut timed, pr_sample(id.value, turn.1, show.current_frame))
             // Not twice for one frame: the clients would drop the second.
             assert !page_news(timed)
+            // The report of the second may fall into the same picture. It does not count as the repetition.
+            note_pages(mut timed, pr_sample(id.value, turn.1, show.current_frame))
             timed_turn(mut timed, mut show, mut frames)
             assert page_news(timed)
             note_pages(mut timed, pr_sample(id.value, turn.1, show.current_frame))
@@ -57,12 +59,14 @@ test "page report: the snapshot and the sample say the same page, and a report b
         let at = freemix.protocol.InputPage { page: 4, count: 9 }
         live.inactive_inputs = [FeedStatus { kind: "slideshow", input: 1, state: "playing", page: .Some(at) },
             FeedStatus { kind: "slideshow", input: 2, state: "closed", page: .Some(at) }]
-        live.images.last_frame = .Some(1)
-        live.images.told.again = true
+        let now = freemix.engine.authority_show_view(core.engine).current_frame
+        live.images.last_frame = .Some(now)
+        live.images.told = PagesTold { frame: now + 7, again: true }
         provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
             let snap = freemix.ingress.Authority.snapshot()?
             assert snap.inputs[0].lifecycle.page == .Some(at) && snap.inputs[1].lifecycle.page.is_none()
-            let next = 0u64
+            let next = 5_000u64
+            assert DaemonMaintenance.page_news() && page_sample(mut next, 4_999).is_none()
             let .Some(.InputAvailability(sample)) = page_sample(mut next, 5_000) else { assert false; return }
             assert sample.pages.len() == 1 && sample.pages[0].at == at && next == 5_100
             for row in snap.inputs {
@@ -70,10 +74,9 @@ test "page report: the snapshot and the sample say the same page, and a report b
                 sample.apply_row(row.input, mut state)
                 assert state == row.lifecycle
             }
-            // The page was new, so there is something to repeat, but not yet.
-            assert DaemonMaintenance.page_news() && page_sample(mut next, 5_099).is_none()
-            assert page_sample(mut next, 5_100).is_some() && !DaemonMaintenance.page_news()
-            assert page_sample(mut next, 9_000).is_none() && next == 5_200
+            // The show stands still here, and nothing is told twice of one frame.
+            assert !DaemonMaintenance.page_news()
+            assert page_sample(mut next, 9_000).is_none() && next == 5_100
         }
     }
 }
