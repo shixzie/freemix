@@ -308,8 +308,9 @@ test "social pictures: a start that is too busy to check them keeps their files,
     }
 }
 
-/// Saves a desk with `n` approved messages and a picture of each. Their keys, in the order of the file.
-priv fn sst_many(n: u64) -> Vec<str> needs { SocialDesk, std.sys.Fs } fails { SocialRefusal, std.sys.IoError, freemix.persistence.PersistenceError } {
+/// Saves a desk with `n` approved messages and a picture of each. Their keys, in the order of the file. `shown`: the first is on
+/// air and the title shows its picture.
+priv fn sst_many(n: u64, shown: bool = false) -> Vec<str> needs { SocialDesk, std.sys.Fs } fails { SocialRefusal, std.sys.IoError, freemix.persistence.PersistenceError } {
     let messages: Vec<freemix.social.IncomingMessage> = []
     let rows: Vec<freemix.social.KeptPicture> = []
     let fresh: Vec<(str, freemix.social.Picture)> = []
@@ -325,9 +326,12 @@ priv fn sst_many(n: u64) -> Vec<str> needs { SocialDesk, std.sys.Fs } fails { So
     SocialDesk.open(1_900_000_000_000, 0)
     SocialDesk.take(0, freemix.social.SocialRead { messages }, 0)
     for i in 0..n { SocialDesk.act(social_caller(.Operator), pic_do("approve", "m${i}"), 10)? }
+    if shown { SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m0"), 20)? }
     let .Some(keep) = SocialDesk.keep([]) else { return [] }
+    let title = keep.archive.title.clone()
+    if shown { title = .Some(freemix.social.KeptTitle { input: 7, template: "asset://titles/lower.fmtitle", current: true, held: false, pictures: [rows[0].key.clone(), ""] }) }
     let stored: Vec<str> = []
-    save_social_store(SST_ROOT, SocialKeep { archive: freemix.social.SocialArchive { pictures: rows, ..keep.archive.clone() }, fresh }, mut stored)?
+    save_social_store(SST_ROOT, SocialKeep { archive: freemix.social.SocialArchive { pictures: rows.clone(), title, ..keep.archive.clone() }, fresh }, mut stored)?
     let out: Vec<str> = []
     for row in rows { out.push(row.key.clone()) }
     out
@@ -341,7 +345,9 @@ test "social pictures: files that fail their check at every start do not hide th
         assert keys.len() == 6 && sst_files().len() == 6
         let bad: Vec<Vec<u8>> = []
         for i in 0..5u64 { bad.push(std.sys.Fs.read(freemix.persistence.join_path(social_store_folder(SST_ROOT), "${keys[i]}.png"))?) }
-        // A start gives up after two in vain, so five hide the sixth from 5 / 2 starts. Every later one reads it.
+        // A start gives up after two in vain, so five hide the sixth from 5 / 2 starts, and every later one reads it. That is so
+        // because the clock stands still here. If time cuts a start short, it may get past one file only: then a good one is read
+        // after as many starts as files stand in front of it, plus one, at the latest.
         for start in 1..7u64 {
             provide { SstStuck(bad.clone()), SocialDesk.Live(launch) } {
                 let stored = resume_social(SST_ROOT, launch).get()?
@@ -380,6 +386,68 @@ test "social pictures: a start checks them for 20 s in all, and the next ones ge
             }
         }
         assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "could not be checked at this start: 114. ") == 10
+    }
+}
+
+priv fn sst_row(name: str) -> freemix.social.KeptPicture {
+    freemix.social.KeptPicture { account: "sky", source: .Url("https://cdn.bsky.app/${name}"), key: name.clone() }
+}
+
+test "social pictures: what the title shows is read at every start, however late, and the others get their turn" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let keys: Vec<str> = []
+        provide { SocialDesk.Live(launch) } { keys = sst_many(freemix.social.KEPT_MAX_PICTURES, true)? }
+        assert keys.len() == 128
+        let seen: Set<str> = Set.new()
+        // Fourteen a start, as above. From the second one on, one of them is the picture on air and thirteen are new:
+        // 14 + 13 * 8 = 118 after nine starts, all 128 after ten.
+        for start in 1..21u64 {
+            provide { SstTakes(1_500), SocialDesk.Live(launch) } {
+                let stored = resume_social(SST_ROOT, launch).get()?
+                assert stored.len() == 14 && stored[0] == keys[0]
+                for key in stored { seen.insert(key.clone()) }
+                assert seen.len() == std.num.min<u64>(1 + 13 * start, 128)
+                assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 128
+            }
+        }
+        let rows = [sst_row("a"), sst_row("b"), sst_row("c"), sst_row("d")].to_vec()
+        // Two at most, in the title's order; "" is a field without a picture, and "gone" has no row any more.
+        assert social_shown_first(rows, ["", "gone", "d", "c", "b"], []) == [sst_row("d"), sst_row("c"), sst_row("a"), sst_row("b")].to_vec()
+        // Not the one that was checked in vain.
+        assert social_shown_first(rows, ["d", "c"], ["d"]) == [sst_row("c"), sst_row("a"), sst_row("b"), sst_row("d")].to_vec()
+    }
+}
+
+/// A failing disk: this file cannot be opened, and that takes 25 s.
+priv layer SstFailing(bad: str): std.sys.Fs needs { std.sys.Fs, std.sys.Clock.TestControl } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == bad {
+            std.sys.Clock.Test.advance(std.time.seconds(25))
+            fail std.sys.io(.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "social pictures: a file that the disk takes long to refuse does not hide the others for good" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let keys: Vec<str> = []
+        provide { SocialDesk.Live(launch) } { keys = sst_many(3)? }
+        assert keys.len() == 3
+        provide { SstFailing(freemix.persistence.join_path(social_store_folder(SST_ROOT), "${keys[0]}.png")), Vetting.Off } {
+            // The first start spends its time on that file, which goes last then.
+            for start in 1..5u64 {
+                provide { SocialDesk.Live(launch) } {
+                    let stored = resume_social(SST_ROOT, launch).get()?
+                    assert stored.len() == if start == 1 { 0u64 } else { 2u64 }
+                    assert !stored.contains(keys[0])
+                    assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 3
+                }
+            }
+        }
     }
 }
 

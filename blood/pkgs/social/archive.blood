@@ -62,7 +62,7 @@ pub fn ModerationDesk.kept_messages(desk: ModerationDesk) -> Vec<SocialMessage> 
 
 /// The pictures to keep now, within both limits. `unjudged` are on disk, but nobody could check them in this run: each stays
 /// until its message goes or its address has been read again. Their size is not known, so it does not count. A start that finds
-/// more than KEPT_MAX_BYTES then drops the last ones unread.
+/// more than KEPT_MAX_BYTES then drops the last ones unread; after a start that was late those can be the newest.
 pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk, unjudged: Vec<KeptPicture>) -> Vec<KeptPicture> {
     let out: Vec<KeptPicture> = []
     let left: Map<str, str> = Map.new()

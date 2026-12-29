@@ -469,9 +469,24 @@ priv fn social_next_order(rows: Vec<freemix.social.KeptPicture>, unjudged: Vec<f
     out
 }
 
+/// What the title shows comes before all others, or a late start would send it behind everything that was not reached, and the
+/// next ones would begin with nothing in its place. Two pictures at most, and none that was checked in vain: two good checks
+/// take less than the time of a start, so each start still gets to another one.
+priv fn social_shown_first(rows: Vec<freemix.social.KeptPicture>, shown: Vec<str>, tried: Vec<str>) -> Vec<freemix.social.KeptPicture> {
+    let first: Vec<str> = []
+    for key in shown {
+        if first.len() < 2 && !first.contains(key) && !tried.contains(key) && (rows.any { row => row.key == key }) { first.push(key.clone()) }
+    }
+    let out: Vec<freemix.social.KeptPicture> = []
+    for key in first { for row in rows { if row.key == key { out.push(row.clone()) } } }
+    for row in rows { if !first.contains(row.key) { out.push(row.clone()) } }
+    out
+}
+
 /// A copy, so that the text is made outside the lock.
 priv fn social_keep(mut m: SocialState, launch: SocialLaunch, stored: [str]) -> SocialKeep {
-    let pictures = social_next_order(m.pictures.keepers(m.desk, m.unjudged), m.unjudged, m.tried, m.late)
+    let next = social_next_order(m.pictures.keepers(m.desk, m.unjudged), m.unjudged, m.tried, m.late)
+    let pictures = social_shown_first(next, m.title.pictures, m.tried)
     let kept: Vec<str> = []
     let fresh: Vec<(str, freemix.social.Picture)> = []
     for row in pictures {
