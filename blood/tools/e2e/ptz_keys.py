@@ -215,6 +215,8 @@ def keys():
 
     t = time.monotonic()
     ended(pressing("F1"), 0, "a tap")
+    # The command ends when the daemon has taken the press; the stop comes after it, and how long after is judged below.
+    wait("a key without a release never stopped the camera", 5, lambda: camera.runs(t) and not camera.moving())
     runs = camera.runs(t)
     need(len(runs) == 1 and runs[0][1] and runs[0][1] - runs[0][0] <= 0.45, "a key without a release: %r" % runs)
     ended(pressing("F9", "hold=300"), 0, "a key of the virtual input")

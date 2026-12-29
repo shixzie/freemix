@@ -33,20 +33,28 @@ class Stage(Crew):
 
 class Door(Operator):
     """The control session of an operator who is quicker than a program that has to start first."""
+    def take(self, got):
+        """The reading thread of the session brings the lobby's answers too."""
+        answer = deep_row(got, "GuestLobby")
+        if not answer:
+            return super().take(got)
+        with self.news:
+            self.answers[answer["request_id"]] = answer["reply"]
+            self.news.notify_all()
+
     def lobby(self, action):
-        with self.lock:
+        with self.news:
             self.n += 1
             name = "door-%d" % self.n
-            self.say({"GuestLobby": {"0": {"request_id": name, "action": action}}})
-            while True:
-                text = self.f.readline()
-                if not text:
-                    raise Failed("the control session ended")
-                got = deep_row(json.loads(text), "GuestLobby")
-                if got and got["request_id"] == name:
-                    if "Refused" in got["reply"]:
-                        raise Failed("the lobby refuses: %s" % got["reply"])
-                    return got["reply"]
+        self.say({"GuestLobby": {"0": {"request_id": name, "action": action}}})
+        with self.news:
+            self.news.wait_for(lambda: name in self.answers or self.ended, 10)
+            if name not in self.answers:
+                raise Failed(self.ended or "no answer of the lobby in 10 s to %s" % str(action)[:200])
+            reply = self.answers.pop(name)
+        if "Refused" in reply:
+            raise Failed("the lobby refuses: %s" % reply)
+        return reply
 
     def remove(self, guest):
         lobby = deep(self.lobby({"Status": {"after": 0}}), "lobby")

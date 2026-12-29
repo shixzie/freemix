@@ -34,11 +34,16 @@ def encode(name, encoder, rate, count, width, base):
         input=raw, check=True, timeout=15)
     return path
 
-def decode(path, count, decoder=()):
+# Where the colour of a clip lies against its luma, in 1/256 of a pair of pixels: H.264, VP9 and ProRes put it on the left pixel, and
+# 4:2:0 halfway between two rows. Written down here and not taken from the product, whose filter is made in pkgs/live_source/siting.blood
+# (`fit_filter`): a product that puts the colour elsewhere is up to 3 of 255 away from these pictures, and red.
+LEFT_420, LEFT_422 = ':in_h_chr_pos=0:in_v_chr_pos=128', ':in_h_chr_pos=0'
+
+def decode(path, count, decoder=(), colour=LEFT_420):
     # Independent decode for square-pixel 16:9 fixtures. No deck or probe
     # output supplies an index, duration or reference pixel.
     raw = run([ffmpeg,'-nostdin','-v','error','-xerror',*decoder,'-i',str(path),'-map','0:v:0',
-               '-vf','fps=30000/1001:start_time=0,scale=320:180,format=rgba',
+               '-vf','fps=30000/1001:start_time=0,scale=320:180'+colour+',format=rgba',
                '-threads','1','-fps_mode','passthrough','-f','rawvideo','pipe:1'],
               stdout=-1, check=True, timeout=15).stdout
     assert len(raw)==count*size, (path, len(raw), count)
@@ -99,7 +104,7 @@ def compare(a, b, bands=False):
 
 a=decode(encode('numbered A.mp4','libx264','24',12,160,20),15)
 b=decode(encode('B.webm','libvpx-vp9','50',20,640,160),12)
-c=decode(encode('C.mov','prores_ks','25',10,320,95),12)
+c=decode(encode('C.mov','prores_ks','25',10,320,95),12,colour=LEFT_422)
 compare(a,b)
 compare(c,a)
 compare(b,c)

@@ -9,7 +9,8 @@ command -v node >/dev/null || lacks_packages nodejs
 need_binary freemix-cli
 need_binary freemixd
 D=${MCP_SDK_DIR:-$FM_PEERS/mcp}
-[ -f "$D/ready-1.32.3-2.6.0-2.4.1-2.20.0-24.24.0" ] || lacks_peer mcp "the MCP clients in $D"
+TS1=1.32.3 TS2=2.6.0 PY=2.4.1 INSPECTOR=2.20.0 # as tools/ci/peers.sh has them
+[ -f "$D/ready-$TS1-$TS2-$PY-$INSPECTOR-24.24.0" ] || lacks_peer mcp "the MCP clients in $D"
 cp -R "$D" "$FM_WORK/sdk"
 D=$FM_WORK/sdk
 # Node looks for packages beside the program.

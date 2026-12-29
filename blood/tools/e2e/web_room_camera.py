@@ -12,7 +12,8 @@ class Camera:
         self.wire = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.wire.bind(("127.0.0.1", 0))
         self.port, self.recalls, self.other, self.deaf = self.wire.getsockname()[1], [], [], False
-        self.moving = 0.4
+        # Longer than the page takes to hear of it, so that every move is seen there.
+        self.moving = 1.2
         threading.Thread(target=self.serve, daemon=True).start()
 
     def serve(self):
@@ -22,7 +23,8 @@ class Camera:
             if self.deaf:
                 continue
 
-            def say(payload, code=b"\x01\x11"):
+            # The end of a move is told later, with the number of its own packet.
+            def say(payload, code=b"\x01\x11", serial=serial, peer=peer):
                 self.wire.sendto(code + len(payload).to_bytes(2, "big") + serial + payload, peer)
 
             if kind == b"\x02\x00":
@@ -63,6 +65,8 @@ def run(browser, held):
         wait("ready again", 10, lambda: page.run("%s.querySelector('.now').textContent" % line) == "Ready")
         page.run("%s.querySelectorAll('[data-op=recall]')[%d].click()" % (line, n))
         wait("the camera gets the recall", 5, lambda: len(camera.recalls) > before, step=0.01)
+        # A press names the last move that the page knows of, and does nothing if there was another since.
+        wait("the page shows the move", 5, lambda: page.run("%s.querySelector('.now').textContent" % line) == "Moving to preset %d" % n, step=0.02)
     time.sleep(1)
     check("every press reaches the camera once, with its own preset", len(camera.recalls) == 4 and camera.recalls == sorted(set(camera.recalls)), camera.recalls)
 
