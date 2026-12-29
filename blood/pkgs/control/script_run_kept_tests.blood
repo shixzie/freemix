@@ -200,3 +200,38 @@ test "kept runs: a module that the disk refuses for long is held with its memory
         }
     }
 }
+
+test "kept runs: eight held runs and eight that run beside them are all kept over a restart, and a kept one goes on" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core(true)?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        for script in 1..=16u64 { assert sw_do(mut first, .Admin, "set${script}", sw_set(script, source))? == "accepted" }
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        srk_eight(mut first, 1, mut runs, mut log)?
+        let core = recover_control_core(sw_config(), SW_ROOT)?
+        core.open_script_files(runs, log)
+        std.test.assert_eq("held after the first restart", core.script_held.rows.len(), 8)
+        srk_eight(mut core, 9, mut runs, mut log)?
+        // An edit writes the project's rows anew, with those that nobody has resumed.
+        assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: tk_input(2) })? == "accepted"
+        std.test.assert_eq("runs that the project names", core.project_template.script_run.runs.len(), 16)
+        assert core.project_template.validate().errors.is_empty()
+        sw_flush(mut core, mut runs, mut log)
+        let back = recover_control_core(sw_config(), SW_ROOT)?
+        back.open_script_files(runs, log)
+        std.test.assert_eq("held after the second restart", back.script_held.rows.len(), 16)
+        for script in 1..=16u64 { if back.script_held.index(script).is_none() { std.test.fail_msg("the run of script ${script} is lost") } }
+        assert srk_resume(mut back)? == "accepted"
+    }
+}
+
+/// Runs eight scripts from `from` on until each stands at a `wait` whose memory is in `runs`.
+priv fn srk_eight(mut core: ControlCore, from: u64, mut runs: Vec<u8>, mut log: Vec<str>)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.ingress.AuthorityError } {
+    for script in from..from + 8 { assert sw_do(mut core, .Admin, "run${script}", .RunScript { script })? == "accepted" }
+    let _ = sp_tick(mut core, core.now_frame + 1)
+    // The daemon takes the memory of one run on a frame. Here the frame stands still for all of them.
+    for _ in 0..9 { sw_flush(mut core, mut runs, mut log) }
+    std.test.assert_eq("runs at a wait", core.script_modules.runs.len(), 8)
+}

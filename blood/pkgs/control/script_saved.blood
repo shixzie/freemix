@@ -70,7 +70,7 @@ priv fn decode_saved_runs(bytes: Vec<u8>) -> Vec<SavedModuleRun> {
     let .Ok(head) = (try std.text.from_utf8(bytes[0..SAVED_RUNS_HEAD.len()].to_vec())) else { return [] }
     if head != SAVED_RUNS_HEAD || sum != freemix.persistence.sha256_hex(bytes[0..end].to_vec()) { return [] }
     let at = SAVED_RUNS_HEAD.len()
-    while at < end && out.len() < freemix.script.MAX_SCRIPT_RUNS {
+    while at < end && out.len() < freemix.model.MAX_SCRIPTS {
         let stop = at
         while stop < end && stop - at < 1_024 && bytes[stop] != 10 { stop += 1 }
         if stop == end || bytes[stop] != 10 { return [] }

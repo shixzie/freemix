@@ -4,8 +4,8 @@ namespace freemix.persistence
 // never part of what was accepted: a project without them, or with bad ones,
 // opens as before. Only the daemon's disk worker writes them.
 
-/// Eight runs of 1 MiB, with their descriptions.
-pub const MAX_SCRIPT_RUNS_FILE_BYTES: u64 = 8 * 1_048_576 + 65_536
+/// A run of 1 MiB for each script of a project, running or held, with their descriptions.
+pub const MAX_SCRIPT_RUNS_FILE_BYTES: u64 = freemix.model.MAX_SCRIPTS * 1_048_576 + 65_536
 /// One file of the log. The one before it stays beside it, so the log takes
 /// at most twice this and one write more.
 pub const MAX_SCRIPT_LOG_FILE_BYTES: u64 = 1_048_576
