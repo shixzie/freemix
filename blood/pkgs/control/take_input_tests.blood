@@ -127,6 +127,73 @@ test "take input: during a transition only its destination is accepted, after th
     }
 }
 
+test "take input: while a T-bar is held no take is accepted, wherever it stands" {
+    let show = freemix.engine.step(freemix.engine.ShowState.demo(), .StartManualTransition { kind: .Fade }).show
+    for place in [0u64, 5_000, 10_000] {
+        let held = freemix.engine.step(show, .MoveManualTransition { basis_points: place })
+        assert held.accepted() && held.show.switcher.mix(1) is .Some(main) && main.t_bar.is_some()
+        for input in 1..=3u64 {
+            for kind in [Option<freemix.protocol.AutoTransitionKind>.None, .Some(.Fade)] {
+                let .Ok(plan) = take_input_plan(pc_id(input), kind, if kind.is_some() { 5 } else { 0 }, false, held.show) else { assert false; return }
+                assert plan.commands.len() == 1 && !freemix.engine.step(held.show, plan.commands[0]).accepted()
+            }
+        }
+    }
+}
+
+/// A show in which a transition from 1 to 4 has just begun: a stinger of 8 frames that cuts at the third, or a fade of 5.
+priv fn tin_going(stinger: bool, config: ControlConfig) -> ControlCore
+    fails { freemix.model.ModelError, freemix.engine.EngineLoadError } {
+    let (from, to) = (freemix.switcher.MixSource.Input(tk_input(1)), freemix.switcher.MixSource.Input(tk_input(4)))
+    let project = pc_new_project()?
+    let show = freemix.engine.from_project(project)?
+    show.switcher.mixes[0].program = from
+    show.switcher.mixes[0].preview = .Some(to)
+    show.switcher.mixes[0].transition = .Some(if stinger { freemix.switcher.TransitionRun.for_stinger(1, from, to, 8, 3) }
+        else { freemix.switcher.TransitionRun.for_mix(.Fade, from, to, 5) })
+    let saved = project_from_show(project, show)
+    ControlCore.new(show, saved, config)
+}
+
+test "take input: a repeated take that the disk keeps changes nothing when it lands, whatever the transition did meanwhile" {
+    // The take is planned again on the show as it is when the disk has it. Each show is held against one that never got it.
+    let wrong: Vec<str> = []
+    for (stinger, waited, when) in [(false, 2u64, "fade runs"), (false, 6, "fade over"), (true, 1, "stinger before its cut"),
+        (true, 5, "stinger after its cut"), (true, 9, "stinger over")] {
+        for kind in [Option<freemix.protocol.AutoTransitionKind>.None, .Some(.Fade)] {
+            provide { SlowDisk } {
+                let config = pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0)
+                let core = tin_going(stinger, config)?
+                let twin = tin_going(stinger, ControlConfig.demo())?
+                let _ = save_control_project(mut core)?
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let again = tin_take(4, kind, if kind.is_some() { 5 } else { 0 })
+                assert jf_send(mut core, "again", again) is .Err(.Pending)
+                for frame in 1..=waited {
+                    let _ = tick_control(mut core, frame, frame * 33)
+                    let _ = tick_control(mut twin, frame, frame * 33)
+                }
+                assert tin_main(core) == tin_main(twin) && core.revision() == 0
+                jf_disk(mut disk, 1)
+                core.land_journal(0)
+                assert jf_send(mut core, "again", again) is .Ok(.Accepted { revision: 1, .. })
+                let landed = core.show().switcher == twin.show().switcher
+                for frame in waited + 1..=12 {
+                    let _ = tick_control(mut core, frame, frame * 33)
+                    let _ = tick_control(mut twin, frame, frame * 33)
+                }
+                let ended = tin_main(core) == tin_main(twin) && tin_buses(core) == (4, 1)
+                let back = provide { freemix.persistence.ProjectPersistence.Disk } { recover_control_core(config, TIN_ROOT)? }
+                let opened = tin_buses(back) == tin_buses(core) && back.revision() == core.revision()
+                freemix.persistence.JournalLane.close()
+                if !(landed && ended && opened) { wrong.push("${when}, ${if kind.is_some() { "fade" } else { "cut" }}: landed ${landed}, ended ${ended}, reopened ${opened}") }
+            }
+        }
+    }
+    std.test.assert_eq_str("takes that changed the show", std.text.join(wrong, "; "), "")
+}
+
 test "take input: a source on Program already is accepted and moves nothing, and one key takes once" {
     provide { AatHost } {
         let core = tin_core()?
