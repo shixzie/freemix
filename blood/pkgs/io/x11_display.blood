@@ -263,11 +263,14 @@ priv fn X11Display.scan(mut c: X11Display) {
     c.ask_words(.Modes, c.randr, 25, [c.root])
 }
 
-/// Asks the server for a sign of life, and whether the monitors are where they were.
-pub fn X11Display.check(mut c: X11Display) {
-    if c.stage != .Ready || !c.asked.is_empty() { return }
+/// Asks the server for a sign of life, and whether the monitors are where they were. False if it did not ask, because
+/// the last such question is open or the monitors are being read. A picture under way is no reason to wait: a steady
+/// show nearly always has one.
+pub fn X11Display.check(mut c: X11Display) -> bool {
+    if c.stage != .Ready || c.scanning || c.asked.any({ a => a.1 is .Again }) { return false }
     // GetInputFocus is the cheapest question that every server answers.
     if c.randr == 0 { c.ask_words(.Again, 43, 0, []) } else { c.ask_words(.Again, c.randr, 42, [c.root, 1]) }
+    true
 }
 
 priv fn X11Display.answer(mut c: X11Display, wrong: bool, size: u64) fails { X11Fault } {

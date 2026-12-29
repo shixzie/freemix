@@ -179,7 +179,7 @@ test "x11 display: without RandR the screen is one display, and an old MIT-SHM i
     assert c.stage == .Ready && c.displays.len() == 1 && c.displays[0].id.value == "x11:screen"
     assert c.displays[0].current_mode == DisplayMode.new(800, 600, 0) && !c.shares(0)
     c.outbox.clear()
-    c.check()
+    assert c.check()
     assert xdt_requests(c.outbox) == [(43u8, 0u8, 4u64)].to_vec() && c.waiting()
 }
 
@@ -419,14 +419,40 @@ test "x11 display: a change of the monitors is read again, also when it comes in
     c.advance()?
     assert c.displays.is_empty() && c.asked.is_empty()
     // The regular question finds a change that no event told.
-    c.check()
+    assert c.check()
     c.inbox.push_bytes(x11t_reply(0, c.sequence, [7, 0, 0], []))
     c.advance()?
     assert c.asked.is_empty()
-    c.check()
+    assert c.check()
     c.inbox.push_bytes(x11t_reply(0, c.sequence, [8, 1, 1], xdt_monitors(rows[0..1], 1)))
     c.advance()?
     assert c.asked.len() == 2
+}
+
+test "x11 display: the monitors are asked for beside a picture that is under way, and once at a time" {
+    let c = xdt_ready(true)?
+    c.place(0, X11Rect { x: 0, y: 0, width: 1920, height: 1080 })?
+    assert c.share(0, 55)?
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [], []))
+    c.advance()?
+    c.draw_shared(0)
+    c.outbox.clear()
+    // The server has not confirmed the picture.
+    assert c.busy(0) && c.check()
+    assert xdt_requests(c.outbox) == [(XDT_RANDR, 42u8, 12u64)].to_vec()
+    assert !c.check() && c.asked.len() == 2
+    let rows = xdt_pair()
+    let gone = xdt_monitors(rows[0..1], 1)
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [], []))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [6, 1, 1], gone))
+    c.advance()?
+    // The picture counts, and the other list is read whole: until then there is nothing more to ask.
+    assert c.drawn[0] == 1 && !c.busy(0) && c.asked.len() == 2 && !c.check()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [6, 1, 1], gone))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [6, 9, 1u32 << 16 | 1, 2], xdt_modes()))
+    c.advance()?
+    while !c.asked.is_empty() { c.inbox.push_bytes(x11t_error(15, c.asked[0].0)); c.advance()? }
+    assert c.fresh && c.displays.len() == 1 && c.check()
 }
 
 test "x11 display: refusals and hostile answers end the connection by kind" {
