@@ -179,6 +179,16 @@ test "producer panel: a press is for the guest and connection that was painted" 
     assert d.port.wish.talk.is_empty() && !d.port.note.is_empty()
 }
 
+test "producer panel: a line says which input a guest is on, in every language" {
+    let line = pat_status(pat_rig()).lines[0].clone()
+    line.input = .Some(freemix.protocol.TalkInput { input: freemix.protocol.WireInputId { value: 5 }, generation: 3 })
+    let text = producer_panel_line_text(line, [(5, "Sofa")], true, true)
+    assert text.ends_with("   ·   input 5 (Sofa) / entrada 5 (Sofa)")
+    assert producer_panel_line_text(line, [], false, false) == "input 5 (-) / entrada 5 (-)"
+    let speech = freemix.catalog.catalog_pairs_speech("de", "studio", [("input", "Eingang"), ("input {number} ({name})", "Eingang {number}: {name}")])
+    assert speech.say(text).ends_with("   ·   Eingang 5: Sofa")
+}
+
 test "producer panel: a line says how often the guest's voice broke, in every language, and nothing while it did not" {
     let line = pat_status(pat_rig()).lines[0].clone()
     for count in [Option<u64>.None, .Some(0)] {

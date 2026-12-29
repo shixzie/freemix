@@ -498,7 +498,15 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
     if talks { parts.push(if line.talking { "HEARS YOU / TE OYE" } else { "calling / llamando" }) }
     if listens { parts.push(if line.listening { "you listen / escuchas" } else { "opening / abriendo" }) }
     if !line.microphone { parts.push("mic blocked / micro bloqueado") }
-    parts.push(if line.input is .Some(row) { "input / entrada ${row.input.value} ${producer_panel_name(names, row.input.value)}" } else { "no input / sin entrada" })
+    if line.input is .Some(row) {
+        let number = row.input.value
+        let name = producer_panel_name(names, number)
+        if name.is_empty() { name = "-" }
+        // Both in both halves and at the end of none, or a loaded language would lose them.
+        parts.push("input ${number} (${name}) / entrada ${number} (${name})")
+    } else {
+        parts.push("no input / sin entrada")
+    }
     if line.levels.muted { parts.push("muted / silenciado") }
     // Since this connection. Beside a voice that sounds whole it is the network, not the guest.
     if line.voice_underruns is .Some(n) && n > 0 {

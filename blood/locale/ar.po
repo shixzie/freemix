@@ -33807,9 +33807,9 @@ msgctxt "studio.bc00d14c71d6"
 msgid "mic blocked"
 msgstr "الميكروفون محظور"
 
-msgctxt "studio.c96c6d5be8d0"
-msgid "input"
-msgstr "مدخل"
+msgctxt "studio.8351913b0dc4"
+msgid "input {number} ({name})"
+msgstr "المدخل {number} ({name})"
 
 msgctxt "studio.2f63eaba9940"
 msgid "no input"
