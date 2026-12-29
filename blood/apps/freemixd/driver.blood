@@ -249,6 +249,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.roster.gate = options.stream_gate.clone()
     live.roster.secrets = load_network_secrets(options.network_secrets, options.bundle)?
     live.roster.admitted.set = admitted.clone()
+    ask_rtsps(mut live.roster, admitted.on)
     let omt_ids = omt_input_ids(options.omt)
     let srt_ids = srt_input_ids(options.srt)
     let publisher_ids = rtmp_publish_input_ids(publishers)

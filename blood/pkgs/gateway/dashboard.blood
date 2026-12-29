@@ -132,7 +132,7 @@ priv fn offline_reason(es: bool, reason: str) -> str {
     match reason {
         "needs_native_media" => tr(es, "This title's file is read only when the server runs with --native-media.", "El archivo de este rótulo solo se lee cuando el servidor funciona con --native-media."),
         "login_refused" => tr(es, "The source's server refuses the login.", "El servidor de la fuente rechaza las credenciales."),
-        "certificate_untrusted" => tr(es, "The certificate of the source's server is not trusted.", "El certificado del servidor de la fuente no es de confianza."),
+        "certificate_untrusted" => tr(es, "The certificate of the source's server is not trusted, or it does not name the server's address.", "El certificado del servidor de la fuente no es de confianza, o no nombra la dirección del servidor."),
         "network_unavailable" => tr(es, "The source cannot be reached over the network.", "No se puede llegar a la fuente por la red."),
         "source_missing" => tr(es, "The source was not found.", "No se ha encontrado la fuente."),
         "unsupported" => tr(es, "The source's format is not supported.", "El formato de la fuente no es compatible."),
