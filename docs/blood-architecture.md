@@ -379,10 +379,21 @@ A FreeMix from before this line sets such a list aside and blocks nobody on it. 
 back to one, stop the daemon, make the first line `freemix-social 1` and delete a line
 `changed`. A release that does not know the `author` lines either needs them deleted too.
 
-A file that does not read, or on which its checker fails although an empty list passes,
+A file that does not read, or on which its checker fails twice although an empty list passes,
 is set aside as `desk.damaged`. In the second case the name says too much, for nobody has found
 a fault in the file: leave it as it is. Each start tries it again; once it reads, or was
 repaired there, its blocks join the list in use and it is called `desk.taken-in`.
+
+Out of a file that does not read the same start still takes everybody of whom a whole line
+tells, by either of the two lines above. Not its messages. The page says how many, and warns
+like for a changed list until somebody confirms it. A last line without its line break does not
+count, for it can read as another person. The file is called `desk.taken-in` then too, and no
+start looks at it again, or whoever is unblocked would be blocked at every start. To take in the
+rest, stop the daemon, repair the file and call it `desk.damaged`. If no line tells of anybody,
+it stays `desk.damaged` and nobody on it is blocked.
+
+If the folder has pictures (`<key>.png`) and no list, the list was lost or moved away. The new
+one gets the line `changed 0 0`, and every start warns until somebody confirms it.
 
 ### 5.3 A tick of the show
 

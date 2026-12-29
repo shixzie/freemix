@@ -5,7 +5,8 @@ namespace freemixd_main
 //   assets/social/<key>.png      a picture of a decided message, by content
 //   assets/social/desk.private   the messages, who is blocked, what is on air
 //   assets/social/desk.damaged   one of those that did not read, or that its checker failed on; each start tries it again
-//   assets/social/desk.taken-in  one of those, after its blocks were added to `desk.private`
+//   assets/social/desk.taken-in  one of those, after its blocks were added to `desk.private`. If it did not read, only those that
+//                                stood on whole lines, and no start looks at it again: somebody unblocked would be blocked again
 //
 // Both hold what strangers wrote, so only the owner may read them. One worker
 // writes them; the frame thread and the desk's lock never wait for a disk.
@@ -72,13 +73,15 @@ priv fn social_store_picture(folder: str, key: str) -> Option<freemix.social.Pic
 }
 
 /// A saved desk that its checker survived, or `None` if there is none. A checker that ended in any other way than by itself has
-/// proved nothing about the file: the system may have killed it.
+/// proved nothing about the file: the system may have killed it, most likely for want of memory. So another one gets a try.
+/// FreeMix writes only ASCII there. A byte that is no text stands for a damaged place, and the lines around it still read.
 priv fn social_store_text(path: str) -> Option<str> needs { std.sys.Fs, Vetting } fails { SocialUnread } {
     let found: Option<Vec<u8>> = freemix.persistence.read_private(path, SOCIAL_STORE_DESK_BYTES) catch { _ => fail social_store_unread(path) }
     let .Some(bytes) = found else { return .None }
-    if Vetting.check(.Social, bytes.view_of()) is .Some(fault) { fail SocialUnread.Check(fault) }
-    let text: str = std.bytes.to_str(bytes.view_of()) ?? ""
-    .Some(text.clone())
+    let verdict = Vetting.check(.Social, bytes.view_of())
+    if verdict is .Some(.Crashed) { verdict = Vetting.check(.Social, bytes.view_of()) }
+    if verdict is .Some(fault) { fail SocialUnread.Check(fault) }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
 /// Whether a check that ended with `fault` tells of the file. The system may have killed the checker, or it may fail at every
@@ -168,6 +171,13 @@ priv fn social_store_unread(path: str) -> SocialUnread needs { std.sys.Fs } {
     SocialUnread.Unreadable
 }
 
+/// Whether pictures lie in the folder and no list does, neither the last one nor one that was set aside. The list is saved after
+/// its first pictures, and they go with it. So it was there once, unless its very first save ended between the two.
+priv fn social_store_gone(folder: str) -> bool needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return false }
+    (entries.any { entry => social_store_key(entry.name).is_some() }) && social_store_left(folder).is_empty()
+}
+
 /// Number `turn` of the names that begin with `stem`, from 1.
 priv fn social_store_name(stem: str, turn: u64) -> str { if turn == 1 { stem.clone() } else { "${stem}-${turn}" } }
 
@@ -236,9 +246,20 @@ priv fn social_store_sweep(folder: str, rows: Vec<freemix.social.KeptPicture>, m
 /// Saves once if something has changed. False if the disk refused.
 priv fn social_store_once(root: str, mut stored: Vec<str>) -> bool needs { SocialDesk, std.sys.Fs } {
     let .Some(keep) = SocialDesk.keep(stored.view_of()) else { return true }
-    if (try save_social_store(root, keep, mut stored)).is_ok() { return true }
-    SocialDesk.unsaved()
-    false
+    match (try save_social_store(root, keep, mut stored)) {
+        .Ok(_) => {
+            SocialDesk.saved(.None)
+            true
+        },
+        .Err(why) => {
+            SocialDesk.saved(.Some(why.message()))
+            false
+        },
+    }
+}
+
+priv fn social_store_tell() needs { SocialDesk, std.sys.Stdio } {
+    for line in SocialDesk.log_lines() { std.sys.Stdio.eprintln(line) }
 }
 
 /// Runs until the desk closes, then saves one last time. Between saves it keeps the data feeds and the log up to date.
@@ -248,18 +269,19 @@ priv fn social_store_lane(root: str, had: Option<Vec<str>>) needs { SocialDesk, 
     let rows = DataFeeds.wants_local()
     let given: Option<Vec<u8>> = .None
     let next: u64 = 0
-    let good = true
     loop {
         let closed = SocialDesk.closed()
         // Before the save, which may wait for the disk.
-        for line in SocialDesk.unchecked_lines() { std.sys.Stdio.eprintln(line) }
+        social_store_tell()
         give_social_rows(rows, mut given)
         let now = social_ms()
         if had.is_some() && (closed || now >= next) {
             let saved = social_store_once(root, mut stored)
-            if !saved && (good || closed) { std.sys.Stdio.eprintln("freemixd: social: messages could not be saved in the project") }
-            good = saved
             next = social_ms().saturating_add(if saved { SOCIAL_STORE_GAP_MS } else { SOCIAL_STORE_RETRY_MS })
+            if closed {
+                social_store_tell()
+                if !saved { std.sys.Stdio.eprintln("freemixd: social: the last messages and blocks of this run are not in the project") }
+            }
         }
         if closed { return }
         std.sys.Clock.sleep(std.time.millis(SOCIAL_IDLE_MS))
@@ -269,12 +291,11 @@ priv fn social_store_lane(root: str, had: Option<Vec<str>>) needs { SocialDesk, 
 /// Hands the last run to the desk, before `open`. Answers the keys on disk, or
 /// `None` if the last run is still there unread: a save would write over it.
 priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let fresh: str = ""
+    let folder = social_store_folder(root)
+    let lost: Option<(SocialUnread, str)> = .None
     let kept: Option<SocialKept> = load_social_store(root, launch.desk) catch {
         SocialStoreError.SetAside { name, why } => {
-            fresh = name.clone()
-            SocialDesk.not_loaded(why, name, true)
-            std.sys.Stdio.eprintln(social_aside_line(why, name))
+            lost = .Some((why.clone(), name.clone()))
             Option<SocialKept>.None
         },
         SocialStoreError.Unjudged { why } => {
@@ -285,13 +306,15 @@ priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs
     }
     let had = kept.is_some()
     let whole = kept ?? SocialKept { archive: freemix.social.SocialArchive { desk: launch.desk.clone() } }
+    let gone = !had && lost.is_none() && social_store_gone(folder)
+    if gone { whole.archive.changed = .Some(freemix.social.ArchiveChange { lines: 0, saved_lines: 0 }) }
     social_tell_changed(whole.archive.changed, SOCIAL_STORE_DESK)
-    let taken = social_store_join(root, launch.desk, fresh, mut whole.archive)
+    let taken = social_store_join(folder, launch.desk, lost, mut whole.archive)
     let restored = whole.archive.restored.len()
     if restored > 0 { std.sys.Stdio.eprintln("freemixd: social: blocked from their saved names, because the file had lost their blocks: ${restored}. They are marked on the page /social, where they can be unblocked") }
     if !whole.unjudged.is_empty() { std.sys.Stdio.eprintln("freemixd: social: saved pictures that could not be checked at this start: ${whole.unjudged.len()}. They are read from their addresses again when they are needed, and their files stay for the next start") }
     let keys: Vec<str> = []
     for (key, _) in whole.pictures { keys.push(key.clone()) }
-    if had || taken { SocialDesk.resume(whole) }
+    if had || taken || gone { SocialDesk.resume(whole) }
     .Some(keys)
 }

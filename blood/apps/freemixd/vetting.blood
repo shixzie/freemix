@@ -116,6 +116,8 @@ priv fn vet_remember(mut book: VetBook, kind: VetKind, digest: str, answer: Opti
     book.running -= 1
     if answer.is_some() { book.counts.refused += 1 }
     if !(answer is .None | .Some(.Crashed)) { return }
+    // The system may have ended the child, and this file gets another name. So its reader asks twice, and needs two children.
+    if kind == .Social && answer.is_some() { return }
     if book.known.len() >= VET_KNOWN { let _ = book.known.try_remove(0) }
     book.known.push(VetKnown { kind, digest: digest.clone(), crashed: answer.is_some() })
 }
@@ -201,6 +203,8 @@ priv fn vet_tell(now: VetCounts, tried: std.sync.Atomic<u64>, known: std.sync.At
 
 priv fn vet_log(kind: VetKind, fault: freemix.vetting.VetFault) -> str {
     let what = vet_word(kind)
+    // Its reader asks twice, and says itself what becomes of the file.
+    if kind == .Social && fault == .Crashed { return "a checker ended without having read the saved social messages; they are checked twice before anything is done with the file" }
     match fault {
         .Crashed => "a ${what} made its checker fail and was not read here",
         .TooSlow => "a ${what} took its checker too long and was not read here",

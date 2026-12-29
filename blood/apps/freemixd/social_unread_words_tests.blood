@@ -14,14 +14,15 @@ test "social list: every reason has a code of its own and words of its own in bo
 }
 
 test "guidance web: the moderation page explains itself while the list of blocked authors is unread" {
-    for saving in [true, false] { for produce in [true, false] {
+    for saving in [true, false] { for produce in [true, false] { for lines in [0u64, 1u64] {
         let waiting = pg_message("1", false, false, false)
         waiting.author_unchecked = true
         let view = SocialView {
             sources: [], title: "attached", offset: 0, waiting: 1, pending: [waiting], approved: [], blocked: [], moderate: true, produce,
             not_loaded: .Some(SocialNotLoaded { code: "damaged", reason: "x", file: "assets/social/<b>", saving, title_unknown: true })
             blocks_taken: .Some(SocialBlocksTaken { count: 2, file: "assets/social/<b>" })
-            list_changed: .Some(SocialListChanged { file: "assets/social/<b>", lines: 1, saved_lines: 2 })
+            list_changed: .Some(SocialListChanged { file: "assets/social/<b>", lines, saved_lines: lines * 2 })
+            blocks_salvaged: .Some(SocialBlocksSalvaged { count: 1, file: "assets/social/<b>", title_unknown: true }), save_failed: true
         }
         for spanish in [false, true] {
             let page = freemix.catalog.catalog_unmark(social_shell(social_page(view, "k", false), false), spanish)
@@ -29,5 +30,5 @@ test "guidance web: the moderation page explains itself while the list of blocke
             // Only those who can clear the title are told to.
             assert page.contains(if spanish { "«Quitar mensaje del aire» lo vacía." } else { "“Take message off air” empties it." }) == produce
         }
-    } }
+    } } }
 }

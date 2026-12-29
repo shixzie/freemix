@@ -5843,6 +5843,40 @@ msgctxt "web.946d5bf96bcc"
 msgid "Each one is marked below, in the list of blocked authors."
 msgstr "كل واحد منها معلَّم أدناه، في قائمة الكتّاب المحظورين."
 
+msgctxt "web.7caefd268b44"
+msgid "The saved list of blocked authors was gone, though pictures that were saved with it were still there."
+msgstr "كانت قائمة الكتّاب المحظورين المحفوظة مفقودة، مع أن الصور المحفوظة معها ما زالت موجودة."
+
+msgctxt "web.c588379313c6"
+msgid "Somebody moved the file away, or it was lost. Authors who should be blocked may not be, and old messages may appear again. Look at the author before you approve a message."
+msgstr "نقل أحدهم الملف إلى مكان آخر، أو ضاع. قد لا يكون محظورًا كتّابٌ يجب حظرهم، وقد تظهر رسائل قديمة من جديد. انظر إلى الكاتب قبل أن توافق على رسالة."
+
+msgctxt "web.2bbd71f63af3"
+msgid "Messages and blocked authors could not be saved."
+msgstr "تعذّر حفظ الرسائل والكتّاب المحظورين."
+
+msgctxt "web.32104ba62e81"
+msgid "FreeMix keeps trying. Until a save works, what you decide here is lost if FreeMix ends. The disk may be full, or refuse to be written."
+msgstr "يواصل FreeMix المحاولة. وإلى أن ينجح الحفظ يضيع ما تقرره هنا إذا توقف FreeMix. قد يكون القرص ممتلئًا أو لا يقبل الكتابة."
+
+msgctxt "web.498edc3aad7f"
+msgid "FreeMix tries again at its next start. The disk may be full. If you move the file away, its blocks are given up."
+msgstr "يحاول FreeMix من جديد عند تشغيله التالي. قد يكون القرص ممتلئًا. إن نقلت الملف إلى مكان آخر فستفقد عمليات الحظر التي فيه."
+
+msgctxt "web.752c89057d92"
+msgid "No messages are saved, and authors you block now are forgotten at the next start. Start FreeMix again to load the list. The file may be fine, so leave it as it is. If you move it away, a new list begins and its blocks are given up."
+msgstr "لا تُحفظ أي رسائل، ويُنسى الكتّاب الذين تحظرهم الآن عند التشغيل التالي. شغّل FreeMix من جديد لتحميل القائمة. قد يكون الملف سليمًا، فاتركه كما هو. إن نقلته إلى مكان آخر فستبدأ قائمة جديدة وتفقد عمليات الحظر التي فيه."
+
+msgctxt "web.fa1af9f21c50"
+msgid "{n} blocked author was taken out of a saved file that does not read."
+msgid_plural "{n} blocked authors were taken out of a saved file that does not read."
+msgstr[0] "لم يُستخرج أي كاتب محظور من ملف محفوظ لا يمكن قراءته ({n})"
+msgstr[1] "استُخرج كاتب محظور واحد من ملف محفوظ لا يمكن قراءته ({n})"
+msgstr[2] "استُخرج كاتبان محظوران من ملف محفوظ لا يمكن قراءته ({n})"
+msgstr[3] "استُخرج {n} كتّاب محظورين من ملف محفوظ لا يمكن قراءته"
+msgstr[4] "استُخرج {n} كاتبًا محظورًا من ملف محفوظ لا يمكن قراءته"
+msgstr[5] "استُخرج {n} كاتب محظور من ملف محفوظ لا يمكن قراءته"
+
 msgctxt "web.0c32a2276cb1"
 msgid "A saved list of blocked authors was not as FreeMix had saved it."
 msgstr "قائمة محفوظة للكتّاب المحظورين لم تكن كما حفظها FreeMix."

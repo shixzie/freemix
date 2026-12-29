@@ -105,7 +105,7 @@ test "social list: an approval on an unread list leaves one line in the log, wit
                 assert (try SocialDesk.act(social_caller(.Operator), sk_known("gone"), 3_100)) is .Err(.Gone)
                 SocialDesk.close()
                 social_store_lane(SST_ROOT, .None)
-                assert SocialDesk.unchecked_lines().is_empty()
+                assert SocialDesk.log_lines().is_empty()
             }
             assert std.sys.Stdio.CaptureControl.stderr_text()? == lines
         }

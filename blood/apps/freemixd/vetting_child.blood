@@ -44,7 +44,7 @@ priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs {
         .Module => vet_module(bytes),
         .Script => vet_script_file(bytes),
         .Catalogue => vet_catalogue(bytes),
-        .Social => if vet_text(bytes) is .Some(text) && vet_social(text) is .Some((n, restored)) {
+        .Social => if vet_social(std.text.from_utf8_lossy(bytes)) is .Some((n, restored)) {
             if restored > 0 { note = "restored_blocks=${restored}" }
             .Some(n)
         } else { .None },
@@ -99,6 +99,8 @@ priv fn vet_script(source: str) -> bool {
 priv fn vet_social(text: str) -> Option<(u64, u64)> {
     let social = freemix.social.SocialAggregator.new(SOCIAL_MAX_PENDING, freemix.social.ContentPolicy.default())
     let base = freemix.social.ModerationDesk.new(social, freemix.social.DeskConfig.default(), freemix.social.OperatorId.new("daemon")) catch { _ => return .None }
+    // Always, though most need it not: the daemon's launch file can make it refuse one that reads here.
+    let _ = freemix.social.SocialArchive.salvage(text, base)
     let .Ok(archive) = (try freemix.social.SocialArchive.from_document(text, base)) else { return .None }
     .Some((archive.pictures.len(), archive.restored.len()))
 }

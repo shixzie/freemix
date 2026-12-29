@@ -41,7 +41,8 @@ pub struct SocialArchive {
     pub changed: Option<ArchiveChange> = .None
 }
 
-/// How many lines follow the first one of a changed document, and how many there should be: 0 if that does not read.
+/// How many lines follow the first one of a changed document, and how many there should be: 0 if that does not read. Both are 0 if
+/// there was no document at all, though something told of one.
 @derive(Copy, Eq, Show)
 pub struct ArchiveChange { pub lines: u64, pub saved_lines: u64 }
 
@@ -257,6 +258,38 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
     desk.operators = base.operators.clone()
     let restored = name_blocked(mut desk, rows.names)
     SocialArchive { desk, pictures: rows.pictures, title: rows.title, restored, changed: rows.changed }
+}
+
+/// Who is blocked in a document that does not read, on `base`: everybody of whom a whole line tells, whatever stands around it. `None`
+/// if no line does. Nothing else is taken, for what is left of the messages may lack what was decided about them. A last line without
+/// its line break may have lost its end and would read as another person, so it does not count.
+pub fn SocialArchive.salvage(text: str, base: ModerationDesk) -> Option<SocialArchive> {
+    let desk = base.clone()
+    let names: Vec<(BlockedAuthor, str)> = []
+    let earlier: Option<ArchiveChange> = .None
+    let head: Option<u64> = .None
+    let from: u64 = 0
+    for at in 0..text.len() {
+        if text.byte(at) != '\n' { continue }
+        let line = freemix.types.text_between(text, from, at)
+        if head is .None { head = .Some(at) }
+        from = at + 1
+        if line.starts_with("blocked-author ") {
+            if (try parse_blocked_author(line)) is .Ok(author) { let _ = desk.social.blocked_authors.insert(author.clone()) }
+        } else if line.starts_with("author ") {
+            let _ = try take_author(mut names, line)
+        } else if line.starts_with("changed ") {
+            if (try archive_changed(line)) is .Ok(found) { earlier = .Some(found) }
+        }
+    }
+    let .Some(end) = head else { return .None }
+    let restored = name_blocked(mut desk, names)
+    if desk.social.blocked_authors.is_empty() { return .None }
+    let first = freemix.types.text_between(text, 0, end)
+    let rest = freemix.types.text_from(text, end + 1)
+    // One that is as it was saved lacks nobody. It is refused for something else, such as a shorter rotation in the launch file.
+    let changed = if first == archive_head(rest) { earlier } else { .Some(archive_change(first, rest) ?? ArchiveChange { lines: archive_lines(rest), saved_lines: 0 }) }
+    .Some(SocialArchive { desk, restored, changed })
 }
 
 /// The time the desk last saw. Its clock must not go back behind it.

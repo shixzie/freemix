@@ -111,6 +111,10 @@ pub struct SocialView {
     blocks_taken: Option<SocialBlocksTaken> = .None
     /// Set from the start that loaded a list which was not as it had been saved, until somebody confirms the list.
     list_changed: Option<SocialListChanged> = .None
+    /// Set in the run whose start took blocks out of a file that does not read.
+    blocks_salvaged: Option<SocialBlocksSalvaged> = .None
+    /// The last save did not reach the disk, and what changed since is only in memory. True until one does.
+    save_failed: bool = false
 }
 
 priv struct SocialFeed { schedule: freemix.social.SocialSchedule, accepted: u64 = 0, refused: u64 = 0 }
@@ -154,8 +158,9 @@ priv struct SocialState {
     older: SocialOlder = SocialOlder {}
     /// Whom this start blocked from their saved names, until somebody unblocks them.
     restored: Vec<freemix.social.BlockedAuthor> = []
-    /// See `SocialDesk.unchecked_lines`.
-    unchecked: Vec<str> = []
+    /// See `SocialDesk.log_lines`.
+    lines: Vec<str> = []
+    save_failed: bool = false
     /// Pictures on disk that this start could not have checked. See `SocialKept`.
     unjudged: Vec<freemix.social.KeptPicture> = []
     /// The keys of those whose check began, in vain.
@@ -201,17 +206,20 @@ pub shareable service SocialDesk default SocialDesk.Off {
     /// What to save, or `None` if nothing has changed. `stored` names the
     /// pictures on disk. Works after `close` too.
     fn keep(stored: [str]) -> Option<SocialKeep>
-    /// The last `keep` did not reach the disk.
-    fn unsaved()
+    /// The last `keep` is on the disk, or `fault` says why it is not.
+    fn saved(fault: Option<str>)
     /// The saved messages and blocked authors in the file `leaf` stay unread in this run. `last`: they are those of the last
     /// run, so nobody knows what the title shows. Call it before `open`.
     fn not_loaded(why: SocialUnread, leaf: str, last: bool)
-    /// So many blocks came from an older file, which is called `leaf` now. Call it before `open`.
+    /// So many blocks came from an older file, which is called `leaf` now. Several files add up. Call it before `open`.
     fn blocks_taken(count: u64, leaf: str)
+    /// The same of a file that does not read: so many people could still be taken out of it. `last` as in `not_loaded`.
+    fn blocks_salvaged(count: u64, leaf: str, last: bool)
     /// The list in the file `leaf` was loaded and was not as it had been saved. The first one told stays. Call it before `open`.
     fn list_changed(change: freemix.social.ArchiveChange, leaf: str)
-    /// A line for the log for each approval that was given while a saved list of blocked authors was unread. Each comes once.
-    fn unchecked_lines() -> Vec<str>
+    /// Lines for the log, each once: an approval that was given while a saved list of blocked authors was unread, who confirmed a
+    /// changed list, and that saves fail or work again.
+    fn log_lines() -> Vec<str>
 }
 
 pub layer SocialDesk.Off: SocialDesk {
@@ -242,11 +250,12 @@ pub layer SocialDesk.Off: SocialDesk {
     fn close() {}
     fn resume(kept: SocialKept) {}
     fn keep(stored: [str]) -> Option<SocialKeep> { .None }
-    fn unsaved() {}
+    fn saved(fault: Option<str>) {}
     fn not_loaded(why: SocialUnread, leaf: str, last: bool) {}
     fn blocks_taken(count: u64, leaf: str) {}
+    fn blocks_salvaged(count: u64, leaf: str, last: bool) {}
     fn list_changed(change: freemix.social.ArchiveChange, leaf: str) {}
-    fn unchecked_lines() -> Vec<str> { [] }
+    fn log_lines() -> Vec<str> { [] }
 }
 
 /// Graphics decides what goes on a title, so it also decides here. An operator
@@ -497,13 +506,24 @@ priv fn social_kept_change(m: SocialState) -> Option<freemix.social.ArchiveChang
 }
 
 /// Whoever sees the blocked authors has looked at them, and ends the warning. A second press finds none, and that is fine.
-priv fn social_confirm(mut m: SocialState, role: freemix.social.Role) -> Option<SocialRefusal> {
+priv fn social_confirm(mut m: SocialState, role: freemix.social.Role, who: u64, now_ms: u64) -> Option<SocialRefusal> {
     if role < freemix.social.Role.Producer { return .Some(.Denied) }
-    if m.older.changed.is_some() {
+    if m.older.changed.clone() is .Some(found) {
+        let at = social_log_time(social_now(mut m, now_ms))
+        m.lines.push("freemixd: social: ${at}: principal-${who} confirmed the list of blocked people, ${m.desk.blocked_page().len()} now, and ended the warning about ${found.file}")
         m.older.changed = .None
         m.changes += 1
     }
     .None
+}
+
+/// What did not reach the disk is tried again until it does. The log hears of the first failure and of the end of them.
+priv fn social_saved(mut m: SocialState, fault: Option<str>) {
+    if fault is .Some(why) {
+        m.changes += 1
+        if !m.save_failed { m.lines.push("freemixd: social: messages and blocks could not be saved in the project: ${why}. FreeMix goes on trying; until a save works, they are lost if FreeMix ends") }
+    } else if m.save_failed { m.lines.push("freemixd: social: messages and blocks are saved in the project again") }
+    m.save_failed = fault.is_some()
 }
 
 /// A copy, so that the text is made outside the lock.
@@ -546,12 +566,15 @@ priv fn social_unaware(m: SocialState, command: freemix.social.DeskCommand, ask:
     command is .Approve(_) && !ask.allow_unchecked_author && m.older.unread.is_some()
 }
 
+priv fn social_log_time(now: freemix.social.Timestamp) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (now.ms / 1_000).to_i64() * 1_000_000_000 })
+}
+
 /// The desk's own record of an approval does not tell that the list was unread. Neither the text nor the author's name goes
 /// into the log. The identifier comes from the platform, so it is quoted.
 priv fn social_note_unchecked(mut m: SocialState, command: freemix.social.DeskCommand, ask: SocialAsk, who: u64, now: freemix.social.Timestamp) {
     if !(command is .Approve(_)) || m.older.unread.is_none() { return }
-    let at = std.time.format_rfc3339(std.time.Timestamp { ns: (now.ms / 1_000).to_i64() * 1_000_000_000 })
-    m.unchecked.push("freemixd: social: ${at}: principal-${who} approved message ${std.json.encode(ask.message)} of ${ask.source} (${ask.platform}) while a saved list of blocked authors was not loaded")
+    m.lines.push("freemixd: social: ${social_log_time(now)}: principal-${who} approved message ${std.json.encode(ask.message)} of ${ask.source} (${ask.platform}) while a saved list of blocked authors was not loaded")
 }
 
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
@@ -723,7 +746,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 Option<SocialRefusal>.None
             }
         } else if ask.op == "confirm_blocked" {
-            state.with { mut m => social_confirm(mut m, role) }
+            state.with { mut m => social_confirm(mut m, role, caller.principal_id, now_ms) }
         } else {
             let .Some(command) = social_command(ask) else { fail SocialRefusal.Malformed }
             let who = freemix.social.OperatorId.new("principal-${caller.principal_id}")
@@ -767,12 +790,14 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
                 queue, decided, barred, queue_pictures, decided_pictures)
         }
-        let (not_loaded, blocks_taken, list_changed, restored) = state.with { m => (social_not_loaded(m), m.older.taken.clone(), m.older.changed.clone(), m.restored.clone()) }
+        let (not_loaded, blocks_taken, list_changed, blocks_salvaged, save_failed, restored) = state.with { m =>
+            (social_not_loaded(m), m.older.taken.clone(), m.older.changed.clone(), social_salvaged(m), m.save_failed, m.restored.clone())
+        }
         let unread = not_loaded.is_some()
         SocialView {
             sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures, unread)
             approved: social_rows(approved, approved_pictures, unread)
-            blocked: social_blocked(blocked, restored), moderate: true, produce, not_loaded, blocks_taken, list_changed
+            blocked: social_blocked(blocked, restored), moderate: true, produce, not_loaded, blocks_taken, list_changed, blocks_salvaged, save_failed
         }
     }
 
@@ -806,19 +831,34 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
         }
     }
 
-    fn unsaved() { state.with { mut m => m.changes += 1 } }
+    fn saved(fault: Option<str>) { state.with { mut m => social_saved(mut m, fault) } }
 
     fn not_loaded(why: SocialUnread, leaf: str, last: bool) {
         state.with { mut m =>
             if m.opened is .None {
                 m.older.unread = .Some((why.clone(), leaf.clone()))
-                m.title.unknown = last && launch.title.is_some()
+                if last { m.title.unknown = launch.title.is_some() }
             }
         }
     }
 
     fn blocks_taken(count: u64, leaf: str) {
-        state.with { mut m => if m.opened is .None { m.older.taken = .Some(SocialBlocksTaken { count, file: "${SOCIAL_STORE_FOLDER}/${leaf}" }) } }
+        state.with { mut m =>
+            if m.opened is .None {
+                let before = if m.older.taken is .Some(had) { had.count } else { 0u64 }
+                m.older.taken = .Some(SocialBlocksTaken { count: before + count, file: "${SOCIAL_STORE_FOLDER}/${leaf}" })
+            }
+        }
+    }
+
+    fn blocks_salvaged(count: u64, leaf: str, last: bool) {
+        state.with { mut m =>
+            if m.opened is .None {
+                let before = if m.older.salvaged is .Some((had, _)) { had } else { 0u64 }
+                m.older.salvaged = .Some((before + count, leaf.clone()))
+                if last { m.title.unknown = launch.title.is_some() }
+            }
+        }
     }
 
     fn list_changed(change: freemix.social.ArchiveChange, leaf: str) {
@@ -829,7 +869,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
         }
     }
 
-    fn unchecked_lines() -> Vec<str> { state.with { mut m => std.mem.take(mut m.unchecked) } }
+    fn log_lines() -> Vec<str> { state.with { mut m => std.mem.take(mut m.lines) } }
 }
 
 /// Pin the original input generation before a peer can edit the catalogue.
