@@ -60,12 +60,14 @@ def capture(node):
     return struct.unpack_from("<I", body, 88)[0] & 1
 
 
-def plug(kind):
+def plug(kind, **asleep):
+    """`asleep`: what motor.json says from the first moment."""
     before = set(nodes())
     os.makedirs(USB, exist_ok=True)
     for name in ("a.yuyv", "b.jpg"): open(USB + "/" + name, "wb").write(bytes(320 * 180 * 2))
     for name in ("orders", "refused", "motor.json", "motors"):
         if os.path.exists(USB + "/" + name): os.unlink(USB + "/" + name)
+    if asleep: tune(**asleep)
     c = subprocess.Popen(["/usr/bin/python3", "-I", HERE + "/uvc_usbip.py", USB, kind], stdout=open(WORK + "/usb.log", "ab"), stderr=subprocess.STDOUT)
     children.append(c)
     end = time.monotonic() + 30
@@ -93,11 +95,11 @@ def truth():
 def orders(name="orders"): return [json.loads(x) for x in open(USB + "/" + name)] if os.path.exists(USB + "/" + name) else []
 
 
-def flags(node):
+def flags(node, names=tuple(CONTROLS)):
     out = {}
     fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
-    for name, number in CONTROLS.items():
-        body = bytearray(68); struct.pack_into("<I", body, 0, number); fcntl.ioctl(fd, 0xC0445624, body)
+    for name in names:
+        body = bytearray(68); struct.pack_into("<I", body, 0, CONTROLS[name]); fcntl.ioctl(fd, 0xC0445624, body)
         out[name] = struct.unpack_from("<I", body, 56)[0]
     os.close(fd)
     return out
@@ -337,5 +339,41 @@ for kind in ("cached", "live"):
     need("PTZ stop unconfirmed" in open(LOG, errors="replace").read(), "the daemon does not say that a stop is unconfirmed")
     os.truncate(LOG, 0); unplug(camera)
     ok("%s: the daemon ends with 1, because an unplugged camera never confirmed its stop" % kind)
+
+    # Asleep since it was plugged in: every question for a place or a range is stalled. The daemon keeps it, asks again every second and
+    # opens it when it wakes. The kernel has not been given a reason to mark a control as disabled.
+    reason = {"cached": 2, "live": 3}[kind]; dark = [0x81, 0x82, 0x83, 0x84, 0x87]
+
+    def sleeps():
+        end = time.monotonic() + 15
+        while "last=uvc_not_ready" not in line():
+            if time.monotonic() > end or " lost" in line(): fail("nothing says that the camera is asleep: " + line())
+            time.sleep(0.05)
+
+    camera, node = plug(kind, dark=dark, reason=reason)
+    daemon = serve(node); sleeps(); halt(daemon, 0)
+    ok("%s: the daemon ends with 0 while a camera sleeps that it never moved" % kind)
+    os.truncate(LOG, 0); daemon = serve(node); sleeps(); time.sleep(2.5); said = ptz("goto", 1, 1, 0, bad=True)
+    need(" lost" not in line() and said.returncode != 0 and "privacy or standby" in said.stdout + said.stderr, "a sleeping camera: %s; %s%s" % (line(), said.stdout, said.stderr))
+    tune(reason=reason); at = rest(15, "a camera that woke up for the first time")
+    need(at == (0, 0) and not orders() and "last=" not in line(), "it woke up: %r, %r, %s" % (at, orders(), line()))
+    ptz("goto", 1, 1, 0); at = rest(30, "its first order"); tune()
+    print("    asleep since it was plugged in (reason %d): then the daemon says %r after %r" % (reason, at, orders()))
+    need(at == (1, 0) and [o["to"] for o in orders()] == [[STEP, 0]], "its first order was not carried out once: %r" % orders())
+    need(open(LOG, errors="replace").read().count("is not ready (privacy or standby)") == 1, "the log does not say once that it slept")
+    seen = flags(node); need(all(v & 1 == 0 for v in seen.values()), "the kernel marks a control as disabled: %r" % seen)
+    halt(daemon, 0); unplug(camera)
+    ok("%s: a camera that slept when the daemon came is opened when it wakes, and its first order is carried out once" % kind)
+
+    # Another program asks for the range of pan and tilt meanwhile. Since Linux 6.15 the kernel then marks both as disabled for good.
+    os.truncate(LOG, 0); camera, node = plug(kind, dark=dark, reason=reason)
+    try: marked = all(v & 1 for v in flags(node, ("pan", "tilt")).values())
+    except OSError: marked = False
+    tune(reason=reason); daemon = serve(node); rest(15, "a camera whose controls are marked"); ptz("goto", 1, 2, 1)
+    at = rest(30, "it moves"); true = truth(); said = open(LOG, errors="replace").read().count("the kernel has marked controls")
+    print("    this kernel %s; the daemon says %r, the motors stand at %r" % ("has marked pan and tilt as disabled" if marked else "marks nothing", at, true))
+    need(at == (2, 1) and close(true, (2 * STEP, STEP), STEP / 2) and said == marked, "a marked camera: %r, %r, %d lines in the log" % (at, true, said))
+    halt(daemon, 0); os.truncate(LOG, 0); unplug(camera)
+    ok("%s: a camera whose controls the kernel marks as disabled moves all the same" % kind)
 print("PASS uvc_ptz", flush=True)
 stop()

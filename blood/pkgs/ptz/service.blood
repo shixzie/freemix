@@ -47,7 +47,8 @@ pub service PtzDesk default PtzDesk.Off {
     /// for a limited time, and `close`.
     fn halt(now_ms: u64)
     /// Every camera that was ever contacted has confirmed that it rests or,
-    /// if it cannot, has had the time that a slow motor needs.
+    /// if it cannot, has had the time that a slow motor needs. A USB camera
+    /// that never told its place was never sent an order.
     fn settled() -> bool
     /// Sends one last stop to each camera that has not confirmed one.
     fn close(now_ms: u64)
@@ -210,7 +211,7 @@ pub layer PtzDesk.Live(config: PtzConfig): PtzDesk needs { std.sys.Net } {
     }
 
     fn settled() -> bool {
-        state.with { rig => !(rig.desk.cameras.any { c => c.generation.is_some() && !ptz_resting(c) }) }
+        state.with { rig => !(rig.desk.cameras.any { c => c.generation.is_some() && !ptz_calm(c) }) }
     }
 
     fn close(now_ms: u64) {

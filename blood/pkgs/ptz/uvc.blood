@@ -57,6 +57,9 @@ priv struct UvcChannel {
     deaf: bool = false
     /// The last order ended because the camera was not ready for it.
     refused: bool = false
+    /// It has told its place once. Before that it takes no order, so there
+    /// is nothing to stop.
+    known: bool = false
 }
 
 // No motion may start after waiting for a stalled worker. A running
@@ -78,7 +81,7 @@ priv fn uvc_want(mut camera: PtzCamera, motion: UvcMotion, now: u64, deadline: O
 priv fn uvc_lost(mut camera: PtzCamera, loss: UvcLoss) {
     if camera.local.loss.is_some() { return }
     ptz_release(mut camera)
-    camera.local = UvcChannel { loss: .Some(loss) }
+    camera.local = UvcChannel { loss: .Some(loss), known: camera.local.known }
 }
 
 priv fn uvc_watch(mut camera: PtzCamera, now: u64) {
@@ -134,6 +137,9 @@ priv fn uvc_resting(c: PtzCamera) -> bool {
     uvc_idle(c) && c.local.seen is .Some(reading) && !reading.travels
 }
 
+/// No order of this run can still move it.
+priv fn uvc_quiet(c: PtzCamera) -> bool { !c.local.known || uvc_resting(c) }
+
 /// Called only after the ordinary authorization and target tests.
 /// A second speed from this holder may replace a speed in the same lease.
 priv fn uvc_order_allowed(c: PtzCamera, cmd: freemix.protocol.PtzCommand) -> Option<freemix.protocol.PtzFault> {
@@ -162,7 +168,7 @@ priv fn uvc_request(mut desk: PtzDeskState, input: u64, now: u64) -> Option<UvcO
     if !(desk.cameras[i].grant.endpoint is .Uvc(_)) || desk.cameras[i].generation.is_none() { return .None }
     ptz_step(mut desk.cameras[i], now)
     if desk.cameras[i].local.loss.is_some() { return .None }
-    if !desk.cameras[i].live && uvc_resting(desk.cameras[i]) { return .None }
+    if !desk.cameras[i].live && (uvc_resting(desk.cameras[i]) || !desk.cameras[i].local.known) { return .None }
     .Some(desk.cameras[i].local.order)
 }
 
@@ -192,6 +198,7 @@ priv fn uvc_observed(
     if uvc_request(mut desk, input, now) is .Some(current) && current.ticket == ticket && result is .Ok(sample) {
         desk.cameras[i].local.seen = .Some(sample)
         desk.cameras[i].local.observed = .Some(now)
+        desk.cameras[i].local.known = true
         desk.cameras[i].local.start_by = .None
         desk.cameras[i].local.quiet = .None
         desk.cameras[i].local.deaf = false

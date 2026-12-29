@@ -189,10 +189,10 @@ test "UVC PTZ: a move whose camera stops telling its place ends there and does n
     } }
 }
 
-// ENODEV, EPROTO, ETIMEDOUT, and EILSEQ: "wrong state" up to Linux 6.1, and
-// a transfer that broke.
+// ENODEV, EPROTO, ETIMEDOUT, EREMOTEIO, and EILSEQ: "wrong state" up to
+// Linux 6.1, and a transfer that broke.
 test "UVC PTZ: a camera that is gone, or whose transfer broke, is no standby and is lost at once" {
-    for code in [19i32, 71, 84, 110] {
+    for code in [19i32, 71, 84, 110, 121] {
         for tilt in [0i32, 1] {
             let core = ph_core()
             let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value

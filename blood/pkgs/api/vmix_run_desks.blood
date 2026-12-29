@@ -589,6 +589,13 @@ priv fn vmix_browser(mut job: VmixJob, act: VmixBrowserAct) needs { freemix.serv
 
 // ---- Cameras -------------------------------------------------------------------------------
 
+/// Why a camera that is there takes no order.
+priv fn vmix_camera_away(row: freemix.protocol.PtzDeskCamera, closing: bool) -> str {
+    let asleep = !closing && row.state == .Connecting && row.last == .Some(freemix.protocol.PTZ_NOT_READY)
+    let why = if asleep { freemix.protocol.PtzFault.NotReady } else { freemix.protocol.PtzFault.Offline }
+    why.message()
+}
+
 fn VmixJob.camera(job: VmixJob, input: freemix.protocol.WireInputId) -> (freemix.protocol.PtzTarget, freemix.protocol.PtzDeskCamera)
     needs { freemix.server.ShowHost } fails { ApiError } {
     let status = match freemix.server.ShowHost.ptz_read(job.caller, freemix.protocol.PtzDeskRequest { request_id: VMIX_READ.clone() }, job.now_ms) {
@@ -600,7 +607,7 @@ fn VmixJob.camera(job: VmixJob, input: freemix.protocol.WireInputId) -> (freemix
     }
     for row in status.cameras {
         if row.input != input { continue }
-        if status.closing || row.state != .Ready { fail vmix_unavailable("the PTZ camera is not answering") }
+        if status.closing || row.state != .Ready { fail vmix_unavailable(vmix_camera_away(row, status.closing)) }
         return (row.target(status.run), row.clone())
     }
     fail vmix_unavailable("the input has no PTZ camera")

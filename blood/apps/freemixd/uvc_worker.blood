@@ -47,6 +47,8 @@ priv struct UvcRun {
     // The order of `turned` is to move something. The camera has taken a step
     // of it, or any step that the desk has not heard of yet.
     works: bool = false
+    // The motor stopped short of its step, and nothing has explained it yet.
+    short: bool = false
     moved: bool = false
     taken: bool = false
 }
@@ -233,7 +235,8 @@ priv fn uvc_fresh(mut run: UvcRun, input: u64, order: freemix.ptz.UvcOrder, now:
 priv fn uvc_count(mut run: UvcRun, done: UvcWrite, some: bool) fails { freemix.ptz.UvcLoss } {
     if some { run.busy = 0; run.late = 0; run.moved = true; run.taken = true; return }
     // An answer that came in time, although it was "not ready".
-    if done == .Busy { run.busy += 1; run.late = 0 }
+    // It also explains a motor that stopped on its way.
+    if done == .Busy { run.busy += 1; run.late = 0; run.short = false }
     if done == .Late { run.late += 1 }
     if run.late >= UVC_LATE_TURNS { fail .Unavailable }
 }
@@ -302,13 +305,21 @@ priv fn uvc_learn_look(mut run: UvcRun, device: UvcDevice, raw: UvcSample) {
 /// Whether the step under way has ended. Only the exact number or two
 /// readings that agree show that. A motor that still travels has answered:
 /// the limit of its order ends it. One at rest may stand a step beside,
-/// and two looks are too close together to tell it from a slow one.
+/// and two looks are too close together to tell it from a slow one. A motor
+/// that stands further off may belong to a camera that fell asleep on its
+/// way: the next step begins where it stands, and either is refused as "not
+/// ready" or moves it. If it falls short once more the camera is lost.
 priv fn uvc_reached(mut run: UvcRun, device: UvcDevice, look: UvcLook, waiting: UvcSample, steady: bool, now: u64) -> bool
     fails { freemix.ptz.UvcLoss } {
     let calm = uvc_still(mut run, device, look.raw, now)
-    if uvc_arrived(look.here, waiting) && (steady || uvc_exact(device, look)) { return true }
+    if uvc_arrived(look.here, waiting) && (steady || uvc_exact(device, look)) { run.short = false; return true }
     if now.saturating_sub(run.sent) < UVC_RESPONSE_MS || !calm { return false }
-    if !uvc_near(look.here, waiting) { fail .Unknown }
+    if !uvc_near(look.here, waiting) {
+        if run.short { fail .Unknown }
+        run.short = true
+        return true
+    }
+    run.short = false
     run.asked = .Some(waiting)
     true
 }
@@ -396,9 +407,9 @@ priv fn uvc_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
     uvc_fresh(mut run, device.input, order, now)
     run.turned = order.ticket
     run.due = now.saturating_add(if order.motion == .Idle { UVC_READ_MS } else { UVC_STEP_MS })
-    uvc_check_input(device.fd)?
+    let seen: Option<UvcLook> = if uvc_check_input(device.fd)? { uvc_look(device)? } else { .None }
     // Without a reading for 500 ms the desk knows no place any more.
-    let .Some(look) = uvc_look(device)? else {
+    let .Some(look) = seen else {
         freemix.ptz.PtzDesk.unready(device.input, order.ticket, true, ptz_now())
         return false
     }
@@ -414,9 +425,13 @@ priv fn uvc_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
 
 /// Service shutdown still allows the desk's stop-confirmation window.
 /// Loss never leads to a reopen, including after unplug and node reuse.
-priv fn uvc_session(device: UvcDevice, ending: std.sync.Atomic<bool>)
-    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.tasks.Tasks } fails { freemix.ptz.UvcLoss } {
-    defer freemix.devices.V4l2Door.close(device.fd)
+priv fn uvc_session(permit: UvcPermit, ending: std.sync.Atomic<bool>)
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { freemix.ptz.UvcLoss } {
+    let opening = uvc_begin(permit)?
+    let fd = opening.fd
+    defer freemix.devices.V4l2Door.close(fd)
+    // Without a device it never got an order.
+    let .Some(device) = uvc_open(mut opening, ending)? else { return }
     let run = UvcRun {}
     while !ending.load(.Acquire) {
         let _ = uvc_tick(mut run, device, ptz_now())?
@@ -437,7 +452,7 @@ priv fn uvc_session(device: UvcDevice, ending: std.sync.Atomic<bool>)
 priv fn uvc_loss_text(input: u64, loss: freemix.ptz.UvcLoss) -> str {
     let why = match loss {
         .Identity => "it is not the camera that was granted",
-        .Controls => "it lacks the pan and tilt controls that are needed",
+        .Controls => "it has no pan and tilt that can be used. If it should have them, wake it, plug it in again and start the daemon again",
         .Unavailable => "it cannot be opened, or answers too slowly to be moved safely",
         .Unknown => "it was unplugged, or did not carry out or answer an order",
     }
@@ -446,7 +461,7 @@ priv fn uvc_loss_text(input: u64, loss: freemix.ptz.UvcLoss) -> str {
 
 priv fn uvc_worker(permit: UvcPermit, ending: std.sync.Atomic<bool>)
     needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let result = try { uvc_session(open_uvc(permit)?, ending)? }
+    let result = try { uvc_session(permit, ending)? }
     if result is .Err(loss) {
         freemix.ptz.PtzDesk.observed(permit.input, 0, .Err(loss), ptz_now())
         std.sys.Stdio.eprintln(uvc_loss_text(permit.input, loss))

@@ -25,6 +25,9 @@ test "UVC PTZ: the rows of a call lie at the address that the kernel gets, and n
             let short: Vec<u8> = Vec.filled(bytes, 0u8)
             assert (try linux_device_rows(fd, freemix.io.V4L2_S_EXT_CTRLS, mut short)) is .Err(e) && e.code == 22
         }
+        let one = freemix.io.v4l2_control_try(.Pan)
+        assert (try linux_device_rows(fd, freemix.io.V4L2_TRY_EXT_CTRLS, mut one)) is .Err(e) && e.code == 25
+        assert one == freemix.io.v4l2_control_try(.Pan)
         let _ = LinuxDeviceSys.vls_close(fd)
     }
 }

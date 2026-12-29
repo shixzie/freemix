@@ -16,9 +16,9 @@ test "UVC PTZ: the flags of the kernel's own camera driver are accepted and faul
     for flags in [0u32, 0x1000, 0x80, 0x1080] {
         assert v4l2_control_range(.Pan, uvc_pan_info(flags)) is .Some(r) && r.step == 3600 && !r.inactive
     }
-    // Disabled, grabbed, read-only, inactive, write-only, with a payload,
-    // run on write, a changing layout and a dynamic array.
-    for bad in [1u32, 2, 4, 0x10, 0x40, 0x100, 0x200, 0x400, 0x800, 0x2000] {
+    // Grabbed, read-only, inactive, write-only, with a payload, run on
+    // write, a changing layout and a dynamic array.
+    for bad in [2u32, 4, 0x10, 0x40, 0x100, 0x200, 0x400, 0x800, 0x2000] {
         for driver in [0u32, 0x1000, 0x80] { assert v4l2_control_range(.Pan, uvc_pan_info(driver | bad)).is_none() }
     }
     let focus = v4l2_query_control(.Focus)
@@ -27,6 +27,24 @@ test "UVC PTZ: the flags of the kernel's own camera driver are accepted and faul
     v4l2_put(mut focus, 48, 5)
     v4l2_put(mut focus, 56, 0x1010)
     assert v4l2_control_range(.Focus, focus) is .Some(r) && r.inactive && r.max == 50
+}
+
+test "UVC PTZ: a control that the kernel marks as disabled is taken if it has a range, and not without one" {
+    for driver in [0u32, 0x1000] {
+        let info = uvc_pan_info(driver | 1)
+        assert v4l2_control_flagged(info) && v4l2_control_range(.Pan, info) is .Some(r) && r.flagged && r.step == 3600 && r.max == 100
+        assert !v4l2_control_flagged(uvc_pan_info(driver)) && v4l2_control_range(.Pan, uvc_pan_info(driver)) is .Some(r) && !r.flagged
+        // Read-only as well.
+        assert v4l2_control_range(.Pan, uvc_pan_info(driver | 5)).is_none()
+        for at in [40u64, 44, 48] { v4l2_put(mut info, at, 0) }
+        assert v4l2_control_flagged(info) && v4l2_control_range(.Pan, info).is_none()
+    }
+}
+
+test "UVC PTZ: the question that moves nothing has the layout of the kernel's header" {
+    let b = v4l2_control_try(.Tilt)
+    assert b.len() == 52
+    for n in 0..13u64 { assert v4l2_word(b, n * 4) == (match n { 1 => 1u32, 8 => 0x009a_0909, _ => 0 }) }
 }
 
 test "UVC PTZ: a reading between two steps is the nearest step, and one outside the travel is none" {

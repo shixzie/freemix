@@ -1,0 +1,152 @@
+namespace freemixd_main
+
+// Opening a granted camera, which may be asleep: then the descriptor stays
+// open, so that no other device can take the node, and the camera is asked
+// again every second. No motor gets an order here.
+
+/// Between two questions to a camera that is not ready.
+priv const UVC_AGAIN_MS: u64 = 1000
+/// As long as the desk waits for a worker that says nothing. A question to a
+/// waking camera that takes longer ends the grant, as it does later.
+priv const UVC_HOLD_MS: u64 = 500
+/// In the order in which they are asked for. The first two are needed.
+priv const UVC_AXES: [freemix.io.V4l2Control; 5] = [.Pan, .Tilt, .Zoom, .Focus, .AutoFocus]
+
+@derive(Copy)
+priv enum UvcAnswer { Has(freemix.io.V4l2Range), Lacks, Asleep }
+
+/// One control a turn, so that the worker is never held for long. What has
+/// been answered stays.
+priv struct UvcOpening {
+    input: u64
+    fd: i32
+    next: u64 = 0
+    ranges: [Option<freemix.io.V4l2Range>; 5] = [.None; 5]
+    /// It was not ready once. Then it is asked at `due`.
+    slept: bool = false
+    due: u64 = 0
+    /// For the log, once each.
+    news: Option<str> = .None
+}
+
+/// Whether the camera refuses a question for this control, because it is not
+/// ready. VIDIOC_TRY_EXT_CTRLS moves nothing, and a refusal costs nothing.
+priv fn uvc_dozes(fd: i32, c: freemix.io.V4l2Control) -> bool needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+    let probe = freemix.io.v4l2_control_try(c)
+    if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_TRY_EXT_CTRLS, mut probe)) is .Err(e) {
+        if uvc_refused(e.code) { return false }
+        if !uvc_not_ready(e.code) { fail .Unavailable }
+        // The kernel itself answers EACCES for a control that cannot be
+        // written. That one can be read, and a query says what it is.
+        let place = freemix.io.v4l2_control(c)
+        return e.code != 13 || (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_CTRL, mut place)).is_err()
+    }
+    false
+}
+
+/// Never asks a sleeping camera with VIDIOC_QUERYCTRL if that can be told:
+/// uvcvideo then marks the control as disabled until the camera is plugged
+/// in again (seen with Linux 7.0). Once it has told its range, the kernel
+/// answers from memory.
+priv fn uvc_range(fd: i32, c: freemix.io.V4l2Control) -> UvcAnswer needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+    if uvc_dozes(fd, c)? { return .Asleep }
+    let body = freemix.io.v4l2_query_control(c)
+    if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCTRL, mut body)) is .Err(e) {
+        if uvc_not_ready(e.code) { return .Asleep }
+        if e.code == 22 || e.code == 25 { return .Lacks }
+        fail .Unavailable
+    }
+    let .Some(r) = freemix.io.v4l2_control_range(c, body) else {
+        // It may have fallen asleep between the two questions. Then its
+        // range can be read later, although the control stays marked.
+        if freemix.io.v4l2_control_flagged(body) && uvc_dozes(fd, c)? { return .Asleep }
+        return .Lacks
+    }
+    // A pan or tilt step above one degree is too coarse for this driver.
+    if c is .Pan | .Tilt {
+        if r.min < -32768 || r.max > 32767 || r.step > 3600 { return .Lacks }
+    } else if r.min < 0 || r.max > 65535 { return .Lacks }
+    .Has(r)
+}
+
+/// Opens the node and makes sure that it is the camera that was granted.
+/// The kernel answers this by itself, also for a camera that is asleep.
+priv fn uvc_begin(permit: UvcPermit) -> UvcOpening needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+    let fd = freemix.devices.V4l2Door.open("/dev/video${permit.node}") catch { _ => fail freemix.ptz.UvcLoss.Unavailable }
+    if !uvc_granted(permit, fd) {
+        freemix.devices.V4l2Door.close(fd)
+        fail .Identity
+    }
+    UvcOpening { input: permit.input, fd }
+}
+
+priv fn uvc_granted(permit: UvcPermit, fd: i32) -> bool needs { freemix.devices.V4l2Door } {
+    let caps = freemix.io.v4l2_body(freemix.io.V4L2_QUERYCAP)
+    if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCAP, mut caps)).is_err() { return false }
+    let .Some(id) = freemix.io.v4l2_uvc_identity(caps) else { return false }
+    permit.bus == id.bus && (permit.card.is_none() || permit.card == .Some(id.card.clone()))
+}
+
+/// Asks for one control. False: the camera is not ready.
+priv fn uvc_open_ask(mut o: UvcOpening) -> bool needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+    if !uvc_check_input(o.fd)? { return false }
+    let at = o.next
+    match uvc_range(o.fd, UVC_AXES[at])? {
+        .Asleep => return false
+        .Has(r) => { o.ranges[at] = .Some(r) }
+        .Lacks => { if at < 2 { fail .Controls } }
+    }
+    // Without a focus there is no autofocus to ask for.
+    o.next = if at == 3 && o.ranges[3].is_none() { 5 } else { at + 1 }
+    true
+}
+
+/// One turn. None: there is more to ask.
+priv fn uvc_open_turn(mut o: UvcOpening) -> Option<UvcDevice>
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
+    let now = ptz_now()
+    if o.slept {
+        // The camera of a closed input is left alone.
+        let .Some(order) = freemix.ptz.PtzDesk.uvc(o.input, now) else { return .None }
+        freemix.ptz.PtzDesk.unready(o.input, order.ticket, true, now)
+        if now < o.due { return .None }
+    }
+    let ready = uvc_open_ask(mut o)?
+    let after = ptz_now()
+    if o.slept && after.saturating_sub(now) > UVC_HOLD_MS { fail .Unavailable }
+    if !ready {
+        if !o.slept { o.news = .Some(uvc_sleep_text(o.input)) }
+        o.slept = true
+        o.due = after.saturating_add(UVC_AGAIN_MS)
+        return .None
+    }
+    if o.next < UVC_AXES.len() { return .None }
+    let .Some(pan) = o.ranges[0] else { fail .Controls }
+    let .Some(tilt) = o.ranges[1] else { fail .Controls }
+    let device = UvcDevice { input: o.input, fd: o.fd, pan, tilt, zoom: o.ranges[2], focus: o.ranges[3], mode: o.ranges[4] }
+    if device.mode.is_none() && device.focus is .Some(r) && r.inactive { device.focus = .None }
+    for r in o.ranges { if r is .Some(range) && range.flagged { o.news = .Some(uvc_flag_text(o.input)) } }
+    .Some(device)
+}
+
+priv fn uvc_sleep_text(input: u64) -> str {
+    "freemixd: the USB camera of input ${input} is not ready (privacy or standby). It is asked again every second"
+}
+
+/// For whoever wonders why another program does not show the control.
+priv fn uvc_flag_text(input: u64) -> str {
+    let what = "the kernel has marked controls of the USB camera of input ${input} as disabled, as it was asked for them while it was not ready"
+    "freemixd: ${what}. FreeMix uses them all the same. Other programs may miss them until the camera is plugged in again"
+}
+
+/// None if the daemon ends first.
+priv fn uvc_open(mut o: UvcOpening, ending: std.sync.Atomic<bool>) -> Option<UvcDevice>
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { freemix.ptz.UvcLoss } {
+    while !ending.load(.Acquire) {
+        let device = uvc_open_turn(mut o)?
+        if o.news.take() is .Some(text) { std.sys.Stdio.eprintln(text) }
+        if device.is_some() { return device }
+        std.tasks.sleep(std.time.millis(PTZ_TURN_MS.to_i64())) catch { _ => break }
+    }
+    .None
+}

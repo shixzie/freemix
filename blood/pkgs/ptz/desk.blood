@@ -139,6 +139,9 @@ priv fn ptz_resting(c: PtzCamera) -> bool {
     if c.grant.endpoint is .Uvc(_) { uvc_resting(c) } else { c.link.resting() }
 }
 
+/// Nothing has to be waited for when the daemon ends.
+priv fn ptz_calm(c: PtzCamera) -> bool { if c.grant.endpoint is .Uvc(_) { uvc_quiet(c) } else { c.link.resting() } }
+
 priv fn ptz_state(c: PtzCamera) -> freemix.protocol.PtzCameraState {
     if c.replaced { return .Replaced }
     if !c.live { return .Unbound }

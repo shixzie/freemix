@@ -112,9 +112,12 @@ test "UVC PTZ: a motor that obeys no order is still reported as lost" {
         // One step away counts as arrived once. The next order tells.
         assert !uv_test_tick(mut run, device, 620)?
         assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0908, 7200)].to_vec()
-        assert !uv_test_tick(mut run, device, 820)?
-        assert (try uv_test_tick(mut run, device, 1030)) is .Err(.Unknown)
-        assert UvcLab.writes().len() == 2
-        freemix.ptz.PtzDesk.close(1031)
+        // Two steps away it may have fallen asleep, so it is asked again.
+        assert !uv_test_tick(mut run, device, 820)? && !uv_test_tick(mut run, device, 1030)?
+        assert UvcLab.writes().len() == 3 && UvcLab.writes()[2] == (0x009a0908u32, 7200i32)
+        assert !uv_test_tick(mut run, device, 1230)?
+        assert (try uv_test_tick(mut run, device, 1440)) is .Err(.Unknown)
+        assert UvcLab.writes().len() == 3
+        freemix.ptz.PtzDesk.close(1441)
     } }
 }

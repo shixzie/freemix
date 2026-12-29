@@ -7,8 +7,9 @@ namespace freemix.devices
 pub service V4l2Door {
     /// Read and write, never blocking.
     fn open(path: str) -> i32 fails { std.os.Errno }
-    /// One request. The answer replaces the body. V4L2_S_EXT_CTRLS brings
-    /// its rows right behind the header, and 0 where their address goes.
+    /// One request. The answer replaces the body. V4L2_S_EXT_CTRLS and
+    /// V4L2_TRY_EXT_CTRLS bring their rows right behind the header, and 0
+    /// where the address of the rows goes.
     fn ask(fd: i32, request: u64, mut body: [u8]) fails { std.os.Errno }
     fn map(fd: i32, offset: u64, bytes: u64) -> u64 fails { std.os.Errno }
     fn take(at: u64, bytes: u64) -> Vec<u8>
@@ -32,6 +33,16 @@ pub layer V4l2Door.Kernel: V4l2Door needs { LinuxDeviceSys } {
         if request == freemix.io.V4L2_S_EXT_CTRLS {
             linux_device_rows(fd, request, mut body)?
             return
+        }
+        // It orders nothing, so an interrupted one may be asked again.
+        if request == freemix.io.V4L2_TRY_EXT_CTRLS {
+            for _ in 0..100 {
+                match (try linux_device_rows(fd, request, mut body)) {
+                    .Ok(_) => return,
+                    .Err(e) => if e.code != std.os.EINTR { fail e },
+                }
+            }
+            fail std.os.Errno { code: std.os.EINTR }
         }
         linux_device_request(fd, request, mut body)?
     }

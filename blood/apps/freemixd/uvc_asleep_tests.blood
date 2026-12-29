@@ -1,0 +1,230 @@
+namespace freemixd_main
+
+// A camera that is asleep when the daemon opens it. What the kernel answers
+// was measured with a software camera and Linux 7.0 (tools/e2e/uvc_usbip.py).
+priv const UV_ZOOM: u32 = 0x009a090d
+
+/// Turns every 10 ms as in the daemon, up to and with `until`, or until the
+/// camera is open.
+priv fn uv_wait(mut o: UvcOpening, from: u64, until: u64) -> Option<UvcDevice>
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, UvcLab } fails { freemix.ptz.UvcLoss } {
+    for n in 0..=(until - from) / 10 {
+        UvcLab.at(from + n * 10)
+        if uvc_open_turn(mut o)? is .Some(device) { return .Some(device) }
+    }
+    .None
+}
+
+test "UVC PTZ: a camera asleep at opening is kept and asked once a second, and its first order after waking is carried out once" {
+    for code in [13i32, 16, 66] {
+        // Asleep before the first question, or only between the first two,
+        // with a kernel of today and with one before Linux 6.15.
+        for (first, old) in [(true, false), (false, false), (false, true)] {
+            let core = ph_core()
+            let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+            provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+                assert freemix.ptz.PtzDesk.open()? == 1
+                ptz_bind_show(core, 0)
+                if old { UvcLab.older() }
+                if first { UvcLab.doze(code, 5_500, 0) } else { UvcLab.nod(code, 5_500) }
+                let o = uvc_begin(uv_test_permit(input))?
+                defer freemix.devices.V4l2Door.close(701)
+                assert uv_wait(mut o, 0, 20)?.is_none()
+                assert uv_unready(core, 21) && uv_refusal(core, 22, .NotReady)
+                assert uv_wait(mut o, 31, 5_401)?.is_none()
+                // The identity, then at 0 and every 1,000 ms the input, the
+                // first control and, after EACCES, whether that can be read.
+                let each: u64 = if code == 13 { 3 } else { 2 }
+                let start: u64 = if first { each } else if old { 3 } else { each + 2 }
+                assert UvcLab.counts() == (1, 0, 1 + start + 5 * each)
+                assert ph_look(core, 5_402) is .Some(row) && row.state == .Connecting && row.position.is_none() && row.last == .Some("uvc_not_ready")
+                assert uv_refusal(core, 5_403, .NotReady)
+                let .Some(device) = uv_wait(mut o, 5_411, 6_101)? else { assert false; return }
+                assert device.pan.flagged == (!first && !old) && device.pan.max == 100 && device.zoom.is_some() && device.focus.is_some() && device.mode.is_some()
+                let run = UvcRun {}
+                assert uv_run(mut run, device, 6_111, 6_501)?
+                assert ph_look(core, 6_502) is .Some(row) && row.state == .Ready && row.last.is_none() && row.position is .Some(p) && p.pan == 0
+                assert UvcLab.writes().is_empty() && uv_goto(core, 6_510, 1, 0)
+                assert uv_run(mut run, device, 6_511, 7_301)? && UvcLab.writes() == [(UV_PAN, 3600i32)].to_vec()
+                assert UvcLab.counts().0 == 1
+                freemix.ptz.PtzDesk.close(7_302)
+            } }
+        }
+    }
+}
+
+test "UVC PTZ: a sleeping camera is asked nothing while its input is closed, and nothing more once it is unplugged" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        assert freemix.ptz.PtzDesk.open()? == 1
+        ptz_bind_show(core, 0)
+        UvcLab.doze(16, 900_000, 0)
+        let o = uvc_begin(uv_test_permit(input))?
+        defer freemix.devices.V4l2Door.close(701)
+        assert uv_wait(mut o, 0, 1_501)?.is_none() && UvcLab.counts().2 == 5
+        freemix.ptz.PtzDesk.bind([], .None, .None, 1_505)
+        assert uv_wait(mut o, 1_511, 9_001)?.is_none() && UvcLab.counts().2 == 5
+        // Nothing was sent, so nothing holds up the end of the daemon.
+        assert freemix.ptz.PtzDesk.settled()
+        // The input is open again.
+        assert ph_look(core, 9_005) is .Some(back) && back.state == .Connecting
+        assert uv_wait(mut o, 9_011, 9_011)?.is_none() && UvcLab.counts().2 == 7 && uv_unready(core, 9_012)
+        UvcLab.fault(.Unplug)
+        assert uv_wait(mut o, 9_021, 10_001)?.is_none() && UvcLab.counts().2 == 7
+        assert (try uv_wait(mut o, 10_011, 10_011)) is .Err(.Unknown)
+        assert UvcLab.counts().2 == 8 && UvcLab.writes().is_empty()
+        freemix.ptz.PtzDesk.observed(input, 0, .Err(.Unknown), 10_012)
+        assert ph_look(core, 10_013) is .Some(row) && row.state == .Lost && row.last == .Some("uvc_outcome_unknown")
+        freemix.ptz.PtzDesk.close(10_014)
+    } }
+}
+
+test "UVC PTZ: a sleeping camera that answers slowly is kept, and one that holds the worker for more than 500 ms is not" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        assert freemix.ptz.PtzDesk.open()? == 1
+        ptz_bind_show(core, 0)
+        UvcLab.doze(16, 900_000, 500)
+        let o = uvc_begin(uv_test_permit(input))?
+        defer freemix.devices.V4l2Door.close(701)
+        // At 0, 1500, 3000 and 4500.
+        assert uv_wait(mut o, 0, 5_000)?.is_none() && UvcLab.counts().2 == 9 && uv_unready(core, 5_001)
+        UvcLab.doze(16, 900_000, 501)
+        assert (try uv_wait(mut o, 5_010, 6_500)) is .Err(.Unavailable)
+        assert UvcLab.counts().2 == 11
+        freemix.ptz.PtzDesk.close(6_501)
+    } }
+}
+
+test "UVC PTZ: a control that the kernel marks as disabled is used if it tells its range, and the log says so once" {
+    provide { UvcMemory } {
+        // Pan and tilt, by another program.
+        UvcLab.flag(0, false)
+        UvcLab.flag(1, false)
+        let o = uvc_begin(uv_test_permit(1))?
+        defer freemix.devices.V4l2Door.close(701)
+        for _ in 0..4 { assert uvc_open_turn(mut o)? is .None && o.news.is_none() }
+        let .Some(device) = uvc_open_turn(mut o)? else { assert false; return }
+        assert device.pan.flagged && device.tilt.flagged && device.pan.max == 100 && device.zoom is .Some(z) && !z.flagged
+        assert o.news is .Some(text) && text.contains("input 1") && text.contains("disabled") && text.contains("plugged in again")
+    }
+    provide { UvcMemory } {
+        // Without a range a zoom is not offered, and pan makes no camera.
+        UvcLab.flag(2, true)
+        let device = uv_open(uv_test_permit(1))?
+        assert device.zoom.is_none() && device.focus.is_some() && !device.pan.flagged
+        UvcLab.flag(0, true)
+        assert (try uv_open(uv_test_permit(1))) is .Err(.Controls)
+        assert uvc_loss_text(1, .Controls).contains("plug it in again") && UvcLab.writes().is_empty()
+    }
+}
+
+test "UVC PTZ: the log says once that a camera is not ready, and a zoom that cannot be written is no camera asleep" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        assert freemix.ptz.PtzDesk.open()? == 1
+        ptz_bind_show(core, 0)
+        UvcLab.fault(.ReadOnly)
+        UvcLab.doze(13, 3_500, 0)
+        let o = uvc_begin(uv_test_permit(input))?
+        defer freemix.devices.V4l2Door.close(701)
+        assert uv_wait(mut o, 0, 0)?.is_none()
+        assert o.news.take() is .Some(text) && text.contains("not ready (privacy or standby)")
+        assert uv_wait(mut o, 11, 3_501)?.is_none() && o.news.is_none()
+        let .Some(device) = uv_wait(mut o, 3_511, 4_101)? else { assert false; return }
+        assert device.zoom.is_none() && device.focus.is_some() && o.news.is_none()
+        freemix.ptz.PtzDesk.close(4_102)
+    } }
+}
+
+test "UVC PTZ: a camera whose selector is not ready is kept without a place, and one whose selector fails is lost" {
+    for code in [13i32, 16, 66] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            UvcLab.selector(code)
+            assert !uv_run(mut run, device, 211, 5_201)?
+            assert uv_unready(core, 5_202) && ph_look(core, 5_202) is .Some(row) && row.state == .Connecting && row.position.is_none()
+            assert uv_refusal(core, 5_203, .NotReady)
+            UvcLab.selector(0)
+            assert uv_run(mut run, device, 5_211, 5_601)?
+            assert ph_look(core, 5_602) is .Some(row) && row.state == .Ready && row.last.is_none()
+            UvcLab.selector(5)
+            assert (try uv_run(mut run, device, 5_611, 5_801)) is .Err(.Unknown)
+            assert UvcLab.writes().is_empty()
+            freemix.ptz.PtzDesk.close(5_802)
+        } }
+    }
+}
+
+test "UVC PTZ: a camera that opens and then tells no place before its first look is kept, and is ready once it does" {
+    for code in [13i32, 16, 66] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            assert freemix.ptz.PtzDesk.open()? == 1
+            ptz_bind_show(core, 0)
+            let device = uv_open(uv_test_permit(input))?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            UvcLab.unready(code, true)
+            let run = UvcRun {}
+            assert !uv_run(mut run, device, 1, 3_001)?
+            assert uv_unready(core, 3_002) && ph_look(core, 3_002) is .Some(row) && row.state == .Connecting && row.position.is_none()
+            assert uv_refusal(core, 3_003, .NotReady)
+            UvcLab.fault(.None)
+            assert uv_run(mut run, device, 3_011, 3_401)? && UvcLab.writes().is_empty()
+            assert ph_look(core, 3_402) is .Some(row) && row.state == .Ready && row.last.is_none()
+            freemix.ptz.PtzDesk.close(3_403)
+        } }
+    }
+}
+
+/// To another place of the lens alone.
+priv fn uv_zoom(core: freemix.control.ControlCore, now: u64, zoom: i32) -> bool needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk } {
+    let .Some(row) = ph_look(core, now) else { return false }
+    uv_order(core, now, .Place { target: row.target(5), pan: 0, tilt: 0, zoom: .Some(zoom) })
+}
+
+test "UVC PTZ: a camera that falls asleep in the middle of a step is asked once more before it counts as lost" {
+    for sleeps in [true, false] {
+        let core = ph_core()
+        let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+        provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+            let run = UvcRun {}
+            let device = uv_ready(mut run, core, input)?
+            defer freemix.devices.V4l2Door.close(device.fd)
+            // A step of two units, and the lens does not move.
+            UvcLab.fault(.Stuck)
+            assert uv_zoom(core, 210, 160) && !uv_run(mut run, device, 211, 601)?
+            assert UvcLab.writes() == [(UV_ZOOM, 152i32)].to_vec()
+            if !sleeps {
+                assert !uv_run(mut run, device, 611, 1_001)?
+                assert UvcLab.writes() == [(UV_ZOOM, 152i32), (UV_ZOOM, 152)].to_vec()
+                assert (try uv_run(mut run, device, 1_011, 1_011)) is .Err(.Unknown)
+                freemix.ptz.PtzDesk.close(1_012)
+                return
+            }
+            // Its readings go on. The order ends after fifty turns.
+            UvcLab.unready(13, false)
+            assert !uv_run(mut run, device, 611, 2_561)?
+            assert ph_look(core, 2_562) is .Some(row) && row.state == .Ready && row.held
+            assert !uv_run(mut run, device, 2_571, 2_571)?
+            assert uv_unready(core, 2_572) && ph_look(core, 2_572) is .Some(row) && !row.held
+            assert uv_run(mut run, device, 2_581, 3_001)?
+            // Awake it may fall short once again.
+            UvcLab.fault(.Stuck)
+            assert uv_zoom(core, 3_010, 152) && !uv_run(mut run, device, 3_011, 3_401)?
+            UvcLab.fault(.None)
+            assert uv_run(mut run, device, 3_411, 4_401)?
+            assert UvcLab.writes() == [(UV_ZOOM, 152i32), (UV_ZOOM, 152), (UV_ZOOM, 152)].to_vec()
+            assert ph_look(core, 4_402) is .Some(row) && row.last.is_none() && row.position is .Some(p) && p.zoom == .Some(152)
+            freemix.ptz.PtzDesk.close(4_403)
+        } }
+    }
+}

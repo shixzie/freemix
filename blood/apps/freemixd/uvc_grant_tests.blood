@@ -36,14 +36,14 @@ test "UVC PTZ: a denied, relabelled, redirected or disabled device never gets a 
     provide { UvcMemory } {
         let permit = uv_test_permit(1)
         UvcLab.fault(.Denied)
-        assert (try open_uvc(permit)) is .Err(.Unavailable)
+        assert (try uv_open(permit)) is .Err(.Unavailable)
         for bad in [UvcFault.Sibling, .Bus, .Label, .Input] {
             UvcLab.fault(bad)
-            assert (try open_uvc(permit)) is .Err(.Identity)
+            assert (try uv_open(permit)) is .Err(.Identity)
         }
         for bad in [UvcFault.Disabled, .BadId] {
             UvcLab.fault(bad)
-            assert (try open_uvc(permit)) is .Err(.Controls)
+            assert (try uv_open(permit)) is .Err(.Controls)
         }
         assert UvcLab.counts().0 == 6 && UvcLab.counts().1 == 6 && UvcLab.writes().is_empty()
     }
@@ -53,8 +53,8 @@ test "UVC PTZ: a camera opens with the flags of the kernel driver before and sin
     provide { UvcMemory } {
         for kernel in [UvcFault.Before617, .None] {
             UvcLab.fault(kernel)
-            let device = open_uvc(uv_test_permit(1))?
-            assert device.pan.step == 3600 && device.pan.max == 100 && device.zoom.is_some() && device.focus.is_some() && device.mode.is_some()
+            let device = uv_open(uv_test_permit(1))?
+            assert !device.pan.flagged && device.pan.step == 3600 && device.pan.max == 100 && device.zoom.is_some() && device.focus.is_some() && device.mode.is_some()
             freemix.devices.V4l2Door.close(device.fd)
         }
         assert UvcLab.counts().1 == 2 && UvcLab.writes().is_empty()

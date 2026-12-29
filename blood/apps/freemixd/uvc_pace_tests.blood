@@ -171,7 +171,7 @@ test "UVC PTZ: a sensor that flickers by one unit rests" {
 
 test "UVC PTZ: a rounded order that is read back at once is no motor, and one place on the way is" {
     provide { UvcMemory } {
-        let device = open_uvc(uv_test_permit(1))?
+        let device = uv_open(uv_test_permit(1))?
         defer freemix.devices.V4l2Door.close(device.fd)
         // 0.4 of a degree was ordered.
         let rounded = UvcPace { ordered: true, from: 0, to: 1440 }

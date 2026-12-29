@@ -47,3 +47,27 @@ test "UVC PTZ: a camera that is not ready loses its order and not its grant, and
     uvc_watch(mut desk.cameras[0], 1801)
     assert ur_row(desk).state == .Lost && ur_row(desk).last == .Some("uvc_outcome_unknown")
 }
+
+test "UVC PTZ: a camera that is not ready from the start says so, takes no order, is asked nothing while its input is closed and holds up no end" {
+    let desk = PtzDeskState.new(5, [PtzGrant { input: 3, endpoint: .Uvc(7), presets: 0 }])
+    let row = PtzInput { input: 3, generation: 6 }
+    assert uvc_request(mut desk, 3, 1).is_none()
+    ptz_bind(mut desk, [row], .None, 2)
+    let .Some(first) = uvc_request(mut desk, 3, 3) else { assert false; return }
+    uvc_unready(mut desk, 3, first.ticket, true, 3)
+    uvc_watch(mut desk.cameras[0], 60_000)
+    assert ur_row(desk).state == .Connecting && ur_row(desk).last == .Some("uvc_not_ready") && !ur_row(desk).resting
+    assert ur_goto(mut desk, 4, 60_001) == .Some(.NotReady) && ptz_calm(desk.cameras[0])
+    ptz_bind(mut desk, [], .None, 60_002)
+    assert uvc_request(mut desk, 3, 60_003).is_none()
+    ptz_bind(mut desk, [row], .None, 60_004)
+    let .Some(again) = uvc_request(mut desk, 3, 60_005) else { assert false; return }
+    uvc_observed(mut desk, 3, again.ticket, .Ok(ur_seen(0)), 60_010)
+    assert ur_row(desk).state == .Ready && ur_row(desk).last.is_none()
+    // From now on an order may be under way, also when the input closes.
+    assert ur_goto(mut desk, 4, 60_020).is_none() && !ptz_calm(desk.cameras[0])
+    ptz_bind(mut desk, [], .None, 60_021)
+    assert uvc_request(mut desk, 3, 60_022) is .Some(stop) && stop.motion == .Stop
+    uvc_lost(mut desk.cameras[0], .Unknown)
+    assert !ptz_calm(desk.cameras[0])
+}

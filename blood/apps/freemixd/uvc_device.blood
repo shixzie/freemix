@@ -30,49 +30,16 @@ priv struct UvcLook { here: UvcSample, raw: UvcSample }
 @derive(Copy, Eq)
 priv enum UvcWrite { Done, Replaced, Late, Busy, Refused }
 
-priv fn uvc_check_input(fd: i32) needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+/// False: not ready. The kernel passes this question on to a camera with a
+/// selector of its own.
+priv fn uvc_check_input(fd: i32) -> bool needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let active = freemix.io.v4l2_body(freemix.io.V4L2_G_INPUT)
-    freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_INPUT, mut active) catch { _ => fail freemix.ptz.UvcLoss.Unknown }
+    if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_INPUT, mut active)) is .Err(e) {
+        if uvc_not_ready(e.code) { return false }
+        fail .Unknown
+    }
     if std.bytes.load_u32_le(active, 0) != 0 { fail .Identity }
-}
-
-priv fn uvc_range(fd: i32, c: freemix.io.V4l2Control) -> Option<freemix.io.V4l2Range>
-    needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
-    let body = freemix.io.v4l2_query_control(c)
-    if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCTRL, mut body)) is .Err(e) {
-        if e.code == 22 || e.code == 25 { return .None }
-        fail .Unavailable
-    }
-    let .Some(r) = freemix.io.v4l2_control_range(c, body) else { return .None }
-    // A pan or tilt step above one degree is too coarse for this driver.
-    if c is .Pan | .Tilt {
-        if r.min < -32768 || r.max > 32767 || r.step > 3600 { return .None }
-    } else if r.min < 0 || r.max > 65535 { return .None }
-    .Some(r)
-}
-
-priv fn uvc_identify(permit: UvcPermit, fd: i32) -> UvcDevice
-    needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
-    let caps = freemix.io.v4l2_body(freemix.io.V4L2_QUERYCAP)
-    freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCAP, mut caps) catch { _ => fail freemix.ptz.UvcLoss.Identity }
-    let .Some(id) = freemix.io.v4l2_uvc_identity(caps) else { fail .Identity }
-    if permit.bus != id.bus || (permit.card is .Some(label) && label != id.card) { fail .Identity }
-    uvc_check_input(fd)?
-    let .Some(pan) = uvc_range(fd, .Pan)? else { fail .Controls }
-    let .Some(tilt) = uvc_range(fd, .Tilt)? else { fail .Controls }
-    let zoom = uvc_range(fd, .Zoom)?
-    let focus = uvc_range(fd, .Focus)?
-    let mode: Option<freemix.io.V4l2Range> = if focus.is_some() { uvc_range(fd, .AutoFocus)? } else { .None }
-    if mode.is_none() && focus is .Some(r) && r.inactive { focus = .None }
-    UvcDevice { input: permit.input, fd, pan, tilt, zoom, focus, mode }
-}
-
-priv fn open_uvc(permit: UvcPermit) -> UvcDevice needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
-    let fd = freemix.devices.V4l2Door.open("/dev/video${permit.node}") catch { _ => fail freemix.ptz.UvcLoss.Unavailable }
-    match (try uvc_identify(permit, fd)) {
-        .Ok(device) => device
-        .Err(e) => { freemix.devices.V4l2Door.close(fd); fail e }
-    }
+    true
 }
 
 /// The camera stalled the request and named a state that passes, so nothing

@@ -167,3 +167,15 @@ test "vmix compat: a TCP conversation is answered byte for byte" {
         }
     }
 }
+
+test "vmix: a camera in standby is not ready, and any other that takes no order does not answer" {
+    let row = freemix.protocol.PtzDeskCamera { input: freemix.protocol.WireInputId { value: 1 }, generation: 1, epoch: 1, serial: 0, state: .Connecting,
+        resting: false, held: false, yours: false, recalling: .None, presets: 0, position: .None, last: .Some(freemix.protocol.PTZ_NOT_READY) }
+    assert vmix_camera_away(row, false) == "the PTZ camera is not ready: privacy or standby"
+    assert vmix_camera_away(row, true) == "the PTZ camera is not answering"
+    row.last = .None
+    assert vmix_camera_away(row, false) == "the PTZ camera is not answering"
+    row.state = .Lost
+    row.last = .Some("uvc_outcome_unknown")
+    assert vmix_camera_away(row, false) == "the PTZ camera is not answering"
+}

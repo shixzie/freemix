@@ -99,7 +99,7 @@ pub fn PtzFault.message(f: PtzFault) -> str {
         .NotGranted => "this input was not granted a PTZ camera at launch",
         .Unbound => "the input this PTZ camera was granted to is closed or was replaced",
         .Stale => "the PTZ camera has stopped or changed; read the status again",
-        .Busy => "another operator is moving this PTZ camera",
+        .Busy => "another operator or desk is moving this PTZ camera",
         .Working => "the PTZ camera is still busy with its last order",
         .Offline => "the PTZ camera is not answering",
         .NotReady => "the PTZ camera is not ready: privacy or standby",
