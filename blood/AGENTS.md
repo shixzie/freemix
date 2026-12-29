@@ -119,6 +119,7 @@ Package {
 - Special external deps (exact fields required or authority check rejects you):
   - `http`: `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`
   - `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }`
+  - `tls.io`: `Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }`
   - `log`: `Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }`
   - `image`: `Dep { name: "image", source: .Blood, allow_ffi: true }`
   - `schedule`: avoid direct dependency (use `std.tasks` and `with_timeout` from `std` instead). If truly required: `Dep { name: "schedule", source: .Blood, caps: [.Clock] }` — and do not combine with `http`'s `via` grant issues (prefer no direct `schedule`).
