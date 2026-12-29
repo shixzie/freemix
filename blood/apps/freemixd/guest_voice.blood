@@ -29,10 +29,7 @@ priv fn guest_voice_queue(base: freemix.audio.SourceSyncConfig, hold: u64) -> fr
     config.target_fill_frames = hold
     config.max_fill_frames = freemix.guest.media_voice_most(hold)
     config.capacity_frames = config.max_fill_frames
-    let voice = output_side(config)?
-    // It is always read a little beside its samples, and a voice needs its treble.
-    voice.read_curved()
-    move voice
+    output_side(config)?
 }
 
 /// What a link asks for has to be there after a tick took its part, or a show

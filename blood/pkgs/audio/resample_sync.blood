@@ -374,9 +374,6 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     }
 }
 
-/// Does nothing: every queue has the reader that a voice needs. The guests' queue in `apps/freemixd` still asks for it.
-pub fn SourceSyncState.read_curved(s: SourceSyncState) {}
-
 /// The oldest `count` samples of a queue with one channel, for its reader.
 priv fn ring_give(r: AudioRing, count: u64, mut reader: SoundReader) {
     let at = ring_read_pos(r)
