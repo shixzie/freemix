@@ -84,3 +84,183 @@ test "used numbers: a thousand inputs cost a command little" {
     let middle = times[times.len() / 2]
     if middle > 200 { std.test.fail_msg("${middle} us for one command in the middle of 100, quickest ${times[0]}, slowest ${times[times.len() - 1]}") }
 }
+
+// ---- the same again, written as plainly as it can be, to judge the quick way by
+
+priv fn usp_spans(numbers: Vec<u64>) -> Vec<freemix.model.IdSpan> {
+    let sorted = numbers.clone()
+    sorted.sort()
+    let out: Vec<freemix.model.IdSpan> = []
+    for id in sorted {
+        if out.is_empty() || id > out[out.len() - 1].to + 1 { out.push(freemix.model.IdSpan { from: id, to: id }) } else { out[out.len() - 1].to = id }
+    }
+    out
+}
+
+priv fn usp_numbers(spans: Vec<freemix.model.IdSpan>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in spans { for id in s.from..=s.to { out.push(id) } }
+    out
+}
+
+priv fn usp_with(spans: Vec<freemix.model.IdSpan>, more: Vec<u64>) -> Vec<freemix.model.IdSpan> {
+    let all = usp_numbers(spans)
+    for id in more { if !all.contains(id) { all.push(id) } }
+    usp_spans(all)
+}
+
+priv fn usp_layers(show: ShowState, scene: u64) -> Vec<u64> {
+    for row in show.scenes { if row.id.value == scene { return row.layers.map { layer => layer.id.value } } }
+    []
+}
+
+priv fn usp_note(mut marks: freemix.model.IdMarks, show: ShowState) {
+    marks.inputs = usp_with(marks.inputs, show.inputs.map { row => row.id.value })
+    for scene in show.scenes {
+        if scene.layers.is_empty() { continue }
+        let known = false
+        for row in mut marks.layers { if row.owner == scene.id.value { known = true; row.used = usp_with(row.used, usp_layers(show, scene.id.value)) } }
+        if !known { marks.layers.push(freemix.model.OwnedIds { owner: scene.id.value, used: usp_with([], usp_layers(show, scene.id.value)) }) }
+    }
+}
+
+/// How the refusal of the step from `was` to `now` begins, "" for none.
+priv fn usp_refused(marks: freemix.model.IdMarks, was: ShowState, now: ShowState) -> str {
+    let used = usp_numbers(marks.inputs)
+    for row in now.inputs { if !was.has_input(row.id) && used.contains(row.id.value) { return "input ${row.id.value} was removed" } }
+    for scene in now.scenes {
+        let old = usp_layers(was, scene.id.value)
+        for row in marks.layers {
+            if row.owner != scene.id.value { continue }
+            for layer in scene.layers { if !old.contains(layer.id.value) && usp_numbers(row.used).contains(layer.id.value) { return "layer ${layer.id.value} was removed" } }
+        }
+    }
+    ""
+}
+
+priv fn usp_saved(marks: freemix.model.IdMarks, show: ShowState) -> freemix.model.IdMarks {
+    let out = freemix.model.IdMarks {}
+    let here = show.inputs.map { row => row.id.value }
+    if usp_with(marks.inputs, here) != usp_spans(here) { out.inputs = usp_with(marks.inputs, here) }
+    for row in marks.layers {
+        if (show.scenes.any { scene => scene.id.value == row.owner }) && row.used != usp_spans(usp_layers(show, row.owner)) { out.layers.push(row.clone()) }
+    }
+    out
+}
+
+test "used numbers: whatever comes and goes, the show remembers, refuses and saves what the plain way does" {
+    let show = ShowState.demo()
+    let sample = show.inputs[0].clone()
+    let marks = freemix.model.IdMarks {}
+    note_picked(mut show, picked_ids(show))
+    usp_note(mut marks, show)
+    let nothing = freemix.model.IdMarks {}
+    let seed: u64 = 7
+    let scenes: u64 = 0
+    let inputs_refused: u64 = 0
+    let layers_refused: u64 = 0
+    let saved_some: u64 = 0
+    for turn in 0..3_000u64 {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        let pick = seed >> 8
+        let was = show.clone()
+        let next = show.clone()
+        let at = if next.scenes.is_empty() { 0 } else { (pick / 7) % next.scenes.len() }
+        match pick % 7 {
+            0 => {
+                let id = 1 + (pick / 7) % 300
+                if !next.has_input(tee_in(id)) { next.inputs.push(ShowInput { id: tee_in(id), ..sample.clone() }) }
+            },
+            1 => if next.inputs.len() > 1 { let _ = next.inputs.try_remove((pick / 7) % next.inputs.len()) },
+            // A new scene never has an old number. It stands first, so the numbers are not in order.
+            2 => if next.scenes.len() < 6 {
+                scenes += 1
+                let layers: Vec<freemix.model.Layer> = []
+                if scenes % 3 != 0 { layers.push(ld_layer(4, .Input { id: input1() })) }
+                let _ = try next.scenes.insert(0, freemix.model.Scene { id: ld_scene(scenes), name: "S", layers })
+            },
+            3 => if (pick / 7) % 4 == 0 && !next.scenes.is_empty() { let _ = next.scenes.try_remove(at) },
+            4 => if !next.scenes.is_empty() && !next.scenes[at].layers.is_empty() { let _ = next.scenes[at].layers.try_remove((pick / 49) % next.scenes[at].layers.len()) },
+            _ => if !next.scenes.is_empty() {
+                let id = 1 + (pick / 49) % 20
+                if !usp_layers(next, next.scenes[at].id.value).contains(id) { next.scenes[at].layers.push(ld_layer(id, .Input { id: input1() })) }
+            },
+        }
+        let settled = settle_picked_ids(mut next, picked_ids(was), false)
+        let wanted = usp_refused(marks, was, next)
+        let said = match settled { .Ok(_) => "", .Err(why) => why.message.clone() }
+        std.test.assert_eq("turn ${turn}: refused with '${said}', wanted '${wanted}'", if wanted.is_empty() { said.is_empty() } else { said.starts_with(wanted) }, true)
+        if !wanted.is_empty() {
+            // A refused command leaves the show as it was.
+            if wanted.starts_with("input") { inputs_refused += 1 } else { layers_refused += 1 }
+            continue
+        }
+        usp_note(mut marks, next)
+        std.test.assert_eq("turn ${turn}: the inputs' numbers", next.id_marks.inputs, marks.inputs)
+        std.test.assert_eq("turn ${turn}: the layers' numbers", next.id_marks.layers, marks.layers)
+        let saved = freemix.model.IdMarks {}
+        save_picked_ids(next, mut saved)
+        std.test.assert_eq("turn ${turn}: what is saved", saved, usp_saved(marks, next))
+        if saved != nothing { saved_some += 1 }
+        show = next
+    }
+    // Not a word about it if none of this ever happened.
+    std.test.assert_eq("refused inputs ${inputs_refused}, refused layers ${layers_refused}, saves with something in them ${saved_some}, scenes ${scenes}: enough of each",
+        inputs_refused > 50 && layers_refused > 50 && saved_some > 50 && scenes > 50, true)
+}
+
+test "used numbers: an input that no command brought is remembered when a command takes it away" {
+    let show = ShowState.demo()
+    let without = show.clone()
+    let _ = without.inputs.try_remove(3)
+    assert settle_picked_ids(mut without, picked_ids(show), false).is_ok()
+    let again = without.clone()
+    again.inputs.push(show.inputs[3].clone())
+    let said = match settle_picked_ids(mut again, picked_ids(without), false) { .Ok(_) => "", .Err(why) => why.message.clone() }
+    std.test.assert_eq("the refusal", said, "input 4 was removed and its number is not used again; 5 is free")
+}
+
+test "used numbers: the highest item of a list only rises, and each list has its own" {
+    let show = ShowState.demo()
+    note_picked(mut show, PickedIds { items: [(2, 5), (1, 9)] })
+    note_picked(mut show, PickedIds { items: [(1, 3), (2, 8), (4, 1)] })
+    std.test.assert_eq("the tops", show.id_marks.items.map { row => (row.owner, row.top) }, [(2u64, 8u64), (1, 9), (4, 1)].to_vec())
+}
+
+/// The middle one of 20 times, in microseconds.
+priv fn usp_middle(times: Vec<u64>) -> u64 {
+    let sorted = times.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+test "used numbers: in a full show, one layer more and what every command saves cost no walk for each scene" {
+    let show = ShowState.demo()
+    let row = show.inputs[0].clone()
+    for id in 5..=MAX_SHOW_INPUTS { show.inputs.push(ShowInput { id: tee_in(id * 2), ..row.clone() }) }
+    for id in 1..=MAX_SHOW_SCENES {
+        let layers: Vec<freemix.model.Layer> = []
+        for n in 1..=64u64 { layers.push(ld_layer(n, .Input { id: input1() })) }
+        show.scenes.push(freemix.model.Scene { id: ld_scene(id), name: "S${id}", layers })
+    }
+    note_picked(mut show, picked_ids(show))
+    let was = picked_ids(show)
+    let more = show.clone()
+    more.scenes[100].layers.push(ld_layer(65, .Input { id: input1() }))
+    let adds: Vec<u64> = []
+    let saves: Vec<u64> = []
+    for _ in 0..20u64 {
+        let work = more.clone()
+        let start = std.perf.now_ns()
+        assert settle_picked_ids(mut work, was, false).is_ok()
+        adds.push((std.perf.now_ns() - start) / 1_000)
+        std.test.assert_eq("the new layer is remembered", work.id_marks.layers[100].used, [freemix.model.IdSpan { from: 1, to: 65 }].to_vec())
+        let saved = freemix.model.IdMarks {}
+        let begin = std.perf.now_ns()
+        save_picked_ids(show, mut saved)
+        saves.push((std.perf.now_ns() - begin) / 1_000)
+    }
+    // 16,384 layers. A walk through all of them for each of the 256 scenes is 4 million steps, some 18 ms.
+    let (add, save) = (usp_middle(adds), usp_middle(saves))
+    if add > 5_000 || save > 5_000 { std.test.fail_msg("one layer more ${add} us, saving ${save} us, each in the middle of 20: at most 5000") }
+}
