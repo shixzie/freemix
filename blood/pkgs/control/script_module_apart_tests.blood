@@ -1,0 +1,157 @@
+namespace freemix.control
+
+// Modules on a disk that can hold a call for as long as it likes. `sw_`, `sp_`, `se_`, `jf_`, `pc_` and `itr_` are in other tests.
+
+/// Counts every call that touches the file of a module.
+priv layer WatchedAssets: freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence, AssetReads } {
+    fn load_asset(root: str, hash: str) -> Vec<u8> fails { freemix.persistence.PersistenceError } {
+        let _ = AssetReads.next()
+        freemix.persistence.ProjectPersistence.load_asset(root, hash)?
+    }
+    fn repair_asset(root: str, bytes: Vec<u8>) -> freemix.persistence.AssetRef fails { freemix.persistence.PersistenceError } {
+        let _ = AssetReads.next()
+        freemix.persistence.ProjectPersistence.repair_asset(root, bytes)?
+    }
+    ..
+}
+
+/// What a worker of the host does with the modules that the show asks for. How many there were.
+priv fn sma_serve(mut core: ControlCore) -> u64 needs { std.sys.Fs } {
+    let .Some(work) = core.script_disk_work() else { return 0 }
+    for sha256 in work.modules { core.take_module(read_script_module(SW_ROOT, sha256)) }
+    work.modules.len()
+}
+
+test "modules apart: in a running show no call touches the file of a module, and each gets what it asked for all the same" {
+    for apart in [false, true] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+            let first = sw_core()?
+            let source = sw_send(mut first, WASM_CUTTER)?
+            let digest = sw_digest(sw_bytes(WASM_CUTTER))
+            assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+            provide { WatchedAssets } {
+                let core = recover_control_core(sw_config(), SW_ROOT)?
+                // The opening itself reads: no picture waits for it.
+                assert AssetReads.seen() == 1 && sw_issue(mut core, 1)? == ""
+                if apart { core.leave_modules_to_host() }
+                let base = AssetReads.seen()
+                let _ = sp_tick(mut core, 1)
+
+                // An edit brings a script back whose module has been let go.
+                core.script_modules.loaded = []
+                assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: tk_input(3) })? == "accepted"
+                assert sw_issue(mut core, 1)? == if apart { "script_module_unread" } else { "" }
+                assert sma_serve(mut core) == if apart { 1u64 } else { 0u64 }
+                assert sw_issue(mut core, 1)? == "" && core.script_modules.index(digest).is_some() && sma_serve(mut core) == 0
+
+                // A script is saved whose module lies in the project and is not at hand.
+                core.script_modules.loaded = []
+                core.script_files.sent = .None
+                let admin = pc_caller(.Admin)
+                let save = itr_cmd(core, "save", itr_script(source))
+                let .Some(trial) = core.input_trial(admin, .Command(save)) else { assert false; return }
+                let .Script { module, wanted, .. } = trial.input else { assert false; return }
+                assert module.is_empty() == apart && wanted == if apart { .Some(digest.clone()) } else { .None }
+                if apart {
+                    // Without the host's answer it is refused, and may be sent again.
+                    assert control_submit_at(mut core, admin, itr_cmd(core, "early", itr_script(source)), 1)? is
+                        .Rejected { code: "unavailable", retryable: true, message, .. } && message.contains("still being read")
+                    core.take_module(read_script_module(SW_ROOT, digest))
+                }
+                assert control_submit_at(mut core, admin, itr_cmd(core, "save", itr_script(source)), 1)? is .Accepted { .. }
+
+                // A client reads the file in pieces.
+                core.script_files.sent = .None
+                let ask = core.input_trial(admin, .ScriptDeskRequest(sw_read(0, 1)))
+                assert ask == if apart { .Some(InputTrial { about: "read", input: .Stored { sha256: digest.clone() } }) } else { .None }
+                if apart {
+                    assert sw_ask(mut core, .Admin, sw_read(0, 1))?.is_none()
+                    core.take_module(read_script_module(SW_ROOT, digest))
+                    // The other pieces come from the same reading.
+                    assert core.input_trial(admin, .ScriptDeskRequest(sw_read(100, 1))) == .None
+                }
+                assert sw_ask(mut core, .Admin, sw_read(100, 1))? is .Some(.Bytes { piece }) && piece.offset == 100 && piece.data.len() > 0 && piece.sha256 == digest
+
+                // A module arrives. The host has put it into the project before the last piece gets here, or it is not taken.
+                if apart {
+                    let said = sw_send(mut core, WASM_SPIN)?
+                    assert said == "the project folder did not take the module; send the last piece again" && core.script_files.uploads.len() == 1
+                    core.offer_stored_module(.Some(sw_digest(sw_bytes(WASM_SPIN))))
+                }
+                assert sw_send(mut core, WASM_SPIN)?.contains("freemix-wasm")
+
+                assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+                let _ = sp_tick(mut core, 2)
+                assert sw_program(core) == 2
+                // The count is worth something: without the host's workers there are such calls.
+                if apart { std.test.assert_eq("calls that touched a file", AssetReads.seen(), base) } else { assert AssetReads.seen() >= base + 4 }
+            }
+        }
+    }
+}
+
+test "modules apart: a file that the host has not read yet is asked for once, and a disk that fails ten times is left alone" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, sw_send(mut core, WASM_CUTTER)?))? == "accepted"
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        core.leave_modules_to_host()
+        core.script_modules.loaded = []
+        assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: tk_input(3) })? == "accepted"
+        assert core.script_disk_work() is .Some(work) && work.modules == [digest.clone()]
+        // The disk stands still. Whoever looks, runs or tries the script is told why, and nothing is asked for again.
+        for second in 1..=100u64 {
+            let _ = tick_control_in_place(mut core, second, second * 1_000)
+            assert sw_issue(mut core, 1)? == "script_module_unread"
+            if core.script_disk_work() is .Some(more) { assert more.modules.is_empty() }
+        }
+        let report = tr_whole(mut core, .Operator, 1, 0)?
+        assert report.state == "failed" && report.issue == .Some("script_module_unread")
+        assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = tick_control(mut core, 101, 101_000)
+        let log = sw_log(mut core, 1)?
+        assert log[log.len() - 1] == "failed script_failed:refused:1:1: its module is still being read from the project folder"
+        // It answers with a failure, each time.
+        let asked: u64 = 1
+        core.take_module(ModuleRead { sha256: digest.clone(), found: .Unread })
+        for second in 102..=900u64 {
+            let _ = tick_control_in_place(mut core, second, second * 1_000)
+            assert sw_issue(mut core, 1)? == "script_module_unread"
+            if core.script_disk_work() is .Some(work) {
+                for sha256 in work.modules {
+                    asked += 1
+                    core.take_module(ModuleRead { sha256: sha256.clone(), found: .Unread })
+                }
+            }
+        }
+        std.test.assert_eq("asked for", asked, MAX_MODULE_READS)
+        // One that the show has not named, or that nobody checked, is not taken from anybody.
+        core.script_files.checked = .Some([])
+        core.take_module(read_script_module(SW_ROOT, digest))
+        assert core.script_modules.index(digest).is_none()
+    }
+}
+
+test "modules apart: what the disk did not give at the check is unread, a folder stands for all in it, and nothing reads them" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        let other: str = if digest.starts_with("00") { "01" } else { "00" }
+        let none: Vec<str> = []
+        let damaged: Vec<str> = [digest.clone()]
+        for (start, bad, issue, code) in [(digest.clone(), none.clone(), "script_module_unread", "unavailable"), (digest[0..2].clone(), none.clone(), "script_module_unread", "unavailable"),
+            ("", none.clone(), "script_module_unread", "unavailable"), (other.clone(), none.clone(), "script_module_missing", "not_found"), (other.clone(), damaged, "script_module_damaged", "not_found")] {
+            provide { WatchedAssets } {
+                let config = sw_config().with_checked_modules(.Some(none.clone())).with_unread_modules([start.clone()]).with_damaged_modules(bad)
+                let core = recover_control_core(config, SW_ROOT)?
+                std.test.assert_eq_str("starts with '${start}'", sw_issue(mut core, 1)?, issue)
+                std.test.assert_eq_str("saved again", sw_do(mut core, .Admin, "again", sw_set(2, source))?, "${code}:source:${issue}")
+                let next = open_control_project(core, SW_ROOT)?
+                std.test.assert_eq_str("opened again", sw_issue(mut next, 1)?, issue)
+            }
+        }
+        assert AssetReads.seen() == 0
+    }
+}

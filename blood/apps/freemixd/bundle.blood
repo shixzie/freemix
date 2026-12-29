@@ -131,4 +131,5 @@ pub fn control_config_for(
         .with_project(project)
         .with_checked_modules(.Some(options.checked_modules.clone()))
         .with_damaged_modules(options.damaged_modules)
+        .with_unread_modules(options.unread_modules)
 }

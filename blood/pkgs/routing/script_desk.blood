@@ -401,7 +401,7 @@ pub fn script_board_text(msg: freemix.protocol.ScriptDeskMessage) -> str {
             let out = ""
             for row in rows {
                 out.push(script_board_row_text(row, msg.frame))
-                if row.held.is_some() { out.push("    held since a restart; look at it with: script show ${row.script}\n") }
+                if row.held.is_some() { out.push("    held after a restart or a disk failure; look at it with: script show ${row.script}\n") }
             }
             out
         },

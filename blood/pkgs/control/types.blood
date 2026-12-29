@@ -84,6 +84,9 @@ pub struct ControlConfig {
     pub checked_modules: Option<Vec<str>> = .None
     /// Modules that the host found damaged when it read the project for that child. They are not read again to say so.
     pub damaged_modules: Vec<str> = []
+    /// How the digests begin of the files that the disk did not give then, or for which the child had no room. A folder that
+    /// could not be listed stands for all that it can hold.
+    pub unread_modules: Vec<str> = []
 }
 
 pub fn ControlConfig.default_server() -> freemix.protocol.ServerIdentity {
@@ -130,6 +133,12 @@ pub fn ControlConfig.with_checked_modules(config: ControlConfig, modules: Option
 pub fn ControlConfig.with_damaged_modules(config: ControlConfig, modules: Vec<str>) -> ControlConfig {
     let out = config.clone()
     out.damaged_modules = modules.clone()
+    out
+}
+
+pub fn ControlConfig.with_unread_modules(config: ControlConfig, starts: Vec<str>) -> ControlConfig {
+    let out = config.clone()
+    out.unread_modules = starts.clone()
     out
 }
 
@@ -288,7 +297,7 @@ pub fn ControlCore.new(
         checkpoint_interval_commits: config.checkpoint_interval_commits,
         checkpoint_interval_ms: config.checkpoint_interval_ms,
         autosave_retain: config.autosave_retain,
-        script_files: ScriptFiles { checked: config.checked_modules.clone(), damaged: config.damaged_modules.clone() },
+        script_files: ScriptFiles { checked: config.checked_modules.clone(), damaged: config.damaged_modules.clone(), unread: config.unread_modules.clone() },
     }
 }
 

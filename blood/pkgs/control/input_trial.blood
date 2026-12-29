@@ -11,8 +11,10 @@ pub enum TrialInput {
     Playlist { text: str }
     Module { bytes: Vec<u8> }
     /// The text of a script. `module` is the file it stands for, if saving the script would read that file:
-    /// any import can have put it into the project.
-    Script { source: str, module: Vec<u8> }
+    /// any import can have put it into the project. If the host reads the modules it is `wanted`, and `module` is empty.
+    Script { source: str, module: Vec<u8>, wanted: Option<str> }
+    /// Nothing to try, only the file of a module to read before the request can be answered.
+    Stored { sha256: str }
 }
 
 @derive(Eq)
@@ -62,7 +64,7 @@ pub fn ControlCore.input_trial(core: ControlCore, caller: freemix.ingress.Caller
                 },
                 .SetScript { spec, .. } if freemix.protocol.script_desk_reads_text(caller.role, caller.web) => {
                     if !freemix.script.script_source_is_valid(spec.source) { return .None }
-                    TrialInput.Script { source: spec.source.clone(), module: unread_module(core, spec.source) }
+                    TrialInput.Script { source: spec.source.clone(), module: unread_module(core, spec.source), wanted: module_to_try(core, spec.source) }
                 },
                 _ => return .None,
             }
@@ -71,9 +73,12 @@ pub fn ControlCore.input_trial(core: ControlCore, caller: freemix.ingress.Caller
             .Some(InputTrial { about, input: move input })
         },
         .ScriptDeskRequest(request) => {
-            let .Some(piece) = request.module else { return .None }
             if !freemix.protocol.script_desk_allows(caller.role, caller.web) ||
                 !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
+            if request.read.is_some() && (try request.validate()).is_ok() {
+                return .Some(InputTrial { about: request.request_id.clone(), input: .Stored { sha256: module_to_send(core, request.script ?? 0)? } })
+            }
+            let .Some(piece) = request.module else { return .None }
             .Some(InputTrial { about: request.request_id.clone(), input: .Module { bytes: whole_module(core.script_files, piece)? } })
         },
         _ => .None,

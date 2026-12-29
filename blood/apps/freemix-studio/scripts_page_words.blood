@@ -70,7 +70,7 @@ priv fn scripts_page_capability(word: str) -> freemix.ui.GuideText {
 /// `idle`, `running`, `waiting`, `held` or why it ended.
 priv fn scripts_page_run(row: freemix.protocol.ScriptDeskRow, frame: u64) -> freemix.ui.GuideText {
     if row.held is .Some(h) {
-        return freemix.ui.guide_count(h.frames_left.to_u64(), "HELD since a restart, with {n} frame of its wait left", "HELD since a restart, with {n} frames of its wait left", "EN ESPERA desde un reinicio, con {n} fotograma de espera pendiente", "EN ESPERA desde un reinicio, con {n} fotogramas de espera pendientes")
+        return freemix.ui.guide_count(h.frames_left.to_u64(), "HELD after a restart or a disk failure, with {n} frame of its wait left", "HELD after a restart or a disk failure, with {n} frames of its wait left", "EN ESPERA tras un reinicio o un fallo del disco, con {n} fotograma de espera pendiente", "EN ESPERA tras un reinicio o un fallo del disco, con {n} fotogramas de espera pendientes")
     }
     match row.run {
         .Waiting { due_frame, .. } => {

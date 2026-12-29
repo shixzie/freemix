@@ -71,9 +71,19 @@ pub struct ScriptHeldRefusal {
     pub issue: ScriptResumeIssue
 }
 
+/// A saved module run whose module is not at hand. Nobody can resume it, and it is not lost: the project goes on naming it, so
+/// that its memory still counts when the module can be read, or is sent again.
+@derive(Eq, Show)
+pub struct ScriptAwaitedRun {
+    pub saved: freemix.model.ScriptRun
+    /// The text that named the module.
+    pub source: str
+}
+
 @derive(Eq, Show)
 pub struct ScriptHeld {
     pub rows: Vec<ScriptHeldRun> = []
+    pub awaited: Vec<ScriptAwaitedRun> = []
     /// Saved runs that were dropped on opening, to tell the operator.
     pub refused: Vec<ScriptHeldRefusal> = []
 }
@@ -245,39 +255,104 @@ pub fn hold_saved_scripts(project: freemix.model.Project, opening: str) -> Scrip
     held
 }
 
+/// The text of the script whose run `row` is, if the project shows that run at a `wait` that a script can have.
+priv fn module_run_text(project: freemix.model.Project, row: freemix.model.ScriptRun) -> Option<str> {
+    let longest = freemix.script.script_limits(project.settings.frame_rate).wait_frames
+    if !project.script_run.runs.contains(row) || row.due_frame <= row.started_frame || row.due_frame - row.started_frame > longest.to_u64() { return .None }
+    for script in project.scripts { if script.id == row.script { return .Some(script.source.clone()) } }
+    .None
+}
+
+/// A held module run as the desk and a resume read it. `left`: what a file says is left of the `wait`. Without it the time up to
+/// the last frame that the project knows of has passed.
+priv fn module_run_held(project: freemix.model.Project, row: freemix.model.ScriptRun, text: str, public_only: bool, waits: u32, left: Option<u32>)
+    -> freemix.model.ScriptResume {
+    let wait = (row.due_frame - row.started_frame).to_u32()
+    let saved = freemix.model.ScriptResume {
+        script: row.script, source_sha256: script_source_digest(text), public_only, wait, left: wait,
+        counting_from: .Some(row.started_frame), path: [], instructions: 0, actions: 0, waits, wait_total: wait,
+    }
+    if left is .Some(frames) {
+        saved.left = std.num.min(frames, wait)
+        saved.counting_from = .None
+    } else { saved.hold(project.playlist.observed_frame) }
+    saved
+}
+
+/// Keeps a saved module run for as long as its module is not at hand. Gives the frames left of the `wait`, or none if the
+/// project does not show that run, or its script no longer names that module.
+pub fn ScriptHeld.await_module(mut held: ScriptHeld, project: freemix.model.Project, modules: ScriptModules, claim: ScriptModuleClaim) -> Option<u32> {
+    let row = claim.row
+    if modules.index(claim.sha256).is_some() || held.index(row.script).is_some() ||
+        (held.awaited.any { run => run.saved.script == row.script }) { return .None }
+    let .Some(text) = module_run_text(project, row) else { return .None }
+    let .Some(wanted) = freemix.script.wasm_reference(text) else { return .None }
+    if wanted.sha256 != claim.sha256 { return .None }
+    let left = module_run_held(project, row, text, claim.public_only, 1u32, claim.left).left
+    held.awaited.push(ScriptAwaitedRun { saved: row, source: text })
+    .Some(left)
+}
+
 /// Holds a module run whose memory was saved, if the project shows that run
 /// at that `wait` and still has the module. `bytes` are not trusted. Gives
 /// the frames left of the `wait`.
 pub fn ScriptHeld.hold_module(mut held: ScriptHeld, project: freemix.model.Project, opening: str, modules: ScriptModules,
     claim: ScriptModuleClaim, bytes: Vec<u8>) -> Option<u32> {
     let row = claim.row
-    if !project.script_run.runs.contains(row) || held.index(row.script).is_some() { return .None }
-    let source: Option<str> = .None
-    for script in project.scripts { if script.id == row.script { source = .Some(script.source.clone()) } }
-    let .Some(text) = source else { return .None }
+    if held.index(row.script).is_some() { return .None }
+    let .Some(text) = module_run_text(project, row) else { return .None }
     let .Some(at) = modules.index(claim.sha256) else { return .None }
     let module = modules.loaded[at]
-    let longest = freemix.script.script_limits(project.settings.frame_rate).wait_frames
-    if module.manifest != text || module.code != claim.code || row.due_frame <= row.started_frame ||
-        row.due_frame - row.started_frame > longest.to_u64() { return .None }
+    if module.manifest != text || module.code != claim.code { return .None }
     let .Some(state) = module.restore(bytes.view_of()) else { return .None }
     let .Ok(program) = freemix.script.parse(text) else { return .None }
-    let wait = (row.due_frame - row.started_frame).to_u32()
-    let saved = freemix.model.ScriptResume {
-        script: row.script, source_sha256: script_source_digest(text), public_only: claim.public_only, wait, left: wait,
-        counting_from: .Some(row.started_frame), path: [], instructions: 0, actions: 0, waits: state.waits, wait_total: wait,
-    }
-    if claim.left is .Some(left) {
-        saved.left = std.num.min(left, wait)
-        saved.counting_from = .None
-    } else { saved.hold(project.playlist.observed_frame) }
+    let saved = module_run_held(project, row, text, claim.public_only, state.waits, claim.left)
     let left = saved.left
-    let refused: Vec<ScriptHeldRefusal> = []
-    for note in held.refused { if note.script != row.script { refused.push(note.clone()) } }
-    held.refused = refused
+    held.forget(row.script)
     held.rows.push(ScriptHeldRun { row: saved, source: text, line: 1, verbs: program.verbs(), ticket: "${opening}-${row.script}",
         module: .Some(ScriptHeldModule { saved: row, state }) })
     .Some(left)
+}
+
+/// Drops what was said of the earlier run of `script`.
+priv fn ScriptHeld.forget(mut held: ScriptHeld, script: u64) {
+    held.refused.retain { note => note.script != script }
+    held.awaited.retain { run => run.saved.script != script }
+}
+
+/// A run of the show that stands at the end of a `wait`, as a held one, for its next part cannot be saved. It is then as after a
+/// restart: no tick makes it due, it has no grant, and somebody may resume it or give it up. `project` is what the disk has: its
+/// row of a module's run is the one that the saved memory belongs to. None if the run has not come to a `wait`.
+pub fn held_active_run(show: ShowState, project: freemix.model.Project, grant: ScriptGrant, modules: ScriptModules, ticket: str) -> Option<ScriptHeldRun> {
+    let run = show.script_runs[show.script_run_index(grant.run)?].clone()
+    let waiting = run.suspension?
+    let at = show.script_index(run.script)?
+    if run.fault.is_some() || grant.refused || grant.script != run.script || show.scripts[at].source != grant.source { return .None }
+    if freemix.script.wasm_reference(grant.source).is_none() {
+        let saved = script_state_to_save(run, waiting, grant, show.current_frame)
+        saved.left = 0u32
+        saved.counting_from = .None
+        let .Ok(program) = check_script_resume(saved, grant.source, show.frame_rate) else { return .None }
+        let line = if program.wait_at(waiting.state) is .Some(place) { place.line } else { 1u32 }
+        return .Some(ScriptHeldRun { row: saved, source: grant.source.clone(), line, verbs: program.verbs(), ticket: ticket.clone() })
+    }
+    let state: Option<freemix.script.WasmRun> = .None
+    for kept in modules.runs { if kept.run == run.run { state = .Some(kept.state.clone()) } }
+    let memory = state?
+    let row: Option<freemix.model.ScriptRun> = .None
+    for kept in project.script_run.runs { if kept.run == run.run && kept.script == run.script { row = .Some(kept) } }
+    let named = row?
+    if module_run_text(project, named) != .Some(grant.source.clone()) { return .None }
+    let .Ok(program) = freemix.script.parse(grant.source) else { return .None }
+    .Some(ScriptHeldRun { row: module_run_held(project, named, grant.source, grant.public_only, memory.waits, .Some(0u32)), source: grant.source.clone(),
+        line: 1, verbs: program.verbs(), ticket: ticket.clone(), module: .Some(ScriptHeldModule { saved: named, state: memory }) })
+}
+
+/// Puts such a run among the held ones, in place of what was held of its script.
+pub fn ScriptHeld.put(mut held: ScriptHeld, run: ScriptHeldRun) {
+    held.forget(run.row.script)
+    held.rows.retain { other => other.row.script != run.row.script }
+    held.rows.push(run.clone())
 }
 
 pub fn ScriptHeld.index(held: ScriptHeld, script: u64) -> Option<u64> {
@@ -291,10 +366,17 @@ pub fn ScriptHeldRun.current(run: ScriptHeldRun, show: ShowState) -> bool {
     show.scripts[at].source == run.source && !(show.script_runs.any { row => row.script == run.row.script })
 }
 
+/// The same for one that waits for its module.
+pub fn ScriptAwaitedRun.current(run: ScriptAwaitedRun, show: ShowState) -> bool {
+    let .Some(at) = show.script_index(run.saved.script) else { return false }
+    show.scripts[at].source == run.source && !(show.script_runs.any { row => row.script == run.saved.script })
+}
+
 /// Forgets the held runs that ended. Call it after every commit, beside
 /// `ScriptGrants.capture`: an edit that is undone later must not revive one.
 pub fn ScriptHeld.prune(mut held: ScriptHeld, show: ShowState) {
-    if held.rows.is_empty() && held.refused.is_empty() { return }
+    if held.rows.is_empty() && held.refused.is_empty() && held.awaited.is_empty() { return }
+    held.awaited.retain { run => run.current(show) }
     let rows: Vec<ScriptHeldRun> = []
     for run in held.rows { if run.current(show) { rows.push(run.clone()) } }
     held.rows = rows
@@ -336,9 +418,9 @@ pub fn saved_script_runs(show: ShowState, grants: ScriptGrants, held: ScriptHeld
 
 /// The file still says a run counts down that this process holds. Until the
 /// next append saves the hold, publish no idle position: a second restart
-/// would take the held frames off as well.
+/// would take the held frames off as well. A run with none left has none to lose.
 pub fn script_hold_unsaved(saved: freemix.model.Project, held: ScriptHeld) -> bool {
-    saved.script_resume.any { row => row.counting_from.is_some() && held.index(row.script).is_some() }
+    saved.script_resume.any { row => row.counting_from.is_some() && held.index(row.script) is .Some(i) && held.rows[i].row.left > 0 }
 }
 
 // -------------------------------- resuming --------------------------------

@@ -61,6 +61,10 @@ priv fn answer_script_trial(mut core: ControlCore, caller: freemix.ingress.Calle
             return script_trial_refused(core, number, script, "permission_denied", "caller role is not authorized for an action of this script")
         }
     }
+    if freemix.engine.authority_show_view(core.engine).script_index(script) is .Some(at) {
+        let (issue, words) = absent_module(core, freemix.engine.authority_show_view(core.engine).scripts[at].source)
+        if !words.is_empty() { return script_trial_refused(core, number, script, issue, words) }
+    }
     let kept: Vec<ControlTrial> = []
     let rows = std.mem.take(mut core.script_trials.rows)
     for row in rows {
