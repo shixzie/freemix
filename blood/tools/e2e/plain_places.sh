@@ -7,5 +7,5 @@
 need python3
 need_binary freemixd
 need_binary freemix-cli
-timeout 200 python3 -B tools/e2e/plain_places.py "$@" || fail "plain_places"
+timeout --foreground 200 python3 -B tools/e2e/plain_places.py "$@" || fail "plain_places"
 pass "plain_places"

@@ -5,6 +5,7 @@ picture is held to the recording of that same frame: which input was on Program,
 tally. Every other movie goes on by one picture a frame, but for the ticks on which the daemon says that it was not ready. A
 wall whose movies stand still, or whose tally comes one frame after the cut, is wrong. How long a picture takes to a panel is not measured: this script runs beside other work."""
 import bisect, collections, os, random, sys, threading, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 from hostile_wire import version
@@ -208,7 +209,7 @@ def main():
     op.click(2, "program", 80, 90, view="Confidence")
     op.click(2, str(free), 80, 90, view="Confidence")
     d.stop()
-    recorded = [code(raw) for raw in luma(CLIP)]
+    recorded = [code(raw) for raw in luma(whole_film(CLIP))]
     # The recorder starts with the daemon, and Program is black until the first movie is decoded.
     black = next((i for i, c in enumerate(recorded) if c), 0)
     must("every recorded picture after the black start is one of a movie, whole", all(c and c[0] % 8 == 0 for c in recorded[black:]), recorded[black:].count(None))

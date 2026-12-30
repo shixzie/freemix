@@ -3,11 +3,12 @@
 # `chromium-browser` as a person would, and asks `freemix-cli doctor`. It must name the snap and what to install in its
 # place; with that installed, beside the snap, a page must show. FreeMix never starts the snap: snap refuses the closed
 # environment and any user that systemd did not log in.
-# Needs freemix-cli in $FM_BIN, root, /dev/kvm and, with FM_NETWORK=1, the network. It installs only inside that system. About six minutes. FM_IMAGE names an image already here.
+# Needs freemix-cli in $FM_BIN, root and /dev/kvm. It installs only inside that system. About six minutes. FM_IMAGE names an image already here.
+# With FM_NETWORK=1 it fetches Ubuntu from cloud-images.ubuntu.com, and inside it packages from Ubuntu, the snap from snapcraft.io and Chrome from dl.google.com. Without it, nothing.
 . tools/e2e/lib.sh
 need_x86 "this machine's programs run in an x86-64 guest"
 need_binary freemix-cli
-[ "$(id -u)" = 0 ] || fail "needs root"
+want_root "to boot a system of its own"
 [ -w /dev/kvm ] || { echo "NEEDS /dev/kvm, to boot Ubuntu"; exit 77; }
 umask 022
 asks_network "Ubuntu's own image, and Chromium inside it"
@@ -50,7 +51,7 @@ echo END
 I
 (cd "$SHARE" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
 trap 'kill %1 2>/dev/null || true' EXIT
-timeout 780 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4096 -display none -monitor none -no-reboot \
+timeout --foreground 780 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4096 -display none -monitor none -no-reboot \
     -serial "file:$FM_WORK/console" -serial "file:$FM_WORK/report" -drive "file=$FM_WORK/disk,if=virtio" -nic user,model=virtio-net-pci \
     -smbios "type=1,serial=ds=nocloud;s=$FROM/" </dev/null || true
 tr -d '\r' <"$FM_WORK/report" >"$FM_WORK/said"

@@ -1,5 +1,5 @@
 """Decks for presentation_input.py, and LibreOffice's own picture of every slide of them."""
-import io, os, subprocess, sys, time, zipfile
+import io, os, subprocess, time
 
 import uno
 from com.sun.star.beans import PropertyValue
@@ -56,25 +56,6 @@ def make_linked(path, url):
     rid = s.part.relate_to(url + "/spy.png", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", is_external=True)
     blip = pic._element.find(".//" + qn("a:blip")); del blip.attrib[qn("r:embed")]; blip.set(qn("r:link"), rid)
     deck.save(path)
-
-
-def make_many(path, count):
-    ids = "".join('<p:sldId id="%d" r:id="r%d"/>' % (300 + i, i) for i in range(count))
-    rels = "".join('<Relationship Id="r%d" Type="http://x/slide" Target="slides/s%d.xml"/>' % (i, i) for i in range(count))
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("ppt/presentation.xml", '<p:presentation><p:sldIdLst>%s</p:sldIdLst><p:sldSz cx="4000" cy="3000"/></p:presentation>' % ids)
-        z.writestr("ppt/_rels/presentation.xml.rels", "<Relationships>%s</Relationships>" % rels)
-        for i in range(count): z.writestr("ppt/slides/s%d.xml" % i, "<p:sld><p:cSld><p:spTree/></p:cSld></p:sld>")
-
-
-def make_bomb(path, good):
-    """A real deck with one slide grown to 2 GiB of spaces, which pack into 2 MiB."""
-    with zipfile.ZipFile(good) as src, zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        for name in src.namelist():
-            if name != "ppt/slides/slide1.xml": z.writestr(name, src.read(name)); continue
-            with z.open(name, "w", force_zip64=True) as out:
-                for _ in range(2048): out.write(b" " * (1 << 20))
-                out.write(src.read(name))
 
 
 class Office:

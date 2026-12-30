@@ -1,7 +1,12 @@
-"""The cases of unsafe_disk.sh."""
+"""The cases of unsafe_disk.sh.
+
+"The start tells ... once" is counted as soon as the lines are in the log, while the daemon still runs, and that is meant: it is a claim about the
+start alone. Counted after the daemon's end it would also cover the export and the saved surface file, about which it says nothing. A line that
+must NOT be there is another matter: it can still be on its way, so it is looked for again after the daemon's end (daemon_log.py)."""
 import json, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, "tools/e2e")
+import daemon_log
 import replay_export as rx
 from url_lib import server
 
@@ -77,7 +82,8 @@ def case(kind, place):
     out, surface = f"{place}/out", f"{place}/desk.jsn"
     os.makedirs(out)
     d = daemon(kind, out, surface)
-    said = open(d.log).read()
+    wanted = ([] if links or swaps else [f"{out}: {UNSAFE}"]) + ([] if swaps else [f"{place}: {UNSAFE}"])
+    said = daemon_log.wait(d.log, *wanted)
     check(f"{kind}: the start tells of the export folder once", said.count(f"{out}: {UNSAFE}") == (0 if links or swaps else 1))
     check(f"{kind}: and of the surface file's folder once", said.count(f"{place}: {UNSAFE}") == (0 if swaps else 1))
     r = d.do("surface", "device", "desk", "Desk One", "operator")
@@ -110,6 +116,10 @@ def case(kind, place):
     if kind != "msdos":
         check(f"{kind}: the file is whole", len([x for x in rx.pictures(f"{out}/one.mp4") if x]) >= 50, sorted(os.listdir(out)))
     check(f"{kind}: the daemon ends in order", d.stop() == 0)
+    said = open(d.log, encoding="utf-8", errors="replace").read()
+    for safe, folder in ((links or swaps, out), (swaps, place)):
+        if safe:
+            check(f"{kind}: nothing was ever said against {folder}", f"{folder}: {UNSAFE}" not in said)
     for tag, text in (("en", UNSAFE), ("es", "este disco no puede sustituir un archivo con seguridad"), ("ar", "لا يستطيع هذا القرص استبدال ملف بأمان")):
         r = subprocess.run([BIN + "/freemix-cli", "--lang", tag, "--locale-dir", "locale", "doctor", "--state-dir", place], capture_output=True, text=True)
         check(f"{kind}: doctor, {tag}", (text in r.stdout) == (not swaps), [x for x in r.stdout.split("\n") if place in x or text[:12] in x])

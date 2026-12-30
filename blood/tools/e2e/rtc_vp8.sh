@@ -6,4 +6,4 @@ web_install chromium chromium
 web_install certutil libnss3-tools
 web_install ffmpeg ffmpeg
 # Direct encoding requires the canvas to match the return size.
-FM_RTC_CANVAS=640x360 FM_RTC_FPS=25 timeout 180 python3 -B tools/e2e/rtc_vp8.py
+FM_RTC_CANVAS=640x360 FM_RTC_FPS=25 timeout --foreground 180 python3 -B tools/e2e/rtc_vp8.py

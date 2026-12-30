@@ -18,7 +18,12 @@ priv struct FeedSound {
     device: Option<freemix.live_source.SourceSpec> = .None
     refused: Option<freemix.live_source.SourceError> = .None
     retry_frame: u64 = 0
+    /// The network stream that plays now has no sound.
+    silent: bool = false
 }
+
+/// `sound_fault` of a network input whose stream has no sound. It plays, with silence.
+priv const NO_SOUND_FAULT: str = "NoSound"
 
 /// The bus every strip hearing `input` can share, aliases included. The mixer
 /// checks a block against closed strips too, so those count as well. A map of
@@ -129,6 +134,8 @@ priv fn match_feed(mut feed: Feed, show: freemix.engine.ShowState) needs { freem
     feed.status.sound_fault = .None
     if feed.sound.refused is .Some(error) {
         feed.status.sound_fault = .Some(std.text.show(error))
+    } else if feed.sound.silent {
+        feed.status.sound_fault = .Some(NO_SOUND_FAULT.clone())
     } else if feed.sound.now is .Discrete { channels: bus } {
         if (try freemix.live_source.Sources.status(feed.handle)) is .Ok(status) && status.channels is .Some(own) && own > bus {
             feed.status.sound_fault = .Some("TooManyChannels")

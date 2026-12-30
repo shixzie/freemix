@@ -1,5 +1,6 @@
 """The cases of list_daemon.sh. Every picture says which clip and frame it is (schedule_media.py)."""
 import json, os, shutil, struct, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -82,7 +83,7 @@ class Daemon(show.Daemon):
     def end(self):
         self.p.terminate()
         check("the daemon ends", self.p.wait(40) == 0, self.p.returncode)
-        return read_pictures(self.record)
+        return read_pictures(whole_film(self.record))
 
 
 def after_start(pictures):

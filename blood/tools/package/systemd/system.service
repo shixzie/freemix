@@ -10,7 +10,8 @@ StartLimitBurst=5
 Type=exec
 User=freemix
 Group=freemix
-SupplementaryGroups=video audio
+# render: the graphics card's render node, for visual effects and for encoding on it. Without it both use the processor.
+SupplementaryGroups=video audio render
 StateDirectory=freemix
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/freemix

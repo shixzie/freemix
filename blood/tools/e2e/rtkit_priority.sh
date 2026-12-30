@@ -2,22 +2,36 @@
 # The priority of the sound helper's thread (IN-005, AU-003): taken directly, given by RealtimeKit, raised, or
 # neither. An ordinary user asks a scripted RealtimeKit on a private system bus, and then the real rtkit-daemon.
 # What the helper says is compared with what the kernel says.
+# Outside its work folder it changes a folder in /tmp, a rule of polkit in /etc and the user fm-rtkit, and puts it back at its end.
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
 need_binary freemix-desktop
 need_binary freemix-cli
 install_desktop dbus python3-dbus-next rtkit polkitd pipewire pipewire-bin wireplumber
 need chrt setpriv useradd userdel pw-cli
-chrt -f 20 true || fail "this machine allows no real-time priority: nothing could be proven"
+chrt -f 20 true || lacks "the right to real-time priority, which root has on most machines: without it nothing can be proven"
 OPEN=$(mktemp -d /tmp/fm-rtkit.XXXXXX); chmod 755 "$OPEN"; cp "$FM_BIN/freemix-desktop" "$OPEN/"; chmod 755 "$OPEN/freemix-desktop"
 cp "$FM_BIN/freemix-cli" "$OPEN/"; cp -r locale "$OPEN/locale"; chmod -R a+rX "$OPEN"
 # A bus turns away a user without an account.
-trap 'stop_all; userdel fm-rtkit 2>/dev/null; rm -rf "$OPEN" /etc/polkit-1/rules.d/00-fm-rtkit-test.rules' EXIT
-id fm-rtkit >/dev/null 2>&1 || useradd --system --no-create-home --user-group fm-rtkit
+RULES=/etc/polkit-1/rules.d
+[ -d "$RULES" ] || MADE_RULES=1
+leave() {
+    code=$?
+    trap - EXIT INT TERM
+    for p in $PIDS; do kill -KILL "$p" 2>/dev/null || true; done
+    rm -rf "$OPEN" "$RULES/00-fm-rtkit-test.rules"
+    [ -z "${MADE_RULES:-}" ] || rmdir -p "$RULES" 2>/dev/null || true
+    give_back
+    exit "$code"
+}
+trap leave EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+borrow_user fm-rtkit --system --no-create-home --user-group
 USERID=$(id -u fm-rtkit); GROUPID=$(id -g fm-rtkit)
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$OPEN/bus"
 as_user() { setpriv --reuid $USERID --regid $GROUPID --clear-groups --inh-caps=-all --bounding-set=-all env HOME=/nonexistent "$@"; }
-asks() { as_user timeout 10 "$OPEN/freemix-desktop" priority; }
+asks() { as_user timeout --foreground 10 "$OPEN/freemix-desktop" priority; }
 bus_conf() { # RULES
     echo "<busconfig><type>system</type><listen>unix:path=$OPEN/bus</listen><auth>EXTERNAL</auth>$1<policy context=\"default\"><allow user=\"*\"/><allow send_destination=\"*\"/><allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>" >"$OPEN/bus.conf"
 }
@@ -59,7 +73,7 @@ chmod 755 "$FM_WORK"/.. "$FM_WORK" "$XDG_RUNTIME_DIR" 2>/dev/null || true
 ln -s "$XDG_RUNTIME_DIR" "$OPEN/run" 2>/dev/null || true
 hears() { # NAME: captures for four seconds; the kernel's word on the thread is in POLICY
     # The user may not enter this folder, so the socket is opened up through a bridge.
-    as_user env PIPEWIRE_REMOTE="$OPEN/pw" timeout 5 "$OPEN/freemix-desktop" capture fm_kit.monitor 2 3>"$OPEN/sound" 2>"$OPEN/said" & JOB=$!
+    as_user env PIPEWIRE_REMOTE="$OPEN/pw" timeout --foreground 5 "$OPEN/freemix-desktop" capture fm_kit.monitor 2 3>"$OPEN/sound" 2>"$OPEN/said" & JOB=$!
     sleep 4; P=$(pgrep -n -f "^$OPEN/freemix-desktop capture" || true); POLICY=$([ -z "$P" ] || chrt -p "$P" | head -n 1); wait "$JOB" 2>/dev/null || true
     echo "   $1: $(grep priority "$OPEN/said" | tr '\n' ' '); kernel: $POLICY; $(wc -c <"$OPEN/sound") bytes"
     [ "$(wc -c <"$OPEN/sound")" -gt 384000 ] || { cat "$OPEN/said"; fail "no sound for the ordinary user"; }

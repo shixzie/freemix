@@ -6,6 +6,8 @@
 # link must recover by itself when the loss ends. Both executables are made here. Linux, as root.
 #   RELAY_TRIPS="80 150"  RELAY_LOSSES="0 1 3 0"  RELAY_JITTER=20  RELAY_SECONDS=20
 # In a network of its own: the firewall of this computer would drop what comes in from the far end.
+. tools/e2e/present.sh
+want_root "for networks of its own and a link that loses packets"
 [ "${1:-}" = inside ] || exec unshare -n -m sh "$0" inside
 ip link set lo up
 . tools/e2e/lib.sh
@@ -18,7 +20,7 @@ FAR="fmfar$$"
 JITTER="${RELAY_JITTER:-20}"
 LOST=0
 ip netns add "$FAR"
-trap 'code=$?; ip netns delete "$FAR" 2>/dev/null || true; (exit $code); finish' EXIT
+trap 'code=$?; ip netns delete "$FAR" 2>/dev/null || true; set +e; (exit $code); finish' EXIT
 rss() { sed -n 's/^VmRSS:[^0-9]*\([0-9]*\).*/\1/p' "/proc/$1/status"; }
 echo "  TCP: $(cat /proc/sys/net/ipv4/tcp_congestion_control)"
 for trip in ${RELAY_TRIPS:-80 150}; do

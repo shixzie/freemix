@@ -34,7 +34,7 @@ monitor() { FREEMIX_CONTROL_TOKEN="$OPERATOR" "$FM_BIN/freemix-cli" remote "$CON
 ears_are() { monitor show; grep -q "^headphones=$1 " "$FM_WORK/cli.out"; } # STATE AND FAULT
 hear() { # DEVICE EXPECTED WHAT
     sleep 1   # past every ramp and the buffers
-    timeout 3 parec --raw --format=float32le --rate=48000 --channels=2 --channel-map=$STEREO --no-remix "--device=$1.monitor" >"$FM_WORK/heard.f32" 2>"$FM_WORK/heard.err" || true
+    timeout --foreground 3 parec --raw --format=float32le --rate=48000 --channels=2 --channel-map=$STEREO --no-remix "--device=$1.monitor" >"$FM_WORK/heard.f32" 2>"$FM_WORK/heard.err" || true
     /usr/bin/python3 -B tools/e2e/sound_levels.py "$FM_WORK/heard.f32" 2 "$2" || fail "$3"
     pass "$3"
 }
@@ -97,7 +97,7 @@ stop_daemon TERM; [ "$STOPPED" = 0 ] || { tail -n 5 "$LOG" >&2; fail "the daemon
 [ -z "$(pgrep -f 'client-name=FreeMix' || true)" ] || fail "a player is left"
 
 # Everything above, as Program was recorded: one steady tone on each side in every half second.
-FILE=$(find "$FM_WORK" -name 'program*.mkv' | head -1); [ -n "$FILE" ] || fail "no recording"
+FILE=$(film "$FM_WORK/program.mkv") || fail "the recording"
 ffmpeg -nostdin -v error -i "$FILE" -map 0:a:1 -c:a pcm_f32le -f f32le -y "$FM_WORK/program.f32" || fail "the recording does not decode"
 /usr/bin/python3 - "$FM_WORK/program.f32" <<'P' || fail "Program changed while the operator listened"
 import array, math, sys

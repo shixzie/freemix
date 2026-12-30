@@ -150,9 +150,27 @@ priv fn hdr_note(es: bool, reason: Option<str>) -> str {
         "filter_missing" => tr(es, "the server's FFmpeg lacks a filter for it", "al FFmpeg del servidor le falta un filtro para ello"),
         "table_failed" => tr(es, "the server could not write the table for it", "el servidor no pudo escribir la tabla para ello"),
         "coding_unsupported" => tr(es, "its color coding is not supported", "su codificación de color no es compatible"),
+        "switched_off" => tr(es, "conversion is switched off for this input", "la conversión está desactivada para esta entrada"),
         _ => return flat.clone(),
     }
     "${flat}: ${more}"
+}
+
+/// What is to be said of an input's state, one paragraph each.
+priv fn input_notes(es: bool, item: freemix.api.ApiInputView) -> str {
+    let out = ""
+    if item.closed { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
+    if item.paused { out.push("<p>${tr(es, "Paused", "En pausa")}</p>") }
+    if item.preparing { out.push("<p>${tr(es, "Preparing", "Preparando")}</p>") }
+    if item.silent { out.push("<p>${tr(es, "No sound in the stream", "La señal no tiene sonido")}</p>") }
+    if item.without_sound == .Some(true) { out.push("<p class='hot'>${tr(es, "Live without its sound", "En vivo sin su sonido")}</p>") }
+    if item.offline is .Some(reason) {
+        out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>")
+        let why = offline_reason(es, reason)
+        if !why.is_empty() { out.push("<p>${why}</p>") }
+    }
+    if item.hdr.is_some() { out.push("<p>${hdr_note(es, item.hdr_reason)}</p>") }
+    out
 }
 
 priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, operate: bool, edit: bool, choices: [InputChoice]) -> str {
@@ -171,16 +189,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
                 out.push("<p class='hot'>${tr(es, "Overlay", "Superposición")} ${layer.channel}</p>")
             }
         }
-        if item.closed { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
-        if item.paused { out.push("<p>${tr(es, "Paused", "En pausa")}</p>") }
-        if item.preparing { out.push("<p>${tr(es, "Preparing", "Preparando")}</p>") }
-        if item.without_sound == .Some(true) { out.push("<p class='hot'>${tr(es, "Live without its sound", "En vivo sin su sonido")}</p>") }
-        if item.offline is .Some(reason) {
-            out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>")
-            let why = offline_reason(es, reason)
-            if !why.is_empty() { out.push("<p>${why}</p>") }
-        }
-        if item.hdr.is_some() { out.push("<p>${hdr_note(es, item.hdr_reason)}</p>") }
+        out.push(input_notes(es, item))
         let begin = "${start}${hidden("input", "${item.id}")}"
         if operate {
             let key = if position <= 9 { "${position}" } else { "" }

@@ -10,5 +10,5 @@ need python3 ffmpeg ffprobe
 [ "$(uname -s)" = Linux ] || lacks "Linux"
 command -v soffice >/dev/null 2>&1 && command -v pdftoppm >/dev/null 2>&1 || lacks "soffice and pdftoppm (packages libreoffice-impress-nogui and poppler-utils)"
 mkdir -p "$FM_WORK/run"
-RUN="$FM_WORK/run" timeout 400 /usr/bin/python3 tools/e2e/converter_wall.py || fail "converter wall"
+RUN="$FM_WORK/run" timeout --foreground 400 /usr/bin/python3 tools/e2e/converter_wall.py || fail "converter wall"
 pass "converter_wall"

@@ -1,5 +1,6 @@
 """The case of list_triggers.sh. Every picture of a clip says which clip and frame it is (schedule_media.py), and input 2 says nothing."""
 import json, os, shutil, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -118,7 +119,7 @@ def main():
     check("the list plays to its end again", ended(d))
     d.p.terminate()
     check("the daemon ends", d.p.wait(40) == 0, d.p.returncode)
-    judge(read_pictures(d.record))
+    judge(read_pictures(whole_film(d.record)))
 
 
 try:

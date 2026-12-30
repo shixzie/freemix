@@ -4,11 +4,13 @@
 # reorders and tears what was not flushed. It first proves itself: a writer without fsync must lose lines on it.
 # Linux with root, FUSE and loop devices. FM_POWER_CUTS changes the number of cuts, and
 # FM_POWER_DISKS="1 2" takes only these of the four disks, for a machine on which all of them need more than 15 minutes.
+# Outside its work folder it changes the loop devices, and puts it back at its end.
 . tools/e2e/lib.sh
 need python3
 need_binary freemixd
 need_binary freemix-cli
 command -v mkfs.ext4 >/dev/null 2>&1 || lacks_packages e2fsprogs
+borrow_disks
 started=$(date +%s)
 python3 -B tools/e2e/power_disk.py prove "$FM_WORK" || fail "the disk does not behave like one that loses its cache"
 # And the judge proves itself: it must find losses when the same daemon's flushes do nothing.

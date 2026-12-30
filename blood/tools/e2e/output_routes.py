@@ -14,6 +14,7 @@ unity paths. Its level must be twice Master's, within 10 percent.
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -250,7 +251,7 @@ def recording(slot, path, dimensions, lead, seconds):
             f"less than {seconds} seconds of video or audio")
     # One reduced file pair at a time, about 170 MB per hour. Preserve every
     # video frame and use the original clock above to position the pulses.
-    with tempfile.TemporaryDirectory(prefix="fm-route-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fm-route-", dir=os.environ.get("FM_WORK")) as tmp:
         pixels, samples = Path(tmp) / "pixels", Path(tmp) / "samples"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path,
                         "-map", "0:v:0", "-vf", f"scale={WIDTH}:{HEIGHT}:flags=neighbor,format=gray",

@@ -90,6 +90,7 @@ priv fn srt_statuses(desk: SrtDesk, mut inputs: Vec<FeedStatus>) {
             },
             buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.retries,
             sound_channels: if h.samples > 0 { feed.channels } else { 0 },
+            sound_fault: if h.silent { .Some(NO_SOUND_FAULT.clone()) } else { .None },
         }
         if row.state == "failed" || row.state == "recovering" {
             // "unsupported" is an FFmpeg that was built without SRT.

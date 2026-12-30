@@ -122,8 +122,8 @@ def watch():
 threading.Thread(target=watch, daemon=True).start()
 deck(RUN + "/talk.odp", 40); Web.asked.clear()
 d = data_daemon.Daemon(p, RUN + "/show.freemix", "--presentation", "40=" + RUN + "/talk.odp", "--presentation", "41=" + RUN + "/linked.odp", extra=shut, wait=200)
-over.set(); log = open(d.log).read()
-d.stop()
+over.set(); d.stop()
+log = open(d.log).read()    # all that it said is in the file only then
 if "40 pages were drawn by the installed converters" not in log or "2 pages were drawn by the installed converters" not in log: fail("the decks were not drawn:\n" + log[-1500:])
 if "no network wall" in log: fail("the converters had no network wall:\n" + log[-1500:])
 if Web.asked: fail("a deck of the daemon reached the listener: %r" % Web.asked)

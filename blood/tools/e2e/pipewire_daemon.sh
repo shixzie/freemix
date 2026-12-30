@@ -34,7 +34,7 @@ project['main_mix'] = {'desired_program': row['id'], 'desired_preview': project[
 print('  ', json.dumps({k: row[k] for k in ('id', 'name', 'kind')}), project['settings']['video'], project['settings']['frame_rate'])
 json.dump(p, open(sys.argv[1], 'w'))
 P
-if FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" timeout 20 "$FM_BIN/freemixd" serve "$BUNDLE" --port "$HTTP_PORT" --native-media >"$FM_WORK/refused.log" 2>&1; then :; fi
+if FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" timeout --foreground 20 "$FM_BIN/freemixd" serve "$BUNDLE" --port "$HTTP_PORT" --native-media >"$FM_WORK/refused.log" 2>&1; then :; fi
 grep -q 'allow-capture 1' "$FM_WORK/refused.log" || { tail -3 "$FM_WORK/refused.log" >&2; fail "a screen input without a grant"; }
 pass "without --allow-capture the daemon does not open it"
 
@@ -43,9 +43,9 @@ until_ok 150 "virtual camera" sh -c "'$DESK' nodes | grep -q '\"freemix-virtual-
 until_ok 100 "virtual microphone" sh -c "pactl list short sources | grep -q freemix-virtual-1-microphone"
 sleep 3
 SIZE=$(/usr/bin/python3 -c "import json;p=json.load(open('$BUNDLE/project.json'));d=p.get('project',p)['settings']['video']['dims'];print(d['width'],d['height'])")
-timeout 8 gst-launch-1.0 -q pipewiresrc target-object=freemix-virtual-1 stream-properties="p,media.type=Video" num-buffers=60 \
+timeout --foreground 8 gst-launch-1.0 -q pipewiresrc target-object=freemix-virtual-1 stream-properties="p,media.type=Video" num-buffers=60 \
     ! videoconvert ! video/x-raw,format=RGBA ! filesink location="$FM_WORK/show.raw" >"$FM_WORK/gst.log" 2>&1 || true
-timeout 4 pw-record --target freemix-virtual-1-microphone --format f32 --rate 48000 --channels 2 "$FM_WORK/show.wav" >"$FM_WORK/rec.log" 2>&1 || true
+timeout --foreground 4 pw-record --target freemix-virtual-1-microphone --format f32 --rate 48000 --channels 2 "$FM_WORK/show.wav" >"$FM_WORK/rec.log" 2>&1 || true
 ffmpeg -nostdin -loglevel error -i "$FM_WORK/show.wav" -f f32le -y "$FM_WORK/show.f32" || fail "pw-record recorded nothing"
 [ -s "$FM_WORK/show.raw" ] || { cat "$FM_WORK/gst.log" >&2; fail "no picture from the virtual camera"; }
 judge "Program with the captured node reaches a program that opens the virtual camera" "

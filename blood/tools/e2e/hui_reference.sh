@@ -1,7 +1,7 @@
 #!/bin/sh
 # Holds FreeMix's HUI against the HUI of another project (swift-midi-controlsurfaces,
-# MIT). It builds only on a Mac with Swift 6, and fetches two packages at fixed
-# commits. Both transcripts are read from surface_hui_tests.blood, where the
+# MIT). It builds only on a Mac with Swift 6, from two packages at fixed commits that
+# tools/ci/peers.sh fetches (hui). Both transcripts are read from surface_hui_tests.blood, where the
 # tests say that FreeMix takes the first and sends the second.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -12,8 +12,19 @@ command -v swift >/dev/null || fail "needs Swift 6"
 part() { sed -n "s/^priv const $1: str = \"\\(.*\\)\"\$/\\1/p" "$tests"; }
 from=$(part HUI_FROM_SURFACE); to=$(part HUI_TO_SURFACE)
 [ -n "$from" ] && [ -n "$to" ] || fail "no transcripts in $tests"
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-cp -R "$here/hui_reference/." "$work/"
+cd "$here/../.."
+. tools/e2e/present.sh
+peer_file hui swift-midi-controlsurfaces.tgz; surfaces=$PEER_FILE
+peer_file hui swift-midi-core.tgz; core=$PEER_FILE
+work=${FM_WORK:-$FM_PEERS/hui/build}; rm -rf "$work/hui"; work="$work/hui"; mkdir -p "$work"; trap 'rm -rf "$work"' EXIT
+cp -R tools/e2e/hui_reference/. "$work/"
+for name in swift-midi-controlsurfaces swift-midi-core; do mkdir "$work/$name"; done
+tar -xzf "$surfaces" -C "$work/swift-midi-controlsurfaces" --strip-components=1
+tar -xzf "$core" -C "$work/swift-midi-core" --strip-components=1
+# What they would fetch themselves: each other, and a package for tests that are not built here.
+sed 's|\.package(url: "[^"]*/swift-midi-core", from: "[^"]*")|.package(path: "../swift-midi-core")|' "$work/swift-midi-controlsurfaces/Package.swift" >"$work/new" && mv "$work/new" "$work/swift-midi-controlsurfaces/Package.swift"
+sed -e '/swift-testing-extensions/d' "$work/swift-midi-core/Package.swift" >"$work/new" && mv "$work/new" "$work/swift-midi-core/Package.swift"
+! grep -n "url:" "$work"/*/Package.swift || fail "a package would still be fetched"
 swift build --package-path "$work" >"$work/build.log" 2>&1 || { tail -20 "$work/build.log" >&2; fail "build"; }
 tool="$work/.build/debug/hui-reference"
 

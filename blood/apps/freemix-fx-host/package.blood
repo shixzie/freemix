@@ -9,6 +9,7 @@ Package {
     deps: [
         Dep { name: "image", source: .Blood, allow_ffi: true }
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.install" }
         Dep { name: "freemix.picture_ring", allow_ffi: true }
         Dep { name: "freemix.confine", allow_ffi: true }
         Dep { name: "freemix.dynlib", allow_ffi: true }

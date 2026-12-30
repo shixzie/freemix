@@ -1,6 +1,7 @@
 """The cases of schedule_takes.sh. Every picture of a clip says which one it is, so the recording shows whether an
 old picture was on air between a take and the first frame of its movie."""
 import os, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -49,7 +50,7 @@ def main():
     time.sleep(3 * b.seconds + 1)
     d.p.terminate()
     d.p.wait(20)
-    found = runs(read_pictures(d.record))
+    found = runs(read_pictures(whole_film(d.record)))
     for clip, first, last, at_first, at_last, begin, end in found:
         note("%6.2f s: clip %02d frames %d to %d; the first stands for %d pictures, the last for %d" % (begin / FPS, clip, first, last, at_first, at_last))
     flash = [r for r in found if r[1] == r[2]]

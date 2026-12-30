@@ -50,6 +50,8 @@ cleanup() {
         kill -KILL "$DAEMON" 2>/dev/null || true
         wait "$DAEMON" 2>/dev/null || true
     fi
+    end_own "$FM_WORK" freemixd ffmpeg
+    give_back
     exit "$code"
 }
 trap cleanup EXIT
@@ -112,6 +114,15 @@ start_daemon() {
         sleep 0.2
     done
 }
+
+# logged WORDS: whether the daemon says them. It writes its log through a queue, a moment after what a line tells of, so this waits up to 20 s.
+logged() {
+    looks=0
+    until grep -qF -- "$1" "$LOG"; do looks=$((looks + 1)); [ "$looks" -lt 100 ] || return 1; sleep 0.2; done
+}
+
+# film PATH: that path again, a file that freemixd recorded. Fails with the reason if the recording went on in another file. After its end.
+film() { python3 -B tools/e2e/program_film.py "$1"; }
 
 # stop_daemon SIGNAL: leaves the exit code in STOPPED. A hung daemon is killed and reads as 137.
 stop_daemon() {

@@ -1,6 +1,7 @@
 """The run behind fade_daemon.sh."""
 import json, os, re, secrets, struct, subprocess, sys, time, zlib
 from data_daemon import BIN, Daemon
+from program_film import whole_film
 
 W, H, RATE, LONG = 640, 360, 30, 60                     # a fade of LONG show frames
 OWN = 90                                                # what output 2 takes instead, once it has a length of its own
@@ -148,7 +149,7 @@ def main():
     d.stop()
     count = 0
     for recorder, what, clip, fades in ((1, "Program", CLIP, [LONG, LONG]), (2, "output 2", LOBBY, [OWN])):
-        all_of, held = pictures(clip), repeated(recorder)
+        all_of, held = pictures(whole_film(clip)), repeated(recorder)
         live, found = cycles(what, all_of, len(fades), held)
         for frames, (there, back) in zip(fades, found):
             judge("%s to black in %d frames" % (what, frames), there, live, frames, held)

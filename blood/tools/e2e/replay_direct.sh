@@ -4,7 +4,7 @@
 # pictures, and replay plays them without any delay stated by an operator. The judge knows the wall-clock frame number
 # in every picture and compares with what Program and the cameras' own files show. A source that stands still has to
 # stay refused.
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and mediamtx of tools/ci/peers.sh.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl
 need_binary freemixd

@@ -1,6 +1,6 @@
 # Sourced by mem_*.sh: capped builds that report time, peak memory and output size.
 export PATH="/root/.blood/bin:$PATH"
-DBS=/root/memdb; mkdir -p "$DBS"
+DBS="$FM_WORK/memdb"; mkdir -p "$DBS"
 
 # capped TAG SECONDS MIN_AVAILABLE_MIB COMMAND...
 # Runs COMMAND, kills it when it takes too long or free memory gets low. The peak counts what the

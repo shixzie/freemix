@@ -10,11 +10,13 @@ grep -Fxq 'Effects: 12 RGBA frames matched; 5 warm, 7 showable; one in flight; r
 echo 'PASS isolated effects helper: built-in channel swap, warm-up and shutdown'
 grep -Fxq 'Effects: re-enabled with a fresh helper, warmed again and reaped' "$FM_WORK/effects.log"
 
-# What doctor asks: a line for each library that the helper opens by name.
+# What doctor asks: a line for each library that the helper opens by name, and one for the kernel's Landlock.
 libraries=$(timeout 8 "$FM_BIN/freemix-fx-host" --libraries)
 printf '%s\n' "$libraries"
 for name in libEGL.so.1 libGLEW.so.2.2; do printf '%s\n' "$libraries" | grep -Eqx "$name (ok|missing)"; done
-[ "$(printf '%s\n' "$libraries" | wc -l)" -eq 2 ]
+printf '%s\n' "$libraries" | grep -Fqx 'landlock ok'
+[ "$(printf '%s\n' "$libraries" | wc -l)" -eq 3 ]
+[ "$(timeout 8 "$FM_BIN/freemix-fx-host" --version | cut -d' ' -f1)" = freemix-fx-host ]
 
 # Keep the helper's file-size limit at zero: capture output through a pipe.
 plan=$(timeout 8 "$FM_BIN/freemix-fx-host" --inspect-isf 320 180 <<'ISF'

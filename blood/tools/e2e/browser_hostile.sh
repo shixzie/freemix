@@ -3,6 +3,7 @@
 # It runs in network and mount namespaces of its own. There the addresses a page must not reach exist and answer:
 # loopback, a local network's, the link-local one of cloud machines. So does a public one, for the page itself.
 # See browser_lib.sh for what it needs. BROWSER_CASES picks some of browser_hostile.py's cases.
+# Outside its work folder it changes a folder in /tmp and the user fmbrowser, and puts it back at its end.
 if [ "${FM_HOSTILE_ROOM:-}" != 1 ]; then
     # The room has no way out, so everything is installed before it.
     ( . tools/e2e/browser_lib.sh; add_packages iproute2 dbus pipewire pipewire-pulse wireplumber pulseaudio-utils )

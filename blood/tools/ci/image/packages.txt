@@ -6,7 +6,7 @@ clang lld gcc g++ make pkg-config libc6-dev python3-dev git
 ca-certificates curl rsync zstd xz-utils unzip file procps psmisc strace util-linux kmod iproute2 iptables conntrack netcat-openbsd openssl socat
 python3 python3-pip python3-venv python3-yaml tzdata faketime gettext man-db sqlite3 cpio rpm e2fsprogs dosfstools exfat-fuse linux-perf
 # pictures, sound and documents
-ffmpeg srt-tools libsrt-openssl-dev libasound2-dev libsndfile1-dev poppler-utils mupdf-tools imagemagick libtiff-tools librsvg2-bin
+ffmpeg srt-tools libsrt-openssl-dev libasound2-dev libsndfile1-dev python3-rtmidi poppler-utils mupdf-tools imagemagick libtiff-tools librsvg2-bin
 libreoffice-impress libreoffice-calc python3-uno python3-lxml python3-numpy python3-pil python3-tifffile python3-openpyxl
 liblcms2-2 icc-profiles-free colord-data python3-pyopencolorio
 libgif7 libfreetype6 libjpeg62-turbo libmp3lame0 libxslt1.1 libxml2 libpng16-16t64

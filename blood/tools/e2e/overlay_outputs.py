@@ -13,6 +13,7 @@ a place of its own in the picture, and its first source and its queued one have 
 output_routes.sh holds four outputs to one another frame by frame for as long as wanted, with one overlay that never changes.
 Here the overlays change all the while, and the question is which of them an output may show."""
 import array, collections, functools, json, math, operator, statistics, subprocess, sys, threading, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import stream_lab as lab
@@ -611,7 +612,7 @@ def judge(plan, sent, rates, reported, late, starved):
     shown, straight, moving, holes = [], {}, {}, {}
     for n, name in names.items():
         seen = straight[n] = []
-        for raw in luma(CLIPS[n]):
+        for raw in luma(whole_film(CLIPS[n]) if n < 3 else CLIPS[n]):
             seen.append(look(raw))
             if n == 1 and seen[-1].letters[6:7] == "a":
                 now = (min(ACCENTS, key=lambda a: abs(accent(raw) - coded(a))), wide(raw))

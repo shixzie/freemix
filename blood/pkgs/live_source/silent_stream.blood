@@ -1,0 +1,43 @@
+namespace freemix.live_source
+
+// A network stream without sound plays with silence, as a clip does. FFmpeg says that there is none, and ends, after it
+// has looked at the stream, so nothing here waits for sound. The address is then opened once more for its pictures
+// alone. FFmpeg fixes what it reads when it opens an address: sound that begins later is heard from the next connection
+// on, because every new one asks for it first.
+
+priv const NO_SOUND: str = "the stream has no sound; its pictures are opened alone"
+
+/// Whether a playlist names a list of its own, often the one with its sound, that did not come or cannot be read. FFmpeg
+/// only warns, and opens the rest as if the stream had no more.
+priv fn misses_list(log: str) -> bool {
+    for line in log.split("\n") { if line.starts_with("[hls @ ") && line.contains("] parse_playlist error ") { return true } }
+    false
+}
+
+/// Whether the address was opened and has no sound. Of missing pictures FFmpeg says so first, and names those.
+priv fn lacks_sound(log: str) -> bool {
+    let (mapped, chosen) = (false, false)
+    for line in log.split("\n") {
+        if line.starts_with("Failed to set value '0:a:0' for option 'map'") { mapped = true }
+        // A playlist is opened by a filter, which has the names of its streams.
+        if line.starts_with("[Parsed_movie_0 @ ") && line.ends_with("] Stream specifier \"a:0\" did not match any stream") { chosen = true }
+    }
+    mapped && lacks_stream(log) || chosen && open_reason(log) == "Invalid argument" && !misses_list(log)
+}
+
+/// Whether the run that ended with `log` has to be made again without sound. After the words of an RTMP server no line
+/// is certain to be FFmpeg's, and nobody may mute a stream by them.
+priv fn goes_silent(s: Source, log: str) -> bool {
+    let .Url(url) = s.spec.input else { return false }
+    s.video_on && s.audio_on && !(url.starts_with("rtmp") && log.contains("Server error: ")) && lacks_sound(log)
+}
+
+/// Whether the next run asks for sound: it is wanted, and this connection's stream is not known to have none.
+priv fn asks_for_sound(s: Source) -> bool { s.spec.audio && !s.silent }
+
+/// Silence for every picture that waits and for one more, so that a tick never waits for sound.
+priv fn fill_silence(mut s: Source) {
+    let want = (s.frames.len() + 1) * tick_samples(s)
+    if held(s) < want { s.sound.resize_u8(want * stride(s.spec), 0) }
+    s.skip_samples = 0
+}

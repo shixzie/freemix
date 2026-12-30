@@ -8,6 +8,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
     [
         ("input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], only for a virtual input, in project pixels. EFFECT is levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 or blur:PIXELS",
             "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], solo para una entrada virtual, en píxeles del proyecto. EFFECT es levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 o blur:PIXELS"),
+        ("input hdr ID convert|unconverted, on air without asking: the last picture stands, without sound, until the source runs again",
+            "input hdr ID convert|unconverted, al aire sin preguntar: la última imagen queda fija, sin sonido, hasta que la fuente vuelva a funcionar"),
         ("input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], only for a slideshow",
             "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], solo para una presentación"),
         ("refresh sends every lamp, display and motor its state again.",

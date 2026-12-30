@@ -10,8 +10,10 @@ stop_all() {
     for p in $PIDS; do wait "$p" 2>/dev/null || true; done
     PIDS=""
 }
-finish() { code=$?; trap - EXIT INT TERM; stop_all; [ "$code" -eq 0 ] || { tail -n 25 "$OUT"; grep -v sharing "$NLOG" | head -n 20; } >&2; exit "$code"; }
+finish() { code=$?; trap - EXIT INT TERM; stop_all; [ "$code" -eq 0 ] || [ ! -e "$OUT" ] || { tail -n 25 "$OUT"; grep -v sharing "$NLOG" | head -n 20; } >&2 || true; exit "$code"; }
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Optimised builds, because these scripts measure time.
 build_release() {

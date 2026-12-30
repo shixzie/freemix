@@ -9,8 +9,8 @@ command -v node >/dev/null || lacks_packages nodejs
 need_binary freemix-cli
 need_binary freemixd
 D=${MCP_SDK_DIR:-$FM_PEERS/mcp}
-TS1=1.32.3 TS2=2.6.0 PY=2.4.1 INSPECTOR=2.20.0 # as tools/ci/peers.sh has them
-[ -f "$D/ready-$TS1-$TS2-$PY-$INSPECTOR-24.24.0" ] || lacks_peer mcp "the MCP clients in $D"
+TS1=1.32.3 TS2=2.6.0 PY=2.4.1 INSPECTOR=2.20.0 NODE=24.24.0
+[ -f "$D/ready-$TS1-$TS2-$PY-$INSPECTOR-$NODE" ] || lacks_peer mcp "the MCP clients in $D"
 cp -R "$D" "$FM_WORK/sdk"
 D=$FM_WORK/sdk
 # Node looks for packages beside the program.
@@ -30,10 +30,10 @@ for mode in auto legacy 2026-07-28; do
 done
 
 # The Inspector keeps its files below HOME, and what it keeps is its own affair.
-KEPT=$(mktemp -d)
+KEPT="$FM_WORK/inspector-home"; mkdir "$KEPT"
 inspect() { # ERA NAME WANTED ARGS...
     era=$1 name=$2 want=$3; shift 3
-    HOME="$KEPT" timeout 60 "$D/node" "$D/inspector/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js" \
+    HOME="$KEPT" timeout --foreground 60 "$D/node" "$D/inspector/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js" \
         --cli "$CLI" mcp --control "$CONTROL" -e "FREEMIX_CONTROL_TOKEN=$ADMIN" --protocol-era "$era" "$@" >"$FM_WORK/inspector.out" 2>"$FM_WORK/inspector.err" || true
     grep -qF -- "$want" "$FM_WORK/inspector.out" || { head -c 1500 "$FM_WORK/inspector.out"; head -c 1500 "$FM_WORK/inspector.err"; fail "Inspector $era $name"; }
 }

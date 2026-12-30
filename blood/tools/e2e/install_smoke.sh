@@ -1,11 +1,12 @@
 #!/bin/sh
 # Installs the release that package_linux.sh made into fresh Debian systems and uses it there:
 # a booted one with its own systemd, for the package, and a plain folder, for the archive.
-# Installs only inside those. Needs root and, with FM_NETWORK=1, the network, for debootstrap and the packages that FreeMix depends on.
+# Installs only inside those. Needs root.
+# With FM_NETWORK=1 it fetches a Debian system and the packages that FreeMix depends on, from deb.debian.org. Without it, nothing.
 . tools/e2e/lib.sh
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
 [ -s "$OUT/freemix.deb" ] && [ -s "$OUT/freemix-linux.tar.xz" ] || fail "run package_linux.sh first"
-[ "$(id -u)" = 0 ] || fail "needs root"
+want_root "for systems of their own"
 umask 022
 asks_network "a fresh Debian and the packages that FreeMix depends on"
 want_packages debootstrap systemd-container
@@ -14,7 +15,7 @@ RUNS="${FM_RUNS:-1}"
 BASE="$FM_WORK/base"
 . tools/e2e/box_lib.sh
 # ---- A Debian of its own, with what the package depends on and nothing of FreeMix.
-debootstrap --variant=minbase --include=systemd,systemd-sysv,dbus,libpam-systemd,ca-certificates trixie "$BASE" http://deb.debian.org/debian >"$FM_WORK/debootstrap" 2>&1 || { tail -5 "$FM_WORK/debootstrap"; fail "debootstrap"; }
+debootstrap --variant=minbase --include=systemd,systemd-sysv,dbus,libpam-systemd,ca-certificates trixie "$BASE" http://deb.debian.org/debian >"$FM_WORK/base.log" 2>&1 || { tail -5 "$FM_WORK/base.log"; fail "debootstrap"; }
 # Without the services of a running system, as in an image build.
 printf '#!/bin/sh\nexit 101\n' >"$BASE/usr/sbin/policy-rc.d"
 chmod 755 "$BASE/usr/sbin/policy-rc.d"
@@ -100,15 +101,16 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 by = {c["check"]: c for c in d["checks"]}
 want = ["place", "files", "system.kernel", "media.ffmpeg", "media.ffprobe", "media.codecs", "media.trial", "data.languages", "data.zones", "state.folder", "port.8870", "port.8871"]
-want += ["program." + n for n in ("freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify")]
+want += ["program." + n for n in ("freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify", "freemix-fx-host")] + ["service.groups"]
 bad = [w for w in want if by.get(w, {}).get("state") != "ok"]
 # This small system has no desktop, browser, office or fonts, and doctor must say just that.
-# The kernel and the limits of the host decide about slides.wall and sound.priority.
-gaps = {c["check"] + " " + c["finding"] for c in d["checks"] if c["state"] == "warning"} - {"slides.wall blocked", "sound.priority ordinary"}
+# The kernel and the limits of the host decide about slides.wall, sound.priority and effects.confinement.
+# It has no libraries for effects either; install_effects.sh installs them and draws one.
+gaps = {c["check"] + " " + c["finding"] for c in d["checks"] if c["state"] == "warning"} - {"slides.wall blocked", "sound.priority ordinary", "effects.confinement missing"}
 # FFmpeg brings a font for Latin; how many scripts others cover differs between releases.
 fonts = {g for g in gaps if g.startswith("fonts")}
 if not {"fonts.ja lacks", "fonts.zh-cn lacks"} <= fonts or {g.split()[1] for g in fonts} != {"lacks"}: bad.append(fonts)
-if gaps - fonts != {"web.chromium missing", "slides.office missing", "slides.pages missing", "desktop.pipewire unreachable", "desktop.portal unreachable"}: bad.append(gaps)
+if gaps - fonts != {"web.chromium missing", "slides.office missing", "slides.pages missing", "desktop.pipewire unreachable", "desktop.portal unreachable", "effects.libraries missing"}: bad.append(gaps)
 sys.exit("not ok: %s" % bad if bad or not d["ok"] or d["failed"] else 0)
 P
     box sh -c "$look --lang ar doctor --state-dir /var/lib/freemix" | grep -q 'يعمل هذا التثبيت' || fail "doctor in Arabic, from the installed file"

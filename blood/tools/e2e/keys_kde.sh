@@ -19,7 +19,7 @@ trap end_all EXIT INT TERM
 install_desktop dbus pipewire pipewire-pulse wireplumber pulseaudio-utils kwin-wayland kglobalacceld xdg-desktop-portal xdg-desktop-portal-kde weston
 start_session
 export XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 LIBGL_ALWAYS_SOFTWARE=1 QT_QUICK_BACKEND=software WAYLAND_DISPLAY=wayland-7
-hand() { timeout 60 /usr/bin/python3 "$HERE/keys_kde.py" "$@" || { cat "$HEARD" "$FM_WORK/listen.err" >&2; fail "operator: $*"; }; }
+hand() { timeout --foreground 60 /usr/bin/python3 "$HERE/keys_kde.py" "$@" || { cat "$HEARD" "$FM_WORK/listen.err" >&2; fail "operator: $*"; }; }
 
 desktop() {
     # Only this lets keys_kde.py type: no program may press keys in KWin otherwise.

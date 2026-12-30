@@ -1,5 +1,6 @@
 """The cases of replay_speed.sh."""
 import collections, contextlib, glob, json, os, re, shutil, socket, sys, threading, time, urllib.request
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -233,7 +234,7 @@ def one(turn):
             d.p.wait()
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)  # 7 GB of pictures.
     were_longer(name, d, READ_US, plays)
-    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
+    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): whole_film(f"{d.dir}/rec/{f['file']}") for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[CAM]) if n]
     program = [n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == CAM]
     plays, begin = [], 0

@@ -17,6 +17,8 @@ priv fn cli_export_phrases() -> Vec<(str, str)> {
             "La entrada {id} es HDR y se muestra sin convertir, por lo que se ve plana y pálida: el servidor no pudo escribir la tabla para ello."),
         ("Input {id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported.",
             "La entrada {id} es HDR y se muestra sin convertir, por lo que se ve plana y pálida: su codificación de color no es compatible."),
+        ("Input {id} is HDR and is shown without conversion, so it looks flat and pale: conversion is switched off for this input.",
+            "La entrada {id} es HDR y se muestra sin convertir, por lo que se ve plana y pálida: la conversión está desactivada para esta entrada."),
         ("The HAP destination exists. Move it or choose another source.", "Ya existe el archivo HAP de destino. Muévelo o elige otra fuente."),
         ("The source changed during import.", "La fuente cambió durante la importación."),
         ("Cannot inspect this movie.", "No se puede examinar este vídeo."),

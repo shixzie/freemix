@@ -12,6 +12,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import daemon_log
 from lighting import CID, LOCAL, art, endpoint, levels, local_socket, missed, prepare, query, sacn, serve, stop
 
 MAIN, BACKUP, STRANGER = "127.0.0.2", "127.0.0.3", "127.0.0.9"
@@ -185,7 +186,7 @@ def run():
                 hold(0.1, both[0])
             standing(1, both[0])
             assert shown() == still and len(changes) == count, (still, shown())
-            assert "(priority 120 over 100)" in log.read_text()
+            assert "(priority 120 over 100)" in daemon_log.wait(log, "(priority 120 over 100)")
             print("PASS the higher priority is live, and the end of its stream gives way at once, not after 2.5 s")
 
             for _ in range(5):
@@ -239,7 +240,8 @@ def run():
                     out.dmx_data = (OPEN, 20, 20, 255)
                     foreign.manual_flush = False
                     standing(2, steady)
-                    assert "(priority 150 over 100)" in log.read_text() and shown() == still, (still, shown())
+                    assert shown() == still, (still, shown())
+                    assert "(priority 150 over 100)" in daemon_log.wait(log, "(priority 150 over 100)")
                     out.dmx_data = (OPEN, 80, 20, 255)
                     hold(0.5, steady)
                     assert shown() == (decibel(80), still[1], still[2]), (still, shown())
@@ -329,7 +331,7 @@ def run():
             print("late and skipped frames: %s in the flood, %s in the ten seconds before" % (busy, quiet))
             assert sent.value > 0.9 * FLOOD * SECONDS, "the flood was too thin"
             assert counted > 0.95 * sent.value, "packets were lost before anybody saw them"
-            assert "packets from ungranted senders" in log.read_text()
+            assert "packets from ungranted senders" in daemon_log.wait(log, "packets from ungranted senders")
             late = slowest > BOUND or any(busy)
             if late and (any(quiet) or calm > BOUND):
                 print("NO VERDICT: the show was late without the flood as well")

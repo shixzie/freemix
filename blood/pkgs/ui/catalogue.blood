@@ -149,7 +149,7 @@ priv fn queue_input_edit(model: StudioModel, operation: freemix.protocol.InputCo
         .Duplicate { source, .. } => [source],
         .Rename { input, .. } | .Replace { input, .. } | .Color { input, .. } | .Category { input, .. } |
         .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } |
-        .Look { input, .. } | .Delay { input, .. } | .Slides { input, .. } => [input],
+        .Look { input, .. } | .Delay { input, .. } | .Slides { input, .. } | .Hdr { input, .. } => [input],
         .Remove { inputs } | .Reorder { inputs } => inputs.clone(),
         _ => [],
     }

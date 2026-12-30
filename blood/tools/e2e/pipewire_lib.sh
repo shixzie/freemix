@@ -11,6 +11,8 @@ stop_all() {
     for p in $PIDS; do kill "$p" 2>/dev/null || true; done
     sleep 0.3
     for p in $PIDS; do kill -KILL "$p" 2>/dev/null || true; done
+    end_own "$FM_WORK" freemixd ffmpeg
+    give_back
     exit "$code"
 }
 trap stop_all EXIT
@@ -31,9 +33,10 @@ until_ok() { # TENTHS WHAT COMMAND...
     done
 }
 
-# keep_sound FILE: the raw sound of a failed step, for a later look. Outside $FM_WORK, which the next job empties; one file for each name.
+# keep_sound FILE: the raw sound of a failed step, for a later look. It goes to $FM_KEEP if that is given, for the next job empties $FM_WORK; one file for each name.
 keep_sound() {
-    kept="${FM_KEEP:-$FM_BIN/failed-sound}/$(basename "$0" .sh).$(basename "$1")"
+    [ -n "${FM_KEEP:-}" ] || { echo "  for a later look: $1"; return 0; }
+    kept="$FM_KEEP/$(basename "$0" .sh).$(basename "$1")"
     mkdir -p "$(dirname "$kept")" && cp "$1" "$kept" && echo "  kept for a later look: $kept"
 }
 
@@ -45,7 +48,7 @@ start_pipewire() {
     # The session manager keeps the default output in this object. Before it exists, `pactl set-default-sink` is "Not supported".
     # Ten seconds by the clock: one pw-cli can take half a second.
     end=$(($(date +%s) + 10))
-    until timeout 5 pw-cli ls Metadata 2>/dev/null | grep -q 'metadata.name = "default"'; do
+    until timeout --foreground 5 pw-cli ls Metadata 2>/dev/null | grep -q 'metadata.name = "default"'; do
         [ "$(date +%s)" -lt "$end" ] || until_ok 1 "session manager that keeps a default output" false
         sleep 0.1
     done
@@ -53,6 +56,8 @@ start_pipewire() {
     [ -z "${NO_PULSE:-}" ] || { until_ok 100 "session manager" sh -c "pw-cli ls Client | grep -q WirePlumber"; return 0; }
     pipewire-pulse >"$FM_WORK/pulse.log" 2>&1 & PP=$!; PIDS="$PIDS $PP"
     until_ok 100 "PulseAudio server" pactl info
+    # Until WirePlumber keeps the defaults, the server answers "Not supported" to a new default device.
+    until_ok 100 "session manager" sh -c "pw-metadata -n default | grep -q 'Found \"default\" metadata'"
 }
 
 start_session() {
@@ -73,7 +78,7 @@ start_session() {
 
 run_for() { # SECONDS NAME ARGS...: raw output in NAME.raw, words in NAME.err
     secs=$1; name=$2; shift 2
-    CODE=0; timeout "$secs" "$DESK" "$@" >"$FM_WORK/$name.raw" 2>"$FM_WORK/$name.err" || CODE=$?
+    CODE=0; timeout --foreground "$secs" "$DESK" "$@" >"$FM_WORK/$name.raw" 2>"$FM_WORK/$name.err" || CODE=$?
 }
 
 # Red, green, blue and grey quarters, with one white pixel at 40,30.

@@ -2,11 +2,12 @@
 # IN-028: --ptz-uvc of the real daemon with this machine's own uvcvideo driver. The camera is software with motors
 # (uvc_usbip.py), plugged into the kernel's virtual USB host controller, so it runs on any processor whose kernel has the two
 # modules. It judges by the motors' true places, not by what the daemon says. Needs root. No real camera takes part.
+# Outside its work folder it changes the kernel's modules (vhci_hcd, uvcvideo), and puts it back at its end.
 . tools/e2e/lib.sh
 need_binary freemixd; need_binary freemix-cli
 need python3 cc modprobe
 [ "$(id -u)" = 0 ] || lacks "root: it loads kernel modules and plugs in a camera"
-for m in vhci_hcd uvcvideo; do modprobe "$m" 2>"$FM_WORK/modprobe" || lacks "the kernel module $m: $(tail -1 "$FM_WORK/modprobe")"; done
+for m in vhci_hcd uvcvideo; do borrow_module $m || lacks "the kernel module $m: $(echo "$MODULE_SAID" | tail -1)"; done
 [ -e /sys/devices/platform/vhci_hcd.0/attach ] || lacks "a virtual USB host controller"
 echo "VERSIONS kernel $(uname -r) $(uname -m)"
 # The kernel calls this controller vhci_hcd.0. --ptz-uvc takes no bus name with an underscore, because the device bridge writes

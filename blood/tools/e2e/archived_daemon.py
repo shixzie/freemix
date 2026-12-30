@@ -1,5 +1,6 @@
 """The story behind archived_daemon.sh."""
 import json, os, secrets, signal, socket, struct, subprocess, sys, threading, time, urllib.request
+from program_film import whole_film
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 BUNDLE, RECORD, TOKEN = WORK + "/old.freemix", WORK + "/old.mkv", secrets.token_hex(32)
@@ -139,7 +140,7 @@ def main():
         if d.poll() is None:
             d.kill()
 
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", RECORD, "-map", "0:v:0", "-vf", "fps=5,scale=32:18:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", whole_film(RECORD), "-map", "0:v:0", "-vf", "fps=5,scale=32:18:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
     size = 32 * 18 * 3
     near = lambda got, want: max(abs(a - b) for a, b in zip(got, want)) <= 12
     pixel = lambda n, y: tuple(raw[n * size + (y * 32 + 16) * 3:][:3])

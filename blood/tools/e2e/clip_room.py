@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 import time
+from program_film import whole_film
 
 from beat_launch import BIN, ROOT, Plan, clocks, run, until
 from data_daemon import Daemon
@@ -107,7 +108,7 @@ def long_clip(plan):
         told = re.search(r"recorder 1: could not keep up: (\d+) pictures repeated", log.read())
     repeated = int(told[1]) if told else 0
     runs = []
-    for name in names(record):
+    for name in names(whole_film(record)):
         if runs and runs[-1][0] == name:
             runs[-1][1] += 1
         else:

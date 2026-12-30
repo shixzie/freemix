@@ -6,6 +6,7 @@
 Both routers translate and let nothing in that was not asked for; the studio's forwards the page's
 TCP port in every story, for without the page there is no guest."""
 import contextlib
+import own_names  # noqa: F401
 import rtc_lib
 from rtc_lib import *
 from rtc_daemon import RED_BLUE, LOW, SLIDES, devices
@@ -34,19 +35,6 @@ def inside(space):
         os.setns(back, os.CLONE_NEWNET)
         os.close(back)
         os.close(there)
-
-
-def own_names():
-    """Names of networks are the machine's: a second script would delete ours while it makes its own. In a mount
-    namespace of our own nobody else sees them, and they go with us however we end."""
-    os.makedirs("/run/netns", exist_ok=True)
-    os.unshare(os.CLONE_NEWNS)
-    subprocess.run(["mount", "--make-rprivate", "/"], check=True)
-    subprocess.run(["mount", "-t", "tmpfs", "names", "/run/netns"], check=True)
-
-
-if os.geteuid() == 0:
-    own_names()
 
 
 def clear():

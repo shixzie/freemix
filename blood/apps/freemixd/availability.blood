@@ -45,6 +45,14 @@ priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.Inp
     .None
 }
 
+/// Whether an input plays a stream that has no sound. One that is away or still opening has an issue instead.
+priv fn input_silent(feeds: [FeedStatus], id: u64) -> bool {
+    for feed in feeds {
+        if feed.input == id && feed.state != "closed" && feed.sound_fault is .Some(why) && why == NO_SOUND_FAULT { return true }
+    }
+    false
+}
+
 /// Its picture is live, and the sound that it is set to have is not there.
 priv fn input_without_sound(feeds: [FeedStatus], id: u64) -> bool {
     feeds.any { f => f.input == id && f.state != "closed" && f.without_sound == .Some(true) }
@@ -60,17 +68,20 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let issues: Vec<freemix.protocol.InputIssue> = []
     let silent: Vec<freemix.protocol.WireInputId> = []
     let hdr: Vec<freemix.protocol.InputHdrStatus> = []
+    let soundless: Vec<freemix.protocol.WireInputId> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
-        else if input_without_sound(status.inputs, row.id.value) { silent.push(freemix.protocol.WireInputId { value: row.id.value }) }
+        else if input_silent(status.inputs, row.id.value) { silent.push(freemix.protocol.WireInputId { value: row.id.value }) }
+        else if input_without_sound(status.inputs, row.id.value) { soundless.push(freemix.protocol.WireInputId { value: row.id.value }) }
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
         }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
-        without_sound: move silent,
+        silent: move silent,
+        without_sound: move soundless,
     }))
 }
 
@@ -91,6 +102,24 @@ priv fn alias_bindings(show: freemix.engine.ShowState) -> Vec<AliasBinding> {
     out
 }
 
+/// Gives an alias the state of the feeds of its source. False when none of them is there.
+priv fn follow_source(mut status: FeedStatus, feeds: [FeedStatus], source: u64) -> bool {
+    let found = false
+    for feed in feeds {
+        if feed.input != source { continue }
+        if !found { status.state = feed.state.clone() }
+        if feed.without_sound == .Some(true) { status.without_sound = .Some(true) }
+        if status.hdr.is_none() { status.hdr = feed.hdr }
+        found = true
+    }
+    if !found { return false }
+    if input_issue(feeds, source) is .Some(issue) {
+        status.offline = issue.reason
+        status.state = if issue.reason.is_some() { "failed" } else { "buffering" }
+    } else if input_silent(feeds, source) { status.sound_fault = .Some(NO_SOUND_FAULT.clone()) }
+    true
+}
+
 /// One line per alias, following its source. Counters and capture details stay
 /// with the source, so a shared reader is never reported twice. A generator or
 /// a title has no provider and therefore adds nothing here either.
@@ -99,19 +128,7 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
     for alias in aliases {
         let status = FeedStatus { input: alias.input.value, kind: "alias" }
         if alias.source is .Some(source) {
-            let found = false
-            for i in 0..count {
-                if feeds[i].input != source.value { continue }
-                if !found { status.state = feeds[i].state.clone() }
-                if feeds[i].without_sound == .Some(true) { status.without_sound = .Some(true) }
-                if status.hdr.is_none() { status.hdr = feeds[i].hdr }
-                found = true
-            }
-            if !found { continue }
-            if input_issue(feeds[0..count], source.value) is .Some(issue) {
-                status.offline = issue.reason
-                status.state = if issue.reason.is_some() { "failed" } else { "buffering" }
-            }
+            if !follow_source(mut status, feeds[0..count], source.value) { continue }
         } else {
             status.state = "failed"
             status.offline = .Some(.SourceMissing)

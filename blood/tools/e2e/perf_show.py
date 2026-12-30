@@ -2,6 +2,7 @@
 run, results.jsonl. A scenario changes a base show (two numbered files looping, recorder 1 and an HLS stream of
 Program), may ask for more launch options, and may operate the show while it is measured."""
 import collections, glob, json, os, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
+from program_film import film_fault
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import perf_media as media
@@ -459,6 +460,7 @@ def measure(scene, canvas):
         code = show.stop()
         if code != 0:
             show.errors.append("SIGTERM: exit %s" % code)
+        show.errors += [fault for fault in [film_fault(show.recording)] if fault]
         count, repeats, longest, missing, read, where = judge(show.recording, show.fps, begin, begin + took)
         out.update(recorded=count, repeats=repeats, longest=longest, missing=missing, numbered=read, repeats_at=where)
         out.update(show.extra)

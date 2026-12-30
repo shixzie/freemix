@@ -20,13 +20,13 @@ for d in fm_in4 fm_out4; do
 done
 $J tones 4 0 >"$FM_WORK/t4"
 $J again "$FM_WORK/t4" 2>/dev/null | pacat --playback --raw --format=float32le --rate=48000 --channels=4 --channel-map=$MAP --no-remix --device=fm_in4 >"$FM_WORK/feed.log" 2>&1 & PIDS="$PIDS $!"
-hear() { timeout 4 parec --raw --format=float32le --rate=48000 --channels=4 --channel-map=$MAP --no-remix --device="$1.monitor" >"$FM_WORK/$2" 2>"$FM_WORK/$2.log" || true; }
+hear() { timeout --foreground 4 parec --raw --format=float32le --rate=48000 --channels=4 --channel-map=$MAP --no-remix --device="$1.monitor" >"$FM_WORK/$2" 2>"$FM_WORK/$2.log" || true; }
 sleep 1; hear fm_in4 before.f32
 $J levels "$FM_WORK/before.f32" 4 "{0: [300], 1: [400], 2: [500], 3: [600]}" || fail "the test tones"
 
-CODE=0; timeout 8 "$DESK" capture fm_in4.monitor 4 3>/dev/null 2>"$FM_WORK/cap.err" || CODE=$?
+CODE=0; timeout --foreground 8 "$DESK" capture fm_in4.monitor 4 3>/dev/null 2>"$FM_WORK/cap.err" || CODE=$?
 [ "$CODE" = 7 ] || { cat "$FM_WORK/cap.err" >&2; fail "capture on an old server ends with $CODE and not 7"; }
-CODE=0; head -c 4000000 /dev/zero | timeout 8 "$DESK" play fm_out4 4 2>"$FM_WORK/play.err" || CODE=$?
+CODE=0; head -c 4000000 /dev/zero | timeout --foreground 8 "$DESK" play fm_out4 4 2>"$FM_WORK/play.err" || CODE=$?
 [ "$CODE" = 7 ] || { cat "$FM_WORK/play.err" >&2; fail "play on an old server ends with $CODE and not 7"; }
 hear fm_in4 after.f32
 $J levels "$FM_WORK/after.f32" 4 "{0: [300], 1: [400], 2: [500], 3: [600]}" || fail "the refused helper disturbed the device"

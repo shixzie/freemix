@@ -1,5 +1,6 @@
 """The cases of stinger_replay.sh."""
 import json, os, shutil, sys, threading, time, urllib.request
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -183,7 +184,7 @@ def main():
             shutil.rmtree(f"{d.dir}/store", ignore_errors=True)
         mtx.kill()
     for n in (2,):
-        shown = [s[0][1] if s[0] and s[0][0] == n - 2 else None for s in sp.read_recording(f"{d.dir}/rec/mix{n}.mp4")]
+        shown = [s[0][1] if s[0] and s[0][0] == n - 2 else None for s in sp.read_recording(whole_film(f"{d.dir}/rec/mix{n}.mp4"))]
         runs, run = [], []
         for x in shown + [None]:
             if x is not None:
@@ -194,7 +195,7 @@ def main():
         want = [i % 64 for i in range(sp.FRAMES)]
         rx.check(f"mix {n} shows every picture of its Stinger once and in order in every take", runs == [want] * len(WAVES),
                  [(len(r), sum(a == b for a, b in zip(r, r[1:]))) for r in runs])
-    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]) if not isinstance(f["role"], str) else f["role"]: f"{d.dir}/rec/{f['file']}"
+    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]) if not isinstance(f["role"], str) else f["role"]: whole_film(f"{d.dir}/rec/{f['file']}")
              for f in m["files"] if f["file"].endswith("program.mp4") or f["file"].endswith(f"cam{rs.CAM}.mp4")}
     live = [n[1] for n in rx.file_numbers(files[rs.CAM]) if n]
     program = [n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == rs.CAM]

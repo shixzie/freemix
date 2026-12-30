@@ -10,7 +10,7 @@ install_desktop dbus pipewire pipewire-pulse wireplumber pulseaudio-utils
 need ffmpeg python3 curl parec pacat
 # The daemon reads a sound device through FFmpeg. Without this every channel would only be silent.
 ffmpeg -hide_banner -devices 2>/dev/null | grep -qw pulse || lacks "an FFmpeg with the pulse device; $(command -v ffmpeg) has none"
-if modprobe snd-aloop 2>/dev/null; then echo "  snd-aloop is there, PipeWire sinks are used all the same"; else echo "  no snd-aloop on this kernel: PipeWire sinks"; fi
+if [ -d /sys/module/snd_aloop ]; then echo "  snd-aloop is there, PipeWire sinks are used all the same"; else echo "  no snd-aloop here: PipeWire sinks"; fi
 start_session
 make_tokens; pick_ports
 AUX8=aux0,aux1,aux2,aux3,aux4,aux5,aux6,aux7
@@ -38,7 +38,7 @@ levels() { # FILE CHANNELS EXPECTED: EXPECTED is Python, {channel: {tone in Hz: 
     /usr/bin/python3 -B tools/e2e/sound_levels.py "$@" 0.5 || { keep_sound "$1"; return 1; }
 }
 hear() { # DEVICE CHANNELS MAP FILE
-    timeout 3 parec --raw --format=float32le --rate=48000 "--channels=$2" "--channel-map=$3" --no-remix "--device=$1.monitor" >"$FM_WORK/$4" 2>"$FM_WORK/$4.err" || true
+    timeout --foreground 3 parec --raw --format=float32le --rate=48000 "--channels=$2" "--channel-map=$3" --no-remix "--device=$1.monitor" >"$FM_WORK/$4" 2>"$FM_WORK/$4.err" || true
 }
 serve() { # ARGS...
     FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" "$FM_BIN/freemixd" serve "$BUNDLE" --port "$HTTP_PORT" "$@" >>"$LOG" 2>&1 &
@@ -117,7 +117,7 @@ pass "the same device plugged in again has every bus on its channel again"
 
 stop_daemon TERM; [ "$STOPPED" = 0 ] || { tail -n 5 "$LOG" >&2; fail "the daemon stopped with $STOPPED"; }
 [ -z "$(pgrep -f 'pulse_wide|client-name=FreeMix' || true)" ] || fail "a helper is left"
-FILE=$(find "$FM_WORK" -name 'band*.mkv' | head -1); [ -n "$FILE" ] || fail "no recording"
+FILE=$(film "$FM_WORK/band.mkv") || fail "the recording"
 ffprobe -v error -show_entries stream=codec_type,codec_name,channels:stream_tags=title -of compact "$FILE"
 ffmpeg -nostdin -v error -i "$FILE" -map 0:a:1 -c:a pcm_f32le -f f32le -y "$FM_WORK/band.f32" || fail "the track does not decode"
 WANT=$(/usr/bin/python3 -c "print({c: {300 + 100 * (15 - c): .1} for c in range(16)})")

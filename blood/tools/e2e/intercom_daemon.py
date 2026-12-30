@@ -4,6 +4,7 @@ Ana and Bo are on channel 1, Cy is a guest beside them. Each says a tone of thei
 through the control session, as Studio's microphone does. Program is a silent input all the time."""
 import base64, select, ssl, struct
 from rtc_lib import *
+from program_film import whole_film
 
 with open("pkgs/protocol/version.blood") as f:
     text = f.read()
@@ -554,7 +555,7 @@ def show(held):
 
     early = began - asked
     heard = lambda track, start, end, hz: max(tone(piece, hz) for piece in pieces(track, start + early, end + early))
-    program, back = track(studio.record, 0), track(studio.record, 1)
+    program, back = track(whole_film(studio.record), 0), track(studio.record, 1)
     air = {name: heard(program, 0, ended - early - 1, hz) for name, hz in TONES.items()}
     check("nothing of all this was on air", max(air.values()) < 0.0001, "%.6f at most in %.0f s of Program" % (max(air.values()), len(program) / 48000))
     bo_level, ana_level = heard(back, *both, BO), heard(back, *both, ANA)

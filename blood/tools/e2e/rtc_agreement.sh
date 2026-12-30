@@ -1,10 +1,15 @@
 #!/bin/sh
 # Linux, root inside the test container. A loopback + dummy network namespace, one
 # browser page and one offer. Kill all descendants when namespace init exits.
+# Outside its work folder it changes a folder in /tmp, and puts it back at its end.
 set -eu
 umask 077
+. tools/e2e/present.sh
+want_root "for a network of its own"
 work=$(mktemp -d /tmp/rtc-agreement.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cp "$FM_BIN/freemix-rtc-probe" "$work/probe"
 case "$#:${1:-}" in
   0:) ;;
@@ -112,7 +117,7 @@ mkdir "$work/home"
 chown nobody:nogroup "$work/home"
 chmod 711 "$work"
 cd "$work"
-timeout -k 3 42 unshare --net --pid --fork --kill-child --mount-proc sh -ec '
+timeout --foreground -k 3 42 unshare --net --pid --fork --kill-child --mount-proc sh -ec '
   ip link set lo up
   ip link add eth0 type dummy
   ip link set dev eth0 addrgenmode none

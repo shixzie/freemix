@@ -35,7 +35,6 @@ os.write(fd, head[:10] + struct.pack("!H", total) + head[12:] + body)
 assert udp.recv(99) == b"hello"
 P
 
-export FM_IMAGE_STRICT=1
 try "asking apt-get for what is here succeeds without the network" sh -c 'apt-get update -qq && apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends strace ffmpeg'
 apt-get install -y cowsay >"$W/log" 2>&1; code=$?
 if [ "$code" = 100 ] && grep -q '^IMAGE LACKS cowsay' "$W/log"; then ok "asking for what is not here fails and says so"; else no "a missing package was not refused (exit $code)"; fi

@@ -259,19 +259,19 @@ pub fn InputLifecycle.state(lifecycle: InputLifecycle) -> LifecycleState {
 pub fn InputLifecycle.apply(lifecycle: InputLifecycle, action: LifecycleAction) -> InputLifecycle fails { ModelError } {
     match lifecycle.state() {
         .Active => match action {
-            .Pause => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: true, closed: false },
-            .Close => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: true },
+            .Pause => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: true, closed: false, hdr_unconverted: lifecycle.hdr_unconverted },
+            .Close => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: true, hdr_unconverted: lifecycle.hdr_unconverted },
             .Resume => fail ModelError.Invalid { field: "input_lifecycle", detail: "not paused" },
             .Reopen => fail ModelError.Invalid { field: "input_lifecycle", detail: "not closed" },
         },
         .Paused => match action {
-            .Resume => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: false },
-            .Close => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: true },
+            .Resume => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: false, hdr_unconverted: lifecycle.hdr_unconverted },
+            .Close => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: true, hdr_unconverted: lifecycle.hdr_unconverted },
             .Pause => fail ModelError.Invalid { field: "input_lifecycle", detail: "already paused" },
             .Reopen => fail ModelError.Invalid { field: "input_lifecycle", detail: "not closed" },
         },
         .Closed => match action {
-            .Reopen => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: false },
+            .Reopen => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: false, hdr_unconverted: lifecycle.hdr_unconverted },
             .Pause | .Resume => fail ModelError.Invalid { field: "input_lifecycle", detail: "closed" },
             .Close => fail ModelError.Invalid { field: "input_lifecycle", detail: "already closed" },
         },

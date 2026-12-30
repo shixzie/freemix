@@ -3,6 +3,7 @@
 The same recording with 0, 1, 4 and 16 viewers, in the order given by FM_ROOM_CROWDS. Uses the daemon of web_room_show.py.
 """
 import os, sys, time
+from program_film import whole_film
 os.environ.setdefault("FM_ROOM_SECONDS", "60")
 from soak_media import codes
 from web_cdp import WORK, Failed, check
@@ -48,7 +49,7 @@ def main():
     finally:
         show.stop()
     files = [f for f in os.listdir(show.record) if f.endswith(".mp4")]
-    seen = codes(os.path.join(show.record, files[0]))
+    seen = codes(whole_film(os.path.join(show.record, files[0])))
     found = []
     for count, start, end, load, rate in rows:
         part = seen[int(start * 30) + 15:int(end * 30) - 15]

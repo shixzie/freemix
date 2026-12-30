@@ -31,6 +31,8 @@ pub struct RtmpPublishHealth {
     pub underruns: u64 = 0
     pub buffered: u64 = 0
     pub pace: PaceView = PaceView {}
+    /// The publisher sends pictures and no sound.
+    pub silent: bool = false
 }
 
 @derive(Eq, Show)
@@ -659,7 +661,7 @@ pub layer RtmpInlets.Live: RtmpInlets needs { freemix.network.OmtLink, freemix.p
                     state: if !r.connected { "waiting" } else if r.deck.primed { "live" } else { "starting" },
                     fault: r.fault.clone(), generation: r.generation, decoders: r.decoders, pictures: r.pictures,
                     samples: r.sound_bytes / rtmp_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.deck.frames.len(),
-                    pace: pace_view(r.pace),
+                    pace: pace_view(r.pace), silent: r.deck.primed && r.deck.video && !r.deck.audio,
                 }
             }
             RtmpPublishHealth {}
@@ -791,6 +793,7 @@ priv fn rtmp_publish_statuses(desk: RtmpPublishDesk, mut inputs: Vec<FeedStatus>
             },
             buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.generation.saturating_sub(1),
             sound_channels: if h.samples > 0 { feed.plan.grant.channels } else { 0 },
+            sound_fault: if h.silent { .Some(NO_SOUND_FAULT.clone()) } else { .None },
         }
         if feed.fault == .Some("missing_tool") {
             row.state = "failed"

@@ -2,6 +2,7 @@
 Both draw the same inputs and the same nested scene 4, so one edit changes both on one frame."""
 import json, os, secrets, struct, subprocess, sys, time, zlib
 from data_daemon import BIN, Daemon
+from program_film import whole_film
 
 ROOT = os.environ["FM_WORK"] + "/precompose"
 MIB = 1 << 20
@@ -169,7 +170,7 @@ def same():
     while not (rows := metrics(d)).get("scenes.kept_bytes"): need(time.monotonic() < end, "the statistics show no kept scene: %r" % {k: v for k, v in rows.items() if k.startswith("scenes")}); time.sleep(0.3)
     need(rows["scenes.kept_limit"] == 128 * MIB and rows["scenes.reused"] > 0 and rows["scenes.drawn"] > 0, "the statistics are %r" % rows)
     d.stop()
-    one, two = pictures(a), pictures(b)
+    one, two = pictures(whole_film(a)), pictures(whole_film(b))
     both = sorted(set(one) & set(two))
     need(len(both) >= 10 * RATE and len(both) >= .98 * max(len(one), len(two)), "%d and %d pictures, %d at the same time" % (len(one), len(two), len(both)))
     apart = [t for t in both if one[t] != two[t]]

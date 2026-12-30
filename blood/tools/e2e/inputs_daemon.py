@@ -1,5 +1,6 @@
 """The cases of inputs_daemon.sh. Every picture of the movie and every slide says which one it is (schedule_media.py)."""
 import json, os, subprocess, sys, time, urllib.error, urllib.request
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -123,7 +124,7 @@ def main():
     d.p.terminate()
     check("the daemon ends", d.p.wait(30) == 0, d.p.returncode)
 
-    got = read_pictures(d.record)
+    got = read_pictures(whole_film(d.record))
     rows = runs(got)
     note("%d pictures: %s" % (len(got), " ".join("%s%s" % ("-" if p is None else "%d/%d" % p, "" if n == 1 else "x%d" % n) for p, n in rows if n > 3 or p is None or p[0] > 9)[:900]))
     movie = [(i, p[1]) for i, p in enumerate(got) if p and p[0] == 9]

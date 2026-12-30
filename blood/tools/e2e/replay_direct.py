@@ -141,7 +141,8 @@ def main():
             role = f["role"]
             cam = PUSH if "Program" in role else role["Iso"]["input"]
             nums = rx.file_numbers(f"{d.dir}/rec/{f['file']}")
-            show[cam] = {f["start"] + i: n[1] for i, n in enumerate(nums) if n and n[0] == cam}
+            # A recording can go on in another file, whose place in the session the manifest tells as well.
+            show.setdefault(cam, {}).update({f["start"] + i: n[1] for i, n in enumerate(nums) if n and n[0] == cam})
         for cam, name in ((RTSP, "RTSP"), (RTMP, "RTMP"), (PUSH, "the RTMP publisher")):
             s, rows = sheet(d, cam), apart(d, cam, steady(show[cam]))
             off = [o for o, _ in rows]

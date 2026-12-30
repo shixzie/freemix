@@ -1,8 +1,9 @@
 #!/bin/sh
 # Which FFmpegs really check a TLS server's certificate, against one real server (MediaMTX) with a good certificate,
 # one for another name, a self-signed one and one that ran out. The rule tested here is the one in pkgs/types/tls_checks.blood:
-# where it trusts an FFmpeg, all bad certificates must be refused. Downloads are pinned by checksum. Linux x86-64 or arm64.
-# Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN. HTTPS comes from Python's server: a file, and a
+# where it trusts an FFmpeg, all bad certificates must be refused. Linux x86-64 or arm64.
+# Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN; tools/ci/peers.sh fetches those two and mediamtx. Without one of
+# them the others are judged, and the end is 77. HTTPS comes from Python's server: a file, and a
 # playlist whose own server is good while its segments lie on the one under test. Set FM_TLS_INSTALLED_ONLY=1 to skip those two.
 set -eu
 W="${FM_WORK:?set FM_WORK to an empty scratch directory}"
@@ -17,7 +18,7 @@ ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw tls || { echo "NEEDS an FF
 ( FM_WORK="$T"; . tools/e2e/url_server.sh )
 set -- "installed=$(command -v ffmpeg)"
 if [ -z "${FM_TLS_INSTALLED_ONLY:-}" ]; then
-    for v in 7.1 8.1; do tls_ffmpeg "$v" "$T/f$v"; set -- "$@" "f$v=$T/f$v/bin/ffmpeg"; done
+    for v in 7.1 8.1; do ! has_peer "ffmpeg-$v" ffmpeg.tar.xz || { tls_ffmpeg "$v" "$T/f$v"; set -- "$@" "f$v=$T/f$v/bin/ffmpeg"; }; done
 fi
 
 cd "$S"
@@ -62,19 +63,19 @@ YML
         -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:18554/key 2>/dev/null & FEED=$!
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         sleep 1
-        timeout 5 ffmpeg -nostdin -v error -rtsp_transport tcp -i rtsp://127.0.0.1:18554/key -frames:v 1 -f null - 2>/dev/null && return 0
+        timeout --foreground 5 ffmpeg -nostdin -v error -rtsp_transport tcp -i rtsp://127.0.0.1:18554/key -frames:v 1 -f null - 2>/dev/null && return 0
     done
     fail "the local server did not start: $(grep -m1 ERR server.log)"
 }
 # The way a direct recording opens its source: address and options in a script on stdin.
 pull() { # ffmpeg url
     printf "ffconcat version 1.0\nfile '%s'\noption tls_verify 1\noption ca_file %s\n" "$2" "$S/ca.pem" |
-        timeout 15 "$1" -nostdin -v error -protocol_whitelist pipe,file,rtsps,rtsp,rtp,udp,tcp,tls,rtmps,rtmp,https,http,crypto -safe 0 \
+        timeout --foreground 15 "$1" -nostdin -v error -protocol_whitelist pipe,file,rtsps,rtsp,rtp,udp,tcp,tls,rtmps,rtmp,https,http,crypto -safe 0 \
         -f concat -i pipe:0 -frames:v 5 -f null - > pull.log 2>&1 && echo opened || echo refused
 }
 # The way a stream output publishes.
 push() {
-    timeout 15 "$1" -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25:duration=1 -c:v libx264 -pix_fmt yuv420p \
+    timeout --foreground 15 "$1" -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25:duration=1 -c:v libx264 -pix_fmt yuv420p \
         -tls_verify 1 -ca_file "$S/ca.pem" -f flv "$2" > pull.log 2>&1 && echo opened || echo refused
 }
 trusts() { # ffmpeg way host: the rule of pkgs/types/tls_checks.blood; what a login needs beyond it is not tested here
@@ -93,6 +94,7 @@ trusts() { # ffmpeg way host: the rule of pkgs/types/tls_checks.blood; what a lo
     if [ "$2" = rtsps-pull ]; then "$1" -hide_banner -h demuxer=rtsp | grep -q '^ *-tls_verify ' || { echo no; return; }; fi
     echo yes
 }
+judged=""; for tool in "$@"; do judged="$judged ${tool%%=*}"; done
 : > results
 for cert in good wrong self old; do
     serve "$cert"
@@ -122,4 +124,5 @@ for tool in "$@"; do
     done; done
 done
 [ "$bad" = 0 ] || fail "tls verify: the rule does not match what FFmpeg did"
-echo "PASS tls verify: FreeMix trusts exactly the FFmpegs and protocols that refused all three impostors"
+echo "PASS tls verify: FreeMix trusts exactly the FFmpegs and protocols that refused all three impostors:$judged"
+[ -n "${FM_TLS_INSTALLED_ONLY:-}" ] || { want_peer ffmpeg-7.1 ffmpeg.tar.xz; want_peer ffmpeg-8.1 ffmpeg.tar.xz; }

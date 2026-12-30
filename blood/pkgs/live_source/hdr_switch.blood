@@ -1,0 +1,66 @@
+namespace freemix.live_source
+
+// The operator's choice to see HDR as it is. It counts from the next run of a source on. A run that converts now, or
+// one that does not and should, is ended for it.
+
+/// HDR stays as it is: this FFmpeg cannot convert it, or nobody wants it to.
+priv fn leaves_hdr(s: Source) -> bool { s.hdr_off || s.spec.hdr_unconverted }
+
+/// Whether the choice, already in the spec, changes the pictures that come. Where it does not, only the reason that is
+/// told may be another one.
+priv fn turns_hdr(mut s: Source) -> bool {
+    if s.spec.hdr_unconverted {
+        // Nobody needs the table any more. The run that waits for it finds the choice by itself.
+        s.hdr_wish = .None
+        s.hdr_answer = .None
+        if s.hdr == .Some(.Mapped) { return true }
+        if s.hdr == .Some(.FilterMissing) || s.hdr == .Some(.TableFailed) { s.hdr = .Some(.SwitchedOff) }
+        return false
+    }
+    if s.hdr != .Some(.SwitchedOff) { return false }
+    if !s.hdr_off { return true }
+    s.hdr = .Some(.FilterMissing)
+    false
+}
+
+/// Tells the second connection of a source, if it has one. It may take over before the first one is opened again, so
+/// one that does the wrong thing is itself opened again, in the time it has left.
+priv fn turn_relief(mut t: Table, of: u64, unconverted: bool) needs { freemix.process.Processes } {
+    for j in 0..t.sources.len() {
+        let .For { id, was, until, .. } = t.sources[j].relief else { continue }
+        if id != of { continue }
+        t.sources[j].spec.hdr_unconverted = unconverted
+        if !turns_hdr(mut t.sources[j]) { continue }
+        move_to(mut t.sources[j], mut t.dead, 0, 0)
+        t.sources[j].relief = .For { id, was, since: 0, until }
+    }
+}
+
+priv fn switch_hdr(mut t: Table, id: u64, unconverted: bool) needs { freemix.process.Processes, std.sys.Fs, FileBirths } {
+    let i: u64 = 0
+    while i < t.sources.len() && t.sources[i].id != id { i += 1 }
+    if i == t.sources.len() || t.sources[i].spec.hdr_unconverted == unconverted { return }
+    t.sources[i].spec.hdr_unconverted = unconverted
+    if !turns_hdr(mut t.sources[i]) {
+        turn_relief(mut t, id, unconverted)
+        return
+    }
+    if is_live(t.sources[i]) {
+        // A lost stream is opened again when it would have been without this. Until then, and for good if it has no try
+        // left, its second connection is all there is.
+        if t.sources[i].stage == .Stopped || waits_after_fault(t.sources[i]).is_some() {
+            turn_relief(mut t, id, unconverted)
+            return
+        }
+        drop_relief(mut t, id)
+        let tries = t.sources[i].attempts
+        move_to(mut t.sources[i], mut t.dead, 0, 0)
+        t.sources[i].attempts = tries
+        return
+    }
+    // What has played out stays on screen as it is.
+    if t.sources[i].stage == .Stopped && held(t.sources[i]) == 0 && t.sources[i].frames.len() == 0 { return }
+    let at = position(t.sources[i])
+    // A clip that cannot be opened again, such as a replaced file, plays on, and its state goes on telling the truth.
+    let _ = try seek_source(mut t.sources[i], mut t.dead, at.clip, at.base_ms)
+}

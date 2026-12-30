@@ -3,6 +3,7 @@
 # Linux network namespaces, with coturn between them. See rtc_nat.py for the map.
 #   FM_RTC_RUNS (3) times over; FM_RTC_STORIES picks stories. Needs root, iptables and coturn.
 . tools/e2e/web_lib.sh
+want_root "for networks of its own and a link that loses packets"
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 web_install chromium chromium
 web_install certutil libnss3-tools
@@ -19,7 +20,7 @@ while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
     for story in ${FM_RTC_STORIES:-forwarded stun symmetric relay tcp https moved cut loss}; do
         export FM_WORK="$root/$story-$n"
         mkdir -p "$FM_WORK"
-        timeout 200 python3 -B tools/e2e/rtc_nat.py "$story" >"$FM_WORK/out" 2>&1 && code=0 || code=$?
+        timeout --foreground 200 python3 -B tools/e2e/rtc_nat.py "$story" >"$FM_WORK/out" 2>&1 && code=0 || code=$?
         if [ "$n" -eq 1 ] || [ "$code" -ne 0 ]; then cut -c1-500 "$FM_WORK/out"; else grep '^PASS\|NOTE\|info' "$FM_WORK/out"; fi
         [ "$code" -eq 0 ] || { echo "FAIL $story run $n"; exit 1; }
         rm -rf "$FM_WORK"

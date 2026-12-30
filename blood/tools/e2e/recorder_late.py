@@ -1,6 +1,7 @@
 """The cases of recorder_late.sh. Program is a movie whose every picture says its number, with a beep at 0.25 s of each second, so
 each file tells which part of the show it holds and whether its sound belongs to its pictures."""
 import glob, json, os, re, signal, subprocess, sys, threading, time, urllib.request
+from program_film import whole_film
 
 # The daemon's times that the limits below stand on:
 #   8.5 s   a stopped encoder is refused more: SINK_BACKLOG_S of 8 s and a queue of half a second at 640x360. Limit here 20 s.
@@ -15,6 +16,7 @@ sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
 from delay_kit import coded, movie_bundle
 from schedule_media import read_beeps, read_pictures
+from own_mount import runs_as
 from schedule_restart import FPS, OPERATOR, WORK, check, note
 
 MOVIE, FRAMES = 50, 3900
@@ -87,8 +89,8 @@ def lengths(path):
     return int(s["video"]["nb_read_packets"]), float(s["video"]["duration"]), float(s["audio"]["duration"]), float(s["video"]["start_time"]), float(s["audio"]["start_time"])
 
 
-def together(path, pictures):
-    """How many frames each beep lies from the picture it belongs to, where the pictures around it run on."""
+def beats(path, pictures):
+    """(second of the movie, frames that its beep lies from the picture it belongs to), where the pictures around it run on."""
     out = []
     for at in read_beeps(path)[0]:
         i = int(at * FPS)
@@ -96,16 +98,28 @@ def together(path, pictures):
         if len(near) < 5 or None in near or [p[1] - near[0][1] for p in near] != [0, 1, 2, 3, 4]:
             continue
         shown = pictures[i][1] + at * FPS - i
-        out.append((shown / FPS - 0.25 + 0.5) % 1 * FPS - 0.5 * FPS)
+        off = (shown / FPS - 0.25 + 0.5) % 1 * FPS - 0.5 * FPS
+        out.append((round((shown - off) / FPS - 0.25), off))
     return out
+
+
+def together(path, pictures):
+    return [off for _, off in beats(path, pictures)]
+
+
+def beside(some, others):
+    """How many frames each beep lies further from its picture than the same beep in another recording."""
+    others = dict(others)
+    return [off - others[second] for second, off in some if second in others]
 
 
 def judge_can_fail():
     """The same movie with its sound 100 ms late has to be three frames apart."""
     late = WORK + "/shifted.mp4"
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", WORK + "/movie.mp4", "-c:v", "copy", "-af", "adelay=100:all=1", "-t", "8", late], check=True)
-    apart = together(late, read_pictures(late))
-    check("sound that is 100 ms late is seen as three frames", len(apart) > 3 and all(2.8 < a < 3.2 for a in apart), [round(a, 2) for a in apart])
+    beeps = beats(late, read_pictures(late))
+    for name, apart in (("three frames", [off for _, off in beeps]), ("three frames beside the movie itself", beside(beeps, beats(WORK + "/movie.mp4", read_pictures(WORK + "/movie.mp4"))))):
+        check("sound that is 100 ms late is seen as " + name, len(apart) > 3 and all(2.8 < a < 3.2 for a in apart), [round(a, 2) for a in apart])
 
 
 def hole(whole, before, after):
@@ -127,6 +141,12 @@ def judge(name, d, slot, log, quiet=True, whole=None):
     row = d.last[slot - 1]
     files = sorted(glob.glob(d.stem[slot - 1] + "*.mp4"), key=lambda p: (len(p), p))
     parts, pictures = [], []
+    held_by_all = read_pictures(whole_film(whole)) if whole else None
+    if slot == CAMERA:
+        # A live input on a busy machine can itself be some frames off for a while, and Program then shows that too. srt_sync.sh judges
+        # the input. This one judges the recorder, so by what Program's recording of the same show has.
+        shown = beats(whole, held_by_all)
+        note("%s: in Program its sound lies %s frames from the picture" % (name, "%.2f to %.2f" % (min(shown, key=lambda b: b[1])[1], max(shown, key=lambda b: b[1])[1]) if shown else "-"))
     for path in files:
         size, own = lengths(path), os.path.basename(path)
         if not check("%s: %s plays" % (name, own), size is not None):
@@ -140,19 +160,21 @@ def judge(name, d, slot, log, quiet=True, whole=None):
             note("%s: no movie in it" % own)
             continue
         start = got[first][1] - first
-        apart = together(path, got)
+        beeps = beats(path, got)
+        apart = beside(beeps, shown) if slot == CAMERA else [off for _, off in beeps]
         parts.append((start, len(got)))
         pictures.append(got)
         held = sum(a == b for a, b in zip(got[first:], got[first + 1:]))
         note("%s: show frames %d to %d, %d pictures held, %d beeps judged, %s frames apart" % (own, start, start + len(got), held, len(apart), "%.2f to %.2f" % (min(apart), max(apart)) if apart else "-"))
-        if apart:
+        if apart and slot == CAMERA:
+            check("%s: %s: sound as far from its picture as in Program" % (name, own), all(abs(a) <= 0.5 for a in apart), [round(a, 2) for a in apart][:20])
+        elif apart:
             check("%s: %s: sound within one frame of its picture" % (name, own), all(abs(a) <= 1.2 for a in apart), [round(a, 2) for a in apart][:20])
         elif quiet:
             check("%s: %s has a beep to judge" % (name, own), len(got) < 2 * FPS, len(got))
         if not quiet and path == files[-1]:
             check("%s: %s: enough beeps after the load to judge" % (name, own), len(apart) >= 5, len(apart))
-    whole = read_pictures(whole) if whole else None
-    holes = [hole(whole, a, b) for a, b in zip(pictures, pictures[1:])] if whole else []
+    holes = [hole(held_by_all, a, b) for a, b in zip(pictures, pictures[1:])] if whole else []
     who = "ISO_CUT\tv=1\tinput=%d" % MOVIE if slot == CAMERA else "RECORDER_CUT\tv=1\tslot=%d" % slot
     told = [int(n) for n in re.findall("FREEMIXD_" + who + r"\t.*?missing_frames=(\d+)", log)]
     note("%s: holes between the files %s, the daemon tells %s, missing %s, repeated %s" % (name, holes, told, row.get("missing", 0), row["repeated"]))
@@ -329,14 +351,14 @@ def camera():
 
 def full():
     """The disk is full, the recording ends, room is made: a start is a start again."""
-    room = WORK + "/small"
-    os.mkdir(room)
-    if subprocess.run(["mount", "-t", "tmpfs", "-o", "size=700m", "tmpfs", room], capture_output=True).returncode:
-        print("NOT RUN: starting again after a full disk needs a mount")
+    room = os.environ.get("SMALL_DISK")
+    if not room:
+        print("NOT RUN: starting again after a full disk needs a small disk")
         return
     try:
         show.BUNDLE = movie_bundle("room", {"Media": {"asset_uri": "asset://movie.mp4"}}, WORK + "/movie.mp4", MOVIE, (640, 360))
         d = Daemon("--record-program-2", room + "/b.mp4")
+        note(runs_as(d.p.pid))
         d.until("both recorders run", lambda: running(d), 20)
         # Long enough for something to be on the disk.
         time.sleep(6)
@@ -360,7 +382,10 @@ def full():
         for path in glob.glob(room + "/b*.mp4"):
             check("%s plays" % os.path.basename(path), lengths(path) is not None)
     finally:
-        subprocess.run(["umount", "-l", room])
+        for d in show.DAEMONS:
+            if d.p.poll() is None:
+                d.p.kill()
+                d.p.wait()
 
 
 def load():

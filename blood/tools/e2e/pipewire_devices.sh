@@ -32,7 +32,7 @@ feed() { # DEVICE CHANNELS FILE [MAP]: plays FILE again and again; the process i
     done
 }
 hear() { # SECONDS SINK CHANNELS FILE
-    timeout "$1" pw-record --raw --format f32 --rate 48000 --channels "$3" --channel-map "$(aux "$3" ,)" -P '{ stream.capture.sink=true stream.dont-remix=true }' \
+    timeout --foreground "$1" pw-record --raw --format f32 --rate 48000 --channels "$3" --channel-map "$(aux "$3" ,)" -P '{ stream.capture.sink=true stream.dont-remix=true }' \
         --target "$2" - >"$FM_WORK/$4" 2>"$FM_WORK/$4.log" || true
 }
 serve() { # ARGS...
@@ -57,19 +57,19 @@ pgrep -x pipewire-pulse >/dev/null && fail "a PulseAudio server runs"
 $J loop "$DESK" fm_out16 16 || fail "the round trip through one device"
 pass "16 channels go to a device and back, and the reported latency is the measured one"
 device fm_tone Audio/Sink 16; feed fm_tone 16 c16; TONE=$FEED; sleep 1
-{ timeout 8 "$DESK" capture fm_tone.monitor 16 3>&1 2>/dev/null || true; } | cat >"$FM_WORK/cap.f32"; kill "$TONE"
+{ timeout --foreground 8 "$DESK" capture fm_tone.monitor 16 3>&1 2>/dev/null || true; } | cat >"$FM_WORK/cap.f32"; kill "$TONE"
 $J unbroken "$FM_WORK/cap.f32" 16 1 || fail "an input with a broken tone"
-$J again "$FM_WORK/c16" 2>/dev/null | timeout 12 "$DESK" play fm_out16 16 2>/dev/null & sleep 2
+$J again "$FM_WORK/c16" 2>/dev/null | timeout --foreground 12 "$DESK" play fm_out16 16 2>/dev/null & sleep 2
 hear 8 fm_out16 16 play.f32; $J unbroken "$FM_WORK/play.f32" 16 1 || fail "an output with a broken tone"; sleep 3; unplug fm_tone
 pass "not one block of a steady tone is lost or doubled, in or out"
-CODE=0; timeout 5 "$DESK" play fm_missing 2 </dev/null 2>"$FM_WORK/missing.err" || CODE=$?
+CODE=0; timeout --foreground 5 "$DESK" play fm_missing 2 </dev/null 2>"$FM_WORK/missing.err" || CODE=$?
 [ "$CODE" = 5 ] && grep -q 'No such device' "$FM_WORK/missing.err" || fail "a missing device (exit $CODE)"
 pass "a missing device is refused and replaced by no other"
 device fm_mic Audio/Source/Virtual 1; $J tones 1 0 >"$FM_WORK/t1"; feed fm_mic 1 t1
-timeout 3 "$DESK" capture fm_mic stereo 3>"$FM_WORK/mic.f32" 2>/dev/null || true
+timeout --foreground 3 "$DESK" capture fm_mic stereo 3>"$FM_WORK/mic.f32" 2>/dev/null || true
 $J levels "$FM_WORK/mic.f32" 2 "{0: [300], 1: [300]}" || fail "a microphone with one channel"
 kill "$FEED"; unplug fm_mic
-CODE=0; timeout 5 "$DESK" capture fm_desk8 stereo 3>/dev/null 2>/dev/null || CODE=$?
+CODE=0; timeout --foreground 5 "$DESK" capture fm_desk8 stereo 3>/dev/null 2>/dev/null || CODE=$?
 [ "$CODE" = 7 ] || fail "eight channels as a pair (exit $CODE)"
 pass "a microphone with one channel is heard on both sides, and eight channels are never cut down to two"
 
@@ -141,9 +141,9 @@ pass "a graph that changes its rate changes neither the tones nor the channels"
 # Clicks and a steady tone for ten minutes. One recorder hears the input and the output on one clock.
 kill "$IN16"; feed fm_in16 16 c16; IN16=$FEED; sleep 4
 $J stalls "$((LONG + 4))" >"$FM_WORK/stalls" 2>&1 & PIDS="$PIDS $!"
-timeout "$((LONG + 4))" pw-profiler -J 2>/dev/null | $J misses "$FM_WORK/misses" & PIDS="$PIDS $!"
+timeout --foreground "$((LONG + 4))" pw-profiler -J 2>/dev/null | $J misses "$FM_WORK/misses" & PIDS="$PIDS $!"
 sleep 2; STARTED=$(/usr/bin/python3 -c 'import time; print(time.monotonic())')
-timeout $((LONG + 5)) chrt -f 20 pw-record --raw --format f32 --rate 48000 --channels 4 --channel-map FL,FR,RL,RR -P '{ node.name=fm_rec node.autoconnect=false }' --target 0 - >"$FM_WORK/long.f32" 2>"$FM_WORK/long.log" & REC=$!; PIDS="$PIDS $REC"
+timeout --foreground $((LONG + 5)) chrt -f 20 pw-record --raw --format f32 --rate 48000 --channels 4 --channel-map FL,FR,RL,RR -P '{ node.name=fm_rec node.autoconnect=false }' --target 0 - >"$FM_WORK/long.f32" 2>"$FM_WORK/long.log" & REC=$!; PIDS="$PIDS $REC"
 until_ok 50 "recorder" sh -c "pw-link -i | grep -q fm_rec:input_RL"
 pw-link fm_in16:monitor_AUX0 fm_rec:input_FL; pw-link fm_out16:monitor_AUX15 fm_rec:input_FR; pw-link fm_out16:monitor_AUX14 fm_rec:input_RL; pw-link fm_in16:monitor_AUX1 fm_rec:input_RR
 # Once a second what the daemon counts, and how busy the machine is, to tell its faults from a stalled machine.
@@ -151,7 +151,7 @@ pw-link fm_in16:monitor_AUX0 fm_rec:input_FL; pw-link fm_out16:monitor_AUX15 fm_
     p['buffered_frames'], p['in_flight_frames'], p['correction_ppm'], p['underruns'], p['trimmed_frames'], f[1]['dropped'], f[1]['underruns']))" || true; done ) >"$FM_WORK/watch" 2>&1 & WATCH=$!; PIDS="$PIDS $WATCH"
 media "import json; json.dump([p, f[1]], open('$FM_WORK/before', 'w'))"
 for p in $(pgrep -f "freemix-desktop (capture|play)"); do echo "   $(chrt -p "$p" | tr "\n" " ")"; done
-timeout $((LONG + 3)) pw-top -b >"$FM_WORK/top" 2>/dev/null & PIDS="$PIDS $!"
+timeout --foreground $((LONG + 3)) pw-top -b >"$FM_WORK/top" 2>/dev/null & PIDS="$PIDS $!"
 wait "$REC" || true; kill "$WATCH" 2>/dev/null || true
 # PipeWire counts the cycles that each program missed; pw-top shows the count since its own start.
 echo "   cycles missed in $LONG s:$(awk '/^[A-Z] / && $9 ~ /^[0-9]+$/ { e[$NF] = $9 } END { for (n in e) printf " %s=%s", n, e[n] }' "$FM_WORK/top")"

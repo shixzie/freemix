@@ -3,7 +3,7 @@
 # (RTMP, RTMPS, SRT with a passphrase), nginx with its RTMP module (RTMP, and RTMPS behind nginx's own TLS), libsrt's
 # srt-live-transmit, and FFmpeg as RTMP server and SRT listener. Every picture has a number and every second a click,
 # so a lost, repeated or late one shows. Then wrong keys, passphrases, certificates and addresses beside a healthy
-# stream, and receivers that are killed and come back. No streaming service is contacted. Linux x86-64 or arm64, as root for apt.
+# stream, and receivers that are killed and come back. No streaming service is contacted. Linux x86-64 or arm64.
 #   STREAM_SECONDS=40  STREAM_PARTS="healthy still refused killed"
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe curl openssl

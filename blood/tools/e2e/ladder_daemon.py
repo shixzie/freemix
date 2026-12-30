@@ -1,6 +1,8 @@
 """One round of ladder_daemon.sh. Linux only."""
 import functools, http.server, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.request
 from urllib.parse import urljoin
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 DAEMON, WORK, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 TOKEN = "operator-" * 5
@@ -257,7 +259,7 @@ finally:
         code = "hung"
 check(code == 0, "the daemon ended with %s" % code)
 r = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0",
-                    WORK + "/rec.mp4"], capture_output=True, text=True)
+                    whole_film(WORK + "/rec.mp4")], capture_output=True, text=True)
 check(r.returncode == 0 and not r.stderr.strip() and int(r.stdout.strip(", \n") or 0) >= rec["accepted"], "the recording is not whole: %s %s" % (r.stdout, r.stderr[:200]))
 if bad:
     print("FAILED: " + "; ".join(bad)[:1500])

@@ -86,7 +86,7 @@ pass "one changed byte ends the connection; the node proves its key again and pi
 
 # Someone else on the network, with standard TLS.
 SHOWN="$FM_WORK/openssl.txt"
-{ sleep 1; head -c 96 /dev/urandom; sleep 1; } | timeout 10 openssl s_client -connect "127.0.0.1:$PORT" -tls1_3 \
+{ sleep 1; head -c 96 /dev/urandom; sleep 1; } | timeout --foreground 10 openssl s_client -connect "127.0.0.1:$PORT" -tls1_3 \
     -servername relay.freemix.internal -alpn freemix-relay/1 -showcerts >"$SHOWN" 2>&1 || true
 grep -a -q 'TLSv1.3' "$SHOWN" && grep -a -qi 'signature type: ed25519' "$SHOWN" && grep -a -q 'ALPN protocol: freemix-relay/1' "$SHOWN" \
     || { grep -a -i 'tls\|alpn\|sign\|error' "$SHOWN" >&2; fail "openssl completes a TLS 1.3 handshake"; }
@@ -99,7 +99,7 @@ pass "openssl $(openssl version | cut -d' ' -f2) finds a well-formed TLS 1.3 han
 until_line 5 "$OUT" 'last=.*Stranger' || fail "a forged proof is refused"
 pass "an outsider with a forged proof is refused"
 
-timeout 5 openssl s_client -connect "127.0.0.1:$PORT" -tls1_2 </dev/null >"$FM_WORK/old.txt" 2>&1 && fail "TLS 1.2 is refused"
+timeout --foreground 5 openssl s_client -connect "127.0.0.1:$PORT" -tls1_2 </dev/null >"$FM_WORK/old.txt" 2>&1 && fail "TLS 1.2 is refused"
 pass "TLS 1.2 is refused"
 refusals() { sed -n 's/.*refusals=//p' "$OUT" | tail -n 1; }
 had=$(refusals)

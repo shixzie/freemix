@@ -2,7 +2,7 @@
 # A show that is killed and launched again with the same command, five times. It records Program, one camera
 # by itself, one as it comes, one that an encoder publishes, and a fill with its key; it stores replay, and streams plain HLS and an adaptive ladder that viewers
 # watch all the while. No file may be lost, changed or refused, and no viewer may have to come back.
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and mediamtx of tools/ci/peers.sh.
 #   RESTART_ROUNDS=3   RESTART_KILLS=5
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl

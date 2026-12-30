@@ -235,6 +235,17 @@ pub fn srt_missing_filter(log: str) -> Option<str> {
     if near.is_some() { .Some("".clone()) } else { .None }
 }
 
+/// Whether FFmpeg opened the stream and has no sound to give. Of missing pictures it says so first, and names those.
+pub fn srt_lacks_sound(log: str) -> bool {
+    let mute = false
+    for line in log.split("\n") {
+        // The level stands before the words.
+        let said = if line.starts_with("[") && std.text.find(line, "] ") is .Some(at) { freemix.types.text_from(line, at + 2) } else { line.clone() }
+        if said.starts_with("Failed to set value '0:a:0' for option 'map'") { mute = true }
+    }
+    mute && srt_live_classify(log) == .MissingStream
+}
+
 /// Reduces FFmpeg's error output to a kind. The text itself can hold addresses.
 pub fn srt_live_classify(log: str) -> SrtLiveFault {
     if srt_missing_filter(log).is_some() { return .MissingFilter }

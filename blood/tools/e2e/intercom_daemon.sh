@@ -19,7 +19,7 @@ export XDG_RUNTIME_DIR="$FM_WORK/run" PULSE_SERVER="unix:$FM_WORK/run/pulse/nati
 HOME="$FM_WORK/run" pulseaudio -n --daemonize=no --exit-idle-time=-1 --disable-shm=yes --log-target=file:"$FM_WORK/pulse.log" \
     -L "module-native-protocol-unix auth-anonymous=1 socket=$FM_WORK/run/pulse/native" -L "module-null-sink sink_name=fm_rest" >/dev/null 2>&1 &
 sound_pid=$!
-trap 'web_cleanup; kill "$sound_pid" 2>/dev/null || true; wait "$sound_pid" 2>/dev/null || true' EXIT
+trap 'web_cleanup; end_own "$FM_WORK" freemixd ffmpeg; kill "$sound_pid" 2>/dev/null || true; wait "$sound_pid" 2>/dev/null || true' EXIT
 i=0; until pactl info >/dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 100 ] || { cat "$FM_WORK/pulse.log"; echo "FAIL no sound server"; exit 1; }; sleep 0.1; done
 root="$FM_WORK"; n=1
 while [ "$n" -le "${FM_RUNS:-3}" ]; do

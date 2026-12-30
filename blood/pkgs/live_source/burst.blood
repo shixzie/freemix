@@ -161,7 +161,7 @@ priv fn ready_ticks(s: Source) -> u64 {
 }
 
 /// Pictures are waiting for sound that comes later in the stream.
-priv fn sound_short(s: Source) -> bool { s.spec.input is .Url(_) && has_video(s) && s.spec.audio && held(s) < tick_samples(s) }
+priv fn sound_short(s: Source) -> bool { s.spec.input is .Url(_) && has_video(s) && s.spec.audio && !s.silent && held(s) < tick_samples(s) }
 
 /// How much more a source without pictures keeps.
 priv fn lone_room(s: Source) -> u64 { if has_video(s) { 0 } else { s.burst.room * LONE_TICK } }

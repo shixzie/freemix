@@ -4,14 +4,18 @@ usage: hostile_ports.py SECONDS DOOR...      (FM_BIN, FM_WORK; HOSTILE_ASCII=1 k
 
 The judge reads the show's frame number over one connection made before the noise. A door passes when the
 frame number never stands still for long, the show keeps its rate, and the daemon keeps its memory and files.
+The frame number follows the clock and jumps over frames that the show skipped. A PASS does not say that every frame
+was made or that the audience saw every picture. A NOTE at the end has those numbers; nothing judges them yet.
+If nobody could read the number for GAP seconds, by this program's fault or the daemon's, the door has no verdict (75).
 """
-import base64, http.client, json, os, random, secrets, signal, socket, ssl, struct, subprocess, sys, threading, time
+import base64, http.client, json, os, random, re, secrets, signal, socket, ssl, struct, subprocess, sys, threading, time
+from program_film import film_rows, whole_film
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 SECONDS, DOORS = int((sys.argv + ["0"])[1]), sys.argv[2:]
 ASCII = os.environ.get("HOSTILE_ASCII") == "1"
-FPS, WRITERS, STALL = 25, 4, 1.0
-bad = []
+FPS, WRITERS, STALL, GAP = 25, 4, 1.0, 2.0
+bad, unseen = [], []
 
 
 def free(kind=socket.SOCK_STREAM):
@@ -204,7 +208,8 @@ def attack(show, door, seed, until, count):
                 if count["sent"] % 64 == 0: time.sleep(0.002)
                 continue
             # The web port allows each address a few connections; a crowd has many addresses.
-            where = "127.0.%d.%d" % (r.randint(1, 250), r.randint(1, 250)) if kind in ("tls", "ws") or door == "tls" else "127.0.0.1"
+            # Never 127.0.0.1: each connection keeps its port for a minute after its end, and the scripts beside this one take theirs there.
+            where = "127.0.%d.%d" % (r.randint(1, 250), r.randint(1, 250)) if kind in ("tls", "ws") or door == "tls" else "127.0.0.2"
             s = socket.create_connection(("127.0.0.1", port), timeout=3, source_address=(where, 0))
             try:
                 if kind in ("tls", "ws"): s = loose.wrap_socket(s, server_hostname="mixer.local")
@@ -233,8 +238,9 @@ def watch(show, door):
     until = began + SECONDS
     noise = [threading.Thread(target=attack, args=(show, door, n, until, count), daemon=True) for n in range(WRITERS)]
     for t in noise: t.start()
-    last, moved, longest, slow, lost = first, time.monotonic(), 0.0, 0.0, 0
-    while time.monotonic() < until + 1:
+    last, moved, longest, slow, lost, heard, blind = first, time.monotonic(), 0.0, 0.0, 0, began, 0.0
+    # Until the last connection of the noise has ended too: a show can stand then as well.
+    while time.monotonic() < until + 1 or any(t.is_alive() for t in noise) and time.monotonic() < until + 11:
         asked = time.monotonic()
         try: now = show.status()["frame"]
         except (OSError, http.client.HTTPException, ValueError) as error:
@@ -246,11 +252,15 @@ def watch(show, door):
             time.sleep(0.05)
             continue
         slow = max(slow, time.monotonic() - asked)
+        blind, heard = max(blind, time.monotonic() - heard), time.monotonic()
         if now != last: last, moved = now, time.monotonic()
         longest = max(longest, time.monotonic() - moved)
         time.sleep(0.02)
-    for t in noise: t.join(10)
+    # The number and the time belong together: this program may have been held up since the last one it read.
+    try: last = show.status()["frame"]
+    except (OSError, http.client.HTTPException, ValueError): lost += 1
     rate = (last - first) / (time.monotonic() - began)
+    blind = max(blind, time.monotonic() - heard)
     time.sleep(3)
     after, quiet = show.size(), time.monotonic()
     # The task pool starts threads for the pictures of an OMT receiver and drops them about 15 s after the last one. A leak stays.
@@ -259,9 +269,10 @@ def watch(show, door):
         after = show.size()
     back = time.monotonic() - quiet
     good = longest < STALL and rate > FPS * 0.97 and after[1] <= before[1] + 8 and after[2] <= before[2] + 4 and after[0] <= before[0] + 150 and count["sent"] > 100
-    print("%s %s: %s; frame number stood %.2f s at most, %.2f frames/s; slowest answer %.2f s, %d lost; MiB/files/threads %s -> %s, %.0f s after the noise"
-          % ("PASS" if good else "FAIL", door, " ".join("%s %d" % c for c in count.items() if c[1]), longest, rate, slow, lost, before, after, back + 3), flush=True)
+    print("%s %s: %s; frame number stood %.2f s at most, %.2f frames/s; slowest answer %.2f s, %d lost, no number for %.2f s at most; MiB/files/threads %s -> %s, %.0f s after the noise"
+          % ("FAIL" if not good else "PASS" if blind < GAP else "UNSEEN", door, " ".join("%s %d" % c for c in count.items() if c[1]), longest, rate, slow, lost, blind, before, after, back + 3), flush=True)
     if not good: bad.append(door)
+    elif blind >= GAP: unseen.append(door)
 
 
 def main():
@@ -273,7 +284,7 @@ def main():
     show.child.send_signal(signal.SIGTERM)
     try: code = show.child.wait(60)
     except subprocess.TimeoutExpired: show.child.kill(); code = "none within 60 s"
-    seen = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,avg_frame_rate", "-of", "csv=p=0", show.record], capture_output=True, text=True)
+    seen = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,avg_frame_rate", "-of", "csv=p=0", whole_film(show.record)], capture_output=True, text=True)
     frames = int((seen.stdout.strip().split(",") + ["0"])[1] or 0)
     want = (time.monotonic() - began) * FPS
     ok = code == 0 and not seen.stderr and frames > want * 0.95 - FPS * 5
@@ -281,9 +292,15 @@ def main():
     if not ok: bad.append("the end")
     text = show.text()
     if any(k in text for k in show.keys.values()): bad.append("a token in the log")
+    # "Silent" are the frames that the show skipped. For the other ones the show made the frame and the recorder got no picture.
+    told = re.search(r"recorder 1: could not keep up: (\d+) pictures repeated, (\d+) of them silent", text)
+    repeated, silent = (int(n) for n in told.groups()) if told else (0, 0)
+    row = max(((g["end"] - g["start"], g["start"]) for part in film_rows(show.record) for g in part["gaps"] if g["kind"] != "SoundLost"), default=(0, 0))
+    print("NOTE of %d frames the show skipped %d (silent in the recording), and the recording repeats a picture for %d others; at most %d in a row, at frame %d. No rule judges this" % ((frames, silent, repeated - silent) + row))
     print("log lines %d, last: %s" % (text.count("\n"), text.splitlines()[-1:]))
-    print("FAIL " + ", ".join(bad) if bad else "PASS hostile ports: " + " ".join(DOORS))
-    sys.exit(1 if bad else 0)
+    if unseen and not bad: print("NO VERDICT: for %.0f s or longer nobody read the show's frame number during %s" % (GAP, ", ".join(unseen)))
+    else: print("FAIL " + ", ".join(bad) if bad else "PASS hostile ports: " + " ".join(DOORS))
+    sys.exit(1 if bad else 75 if unseen else 0)
 
 
 if __name__ == "__main__":

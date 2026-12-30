@@ -7,8 +7,8 @@
 need ffmpeg ffprobe python3 unshare mount
 need_binary freemixd
 need_binary freemix-cli
-LTC_TOOLS=${LTC_TOOLS:-/root/ltc-tools/bin}
-MTC_TOOLS=${MTC_TOOLS:-/root/mtc-tools/lib}
+LTC_TOOLS=${LTC_TOOLS:-$FM_PEERS/ltc-tools/bin}
+MTC_TOOLS=${MTC_TOOLS:-$FM_PEERS/mtc-tools/lib}
 export LTC_TOOLS MTC_TOOLS
 [ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || sh tools/e2e/ltc_tools.sh || exit $?
 [ -x "$LTC_TOOLS/ltcgen" ] && [ -x "$LTC_TOOLS/ltcdump" ] || fail "ltcgen and ltcdump are not in $LTC_TOOLS"

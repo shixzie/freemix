@@ -23,7 +23,7 @@ while [ "$n" -le "${FM_RUNS:-3}" ]; do
         -L "module-native-protocol-unix auth-anonymous=1 socket=$root/run/pulse/native" -L "module-null-sink sink_name=fm_rest" >/dev/null 2>&1 &
     i=0; until pactl info >/dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 100 ] || { cat "$root/pulse.log"; echo "FAIL no sound server"; exit 1; }; sleep 0.1; done
     export FM_WORK="$root/delay-$n" FM_TABLE="$root/table"; mkdir -p "$FM_WORK"
-    timeout 300 python3 -B tools/e2e/talk_delay.py run >"$FM_WORK/out" 2>&1 && code=0 || code=$?
+    timeout --foreground 300 python3 -B tools/e2e/talk_delay.py run >"$FM_WORK/out" 2>&1 && code=0 || code=$?
     if [ "$code" -eq 0 ]; then grep '^PASS\|^  ' "$FM_WORK/out" | cut -c1-300; else cut -c1-500 "$FM_WORK/out"; for f in "$FM_WORK"/*.log; do echo "--- $f"; tail -n 8 "$f" | cut -c1-300; done; echo "FAIL talk_delay run $n"; exit 1; fi
     rm -rf "$FM_WORK"; n=$((n + 1)); pkill -KILL -f -- "pulseaudio .*$root/"; sleep 0.5
 done

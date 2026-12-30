@@ -35,7 +35,7 @@ monitor() { FREEMIX_CONTROL_TOKEN="$OPERATOR" "$FM_BIN/freemix-cli" remote "$CON
 ears_are() { monitor show; grep -q "^headphones=$1 " "$FM_WORK/cli.out"; } # STATE AND FAULT
 hear() { # DEVICE EXPECTED WHAT
     sleep 1   # past every ramp and the buffers
-    timeout 3 parec --raw --format=float32le --rate=48000 --channels=2 --channel-map=$STEREO --no-remix "--device=$1.monitor" >"$FM_WORK/heard.f32" 2>"$FM_WORK/heard.err" || true
+    timeout --foreground 3 parec --raw --format=float32le --rate=48000 --channels=2 --channel-map=$STEREO --no-remix "--device=$1.monitor" >"$FM_WORK/heard.f32" 2>"$FM_WORK/heard.err" || true
     /usr/bin/python3 -B tools/e2e/sound_levels.py "$FM_WORK/heard.f32" 2 "$2" || fail "$3"
     pass "$3"
 }
@@ -105,7 +105,7 @@ hear fm_other "{}" "the default device plays nothing"
 stop_daemon TERM; [ "$STOPPED" = 0 ] || fail "the daemon stopped with $STOPPED"
 racks_saved "[False, True, False]" || fail "only bus 2 has a rack in the project"
 pass "the rack is saved with its bus, and the others have none"
-mv "$(find "$FM_WORK" -name 'program*.mkv' | head -1)" "$FM_WORK/first.mkv"
+FILE=$(film "$FM_WORK/program.mkv") || fail "the recording"; mv "$FILE" "$FM_WORK/first.mkv"
 run
 buses .1 .03162 .13162 "after a restart"
 rack dsp.setLimiter 2 '"enabled":false,"ceilingMillidb":-30000,"releaseUs":500000'

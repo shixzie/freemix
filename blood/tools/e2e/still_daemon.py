@@ -1,6 +1,7 @@
 """The cases of still_daemon.sh. Program shows a coloured movie, a mix of two pictures, and a picture of noise; the vMix function
 Snapshot takes stills of it. Each still must be, byte for byte, one picture of the FFV1 recording, and both must name their colours."""
 import copy, json, os, random, statistics, struct, subprocess, sys, time, urllib.parse, urllib.request, zlib
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -204,7 +205,7 @@ def main():
         print(open(d.log).read()[-2500:], sorted(os.listdir(WORK)))
         return
 
-    compare(d.lossless, d.taken, noise)
+    compare(whole_film(d.lossless), d.taken, noise)
     want = {"cICP": bytes([1, 13, 0, 1]), "sRGB": b"\0", "gAMA": struct.pack(">I", 45455)}
     said = [dict(chunks(path)) for _, path in d.taken]
     check("every still names its colours: BT.709 primaries, the sRGB curve, RGB, whole range", all(c.get(k) == v for c in said for k, v in want.items()), {k: said[0].get(k) for k in want})

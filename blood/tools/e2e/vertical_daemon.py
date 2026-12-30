@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 import subprocess
 import time
+from program_film import whole_film
 
 from data_daemon import BIN, Daemon, Run, need, read
 
@@ -231,7 +232,7 @@ def exercise(fps, cert):
         last = displays(d)
         need(all(last[s] > first[s] for s in (1, 2)), f"stalled displays {first} → {last}")
         d.stop()
-        count = recording(out, rate, seconds, edited)
+        count = recording(whole_film(out), rate, seconds, edited)
         result = f"{W}x{H} {fps}, {count} FFV1 frames, measurement {seconds}s, {after-skipped} skipped, {now-late} late"
         need(not cert or after == skipped, result)
         print("PASS crop, turn, monitor guides and clean recording:", result, flush=True)

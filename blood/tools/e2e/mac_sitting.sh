@@ -2,8 +2,8 @@
 # The part of a sitting at a Mac that needs no eyes: builds the programs, puts the app together, runs doctor and
 # the three smoke scripts with the programs from the app, and tries the launch agent's start script.
 #   sh tools/e2e/mac_sitting.sh [IDENTIFIER VERSION BUILD]     from blood/, as yourself and not as root
-# Needs blood, Xcode's command line tools, FFmpeg with x264, python3 and curl. It writes to $FM_OUT, or a new folder
-# in the temporary folder, and leaves it. It installs, signs and loads nothing.
+# Needs blood with the packages of package.lock (`blood pkg fetch` brings them), Xcode's command line tools, FFmpeg with x264, python3 and curl. It writes to $FM_OUT, or to
+# dist/mac-sitting, and leaves it. It installs, signs and loads nothing.
 #
 # WRITTEN WITHOUT A MAC AND NEVER RUN ON ONE: its first run is part of the test. A PASS line below says only what
 # that line names. Windows, pictures, sound and the questions of macOS need a person: see the certification list.
@@ -18,14 +18,13 @@ stop() { echo "FAIL $1" >&2; exit 1; }
 for tool in blood xcrun codesign plutil otool ffmpeg ffprobe python3 curl; do command -v "$tool" >/dev/null || stop "this script needs $tool"; done
 xcrun --find clang >/dev/null || stop "install Xcode's command line tools: xcode-select --install"
 umask 022
-out=${FM_OUT:-$(mktemp -d)}
+out=${FM_OUT:-$PWD/dist/mac-sitting}
 mkdir -p "$out/bin"
 out=$(cd "$out" && pwd)
 echo "everything goes to $out"
 sw_vers
 uname -m
 
-blood pkg fetch
 awk -F'\t' '!/^#/ && $4 == "yes" {print $1, $2}' tools/package/programs.tsv >"$out/programs"
 [ -s "$out/programs" ] || stop "programs.tsv names no program for macOS"
 while read -r name entry; do
@@ -69,6 +68,8 @@ state="$out/state folder"
 "$app/Contents/Resources/start" "$state" --sim --listen 127.0.0.1:18870 --control-listen 127.0.0.1:18871 >"$out/start.log" 2>&1 &
 daemon=$!
 trap 'kill -KILL "$daemon" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 n=0
 while :; do
     key=$(sed -n 's/^FREEMIX_VIEWER_TOKEN=//p' "$state/tokens" 2>/dev/null || true)
@@ -81,7 +82,7 @@ done
 kill -TERM "$daemon"
 code=0
 wait "$daemon" || code=$?
-trap - EXIT
+trap - EXIT INT TERM
 [ "$code" = 0 ] || { tail "$out/start.log"; stop "the daemon ends with $code"; }
 [ "$(stat -f %Lp "$state/tokens")" = 600 ] || stop "others can read the tokens"
 echo "PASS the start script of the launch agent runs the daemon, also from a folder with a space"

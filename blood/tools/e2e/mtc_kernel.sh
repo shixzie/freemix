@@ -12,12 +12,13 @@ have() { command -v "$1" >/dev/null 2>&1; }
 { have qemu-system-x86_64 && have cpio && have modprobe && have depmod && have xz && [ -x /bin/busybox ] && [ -e /usr/lib/x86_64-linux-gnu/libasound.so.2 ]; } ||
     lacks_packages qemu-system-x86 busybox-static cpio kmod xz-utils libasound2t64
 need python3 ffmpeg qemu-system-x86_64
-MTC_TOOLS=${MTC_TOOLS:-/root/mtc-tools/lib}
+MTC_TOOLS=${MTC_TOOLS:-$FM_PEERS/mtc-tools/lib}
 [ -f "$MTC_TOOLS/mtc_reference.py" ] || sh tools/e2e/mtc_tools.sh || exit $?
 # mido's own way to ALSA's sequencer.
-[ -d "$MTC_TOOLS/rtmidi" ] || lacks_peer mtc-tools "python-rtmidi in $MTC_TOOLS"
+want_packages python3-rtmidi
 
-K="${FM_KERNEL_DIR:-/var/tmp/fm-guest-kernel}"
+K="${FM_KERNEL_DIR:-$FM_PEERS/guest-kernel}"
+trust_folder "$K"
 [ -s "$K/ok" ] || lacks_peer guest-kernel "a kernel in $K"
 V=$(cat "$K/ok")
 echo "VERSIONS kernel $V, $(qemu-system-x86_64 --version | head -1)"
@@ -62,7 +63,7 @@ for d in proc sys dev; do \$B mount --rbind /\$d /r/\$d; done
 X
 chmod +x "$I/init"
 (cd "$I" && find . | cpio -o -H newc 2>/dev/null | gzip -1) >"$FM_WORK/initrd"
-timeout 800 qemu-system-x86_64 -M q35 -cpu max -accel tcg,thread=multi -smp 4 -m 6144 -nographic -no-reboot -nodefaults -serial stdio \
+timeout --foreground 800 qemu-system-x86_64 -M q35 -cpu max -accel tcg,thread=multi -smp 4 -m 6144 -nographic -no-reboot -nodefaults -serial stdio \
     -kernel "$K/boot/vmlinuz-$V" -initrd "$FM_WORK/initrd" -append "console=ttyS0 quiet panic=-1" \
     -virtfs local,path=/,mount_tag=root,security_model=none,readonly=on,multidevs=remap </dev/null 2>&1 | tr -d '\r' | tee "$FM_WORK/console"
 grep -q '^PASS mtc_kernel' "$FM_WORK/console" || fail "the emulated machine did not pass"

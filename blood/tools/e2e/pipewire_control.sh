@@ -26,12 +26,12 @@ device fm_in16 Audio/Sink 16; device fm_out16 Audio/Sink 16; feed fm_in16 16 c16
 pw-link fm_in16:monitor_AUX0 fm_out16:playback_AUX15; pw-link fm_in16:monitor_AUX1 fm_out16:playback_AUX14; sleep 2
 pw-metadata -n settings 0 clock.force-quantum "${QUANTUM:-256}" >/dev/null; sleep 2
 $J stalls "$((LONG + 4))" >"$FM_WORK/stalls" 2>&1 & PIDS="$PIDS $!"
-timeout "$((LONG + 4))" pw-profiler -J 2>/dev/null | $J misses "$FM_WORK/misses" & PIDS="$PIDS $!"
+timeout --foreground "$((LONG + 4))" pw-profiler -J 2>/dev/null | $J misses "$FM_WORK/misses" & PIDS="$PIDS $!"
 sleep 2; STARTED=$(/usr/bin/python3 -c 'import time; print(time.monotonic())')
-timeout $((LONG + 5)) chrt -f 20 pw-record --raw --format f32 --rate 48000 --channels 4 --channel-map FL,FR,RL,RR -P '{ node.name=fm_rec node.autoconnect=false }' --target 0 - >"$FM_WORK/long.f32" 2>"$FM_WORK/long.log" & REC=$!; PIDS="$PIDS $REC"
+timeout --foreground $((LONG + 5)) chrt -f 20 pw-record --raw --format f32 --rate 48000 --channels 4 --channel-map FL,FR,RL,RR -P '{ node.name=fm_rec node.autoconnect=false }' --target 0 - >"$FM_WORK/long.f32" 2>"$FM_WORK/long.log" & REC=$!; PIDS="$PIDS $REC"
 until_ok 50 "recorder" sh -c "pw-link -i | grep -q fm_rec:input_RL"
 pw-link fm_in16:monitor_AUX0 fm_rec:input_FL; pw-link fm_out16:monitor_AUX15 fm_rec:input_FR; pw-link fm_out16:monitor_AUX14 fm_rec:input_RL; pw-link fm_in16:monitor_AUX1 fm_rec:input_RR
-timeout $((LONG + 3)) pw-top -b >"$FM_WORK/top" 2>/dev/null & PIDS="$PIDS $!"
+timeout --foreground $((LONG + 3)) pw-top -b >"$FM_WORK/top" 2>/dev/null & PIDS="$PIDS $!"
 wait "$REC" || true
 echo "   cycles missed in $LONG s:$(awk '/^[A-Z] / && $9 ~ /^[0-9]+$/ { e[$NF] = $9 } END { for (n in e) printf " %s=%s", n, e[n] }' "$FM_WORK/top")"
 WHOLE=yes; $J delay "$FM_WORK/long.f32" "$LONG" >"$FM_WORK/delay" 2>&1 || WHOLE=no

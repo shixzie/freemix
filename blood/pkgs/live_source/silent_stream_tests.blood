@@ -1,0 +1,254 @@
+namespace freemix.live_source
+
+// What FFmpeg 7.1.5 and 9.1 print, word for word but for the pointers, when they are asked for the sound of a stream
+// that has none, or for the pictures of one that has only sound. Then the same of a playlist.
+priv const MUTE: str = "Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.\nFailed to set value '0:a:0' for option 'map': Invalid argument\nError parsing options for output file pipe:3.\nError opening output files: Invalid argument\n"
+priv const BLIND: str = "Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.\nFailed to set value '0:V:0' for option 'map': Invalid argument\nError parsing options for output file pipe:1.\nError opening output files: Invalid argument\n"
+priv const MUTE_LIST: str = "[Parsed_movie_0 @ 0x1] Stream specifier \"a:0\" did not match any stream\n[AVFilterGraph @ 0x2] Error processing filtergraph: Invalid argument\n[in#0 @ 0x3] Error opening input: Invalid argument\nError opening input file .\nError opening input files: Invalid argument\n"
+priv const BLIND_LIST: str = "[Parsed_movie_0 @ 0x1] Stream specifier \"v:0\" did not match any stream\n[AVFilterGraph @ 0x2] Error processing filtergraph: Invalid argument\n[in#0 @ 0x3] Error opening input: Invalid argument\nError opening input file .\nError opening input files: Invalid argument\n"
+priv const SAYS_SO: str = "the stream has no sound; its pictures are opened alone"
+
+priv fn heard_spec(url: str, retries: u64 = 0) -> SourceSpec {
+    let spec = url_spec(url, retries)
+    spec.audio = true
+    spec
+}
+
+/// Whether the running FFmpeg was asked for sound.
+priv fn asks_sound() -> bool needs { ScreenScript } {
+    ScreenScript.args(ScreenScript.running("ffmpeg")).contains("0:a:0")
+}
+
+/// Plays `count` pictures in time. Returns how many were shown, and whether each came with `width` channels of silence.
+priv fn play_silent(id: u64, count: u64, width: u64) -> (u64, bool)
+    needs { ScreenScript, Sources, std.sys.Clock.TestControl } fails { SourceError } {
+    let shown = 0u64
+    let quiet = true
+    for _ in 0..count {
+        send_pictures(ScreenScript.running("ffmpeg"), 1, 5)
+        wide_later(40)
+        let b = Sources.read(id, 1920)?
+        if b.state != .Playing { continue }
+        if b.image is .Some(f) && f.data[0] == 5 { shown += 1 }
+        let sound = if b.embedded is .Some(own) { own.samples.clone() } else { b.audio ?? [] }
+        if sound.len() != 1920 * width || (sound.any { x => x != 0.0 }) { quiet = false }
+    }
+    (shown, quiet)
+}
+
+test "silent stream: one without sound is opened once more for its pictures, and plays with silence" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (url, log) in [("rtsp://h/a", MUTE.clone()), ("http://h/a.ts", MUTE.clone()), ("srt://h:1", MUTE.clone()), ("rtmp://h/a", MUTE.clone()), ("http://h/a.m3u8", MUTE_LIST.clone())] {
+            let id = Sources.open(heard_spec(url))?
+            wide_later(1)
+            assert asks_sound() && !Sources.status(id)?.silent
+            // No loss: the project allows no other try, and none is counted.
+            let state = told(id, log, 234)?
+            assert "${url} ${state}" == "${url} ${SourceState.Buffering}"
+            let status = Sources.status(id)?
+            assert status.silent && status.reconnects == 0 && status.last_error.is_none() && ScreenScript.live() == 0
+            assert Sources.note(id) == .Some(SAYS_SO.clone()) && Sources.note(id).is_none()
+            wide_later(200)
+            assert ScreenScript.live() == 1 && !asks_sound()
+            let (shown, quiet) = play_silent(id, 25, 2)?
+            assert "${url} ${shown > 15} ${quiet}" == "${url} true true"
+            assert Sources.status(id)?.silent && Sources.status(id)?.reconnects == 0 && ScreenScript.live() == 1
+            Sources.close(id)?
+        }
+    } }
+    // A playlist's filter is asked for no stream that is not there.
+    let list = heard_spec("http://h/a.m3u8")
+    assert (url_script(list, false) ?? "").ends_with("[out0][out1]")
+    let alone = url_script(list, false, false, true) ?? ""
+    assert alone.ends_with("[out0]") && !alone.contains("[out1]") && !alone.contains("+a")
+    // Nor is it where the first picture is described.
+    let told = url_script(list, false, true, true) ?? ""
+    assert told.contains("[all];[all]split[out0][first]") && told.ends_with("[out1]") && !told.contains("+a")
+    // It says which one is missing only as a warning.
+    assert decode_args(list, 0, whole_span(list, 0, 0), true, true)?.contains("warning")
+}
+
+test "silent stream: the silence is as wide as the channel map of the input" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let spec = heard_spec("rtsp://h/a")
+        spec.audio_channels = .Discrete { channels: 8 }
+        let id = Sources.open(spec)?
+        wide_later(1)
+        let _ = told(id, MUTE, 234)?
+        wide_later(200)
+        let (shown, quiet) = play_silent(id, 25, 8)?
+        assert shown > 15 && quiet
+        Sources.close(id)?
+    } }
+}
+
+test "silent stream: nothing else mutes an input" {
+    let cases: Vec<(str, str)> = [
+        ("rtsp://h/a", BLIND.clone())
+        ("http://h/a.m3u8", BLIND_LIST.clone())
+        // After a server's own words no line is certain to be FFmpeg's.
+        ("rtmp://h/a", "[rtmp @ 0x3] Server error: x\n${MUTE}")
+        // The playlist was not opened for another reason.
+        ("http://h/a.m3u8", last_words("[Parsed_movie_0 @ 0x1] Stream specifier \"a:0\" did not match any stream", "Server returned 404 Not Found"))
+        // A server's phrase stands inside a line of FFmpeg.
+        ("rtsp://h/a", last_words("[rtsp @ 0x3] method DESCRIBE failed: 404 (Failed to set value '0:a:0' for option 'map')", "Server returned 404 Not Found"))
+    ]
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (url, log) in cases {
+            let id = Sources.open(heard_spec(url, 3))?
+            wide_later(1)
+            let state = told(id, log, 234)?
+            assert "${url} ${state != .Buffering}" == "${url} true"
+            assert !Sources.status(id)?.silent && Sources.note(id).is_none()
+            Sources.close(id)?
+        }
+        // An input that wants nothing but sound has lost all it wanted.
+        let only = heard_spec("rtsp://h/a")
+        only.video = .None
+        let id = Sources.open(only)?
+        wide_later(1)
+        assert told(id, MUTE, 234)? == .Failed { error: .MissingStream } && !Sources.status(id)?.silent
+        Sources.close(id)?
+    } }
+}
+
+test "silent stream: a playlist whose list of sound did not come is a lost network, is tried again, and never plays mute" {
+    // Word for word what both versions print for a 404, a 403, a server that hangs up and a page of another kind.
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for said in ["Server returned 404 Not Found", "Server returned 403 Forbidden (access denied)", "End of file", "Invalid data found when processing input"] {
+            for lost in [MUTE_LIST, BLIND_LIST] {
+                let id = Sources.open(heard_spec("http://h/a.m3u8", 3))?
+                wide_later(1)
+                let state = told(id, "[hls @ 0x4] parse_playlist error ${said} [http://h/sound.m3u8]\n${lost}", 234)?
+                assert "${said} ${state}" == "${said} ${SourceState.Recovering { attempt: 1, error: .Unreachable }}"
+                assert !Sources.status(id)?.silent && Sources.note(id).is_none()
+                // The next try asks for the sound again, and plays with it or not at all.
+                wide_later(100)
+                assert ScreenScript.live() == 1 && asks_sound()
+                Sources.close(id)?
+            }
+        }
+    } }
+    // The words count only as FFmpeg's own line.
+    assert !misses_list("[http @ 0x1] x [hls @ 0x4] parse_playlist error y\n") && lacks_sound(MUTE_LIST)
+}
+
+test "silent stream: every new connection asks for sound first, and a second one beside it does not" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for back in [true, false] {
+            let id = Sources.open(heard_spec("rtsp://h/a", 3))?
+            wide_later(1)
+            let _ = told(id, MUTE, 234)?
+            wide_later(200)
+            let (before, _) = play_silent(id, 10, 2)?
+            assert before > 0
+            assert told(id, last_words("", "Connection reset by peer"), 152)? is .Recovering { attempt: 1, .. }
+            assert !Sources.status(id)?.silent
+            wide_later(100)
+            assert ScreenScript.live() == 1 && asks_sound()
+            if !back {
+                // Still without: the same way again, and still one loss.
+                let _ = told(id, MUTE, 234)?
+                wide_later(200)
+                assert ScreenScript.live() == 1 && !asks_sound()
+                let (shown, quiet) = play_silent(id, 25, 2)?
+                assert shown > 15 && quiet && Sources.status(id)?.silent
+            }
+            assert Sources.status(id)?.reconnects == 1
+            Sources.close(id)?
+        }
+        // A stream that turns interlaced gets its second connection without the question.
+        let id = Sources.open(heard_spec("srt://h:1", 4))?
+        wide_later(1)
+        let _ = told(id, MUTE, 234)?
+        wide_later(200)
+        let first = ScreenScript.running("ffmpeg")
+        send_pictures(first, 40, 1)
+        ScreenScript.say(first, "freemix_fields=steady")
+        wide_later(1000)
+        let ask = ScreenScript.running("ffmpeg")
+        assert ask != first && ScreenScript.args(ask).contains("-filters")
+        ScreenScript.send(ask, std.bytes.of_str(HAS_FILTERS))
+        ScreenScript.finish(ask, "", 0)
+        for _ in 0..3 { Sources.poll(0) }
+        assert ScreenScript.live() == 2 && ScreenScript.running("ffmpeg") != first && !asks_sound()
+        Sources.close(id)?
+    } }
+}
+
+test "silent stream: a 10-bit show hears why an address did not open" {
+    let deep = SMALL
+    deep.deep = true
+    provide { Told } { provide { Sources.Ffmpeg } {
+        // Nothing described a picture, because there was none.
+        let spec = heard_spec("rtsp://h/a", 3)
+        spec.video = .Some(deep)
+        let id = Sources.open(spec)?
+        wide_later(1)
+        assert told(id, refused_401(), 8)? == .Failed { error: .Denied }
+        Sources.close(id)?
+        let mute = Sources.open(spec)?
+        wide_later(1)
+        assert told(mute, MUTE, 234)? == .Buffering && Sources.status(mute)?.silent
+        wide_later(200)
+        assert ScreenScript.live() == 1 && !asks_sound()
+        Sources.close(mute)?
+    } }
+}
+
+/// A short stream without sound, as a file and as a playlist. False when a tool is missing and may be.
+priv fn make_mute(root: str) -> bool needs { freemix.process.Processes, std.sys.Env, std.test.Asserts } fails { freemix.process.ProcError } {
+    let from = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=3", "-c:v", "mpeg2video", "-g", "5"].to_vec()
+    let file = from.clone()
+    file.push(std.path.join(root, "mute.ts"))
+    let list = from.clone()
+    for word in ["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "part-%d.ts"), std.path.join(root, "mute.m3u8")] { list.push(word.clone()) }
+    let made = run("ffmpeg", file)? && run("ffmpeg", list)?
+    assert made || std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+    made
+}
+
+test "silent stream: a real one plays from a file server and from a playlist, and one with sound is asked for once" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmmute")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_mute(root)? || !make_stream(std.path.join(root, "loud.ts"), 3)? { return }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        for (name, mute) in [("mute.ts", true), ("mute.m3u8", true), ("loud.ts", false)] {
+            let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/${name}"),
+                video: .Some(SMALL), audio: true, retries: 0 })?
+            let (asked, images, loud, wrong) = (0u64, 0u64, 0u64, 0u64)
+            let silent = false
+            let end = "none".clone()
+            let until = std.sys.Clock.now() + 90_000 * NS_PER_MS
+            while std.sys.Clock.now() < until {
+                if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                    defer { std.sys.Net.close_quiet(move fd) }
+                    std.sys.Net.set_nonblocking(fd, false)?
+                    if url_serve_file(fd, root)?.ends_with(name) { asked += 1 }
+                }
+                Sources.poll(2)
+                let b = Sources.read(id, 1920)?
+                if Sources.status(id)?.silent { silent = true }
+                // The end of the file is a lost connection.
+                if b.state is .Failed { error } { end = "${error}"; break }
+                if b.state != .Playing { continue }
+                if b.image.is_some() { images += 1 }
+                match b.audio {
+                    .Some(xs) => {
+                        if xs.len() != 3840 { wrong += 1 }
+                        if (xs.any { x => x > 0.05 }) { loud += 1 }
+                    }
+                    .None => wrong += 1,
+                }
+            }
+            let calls = if mute { 2u64 } else { 1u64 }
+            assert "${name} ${end} calls ${asked} silent ${silent} pictures ${images > 5} loud ${loud > 2} wrong ${wrong}" ==
+                "${name} ${SourceError.Disconnected} calls ${calls} silent ${mute} pictures true loud ${!mute} wrong 0"
+            Sources.close(id)?
+        }
+    } } }
+}

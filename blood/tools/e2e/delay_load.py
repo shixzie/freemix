@@ -1,5 +1,6 @@
 """The two runs of delay_load.sh: one numbered 1080p30 movie on Program, without and with 30 s of delay."""
 import json, os, re, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -80,7 +81,7 @@ def run(name, movie, *more):
     check("%s: the daemon ends" % name, d.p.wait(60) == 0, d.p.returncode)
     late, skipped = last["show.late"] - first["show.late"], last["show.skipped"] - first["show.skipped"]
     note("%s: work p50 %.1f ms, p99 %.1f ms, max %.1f ms of %.1f; late %d, skipped %d; resident %d MiB" % (name, last["show.work_p50"] / 1000, last["show.work_p99"] / 1000, last["show.work_max"] / 1000, last["show.budget"] / 1000, late, skipped, big >> 20))
-    return late, skipped, read_pictures(d.record)
+    return late, skipped, read_pictures(whole_film(d.record))
 
 
 movie = WORK + "/movie.mp4"

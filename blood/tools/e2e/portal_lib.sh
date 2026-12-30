@@ -45,7 +45,7 @@ daemon_serve() { # ARGS...; a port of its own, because the last one may linger
 daemon_record() { daemon_serve --native-media --allow-capture 1 --record-program "$FM_WORK/$1.mkv" --record-on-start; } # NAME
 daemon_end() { # NAME: its recording as pictures of 320x180, ten a second
     stop_daemon TERM; [ "$STOPPED" = 0 ] || fail "the daemon stopped with $STOPPED"
-    file=$(find "$FM_WORK" -name "$1*.mkv" | head -1); [ -n "$file" ] || fail "no recording"
+    file=$(film "$FM_WORK/$1.mkv") || fail "the recording"
     ffmpeg -nostdin -loglevel error -i "$file" -vf fps=10,scale=320:180:flags=area -pix_fmt rgba -f rawvideo -y "$FM_WORK/$1.raw" || fail "the recording cannot be read"
     [ -z "$(pgrep -f 'freemix-desktop screen' || true)" ] || fail "a helper is left"
 }

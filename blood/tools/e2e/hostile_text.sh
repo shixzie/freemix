@@ -35,7 +35,7 @@ for kind in ${HOSTILE_CASES:-header-status header-vmix vmix-path vmix-effect pla
         tries=$((tries + 1)); [ "$tries" -lt 100 ] || fail "$kind: the daemon was not ready"; sleep 0.2
     done
     code=0
-    timeout 60 python3 tools/e2e/hostile_text.py "$kind" "$CONTROL_PORT" "$DAEMON" "$VMIX" "$STATUS" "$LINES_PORT" "$HTTP_PORT" || code=$?
+    timeout --foreground 60 python3 tools/e2e/hostile_text.py "$kind" "$CONTROL_PORT" "$DAEMON" "$VMIX" "$STATUS" "$LINES_PORT" "$HTTP_PORT" || code=$?
     if [ "$code" -ne 0 ]; then
         BROKEN=$((BROKEN + 1))
         kill -TERM "$DAEMON" 2>/dev/null || true

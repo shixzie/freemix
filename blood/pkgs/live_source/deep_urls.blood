@@ -107,13 +107,18 @@ priv fn shown_signal(pixel: str, height: u64, range: str, space: str, primaries:
 }
 
 /// Reads the description once. Until then no picture of this run is taken from its pipe. True when the
-/// pipe's format cannot carry the stream, and the address has to be opened again.
+/// pipe's format cannot carry the stream, and the address has to be opened again. A run that ended without
+/// a picture has nothing to describe: its pipe is then read to its end, so that its exit is heard.
 priv fn learn_signal(mut s: Source, child: u64) -> bool needs { freemix.process.Processes } {
     if !s.unread_line { return false }
+    let ended = (try freemix.process.Processes.poll_once(child)) is .Ok(status) && status.phase is .Exited { .. }
     let tail = try freemix.process.Processes.stderr(child)
     let .Ok(said) = tail else { return false }
     let log = std.text.from_utf8_lossy(said.bytes.view_of())
-    let .Some(signal) = described_signal(log) else { return false }
+    let .Some(signal) = described_signal(log) else {
+        if ended { s.unread_line = false }
+        return false
+    }
     if s.spec.video is .Some(c) && s.deep is .Some(asked) {
         s.form_known = true
         s.form = described_form(log, c)

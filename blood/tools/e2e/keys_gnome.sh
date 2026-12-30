@@ -31,7 +31,7 @@ gsettings set org.gnome.desktop.interface enable-hot-corners false
 gsettings set org.gnome.desktop.background picture-options none
 gsettings set org.gnome.desktop.background color-shading-type solid
 gsettings set org.gnome.desktop.background primary-color '#204060'
-operator() { timeout 60 /usr/bin/python3 "$HERE/portal_gnome.py" "$FM_WORK" "$@" || fail "operator: $*"; }
+operator() { timeout --foreground 60 /usr/bin/python3 "$HERE/portal_gnome.py" "$FM_WORK" "$@" || fail "operator: $*"; }
 
 desktop() {
     rm -f "$XDG_RUNTIME_DIR"/wayland-7*
@@ -48,7 +48,7 @@ desktop() {
 export XDG_DATA_HOME="$HOME/.local/share"
 mkdir -p "$XDG_DATA_HOME/applications"
 printf '[Desktop Entry]\nType=Application\nName=FreeMix\nExec=true\n' >"$XDG_DATA_HOME/applications/org.freemix.FreeMix.desktop"
-hand() { timeout 60 /usr/bin/python3 "$HERE/keys_gnome.py" "$FM_WORK" "$@" || { cat "$HEARD" "$FM_WORK/listen.err" >&2; fail "operator: $*"; }; }
+hand() { timeout --foreground 60 /usr/bin/python3 "$HERE/keys_gnome.py" "$FM_WORK" "$@" || { cat "$HEARD" "$FM_WORK/listen.err" >&2; fail "operator: $*"; }; }
 
 keys() { "$FM_BIN/freemix-cli" keymap "$KEYS" "$@" >"$FM_WORK/out.txt" 2>"$FM_WORK/err.txt" </dev/null || { cat "$FM_WORK/err.txt" >&2; fail "keymap $*"; }; }
 program() {

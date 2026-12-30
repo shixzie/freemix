@@ -4,6 +4,7 @@ A white bar comes and goes with a slow wipe over a numbered movie. Where its edg
 the movie's number says how many ticks lie between two pictures. A press lands on whatever step the machine has come to: the judge
 does not ask which. It asks that the edge never jumps, and that it turns only where it was told to."""
 import json, math, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 from schedule_media import H, W
@@ -118,7 +119,7 @@ def main():
     left_out = d.holes()
     note("the daemon's own counts: left out %s; late %s; movies without a picture %s; orders asked again %s" % (left_out, d.late, d.starved or "none", d.again or "none"))
     shots = []
-    for raw in luma(CLIP):
+    for raw in luma(whole_film(CLIP)):
         seen = code(raw)
         shots.append((seen[1] if seen and seen[0] == MARK else None, edge(raw)))
     judge(shots, d.late.get("recorder 1", 0) + d.starved.get(1, 0))

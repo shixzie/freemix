@@ -7,5 +7,5 @@ need python3
 need_binary freemixd
 need_binary freemix-cli
 for name in cutter spin title; do [ -s "tools/e2e/wasm/$name.wasm" ] || fail "tools/e2e/wasm/$name.wasm is missing"; done
-FM_MODULES="$PWD/tools/e2e/wasm" timeout 240 python3 -B tools/e2e/script_try_daemon.py || fail "script_try_daemon: see above"
+FM_MODULES="$PWD/tools/e2e/wasm" timeout --foreground 240 python3 -B tools/e2e/script_try_daemon.py || fail "script_try_daemon: see above"
 pass "script_try_daemon"

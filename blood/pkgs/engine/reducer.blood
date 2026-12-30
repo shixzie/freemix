@@ -1811,6 +1811,14 @@ fn lifecycle_for_index(show: ShowState, input: freemix.types.InputId) -> Result<
     require_input_index(show, input)
 }
 
+/// The pictures of a virtual input are those of its source, converted there or not.
+priv fn owns_pictures(row: ShowInput) -> Result<(), freemix.command.Rejection> {
+    if row.saved_kind is .Some(.Alias { .. }) {
+        return .Err(reject_invalid("input", "virtual_input", "a virtual input shows its source; set this on the source"))
+    }
+    .Ok(())
+}
+
 fn apply_lifecycle_edit(
     mut show: ShowState,
     edit: EngineInputLifecycleEdit,
@@ -1841,6 +1849,16 @@ fn apply_lifecycle_edit(
         .SetColor { input, color } => {
             let index = lifecycle_for_index(show, input)?
             show.inputs[index].lifecycle.color = color
+            events.push(EngineEvent.InputLifecycleChanged {
+                input
+                paused: show.inputs[index].lifecycle.paused
+                closed: show.inputs[index].lifecycle.closed
+            })
+        }
+        .SetHdr { input, unconverted } => {
+            let index = lifecycle_for_index(show, input)?
+            owns_pictures(show.inputs[index])?
+            show.inputs[index].lifecycle.hdr_unconverted = unconverted
             events.push(EngineEvent.InputLifecycleChanged {
                 input
                 paused: show.inputs[index].lifecycle.paused

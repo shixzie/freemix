@@ -1,4 +1,5 @@
 """Real SIP software as callers: baresip, linphonec, kamailio and sipp, and what they heard."""
+import own_names  # noqa: F401
 import fcntl, heapq, json, math, os, pty, random, re, select, signal, socket, struct, subprocess, threading, time
 
 WORK = os.environ["FM_WORK"]

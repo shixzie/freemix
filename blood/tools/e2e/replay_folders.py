@@ -1,5 +1,6 @@
 """The cases of replay_folders.sh. usage: replay_folders.py CASE...   CASE = one | two"""
-import glob, json, os, shutil, struct, sys, time
+import glob, json, os, re, shutil, struct, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -178,7 +179,7 @@ def two():
     rs.were_longer(named(), d, READ_US, [(begun, begun + PLAY)])
     if READ_US:
         were_slow(d, begun)
-    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
+    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): whole_film(f"{d.dir}/rec/{f['file']}") for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[rs.CAM]) if n]
     plays = plays_in([n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == rs.CAM])
     if not rx.check(f"{named()}: Program has both plays", len(plays) == 2, f"{[len(p) for p in plays]}"):

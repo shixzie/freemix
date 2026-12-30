@@ -1,0 +1,54 @@
+namespace freemixd_main
+
+test "silent stream: the report and the snapshot name an input that plays without sound, and its alias" {
+    let playing = FeedStatus { kind: "network", input: 2, state: "playing", sound_fault: .Some(NO_SOUND_FAULT.clone()) }
+    assert input_silent([playing.clone()], 2) && !input_silent([playing.clone()], 1) && input_issue([playing.clone()], 2).is_none()
+    // Another word of the same field is something else.
+    let wide = playing.clone()
+    wide.sound_fault = .Some("TooManyChannels")
+    assert !input_silent([wide], 2)
+    let feeds = [playing.clone()].to_vec()
+    alias_statuses([AliasBinding { input: freemix.types.InputId { value: 3 }, source: .Some(freemix.types.InputId { value: 2 }) }], mut feeds)
+    assert feeds.len() == 2 && input_silent(feeds, 3) && feeds[1].state == "playing"
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        p.input_lifecycle[3].lifecycle.closed = true
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let live = new_media()
+        live.native = true
+        // One that is away is only away, and a closed one says nothing.
+        let away = playing.clone()
+        away.input = 1
+        away.state = "recovering"
+        let closed = playing.clone()
+        closed.input = 4
+        live.inactive_inputs = [away, playing, closed]
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.silent == [freemix.protocol.WireInputId { value: 2 }].to_vec() && sample.issues.len() == 1
+            sample.validate()?
+            for i in 0..4 { assert snap.inputs[i].lifecycle.silent == (i == 1) }
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+        }
+    }
+}
+
+test "silent stream: a publisher that sends pictures alone is said to have no sound" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let l = rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?
+    let plan = plan_rtmp_publish_inputs(l, .Some(srt_native(p)), show, p)?[0].clone()
+    let id = plan.grant.input
+    for (silent, state) in [(true, "live"), (false, "live"), (false, "starting")] {
+        let desk = RtmpPublishDesk { feeds: [RtmpPublishFeed { plan: plan.clone(), health: RtmpPublishHealth { state: state.clone(), generation: 1, silent } }] }
+        let rows: Vec<FeedStatus> = []
+        rtmp_publish_statuses(desk, mut rows)
+        assert rows.len() == 1 && rows[0].sound_fault.is_some() == silent && input_silent(rows, id) == silent
+    }
+}

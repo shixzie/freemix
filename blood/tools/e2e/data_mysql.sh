@@ -1,10 +1,11 @@
 #!/bin/sh
 # The MySQL source against real servers: MariaDB, MySQL 8.4 and MySQL 8.0, each with its own logins, with
 # and without TLS, through freemix-data-probe. A relay in front of each server also stalls, cuts and lies.
-# Three runs of every server by default. Runs as root on a throwaway machine, like data_feeds.sh.
+# Three runs of every server by default. Runs as root on a throwaway machine.
+# Outside its work folder it changes a folder in /tmp, /etc/hosts, the system's certificate authorities and addresses on the loopback interface, and puts it back at its end.
 . tools/e2e/data_lib.sh
-[ "$(id -u)" = 0 ] || fail "this script changes /etc and must run as root on a throwaway machine"
-sql_install
+want_root "on a throwaway machine, for /etc/hosts, the certificate authorities and addresses"
+sql_need
 build_probe
 ROOTS=/etc/ssl/certs/ca-certificates.crt
 cp /etc/hosts "$FM_WORK/hosts.kept"
@@ -14,10 +15,10 @@ chmod 755 "$SHARED"
 restore() {
     code=$?
     trap - EXIT INT TERM
-    pkill -KILL -f "$PROBE" 2>/dev/null || true
-    pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
+    end_own "$FM_WORK" "${PROBE##*/}"
+    pkill -KILL -f "datadir=$SHARED/" 2>/dev/null || true
     cat "$FM_WORK/hosts.kept" >/etc/hosts
-    lan_down
+    give_back
     cat "$FM_WORK/roots.kept" >"$ROOTS"
     rm -rf "$SHARED"
     exit "$code"
@@ -25,7 +26,8 @@ restore() {
 trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-lan_up
+sql_unpack "$SHARED/sql"
+borrow_address "$LAN_ADDR" || fail "the loopback interface takes no second address"
 echo "$LAN_ADDR db.example.test" >>/etc/hosts
 (
     cd "$SHARED"
@@ -46,7 +48,7 @@ while [ "$n" -le "$runs" ]; do
         rm -rf "$SHARED/$kind"
         sql_run "$kind" "$SHARED/$kind" "$port" "$SHARED/leaf.key" "$SHARED/leaf.crt"
         KIND="$kind" DIR="$SHARED/$kind" DBPORT="$port" PROBE="$PROBE" SHARED="$SHARED" RUN="$FM_WORK/run-$n-$kind" \
-            timeout 200 /usr/bin/python3 -B tools/e2e/data_mysql.py || fail "MySQL source, $kind, run $n"
+            timeout --foreground 200 /usr/bin/python3 -B tools/e2e/data_mysql.py || fail "MySQL source, $kind, run $n"
         pkill -KILL -f "datadir=$SHARED/$kind" 2>/dev/null || true
     done
     pass "MySQL source run $n of $runs"

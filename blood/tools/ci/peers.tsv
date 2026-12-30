@@ -1,0 +1,45 @@
+# The files of others that the scripts of tools/e2e use. tools/ci/peers.sh fetches them; `peer_file` in tools/e2e/present.sh compares them
+# with their sum again at each use. Cells are separated by one tab.
+# system: `uname -s`-`uname -m`, or any. sum: SHA-256, or SHA-512 where the maker publishes that one.
+# The sums of mediamtx, ffmpeg-7.1 and 8.1, node and dotnet are those that their makers publish, those of npm's packages its registry's, and
+# that of old-kernel Ubuntu's; the others are what the file was when it was first fetched.
+#peer	system	file	sum	url
+axe-core	any	axe.tgz	1477dafa598d8d065f273d6af302aa203c02e83131707b7fa648cd41bd3d6b734f8c22a0dab86ee6a6f64b8afbe804b214d36db85a2826965edfb3a0b9d546b5	https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz
+companion	any	source.tgz	19f9dbb2667ef23dde8ac7b08a0ee549dcfc92ed56b4263d4ee0fde8c82a5cda	https://codeload.github.com/bitfocus/companion-module-studiocoast-vmix/tar.gz/8fa0c8f2de167295d0dedc83e6e0e300a5d78a45
+dotnet	Linux-x86_64	sdk.tar.gz	04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5	https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-x64.tar.gz
+dotnet	Linux-aarch64	sdk.tar.gz	edd11c67120c01ca567547f5eaf018fbff6dad7f3bf09b2528b81f4e52c99aec931be3a486552578b988937ef3fabf7a097e9d9fdc91473c79503ae3cee8d7bb	https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-linux-arm64.tar.gz
+ffmpeg-7.1	Linux-x86_64	ffmpeg.tar.xz	c1e6caf48923dd8e6bc5e54d51ba70c321175b8162ae9c414c392990e72f0e79	https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-linux64-gpl-7.1.tar.xz
+ffmpeg-7.1	Linux-aarch64	ffmpeg.tar.xz	a9a50c5782ef5e45306d58d1a9a819015b472d8da30ab6a77f15f571c861a71b	https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-linuxarm64-gpl-7.1.tar.xz
+ffmpeg-8.1	Linux-x86_64	ffmpeg.tar.xz	09fc77be269c7053e438b7e96548e4af97604faf96a42c4a3c56a1ad74c22c0a	https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n8.1.2-34-g9b6c8969e0-linux64-gpl-8.1.tar.xz
+ffmpeg-8.1	Linux-aarch64	ffmpeg.tar.xz	177e40c91564dec3840096f3bf1ffe696b94330585972462cfc739fa29fe0e1a	https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n8.1.2-34-g9b6c8969e0-linuxarm64-gpl-8.1.tar.xz
+ffmpeg-source	any	ffmpeg.tar.xz	733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1	https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+hls-js	any	hls.tgz	abcddc768851c45d70afb3edade9b3e5a2307e2d8380232446b0d51073e1a14e	https://registry.npmjs.org/hls.js/-/hls.js-1.7.5.tgz
+ltc-tools	any	ltc-tools.tgz	5b7a2ab7f98bef6c99bafbbc5605a3364e01c9c19fe81411ddea0e1a01cd6287	https://codeload.github.com/x42/ltc-tools/tar.gz/refs/tags/v0.7.0
+ltc-tools	any	libltc.tgz	78ba31f784792b60be8ff407286f609f0c139b4fe885c714a9c4b580226fe0c8	https://codeload.github.com/x42/libltc/tar.gz/refs/tags/v1.3.2
+mcp	Linux-x86_64	node.tgz	c5837803b5c0718c66a8806db5293b7ea73e6c9cec668203eef3a446dd10d793f6d528dcf4d7683905a4f78618b3c2d035a09484decfd0acf4aae0bb43afbf4c	https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-24.24.0.tgz
+mcp	Linux-aarch64	node.tgz	a71420e8d4b23526c391cfe4a7533e0225562f9a629a5f86c00eea565868fdcc1d27fec41dbc561a5c8ce2b9da0edb1237aa294484506f79add2dce8b250e8b5	https://registry.npmjs.org/node-linux-arm64/-/node-linux-arm64-24.24.0.tgz
+mediamtx	Linux-x86_64	mediamtx.tar.gz	cd82c51ba450f2a495a54e3a2780c63cfe06fc2686ef453171b71759f1c30bbc	https://github.com/bluenviron/mediamtx/releases/download/v1.23.0/mediamtx_v1.23.0_linux_amd64.tar.gz
+mediamtx	Linux-aarch64	mediamtx.tar.gz	012019f4a4b63f3b6a0fded157ec849b0731e16a650e074ce0111f6769dbb8ef	https://github.com/bluenviron/mediamtx/releases/download/v1.23.0/mediamtx_v1.23.0_linux_arm64.tar.gz
+mtc-tools	any	timecode_tools.tgz	af073b419a0228d4e27886e8348a90a7950181a47191f181ef8b77f378fc26d5	https://codeload.github.com/jeffmikels/timecode_tools/tar.gz/b420a8d497376cf84beb499a39fc5970d9f14c25
+mtc-tools	any	timecode.tgz	e372acd3fa3b02d62f2db343d7d87ba9b9c5a6ae554d1003d006f81d0f81621c	https://files.pythonhosted.org/packages/71/43/0045d51dc626adc07aeb227c9a13626eff38224287b556828bf59f2d9227/timecode-1.4.1.tar.gz
+mysql	Linux-x86_64	server84.deb	f38975e7215abcb49af49492edbb0d93c054884510f88de9e52ce590cda21e92	https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-community-server-core_8.4.13.1-1debian13_amd64.deb
+mysql	Linux-x86_64	client84.deb	15c27f8b10927b35c183230bfd2627e263f7217904f5349ac32603f5e9a0a85b	https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-community-client-core_8.4.13.1-1debian13_amd64.deb
+mysql	Linux-x86_64	plugins84.deb	4e6427e1c7d1bdcaa06cdd848b7e13389120ccbf773e06760079b70d80a66bd1	https://repo.mysql.com/apt/debian/pool/mysql-8.4-lts/m/mysql-community/mysql-community-client-plugins_8.4.13.1-1debian13_amd64.deb
+mysql	Linux-x86_64	server80.deb	044382821e4e9d00e20f946d252cfadae593f69f0e10e1ad25a453963fb728a9	https://repo.mysql.com/apt/debian/pool/mysql-8.0/m/mysql-community/mysql-community-server-core_8.0.46-1debian12_amd64.deb
+node	Linux-x86_64	node.tar.xz	d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2	https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz
+node	Linux-aarch64	node.tar.xz	2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152	https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-arm64.tar.xz
+old-kernel	Linux-x86_64	kernel.deb	5f619f3d9123f40603a164c6358fdcb1485b742c9bf497099bcc642076e0e782	http://archive.ubuntu.com/ubuntu/pool/main/l/linux-signed/linux-image-5.4.0-26-generic_5.4.0-26.30_amd64.deb
+omt	any	libvmx.tgz	4ae3dd69871b6686d9013b5cf8c1974a7f6de614407780367ac4abccfd1cfab0	https://codeload.github.com/openmediatransport/libvmx/tar.gz/31724bb96530325a989bc157c8e07538d6f1c4db
+omt	any	libomtnet.tgz	c9fa698940af46e5253afef2d64a08ed09e175a6035c11d31b45481f75fd8f30	https://codeload.github.com/openmediatransport/libomtnet/tar.gz/27aa7ee00ec7cf237a83911c7f9a13e260941e0f
+omt	Linux-x86_64	dotnet.tar.gz	2f166f7f3bd508154d72d1783ffac6e0e3c92023ccc2c6de49d22b411fc8b9e6dd03e7576acc1bb5870a6951181129ba77f3bf94bb45fe9c70105b1b896b9bb9	https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.404/dotnet-sdk-8.0.404-linux-x64.tar.gz
+omt	Linux-aarch64	dotnet.tar.gz	d147ca2e6aad8bc751b522ae91399e0e3867c42d17f892e23c8dd086ab6ccb0c13319d9b89c024b5a61ffb298e95bcfc82d9256074ddace882145c9d5a4be071	https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.404/dotnet-sdk-8.0.404-linux-arm64.tar.gz
+swf	Linux-x86_64	swftools.deb	a01e395facd5470b63d3fb435d151c5a5c43c4d7ee0c9add75ab03fc2545a015	http://archive.debian.org/debian/pool/main/s/swftools/swftools_0.9.2+git20130725-4.1_amd64.deb
+swf	Linux-x86_64	swfmill.deb	f42afba04e89158ed1a81e4234374bf4444abc8c40013cac20b8a25a571ca46e	http://archive.debian.org/debian/pool/main/s/swfmill/swfmill_0.3.6-1+b1_amd64.deb
+swf	Linux-x86_64	libzzip.deb	7451e79a7307bef3920c774c00a6da6eb6402b64aeff2226e69ab87dc1aa8613	http://archive.debian.org/debian/pool/main/z/zziplib/libzzip-0-13_0.13.62-3.2~deb9u1_amd64.deb
+swf	Linux-x86_64	ruffle.tgz	33e36db218a69723bf9263ccaddcabf2a8cf59d4634e28fa89a60d6969357363	https://registry.npmjs.org/@ruffle-rs/ruffle/-/ruffle-0.8.0.tgz
+vmix-exports	any	keyboard.xml	e6f7d5d0be88244b1fbe3156f0de65e97862728a00a80456ae1081a64ac5f4fa	https://raw.githubusercontent.com/yanukadeneth99/Replay-OP-Settings-Vmix/9f73a24e21f2d9d91f1a58053f9c958905fc1c8d/VMix/Keyboard.vMixShortcutTemplate.xml
+vmix-exports	any	xtouch.xml	a658f6975741b1ea7c800b9b2d2abe8c9e8e3872c98e420ef162c4777420deae	https://raw.githubusercontent.com/chabad360/vmix-to-xtouch/8fe14ce751b14ea18afe51e8a712320e354de28e/X-Touch%20Universal.vMixShortcutTemplate
+vmix-pages	any	WebScripting.html	07c46044fc2c58364c27cdf74f4927dde27c7203e8e5647551b243079a0d0cea	https://www.vmix.com/help29/WebScripting.html
+vmix-pages	any	VBNetScripting.html	71fc8824174521cfc1fa93e9f8657738cca0747f0a56d939c42efe98de1f2df6	https://www.vmix.com/help29/VBNetScripting.html
+hui	any	swift-midi-controlsurfaces.tgz	7b9cfb3cfb4d5c67f21976ee86324528bb78710399cac4fd0e5a51f96f726576	https://codeload.github.com/orchetect/swift-midi-controlsurfaces/tar.gz/d3a62520a7b254c038987d7538f688d97470e3a3
+hui	any	swift-midi-core.tgz	13ed197e14c4e0be416bfd755ba4ca7afb8821099d758910ec009428eacefb5a	https://codeload.github.com/orchetect/swift-midi-core/tar.gz/8ca67a4aa5dc59169b4f0abb654d4ac8340a94bf

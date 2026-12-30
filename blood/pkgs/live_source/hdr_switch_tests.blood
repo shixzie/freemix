@@ -1,0 +1,193 @@
+namespace freemix.live_source
+
+// The scripted FFmpeg of `screen_live_tests.blood`. Who converts what is judged by the filters it gets.
+
+priv fn hdr_turns() needs { std.sys.Clock.TestControl, Sources } { for _ in 0..4 { wide_later(100) } }
+
+/// The filters of a command, and the command without them.
+priv fn parted(args: Vec<str>) -> (str, Vec<str>) {
+    let chain = chain_of(args)
+    let rest: Vec<str> = []
+    for a in args { if a != chain { rest.push(a.clone()) } }
+    (chain, rest)
+}
+
+/// `chain` without the conversion.
+priv fn flat_chain(chain: str) -> str {
+    let at = std.text.find(chain, "format=rgb48le[hv]") ?? 0
+    let to = std.text.find(chain, "tetrahedral,") ?? 0
+    if to == 0 { chain.clone() } else { "${chain[..at]}${chain[to + 12..]}" }
+}
+
+test "hdr switch: a clip is shown as it is without a table, and goes on from its place in both directions" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        std.sys.Fs.create_dir("/tmp")?
+        ScreenScript.answer("ffprobe", "index=0\ncodec_name=hevc\ncodec_type=video\nwidth=1920\nheight=1080\nsample_aspect_ratio=1:1\npix_fmt=yuv420p10le\n${PQ_TAGS}field_order=progressive\nDISPOSITION:attached_pic=0\nduration=60.000000\n", 0)
+        let spec = SourceSpec { input: clips(["/film.mov"], false), video: .Some(SMALL), hdr_unconverted: true }
+        let id = Sources.open(spec)?
+        hdr_turns()
+        // The probe was the first child, and the decoder is the second: nobody made a table.
+        let first = ScreenScript.running("ffmpeg")
+        assert first == 2 && Sources.status(id)?.hdr == .Some(.SwitchedOff)
+        assert !parted(ScreenScript.args(first)).0.contains("haldclut")
+        Sources.seek(id, 0, 4_000)?
+        hdr_turns()
+        let flat = ScreenScript.running("ffmpeg")
+        assert flat != first && ScreenScript.args(flat) != ScreenScript.args(first)
+        // Said again, it changes nothing.
+        Sources.set_hdr(id, true)
+        hdr_turns()
+        assert ScreenScript.running("ffmpeg") == flat
+        Sources.set_hdr(id, false)
+        hdr_turns()
+        end_table(ScreenScript.running("ffmpeg"), table_bytes(HdrSignal { curve: .Pq, primaries: .Rec2020 }))?
+        hdr_turns()
+        let shown = ScreenScript.running("ffmpeg")
+        let (chain, rest) = parted(ScreenScript.args(shown))
+        let (want, start) = parted(ScreenScript.args(flat))
+        assert chain.contains("haldclut") && flat_chain(chain) == want && rest == start
+        assert Sources.status(id)?.hdr == .Some(.Mapped)
+        Sources.set_hdr(id, true)
+        hdr_turns()
+        let last = ScreenScript.running("ffmpeg")
+        assert last != shown && ScreenScript.args(last) == ScreenScript.args(flat)
+        let status = Sources.status(id)?
+        assert status.hdr == .Some(.SwitchedOff) && status.last_error.is_none()
+        Sources.close(id)?
+        // Nobody to tell is no fault.
+        Sources.set_hdr(id, false)
+    } }
+}
+
+test "hdr switch: a stream is opened again for it, and the reason is told" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        std.sys.Fs.create_dir("/tmp")?
+        let spec = url_spec("rtsp://h/a")
+        spec.hdr_unconverted = true
+        let id = Sources.open(spec)?
+        wide_later(1)
+        let run = ScreenScript.running("ffmpeg")
+        ScreenScript.say(run, HLG_LINE)
+        for _ in 0..3 { Sources.poll(0) }
+        assert ScreenScript.live() == 1 && ScreenScript.note(run) == .Some(told_before(spec)?)
+        assert Sources.status(id)?.hdr == .Some(.SwitchedOff)
+        Sources.set_hdr(id, false)
+        wide_later(1)
+        let second = ScreenScript.running("ffmpeg")
+        assert second != run
+        ScreenScript.say(second, HLG_LINE)
+        for _ in 0..3 { Sources.poll(0) }
+        let maker = ScreenScript.running("ffmpeg")
+        assert maker != second
+        // Changed while the stream waits for its table: it goes on at once, with the connection it has.
+        Sources.set_hdr(id, true)
+        for _ in 0..3 { Sources.poll(0) }
+        assert ScreenScript.running("ffmpeg") == maker && ScreenScript.note(second) == .Some(told_before(spec)?)
+        assert Sources.status(id)?.hdr == .Some(.SwitchedOff)
+        end_table(maker, table_bytes(HLG_WIDE))?
+        assert ScreenScript.running("ffmpeg") == second
+        Sources.set_hdr(id, false)
+        wide_later(1)
+        let third = ScreenScript.running("ffmpeg")
+        assert third != second
+        ScreenScript.say(third, HLG_LINE)
+        for _ in 0..3 { Sources.poll(0) }
+        assert (ScreenScript.note(third) ?? "").contains("haldclut") && Sources.status(id)?.hdr == .Some(.Mapped)
+        for _ in 0..3 { Sources.set_hdr(id, false); wide_later(1) }
+        assert ScreenScript.running("ffmpeg") == third
+        Sources.set_hdr(id, true)
+        wide_later(1)
+        let last = ScreenScript.running("ffmpeg")
+        assert last != third
+        ScreenScript.say(last, HLG_LINE)
+        for _ in 0..3 { Sources.poll(0) }
+        let status = Sources.status(id)?
+        assert ScreenScript.note(last) == .Some(told_before(spec)?) && status.hdr == .Some(.SwitchedOff)
+        assert status.reconnects == 0 && status.last_error.is_none()
+        Sources.close(id)?
+    } }
+}
+
+test "hdr switch: a run goes on where the choice does not change its picture, and only a word may" {
+    let ictcp = HLG_LINE.replace("bt2020nc", "ictcp")
+    // What the stream is, and what is told with the choice off and on.
+    let cases: Vec<(str, Option<HdrView>, Option<HdrView>)> = [
+        (HD_LINE.clone(), .None, .None), (ictcp, .Some(.Unsupported), .Some(.Unsupported)), (HLG_LINE.clone(), .Some(.FilterMissing), .Some(.SwitchedOff))
+    ]
+    for (line, off, on) in cases {
+        provide { Told } { provide { Sources.Ffmpeg } {
+            std.sys.Fs.create_dir("/tmp")?
+            let id = Sources.open(url_spec("rtsp://h/a"))?
+            wide_later(1)
+            let run = ScreenScript.running("ffmpeg")
+            ScreenScript.say(run, line)
+            for _ in 0..3 { Sources.poll(0) }
+            if off == .Some(.FilterMissing) {
+                end_table(ScreenScript.running("ffmpeg"), Vec.new<u8>(), 8, "[AVFilterGraph @ 0x1] No such filter: 'geq'\nError opening input: Filter not found\n")?
+            }
+            assert Sources.status(id)?.hdr == off
+            for (unconverted, view) in [(true, on), (false, off), (true, on)] {
+                Sources.set_hdr(id, unconverted)
+                wide_later(1)
+                assert Sources.status(id)?.hdr == view && ScreenScript.running("ffmpeg") == run
+            }
+            Sources.close(id)?
+        } }
+    }
+    // A linear show converts in its own way, whatever is chosen.
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let spec = url_spec("rtsp://h/a")
+        spec.video = .Some(Canvas { width: 64, height: 64, rate: freemix.types.FPS_25, deep: true })
+        let id = Sources.open(spec)?
+        wide_later(1)
+        let run = ScreenScript.running("ffmpeg")
+        Sources.set_hdr(id, true)
+        wide_later(1)
+        assert ScreenScript.running("ffmpeg") == run && Sources.status(id)?.hdr.is_none()
+        Sources.close(id)?
+    } }
+}
+
+test "hdr switch: a lost stream does not come back converted through the second connection that is warming up" {
+    // With a try left, and with none, where the second connection is all there is.
+    for tries in [4u64, 0] {
+        provide { Told } { provide { Sources.Ffmpeg } {
+            std.sys.Fs.create_dir("/tmp")?
+            let id = Sources.open(url_spec("srt://h:1", tries))?
+            wide_later(1)
+            let first = ScreenScript.running("ffmpeg")
+            ScreenScript.say(first, HLG_LINE)
+            for _ in 0..3 { Sources.poll(0) }
+            end_table(ScreenScript.running("ffmpeg"), table_bytes(HLG_WIDE))?
+            assert (ScreenScript.note(first) ?? "").contains("haldclut")
+            send_pictures(first, 40, 1)
+            ScreenScript.say(first, "freemix_fields=steady")
+            wide_later(1000)
+            let ask = ScreenScript.running("ffmpeg")
+            assert ask != first && ScreenScript.args(ask).contains("-filters")
+            ScreenScript.send(ask, std.bytes.of_str(HAS_FILTERS))
+            ScreenScript.finish(ask, "", 0)
+            for _ in 0..3 { Sources.poll(0) }
+            let second = ScreenScript.running("ffmpeg")
+            ScreenScript.say(second, HLG_LINE)
+            for _ in 0..3 { Sources.poll(0) }
+            assert second != first && (ScreenScript.note(second) ?? "").contains("haldclut")
+            ScreenScript.finish(first, last_words("", "Connection reset by peer"), 152)
+            wide_later(1)
+            assert ScreenScript.live() == 1 && Sources.status(id)?.generation == 1
+            Sources.set_hdr(id, true)
+            wide_later(1)
+            let third = ScreenScript.running("ffmpeg")
+            assert third != second && third != 0
+            ScreenScript.say(third, HLG_LINE)
+            for _ in 0..3 { Sources.poll(0) }
+            let chain = ScreenScript.note(third) ?? ""
+            assert chain.starts_with("bwdif=") && !chain.contains("haldclut")
+            send_pictures(third, 3, 7)
+            let status = Sources.status(id)?
+            assert status.state == .Playing && status.generation == 2 && status.hdr == .Some(.SwitchedOff)
+            assert ScreenScript.running("ffmpeg") == third && ScreenScript.live() == 1
+            Sources.close(id)?
+        } }
+    }
+}

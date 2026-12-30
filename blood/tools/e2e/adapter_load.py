@@ -1,5 +1,6 @@
 """See adapter_load.sh. Usage: adapter_load.py BIN WORK PORT CONTROL SECONDS"""
 import fcntl, glob, json, os, secrets, signal, subprocess, sys, threading, time, urllib.request
+from program_film import whole_film
 
 BIN, WORK, PORT, CONTROL, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], float(sys.argv[5])
 W, H, FPS = 1920, 1080, 30
@@ -134,9 +135,8 @@ def run(name, count, pixel):
     for c in cameras: c.go = False
     try: daemon.wait(40)
     except subprocess.TimeoutExpired: fail("SIGTERM did not end the daemon")
-    movie = glob.glob(base + "/program*.mp4")
-    if not movie: fail("%s: no recording" % name)
-    got = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets,duration", "-of", "json", movie[0]], capture_output=True, text=True)
+    movie = whole_film(base + "/program.mp4")
+    got = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets,duration", "-of", "json", movie], capture_output=True, text=True)
     if got.returncode or got.stderr.strip(): fail("%s: the recording is broken: %s" % (name, got.stderr))
     s = json.loads(got.stdout)["streams"][0]
     print("   recording: %s pictures in %s s" % (s["nb_read_packets"], s["duration"]), flush=True)

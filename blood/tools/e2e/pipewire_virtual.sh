@@ -18,7 +18,7 @@ until_ok 100 "virtual microphone" sh -c "pactl list short sources | grep -q free
 "$DESK" nodes | grep freemix | sed 's/^/   /'
 pactl list sources | grep -A1 'Name: freemix' | sed 's/^/   /'
 
-timeout 4 pw-record --target freemix-virtual-1-microphone --format f32 --rate 48000 --channels 2 "$FM_WORK/mic.wav" >"$FM_WORK/rec.log" 2>&1 || true
+timeout --foreground 4 pw-record --target freemix-virtual-1-microphone --format f32 --rate 48000 --channels 2 "$FM_WORK/mic.wav" >"$FM_WORK/rec.log" 2>&1 || true
 ffmpeg -nostdin -loglevel error -i "$FM_WORK/mic.wav" -f f32le -y "$FM_WORK/mic.raw" || { cat "$FM_WORK/rec.log" "$FM_WORK/host1.err" >&2; fail "pw-record recorded nothing"; }
 SOUND="
 l, r = steady(a[0::2]), steady(a[1::2])
@@ -27,7 +27,7 @@ assert abs(level(l, 1000) - 0.5) < 0.01 and abs(level(r, 2000) - 0.25) < 0.005 a
 assert abs(rms(l) - 0.5 / math.sqrt(2)) < 0.01"
 judge "pw-record hears Program sound from the virtual microphone" "a = floats(W + '/mic.raw')$SOUND"
 
-timeout 20 ffmpeg -nostdin -loglevel error -f pulse -i freemix-virtual-1-microphone -ac 2 -ar 48000 -t 3 -f f32le -y "$FM_WORK/pulse.raw" 2>"$FM_WORK/pulse.err" || { cat "$FM_WORK/pulse.err" >&2; fail "FFmpeg could not record the microphone"; }
+timeout --foreground 20 ffmpeg -nostdin -loglevel error -f pulse -i freemix-virtual-1-microphone -ac 2 -ar 48000 -t 3 -f f32le -y "$FM_WORK/pulse.raw" 2>"$FM_WORK/pulse.err" || { cat "$FM_WORK/pulse.err" >&2; fail "FFmpeg could not record the microphone"; }
 judge "FFmpeg hears it as a PulseAudio source" "a = floats(W + '/pulse.raw')$SOUND"
 
 CARD="
@@ -40,7 +40,7 @@ for x in f:
     bars.append(white[0])
 steps = [(b - a) % 80 for a, b in zip(bars, bars[1:])]; print('   steps of the moving column', {s: steps.count(s) for s in sorted(set(steps))})
 "
-timeout 5 gst-launch-1.0 -q pipewiresrc target-object=freemix-virtual-1 stream-properties="p,media.type=Video" num-buffers=60 \
+timeout --foreground 5 gst-launch-1.0 -q pipewiresrc target-object=freemix-virtual-1 stream-properties="p,media.type=Video" num-buffers=60 \
     ! videoconvert ! video/x-raw,format=RGBA ! filesink location="$FM_WORK/gst.raw" >"$FM_WORK/gst.log" 2>&1 || true
 [ -s "$FM_WORK/gst.raw" ] || { cat "$FM_WORK/gst.log" "$FM_WORK/host1.err" "$FM_WORK/pipewire.log" >&2; fail "GStreamer got no picture"; }
 judge "GStreamer sees whole pictures of the virtual camera, in order" "f = frames(W + '/gst.raw', 320, 240)$CARD

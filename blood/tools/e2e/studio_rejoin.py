@@ -1,5 +1,6 @@
 """One run of studio_rejoin.sh. Every key is held in memory or in the probe's own 0600 file, never in argv or output."""
 import base64, http.client, json, os, re, secrets, signal, socket, stat, struct, subprocess, sys, threading, time, urllib.parse
+from program_film import whole_film
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 HOME = WORK + "/home"
@@ -507,7 +508,7 @@ def main():
     until("the daemon ends", 5, lambda: not running(a.daemon))
     need(note().endswith("ended 0") and door() is None, "the log's last line: %s" % note())
     whole = time.monotonic() - began
-    seconds, packets = movie(first, whole * 0.75)
+    seconds, packets = movie(whole_film(first), whole * 0.75)
     ok("closing the Studio that joined stops the daemon cleanly, and the recording is whole for ffprobe and a full decode",
        "%.1f s, %d pictures over %.1f s" % (seconds, packets, whole))
 
@@ -522,7 +523,7 @@ def main():
     until("the orphan stops", 30, lambda: not running(e.daemon))
     took = time.monotonic() - gone
     need(note().endswith("ended 0") and "orphan_stop" in "".join(read(HOME + "/.freemix-run/" + n) for n in os.listdir(HOME + "/.freemix-run")), "orphan stop in the log")
-    seconds, _ = movie(second, 3)
+    seconds, _ = movie(whole_film(second), 3)
     ok("--orphan-stop-after 4 stops the daemon cleanly with the recording finished; without it the daemon ran on", "ended %.1f s after the crash, movie %.1f s" % (took, seconds))
 
     f = Studio().ready(False)

@@ -7,6 +7,7 @@ Which surface has what: all five cut and fade. The T-bar of the main mix has no 
 /api/switch and no step in a saved shortcut, which is all that OSC can fire. It is moved by an agent (mixes.tbar*), from a
 console key (vMix's SetFader), with `freemix-cli remote mix tbar-*`, by vMix over TCP and by vMix's functions over HTTP."""
 import collections, re, sys, time, urllib.parse
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 from schedule_media import W
@@ -408,7 +409,7 @@ def main():
     d.stop()
     note("orders whose outcome the daemon could not say in time, and which were asked again: %s" % (d.again or "none"))
 
-    seen = pictures(CLIP)
+    seen = pictures(whole_film(CLIP))
     holes = d.holes().get("recorder 1", 0)
     wrong, off, where, cuts, fades, bars, black = judge(desk.plan, seen, holes)
     for line in wrong[:12] + where[:12]:

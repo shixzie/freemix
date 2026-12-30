@@ -1,5 +1,6 @@
 """The story of rtmp_reconnect.sh. The judge knows which connection made a picture, when, and where the tone must change."""
 import bisect, hashlib, json, math, os, secrets, signal, statistics, subprocess, sys, threading, time, types
+from program_film import whole_film
 
 import data_daemon
 import replay_export as rx
@@ -220,7 +221,7 @@ def radio(show):
 
 def film(show):
     """Program itself: who is on it, when, and with which sound."""
-    seen, sound = rx.pictures(FILM), heard(FILM)
+    seen, sound = rx.pictures(whole_film(FILM)), heard(FILM)
     order, places = [], {}
     for i, one in enumerate(seen[:show.end]):
         if one is None: continue

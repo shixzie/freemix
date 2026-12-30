@@ -149,7 +149,7 @@ priv fn stream_tags(log: str) -> Option<freemix.video.DeepTags> {
 /// made.
 priv fn told_filters(mut s: Source, filters: str, tags: freemix.video.DeepTags) -> Option<str> {
     let signal = hdr_signal(tags)
-    let view = hdr_view(signal, s.hdr_off)
+    let view = hdr_view(signal, s.hdr_off, s.spec.hdr_unconverted)
     let table = "".clone()
     if view == .Some(.Mapped) && signal is .Some(hdr) {
         let .Some(path) = ask_table(mut s, hdr) else { return .None }

@@ -7,12 +7,14 @@ namespace freemix.protocol
 pub enum InputHdr {
     /// Converted for the show.
     Mapped,
-    /// The other three are shown without conversion, so they look flat and pale. This FFmpeg lacks a filter.
+    /// The others are shown without conversion, so they look flat and pale. This FFmpeg lacks a filter.
     FilterMissing,
     /// The table for it could not be made or written.
     TableFailed,
     /// The colours are coded in a way that is not converted, such as ICtCp.
     CodingUnsupported,
+    /// The operator wants this input unconverted.
+    SwitchedOff,
 }
 
 /// The word of `hdr` in an input's row.
@@ -25,6 +27,7 @@ pub fn InputHdr.reason(hdr: InputHdr) -> Option<str> {
         .FilterMissing => .Some("filter_missing"),
         .TableFailed => .Some("table_failed"),
         .CodingUnsupported => .Some("coding_unsupported"),
+        .SwitchedOff => .Some("switched_off"),
     }
 }
 
@@ -39,9 +42,12 @@ pub fn InputLifecycleStatus.set_hdr(mut state: InputLifecycleStatus, hdr: Option
     state.hdr_reason = if hdr is .Some(h) { h.reason() } else { .None }
 }
 
+/// Whether the operator wants HDR of this input shown as it is, whatever the input is now.
+pub fn InputLifecycleStatus.keeps_hdr(state: InputLifecycleStatus) -> bool { state.hdr_unconverted == .Some(true) }
+
 /// The two words as one value again. None for an input without them, and for a pair that is not one of the list.
 pub fn InputLifecycleStatus.hdr_view(state: InputLifecycleStatus) -> Option<InputHdr> {
-    for hdr in [InputHdr.Mapped, .FilterMissing, .TableFailed, .CodingUnsupported] {
+    for hdr in [InputHdr.Mapped, .FilterMissing, .TableFailed, .CodingUnsupported, .SwitchedOff] {
         if state.hdr == .Some(hdr.token()) && state.hdr_reason == hdr.reason() { return .Some(hdr) }
     }
     .None

@@ -2,6 +2,7 @@
 next one only by the codes and answers it gets. Camera pictures carry their number and each camera has its tone, so the
 judge reads from the Program recording and the ISO files what really happened."""
 import csv, glob, json, os, select, signal, statistics, subprocess, sys, threading, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -456,7 +457,7 @@ def main():
         check("the agent's server ends with its client", a.p.wait(20) == 0)
         ask = os.environ.get("FM_SHOW_QUESTIONS", "1") == "1"
         check("the daemon ends in order after the show", d.stop() == 0)
-        judge(record, moved, behind, witnesses, live, queues)
+        judge(whole_film(record), moved, behind, witnesses, live, queues)
         if ask:
             d.args = [x for x in d.args if x not in ("--record-program", record, "--record-on-start")]
             d.launch()

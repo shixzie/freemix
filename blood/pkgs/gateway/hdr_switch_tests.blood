@@ -1,0 +1,15 @@
+namespace freemix.gateway
+
+test "hdr switch: the web page and the API say that conversion is switched off for this input" {
+    for (es, words) in [(false, "HDR, shown without conversion: conversion is switched off for this input"),
+        (true, "HDR, mostrado sin convertir: la conversión está desactivada para esta entrada")] {
+        assert hdr_note(es, .Some("switched_off")) == words
+    }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 7 }, name: "Film", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    assert !std.json.encode(freemix.api.api_input_view(row)).contains("hdr")
+    row.lifecycle.hdr_unconverted = .Some(true)
+    row.lifecycle.set_hdr(.Some(.SwitchedOff))
+    let text = std.json.encode(freemix.api.api_input_view(row))
+    assert text.contains("\"hdr_unconverted\":true") && text.contains("\"hdr\":\"hdr_unmapped\"") && text.contains("\"hdr_reason\":\"switched_off\"")
+}

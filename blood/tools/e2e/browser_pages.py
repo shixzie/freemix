@@ -1,5 +1,6 @@
 """The pages of browser_pages.sh."""
 import os, signal, subprocess, sys, threading, time
+from program_film import whole_film
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -92,7 +93,7 @@ def alone(name):
             open("%s/look-%s-%d.jpg" % (WORK, name, RATE), "wb").write(look)
         until(lambda: os.path.exists(take), 20)
         code = d.stop()
-        at, moved = steps(take)
+        at, moved = steps(whole_film(take))
         want = 60 // RATE
         seen = [m for m in moved if m < 50]
         print("PAGE %s rate=%d first_picture_s=%.1f recorded=%d marked=%d repeats=%d missed=%d page_pictures_per_s=%.1f %s faults=%s reconnects=%s dropped=%s daemon_exit=%s" % (

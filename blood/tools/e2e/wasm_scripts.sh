@@ -4,7 +4,7 @@
 # every.c calls each function of freemix_v1.h; the test of pkgs/script that holds it finds what the header lacks.
 # It fails if a module differs or a reference is missing. After a change of a source it prints the new module.
 set -eu
-: "${FM_WORK:=$(mktemp -d)}"
+: "${FM_WORK:?names the folder to work in}"
 . tools/e2e/wasm_tools.sh
 here=tools/e2e/wasm
 wasm_packages python3

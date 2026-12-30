@@ -1,0 +1,25 @@
+namespace freemix_studio_main
+
+/// Part of the check of the Inputs page, which presses its real buttons on a Mac: on air the HDR button asks first, another
+/// press withdraws the question, and off air one press is enough.
+priv fn check_hdr_press(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
+    let page = view.clone()
+    let id = b.roster.loaded
+    for row in mut page.catalogue { if row.input.value == id { row.lifecycle.set_hdr(.Some(.Mapped)) } }
+    let sent: freemix.protocol.InputCommand = .Hdr { input: input_wire(id), unconverted: true }
+    page.program = id
+    if !input_press(mut b, page, IN_HDR, 24).is_empty() || b.roster.confirm == 0 { return false }
+    // The button of the input that is shown already sends nothing.
+    OutputKit.click(b.roster.lines[0].button, .None)
+    let _ = take_input(mut b, page, 25)
+    if b.roster.confirm != 0 { return false }
+    pick_value(b.roster.selection, id)
+    paint_board(mut b, page, 25)
+    if !input_press(mut b, page, IN_HDR, 25).is_empty() || b.roster.confirm == 0 { return false }
+    let second = input_press(mut b, page, IN_HDR, 25)
+    if second.len() != 1 || !(second[0] is .Inputs { operation, .. } && operation == sent) { return false }
+    page.program = 1
+    let once = input_press(mut b, page, IN_HDR, 25)
+    paint_board(mut b, view, 26)
+    once.len() == 1 && once[0] is .Inputs { operation: last, .. } && last == sent
+}
