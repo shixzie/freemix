@@ -4,7 +4,7 @@ test "device ceilings: a new show holds both sound devices to -1 dBTP, and the f
     let p = Project.new(freemix.types.ProjectId { value: 1 }, "New")?
     p.add_starter_outputs()
     let text = std.json.encode(p)
-    assert text.contains("\"output_ceilings\":[{\"kind\":\"Stream\",\"millidb\":-1000},{\"kind\":\"Recording\",\"millidb\":-1000},{\"kind\":\"Replay\",\"millidb\":-1000},{\"kind\":\"Headphones\",\"millidb\":-1000},{\"kind\":\"Patch\",\"millidb\":-1000}]")
+    assert text.contains("\"output_ceilings\":[{\"kind\":\"Stream\",\"millidb\":-1000},{\"kind\":\"Recording\",\"millidb\":-1000},{\"kind\":\"Replay\",\"millidb\":-1000},{\"kind\":\"Headphones\",\"millidb\":-1000},{\"kind\":\"Patch\",\"millidb\":-1000},{\"kind\":\"Omt\",\"millidb\":-1000},{\"kind\":\"Cards\",\"millidb\":-1000},{\"kind\":\"Virtual\",\"millidb\":-1000}]")
     assert std.json.encode(std.json.decode<Project>(text)?) == text
     assert validate_project(p).is_valid()
 }

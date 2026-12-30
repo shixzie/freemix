@@ -1,4 +1,4 @@
-/// `freemix.true_peak`: the peaks between samples, for the loudness meter and the limiters of streams, recordings and sound devices.
+/// `freemix.true_peak`: the peaks between samples, for the loudness meter and the limiters of the outputs.
 Package {
     name: "freemix.true_peak"
     deps: [

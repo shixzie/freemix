@@ -1,8 +1,10 @@
 namespace freemixd_main
 
 // The true-peak ceilings follow the show (AU-005): the encoders glide to them,
-// and the next file or connection starts with them. The sound devices take
-// theirs in `limit_output`, once a tick before their block.
+// and the next file or connection starts with them. Everything else takes its
+// own once a tick, before its block: the sound devices in `limit_output`, OMT
+// sources in `omt_begin_send`, video cards in `begin_port_tick`, virtual cameras
+// here, and the lines of people in `freemix.live_audio`.
 
 /// Which ceiling a sink keeps to. Its own number, or 0.
 priv fn limit_sink(mut spec: freemix.live_sink.SinkSpec, p: freemix.model.Project, kind: freemix.model.CeilingKind, number: u64 = 0) {
@@ -10,16 +12,17 @@ priv fn limit_sink(mut spec: freemix.live_sink.SinkSpec, p: freemix.model.Projec
     spec.ceiling_for = if sink_ceiling_kind(kind) is .Some(of) { .Some(freemix.live_sink.SinkCeilingKey { kind: of, number }) } else { .None }
 }
 
-/// None for a sound device, which has no encoder.
+/// None for what has no encoder in `Sinks`.
 priv fn sink_ceiling_kind(kind: freemix.model.CeilingKind) -> Option<freemix.live_sink.SinkCeilingKind> {
     match kind {
         .Stream => .Some(.Stream), .Recording => .Some(.Recording), .Iso => .Some(.Iso), .Replay => .Some(.Replay),
-        .Headphones | .Patch => .None,
+        .Headphones | .Patch | .Omt | .Cards | .Virtual | .Intercom | .Returns => .None,
     }
 }
 
 /// Before anything opens, and then in every tick.
 priv fn sync_ceilings(mut live: MediaState, rows: Vec<freemix.model.OutputCeiling>) needs { freemix.live_sink.Sinks } {
+    for lane in mut live.virtual_cameras.lanes { lane.gate.set_ceiling(freemix.model.ceiling_of(rows, .Virtual, 0)) }
     let same = if live.ceilings is .Some(known) { known == rows } else { false }
     if same { return }
     live.ceilings = .Some(rows.clone())

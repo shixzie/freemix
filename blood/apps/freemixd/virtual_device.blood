@@ -46,6 +46,8 @@ priv struct VirtualLane {
     live_ms: Option<u64> = .None
     /// Black is being sent because the source cannot be drawn.
     dark: bool = false
+    /// The show's true-peak ceiling, before the bridge cuts at full scale.
+    gate: freemix.true_peak.OutputGate = freemix.true_peak.OutputGate.new()
 }
 
 priv struct VirtualDesk {
@@ -82,6 +84,8 @@ pub struct VirtualCameraReport {
     pub presented: u64 = 0
     pub device_dropped: u64 = 0
     pub repaired_samples: u64 = 0
+    /// Frames by which the sound is later than the picture, for the look-ahead of its true-peak ceiling.
+    @std.Json(omit_empty: true) pub limiter_frames: Option<u64> = .None
 }
 
 priv fn vd_route(p: freemix.model.Project, source: VirtualSource) -> PictureRoute fails { MediaError } {
@@ -156,6 +160,8 @@ priv fn feed_virtual(
     for lane in mut desk.lanes {
         if lane.route != route || !vd_running(lane) { continue }
         let sound: Vec<f32> = if lane.grant.audio == .Off { [] } else { vd_sound(mixer, lane.grant.source) }
+        // A tick without sound: what the limiter holds would come after the gap.
+        if sound.is_empty() { lane.gate.clear() } else { lane.gate.process(mut sound) }
         vd_offer(mut lane, mut desk.black, picture, sound, frame, now_ms)
     }
 }
@@ -242,6 +248,8 @@ priv fn vd_start(mut lane: VirtualLane, program: HelperProgram, env: Vec<str>, s
     }) catch { _ => fail VirtualTrouble.Launch }
     lane.child = .Some(child)
     lane.feed = .Some(move feed)
+    // Nothing of the last session is heard in this one.
+    lane.gate.clear()
 }
 
 /// True once the component has closed its end.
@@ -428,6 +436,7 @@ priv fn describe_virtual(desk: VirtualDesk) -> Vec<VirtualCameraReport> {
             row.presented = s.presented
             row.device_dropped = s.device_dropped
             row.repaired_samples = s.repaired
+            if s.audio && lane.gate.late() > 0 { row.limiter_frames = .Some(lane.gate.late()) }
         }
         rows.push(move row)
     }

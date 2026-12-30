@@ -449,7 +449,8 @@ priv fn talkback_status(t: Talkback, people: [freemix.guest.LobbyPerson]) -> Vec
             if person.guest != line.guest { continue }
             let .Some(i) = talk_path(t, line.guest.value, line.generation) else { continue }
             let .Some(report) = t.lines.report(line.guest.value) else { continue }
-            let queued = (t.paths[i].out.samples.len() / 96).to_u32()
+            // With what the limiter of the returns' ceiling holds.
+            let queued = ((t.paths[i].out.samples.len() / 2 + report.late_frames) / 48).to_u32()
             let health = freemix.guest.guest_return_health(person, queued)
             let fault: Option<str> = match report.fault {
                 .None => .None,

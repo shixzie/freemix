@@ -1,5 +1,6 @@
 """See ceiling_daemon.sh."""
 import array, glob, json, math, os, random, re, signal, socket, subprocess, sys, time, urllib.request, wave
+from ceiling_hostile import hostile
 
 BIN, WORK, OPERATOR, VIEWER = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER"))
 RATE, PART = 48000, 3
@@ -9,23 +10,6 @@ def check(name, good, detail=""):
     print(("PASS " if good else "FAIL ") + name + (" | %s" % detail if detail != "" else ""), flush=True)
     if not good:
         sys.exit(1)
-
-
-def hostile(rnd):
-    n, low = RATE * PART, 0.0
-    noise = []
-    for _ in range(n):
-        low += (rnd.uniform(-1, 1) - low) * 0.25
-        noise.append(max(-1.0, min(1.0, low * 8)))
-    f = rnd.uniform(300, 4000)
-    return [
-        ("a tone at a quarter of the rate, 45 degrees off", [0.99 * math.sin(math.pi / 2 * i + math.pi / 4) for i in range(n)]),
-        ("a square wave of 997 Hz", [1.0 if i * 997 / RATE % 1 < 0.5 else -1.0 for i in range(n)]),
-        ("a square wave of %.1f Hz" % f, [1.0 if i * f / RATE % 1 < 0.5 else -1.0 for i in range(n)]),
-        ("clipped noise", noise),
-        ("random samples at full scale", [rnd.choice((-1.0, 1.0)) for _ in range(n)]),
-        ("a tone of 19.9 kHz", [math.sin(2 * math.pi * 19900 * i / RATE) for i in range(n)]),
-    ]
 
 
 def samples(path, track):
@@ -66,7 +50,7 @@ def run(name, sounds, limit=None, forget=False, file="take.mp4", more=(), stall=
     with open(show + "/project.json") as f:
         whole = json.load(f)
     p = whole["project"]
-    check("%s: a new show has a ceiling for streams, recordings, replay clips and both sound devices" % name, len(p.get("output_ceilings", [])) == 5, p.get("output_ceilings"))
+    check("%s: a new show has a ceiling for streams, recordings, replay clips, both sound devices, OMT, video cards and virtual cameras" % name, len(p.get("output_ceilings", [])) == 8, p.get("output_ceilings"))
     if forget:
         del p["output_ceilings"]
     one = next(i for i in p["inputs"] if i["id"]["value"] == 1)
@@ -127,7 +111,7 @@ def run(name, sounds, limit=None, forget=False, file="take.mp4", more=(), stall=
 
 for n in range(1, int(os.environ.get("FM_RUNS", "3")) + 1):
     print("--- run %d" % n)
-    sounds = hostile(random.Random(n))
+    sounds = hostile(random.Random(n), PART)
     for name, limit, ceiling in (("new-%d" % n, None, -1.0), ("low-%d" % n, -6, -6.0)):
         row, wav, mp4, hls = run(name, sounds, limit)
         check("%s: the daemon says its ceiling" % name, row.get("ceiling_millidb") == ceiling * 1000, row.get("ceiling_millidb"))

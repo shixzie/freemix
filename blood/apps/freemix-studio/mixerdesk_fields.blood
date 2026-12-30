@@ -86,12 +86,13 @@ priv fn mixer_slot_renames(target: MixerTarget, section: MixerSection, at: u64) 
 }
 
 // The Level slots of Master after its gain. One output's own ceiling is set by CLI, web or agent.
-priv const MIXER_CEILINGS: [freemix.protocol.OutputCeilingKind; 6] = [.Stream, .Recording, .Iso, .Replay, .Headphones, .Patch]
+priv const MIXER_CEILINGS: [freemix.protocol.OutputCeilingKind; 11] = [.Stream, .Recording, .Iso, .Replay, .Headphones, .Patch, .Omt, .Cards, .Virtual, .Intercom, .Returns]
 
 priv fn mixer_ceiling_name(kind: freemix.protocol.OutputCeilingKind) -> str {
     match kind {
         .Stream => "Streams dBTP", .Recording => "Recordings dBTP", .Iso => "ISO dBTP", .Replay => "Replay clips dBTP",
         .Headphones => "Headphones dBTP", .Patch => "Output patch dBTP",
+        .Omt => "OMT dBTP", .Cards => "Video cards dBTP", .Virtual => "Virtual cameras dBTP", .Intercom => "Intercom dBTP", .Returns => "Returns dBTP",
     }
 }
 
@@ -125,9 +126,9 @@ priv fn mixer_slots(target: MixerTarget, section: MixerSection) -> Vec<MixerSlot
     if target is .Master && section == .Level {
         let out: Vec<MixerSlot> = [gain]
         for kind in MIXER_CEILINGS {
-            // A sound device has no codec behind it that could take an over.
-            let device = kind == .Headphones || kind == .Patch
-            let help: str = if device { "True-peak ceiling: off, or -20 to 0 dBTP. Off cuts at full scale. / Techo de pico real: off, o de -20 a 0 dBTP. Con off se corta a fondo de escala." }
+            // Behind these is no codec that could take an over, and no float samples as in OMT.
+            let cuts = !(kind is .Stream | .Recording | .Iso | .Replay | .Omt)
+            let help: str = if cuts { "True-peak ceiling: off, or -20 to 0 dBTP. Off cuts at full scale. / Techo de pico real: off, o de -20 a 0 dBTP. Con off se corta a fondo de escala." }
                 else { "True-peak ceiling: off, or -20 to 0 dBTP. / Techo de pico real: off, o de -20 a 0 dBTP." }
             out.push(MixerSlot { name: mixer_ceiling_name(kind), help,
                 check: false, places: 0, low: 0, high: 0, text: true })

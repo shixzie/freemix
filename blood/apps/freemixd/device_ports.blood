@@ -433,6 +433,8 @@ priv fn begin_port_tick(mut desk: DevicePorts, show: freemix.engine.ShowState) -
     let tick = show.current_frame
     if desk.outputs.is_empty() || (desk.tick is .Some(old) && tick <= old) { return false }
     desk.tick = .Some(tick)
+    let ceiling = freemix.model.ceiling_of(show.output_ceilings, .Cards, 0)
+    for lane in mut desk.bridge.lanes { if lane.output { lane.gate.set_ceiling(ceiling) } }
     true
 }
 

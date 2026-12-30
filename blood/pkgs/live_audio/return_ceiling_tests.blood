@@ -1,0 +1,88 @@
+namespace freemix.live_audio
+
+// The true-peak ceiling of what people hear on their lines (AU-005). A block is
+// four frames, so the 73 of the limiter are over 18 ticks.
+
+priv fn rc_ceiling(kind: freemix.model.CeilingKind, millidb: i64 = -6_000) -> freemix.model.OutputCeiling {
+    freemix.model.OutputCeiling { kind, millidb: .Some(millidb) }
+}
+
+/// A steady level under a ceiling of -6 dBTP, 0.5012. What rings beside its first step is 1.2 dB over it, so the limiter
+/// begins at 0.4347 and comes back over 200 ms.
+priv fn rc_held(xs: [f32]) -> bool {
+    for v in xs { if v > 0.5012 || v < 0.42 { return false } }
+    !xs.is_empty()
+}
+
+priv fn rc_dry(c: Call, key: u64) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    if c.r.dry(key, 0) is .Some(block) { for f in 0..block.len() / 2 { xs.push(block[2 * f]) } }
+    xs
+}
+
+test "return ceiling: without a row a line is cut at full scale at once, as before" {
+    let c = call_with(routed([(.Program, .Master)]), left_show())?
+    // The other kinds are not for it.
+    c.show.output_ceilings = [rc_ceiling(.Headphones), rc_ceiling(.Intercom), rc_ceiling(.Omt)]
+    c.r.set([ReturnPlan { key: 2 }], [])?
+    for i in 0..30 {
+        ring(mut c, [2.0, 0.0, 0.0], [])?
+        if i > 0 { assert all_near(back(c, 2), [1.0f32; 4]) }
+    }
+    assert all_near(rc_dry(c, 2), [1.0f32; 4]) && c.r.report(2) is .Some(x) && x.late_frames == 0
+}
+
+test "return ceiling: a line keeps under it, and what others take of the line is not limited" {
+    let c = call_with(routed([(.Program, .Master)]), left_show())?
+    c.show.output_ceilings = [rc_ceiling(.Returns)]
+    c.r.set([ReturnPlan { key: 2 }], [])?
+    for i in 0..200 {
+        ring(mut c, [2.0, 0.0, 0.0], [])?
+        for v in back(c, 2) { assert v <= 0.5012 }
+        // The first 73 frames are silent.
+        if i < 18 { assert all_near(back(c, 2), [0.0f32; 4]) }
+    }
+    assert rc_held(back(c, 2)) && all_near(rc_dry(c, 2), [2.0f32; 4])
+    let .Some(x) = c.r.report(2) else { return assert false }
+    assert x.late_frames == 73 && x.peaks.left <= 0.5012 && x.peaks.left > 0.42
+    // Taken away on air it goes back to the cut, without a delay.
+    c.show.output_ceilings = []
+    for _ in 0..2 { ring(mut c, [2.0, 0.0, 0.0], [])? }
+    assert all_near(back(c, 2), [1.0f32; 4]) && all_near(rc_dry(c, 2), [1.0f32; 4]) && c.r.report(2) is .Some(y) && y.late_frames == 0
+}
+
+test "return ceiling: a channel and who hears it through an output each have their own, and none is limited twice" {
+    let show = left_show()
+    let channel = party_channel(.Master)
+    channel.output = .Some(oid(2))
+    show.intercom = [channel]
+    let x = party(routed([(.Program, .Master), (.Program, .Master)]), show)?
+    x.c.show.output_ceilings = [rc_ceiling(.Intercom)]
+    let listener = ReturnPlan { key: 2, source: .Output { output: oid(2) } }
+    for _ in 0..200 { party_full(mut x, [2.0, 0.0, 0.0], [listener], [], .None)? }
+    // The page hears the channel under its ceiling. The listener's line has none, so it is cut and not late.
+    assert rc_held(back(x.c, intercom_line(1))) && all_near(back(x.c, 2), [1.0f32; 4])
+    assert x.c.r.report(intercom_line(1)) is .Some(a) && a.late_frames == 73 && x.c.r.report(2) is .Some(b) && b.late_frames == 0
+    // The output has the channel as it is before that ceiling.
+    assert all_near(left(x.c.a, 2), [2.0f32; 4])
+    x.c.show.output_ceilings = [rc_ceiling(.Returns)]
+    for _ in 0..200 { party_full(mut x, [2.0, 0.0, 0.0], [listener], [], .None)? }
+    assert all_near(back(x.c, intercom_line(1)), [1.0f32; 4]) && rc_held(back(x.c, 2)) && all_near(left(x.c.a, 2), [1.0f32; 4])
+    assert x.c.r.report(2) is .Some(d) && d.late_frames == 73
+}
+
+test "return ceiling: who is left out can change without a gap" {
+    let c = call_with(routed([(.Program, .Master)]), left_show())?
+    c.show.output_ceilings = [rc_ceiling(.Returns)]
+    let plan = guest(2, 3, .Master)
+    plan.own = OwnSources {}
+    c.r.set([plan], [])?
+    for _ in 0..40 { ring(mut c, [0.25, 0.0, 0.0], [])? }
+    assert all_near(back(c, 2), [0.25f32; 4])
+    // Input 3 is silent, so the listener's sound stays the same while the mix behind it changes.
+    c.r.set([guest(2, 3, .Master)], [])?
+    for _ in 0..40 {
+        ring(mut c, [0.25, 0.0, 0.0], [])?
+        for v in back(c, 2) { assert std.f32.abs(v - 0.25) < 0.001 }
+    }
+}

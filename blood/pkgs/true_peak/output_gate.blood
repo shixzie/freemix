@@ -1,0 +1,136 @@
+namespace freemix.true_peak
+
+// The true-peak ceiling of an output that a show may leave without one (AU-005).
+//
+// Without a ceiling there is no limiter: the block is not touched, not late and
+// costs nothing. With one it goes through `OutputPairs` and leaves
+// OUTPUT_LIMITER_DELAY frames late.
+//
+// So a ceiling that is set while the output runs moves its sound by 1.52 ms.
+// That is not done with a jump: the first block only fills the limiter, and over
+// the second one the late sound comes in and the other goes out. Taken away, the
+// ceiling leaves the same way over one block. Between two ceilings the limiter
+// glides by itself. A ceiling that is there before the first block holds from the
+// first sample on.
+
+@derive(Copy, Eq, Show)
+priv enum GateStage {
+    /// No limiter.
+    Open
+    /// It has yet to hear one block.
+    Filling
+    /// The next block goes over to it.
+    Entering
+    Limited
+    /// The next block goes back to the sound without it.
+    Leaving
+}
+
+pub struct OutputGate {
+    channels: u64
+    /// Thousandths of a dBTP.
+    ceiling: Option<i64> = .None
+    stage: GateStage = .Open
+    /// Whether sound went through since the start or the last `clear`.
+    begun: bool = false
+    limiter: Option<OutputPairs> = .None
+    planes: Vec<Vec<f32>> = []
+}
+
+pub fn OutputGate.new(channels: u64 = 2) -> OutputGate { OutputGate { channels } }
+
+priv fn gate_level(millidb: Option<i64>) -> Option<f64> { if millidb is .Some(v) { .Some(v.to_f64() / 1000.0) } else { .None } }
+
+/// The ceiling that the show wants now. Cheap when nothing changed.
+pub fn OutputGate.set_ceiling(mut g: OutputGate, millidb: Option<i64>) {
+    if g.ceiling == millidb { return }
+    g.ceiling = millidb
+    if millidb.is_none() {
+        // What was not heard yet can go at once.
+        if g.stage == .Limited { g.stage = .Leaving } else if g.stage != .Leaving { gate_open(mut g) }
+        return
+    }
+    if g.limiter.take() is .Some(l) {
+        l.set_ceiling(gate_level(millidb))
+        g.limiter = .Some(move l)
+        if g.stage == .Leaving { g.stage = .Limited }
+        return
+    }
+    g.limiter = .Some(OutputPairs.new(gate_level(millidb), g.channels))
+    g.stage = if g.begun { .Filling } else { .Limited }
+}
+
+priv fn gate_open(mut g: OutputGate) {
+    g.limiter = .None
+    g.planes.clear()
+    g.stage = .Open
+}
+
+/// Forgets the sound that still waits, after a gap or for another listener. What comes next begins from silence, under
+/// the ceiling at once.
+pub fn OutputGate.clear(mut g: OutputGate) {
+    if !g.begun { return }
+    g.begun = false
+    gate_open(mut g)
+    if g.ceiling.is_none() { return }
+    g.limiter = .Some(OutputPairs.new(gate_level(g.ceiling), g.channels))
+    g.stage = .Limited
+}
+
+/// For an output whose blocks can change their number of channels.
+pub fn OutputGate.fit(mut g: OutputGate, channels: u64) {
+    if g.channels == channels { return }
+    g.channels = channels
+    g.begun = true
+    g.clear()
+}
+
+/// Before every block, also one that needs nothing: true if it goes out as it is, without `process`.
+pub fn OutputGate.passes(mut g: OutputGate) -> bool {
+    g.begun = true
+    g.stage == .Open
+}
+
+/// Frames by which the last block left late.
+pub fn OutputGate.late(g: OutputGate) -> u64 { if g.stage == .Limited || g.stage == .Leaving { OUTPUT_LIMITER_DELAY } else { 0 } }
+
+/// Interleaved frames, replaced by what leaves now. What is no number becomes silence once there is a limiter. The caller
+/// still guards against full scale: a block that goes over from one sound to the other may pass the ceiling.
+pub fn OutputGate.process(mut g: OutputGate, mut block: [f32]) {
+    if g.passes() || g.channels == 0 { return }
+    let frames = block.len() / g.channels
+    if frames == 0 { return }
+    let .Some(limiter) = g.limiter.take() else { return }
+    while g.planes.len() < g.channels { g.planes.push([]) }
+    for plane in mut g.planes { while plane.len() < frames { plane.push(0.0f32) } }
+    limiter.process(block, mut g.planes)
+    g.limiter = .Some(move limiter)
+    let stage = g.stage
+    match stage {
+        .Open => {},
+        .Filling => g.stage = .Entering,
+        .Limited => for c in 0..g.channels { for f in 0..frames { block[f * g.channels + c] = g.planes[c][f] } },
+        .Entering => {
+            gate_cross(mut block, g.planes, g.channels, false)
+            g.stage = .Limited
+        },
+        .Leaving => {
+            gate_cross(mut block, g.planes, g.channels, true)
+            gate_open(mut g)
+        },
+    }
+}
+
+/// From the block as it is to the late one, or back. The last frame has arrived.
+priv fn gate_cross(mut block: [f32], late: Vec<Vec<f32>>, channels: u64, back: bool) {
+    let frames = block.len() / channels
+    for f in 0..frames {
+        let share = if f + 1 == frames { 1.0f32 } else { (f + 1).to_f32() / frames.to_f32() }
+        let wet = if back { 1.0f32 - share } else { share }
+        for c in 0..channels {
+            let raw = block[f * channels + c]
+            let dry = if freemix.types.f32_is_finite(raw) { raw } else { 0.0f32 }
+            block[f * channels + c] = dry * (1.0f32 - wet) + late[c][f] * wet
+        }
+    }
+}

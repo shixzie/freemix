@@ -126,6 +126,7 @@ priv fn omt_follow_guest(mut send: OmtSend, view: Option<freemix.guest.LobbyMedi
         // the producer only takes what is still queued.
         OmtPeers.renew(send.output, now.generation != send.term.generation)
         send.term = now
+        send.gate.clear()
     }
     send.dark = true
     let .Some(v) = view else {
@@ -172,13 +173,19 @@ priv fn omt_note_sound(mut desk: OmtDesk, blocks: [freemix.live_audio.SourceBloc
 }
 
 priv fn omt_play(mut send: OmtSend, samples: [f32], channels: u64, pts_ns: i64) needs { OmtPeers } {
-    if !samples.is_empty() && !OmtPeers.play_as(send.output, samples, channels, pts_ns) { send.fault = .Some("sound_refused") }
+    if samples.is_empty() { return }
+    let sent = if omt_limit(mut send, samples, channels) { OmtPeers.play_as(send.output, send.limited, channels, omt_heard_at(send, pts_ns)) }
+        else { OmtPeers.play_as(send.output, samples, channels, pts_ns) }
+    if !sent { send.fault = .Some("sound_refused") }
 }
 
 /// Sends `frames` of one source's sound. A source without any now sends
 /// silence, which costs a header and keeps the receivers' clocks running.
 priv fn omt_source_sound(mut send: OmtSend, live: MediaState, frames: u64, pts_ns: i64) needs { OmtPeers } {
-    if !OmtPeers.wanted(send.output).1 { return }
+    if !OmtPeers.wanted(send.output).1 {
+        send.gate.clear()
+        return
+    }
     match omt_source(send.output) {
         .Input { .. } => if send.channels > 0 && send.sound.len() == frames * send.channels {
             let sound = std.mem.take(mut send.sound)
@@ -187,7 +194,8 @@ priv fn omt_source_sound(mut send: OmtSend, live: MediaState, frames: u64, pts_n
             return
         },
         .Guest { id } => if live.guests is .Some(g) {
-            if g.talk.lines.block(id, send.term.generation) is .Some(block) && block.len() == frames * 2 {
+            // Before the ceiling of the returns: OMT has one of its own.
+            if g.talk.lines.dry(id, send.term.generation) is .Some(block) && block.len() == frames * 2 {
                 omt_play(mut send, block, 2, pts_ns)
                 return
             }

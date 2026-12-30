@@ -113,7 +113,7 @@ pub enum MixerCommand {
     Group { group: u8, change: MixerGroupChange }
     /// Clears every solo of strips and groups in one revision.
     ClearSolo
-    /// The true-peak ceiling of streams, recordings or clips. An edit of the
+    /// The true-peak ceiling of one kind of output, or of one output. An edit of the
     /// project for whoever mixes. What runs glides to it.
     Ceiling { target: OutputCeilingTarget, change: OutputCeilingChange }
     /// Which source channels a strip hears. An edit of the project.
