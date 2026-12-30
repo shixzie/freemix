@@ -57,18 +57,43 @@ priv fn add_wav(mut args: Vec<str>, path: str, tracks: bool) {
 priv const RTMP_SMALL_KBPS: u64 = 12_000
 priv const RTMP_SEND_BYTES: str = "524288"
 
+/// The output of a managed recording.
+priv fn add_recording(mut args: Vec<str>, spec: SinkSpec, container: SinkContainer) {
+    // The parent commits complete fragments and writes a fresh
+    // per-file random access index. No child ever opens a path.
+    if container == .Mov {
+        add(mut args, ["-frag_duration", "${edit_fragment_us(spec)}", "-movflags", EDIT_MOVFLAGS, "-flush_packets", "1", "-f", "mov", "pipe:1"])
+        return
+    }
+    if spec.now_ms is .Some(ms) { add(mut args, ["-frag_duration", "${ms * 1000}"]) }
+    add(mut args, ["-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1"])
+}
+
+/// The output of a recording that is cut into files of `seconds`.
+priv fn add_segments(mut args: Vec<str>, spec: SinkSpec, dir: str, container: SinkContainer, seconds: u64, wav: bool) {
+    add(mut args, [
+        "-f", "segment", "-segment_time", "${seconds}", "-segment_format", muxer_name(container),
+        "-reset_timestamps", "1",
+    ])
+    if container == .Mp4 { add(mut args, ["-segment_format_options", "movflags=${MOVFLAGS}"]) }
+    if spec.encoder.codec().editing() {
+        // Cut on complete pictures with their own samples. MPEG-2
+        // reports a decoder delay even here with no B pictures.
+        // Its leading negative DTS would move the first boundary.
+        if spec.encoder == .Mpeg2Yuv422 { add(mut args, ["-bsf:v", "setts=pts=PTS:dts=PTS"]) }
+        add(mut args, ["-bsf:a", "pcm_rechunk=r=${spec.fps_num}/${spec.fps_den}:p=0",
+            "-segment_format_options", "cluster_time_limit=${EDIT_CLUSTER_MS}:flush_packets=1"])
+    }
+    // Relative to the child's directory, so a `%` in `dir` is never a pattern.
+    args.push(if container == .Mp4 { "seg-%05d.mp4" } else { "seg-%05d.mkv" })
+    if wav { add_wav(mut args, "${dir}/audio.wav", spec.tracks.is_some()) }
+}
+
 priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
     match spec.target {
         .File { path, container, wav } => {
             if spec.recording is .Some(_) {
-                // The parent commits complete fragments and writes a fresh
-                // per-file random access index. No child ever opens a path.
-                if container == .Mov {
-                    add(mut args, ["-frag_duration", "${edit_fragment_us(spec)}", "-movflags", EDIT_MOVFLAGS, "-flush_packets", "1", "-f", "mov", "pipe:1"])
-                    return
-                }
-                if spec.now_ms is .Some(ms) { add(mut args, ["-frag_duration", "${ms * 1000}"]) }
-                add(mut args, ["-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1"])
+                add_recording(mut args, spec, container)
                 return
             }
             if container == .Mp4 { add(mut args, ["-movflags", MOVFLAGS]) }
@@ -77,22 +102,7 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             if wav is .Some(w) { add_wav(mut args, w, spec.tracks.is_some()) }
         }
         .Segments { dir, container, seconds, wav } => {
-            add(mut args, [
-                "-f", "segment", "-segment_time", "${seconds}", "-segment_format", muxer_name(container),
-                "-reset_timestamps", "1",
-            ])
-            if container == .Mp4 { add(mut args, ["-segment_format_options", "movflags=${MOVFLAGS}"]) }
-            if spec.encoder.codec().editing() {
-                // Cut on complete pictures with their own samples. MPEG-2
-                // reports a decoder delay even here with no B pictures.
-                // Its leading negative DTS would move the first boundary.
-                if spec.encoder == .Mpeg2Yuv422 { add(mut args, ["-bsf:v", "setts=pts=PTS:dts=PTS"]) }
-                add(mut args, ["-bsf:a", "pcm_rechunk=r=${spec.fps_num}/${spec.fps_den}:p=0",
-                    "-segment_format_options", "cluster_time_limit=${EDIT_CLUSTER_MS}:flush_packets=1"])
-            }
-            // Relative to the child's directory, so a `%` in `dir` is never a pattern.
-            args.push(if container == .Mp4 { "seg-%05d.mp4" } else { "seg-%05d.mkv" })
-            if wav { add_wav(mut args, "${dir}/audio.wav", spec.tracks.is_some()) }
+            add_segments(mut args, spec, dir, container, seconds, wav)
         }
         .Hls { .. } if spec.low_latency => {
             // The parent cuts and lists the files.

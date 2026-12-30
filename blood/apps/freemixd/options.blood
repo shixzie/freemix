@@ -431,6 +431,18 @@ priv fn session_ports(config: freemix.daemon_arguments.DaemonConfig, http_port: 
     ports
 }
 
+/// The second folder of the recorders. Only a recording that is written in fragments can go on there.
+priv fn check_record_fallback(config: freemix.daemon_arguments.DaemonConfig) fails { freemix.daemon_arguments.ArgError } {
+    if config.record_fallback_dir is .Some(dir) {
+        if dir.trim().is_empty() { fail freemix.daemon_arguments.ArgError { message: "expected a recorder fallback directory" } }
+        for file in [config.record_program.clone(), config.record_program_2.clone()] {
+            if file is .Some(movie) && !(freemix.live_sink.sink_container(movie) is .Some(container) && container.managed()) {
+                fail freemix.daemon_arguments.ArgError { message: "--record-fallback-dir requires .mp4 or .mov recording outputs" }
+            }
+        }
+    }
+}
+
 priv fn resolve_serve(
     config: freemix.daemon_arguments.DaemonConfig,
     token_opt: Option<str>,
@@ -456,14 +468,7 @@ priv fn resolve_serve(
     if (try freemix.presenter.requested_outputs(config)).is_err() {
         fail freemix.daemon_arguments.ArgError { message: "invalid or duplicate display selector" }
     }
-    if config.record_fallback_dir is .Some(dir) {
-        if dir.trim().is_empty() { fail freemix.daemon_arguments.ArgError { message: "expected a recorder fallback directory" } }
-        for file in [config.record_program.clone(), config.record_program_2.clone()] {
-            if file is .Some(movie) && !(freemix.live_sink.sink_container(movie) is .Some(container) && container.managed()) {
-                fail freemix.daemon_arguments.ArgError { message: "--record-fallback-dir requires .mp4 or .mov recording outputs" }
-            }
-        }
-    }
+    check_record_fallback(config)?
     let listen_port = std.sys.SocketAddr.port(config.listen.clone())
     let web_port: u16 = match config.web_listen.clone() {
         .Some(web) => std.sys.SocketAddr.port(web),

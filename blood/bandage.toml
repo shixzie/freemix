@@ -62,6 +62,10 @@ only_from = [
     "freemixd_main",
     # The checker: a program starts itself on a file before it reads it.
     "freemix.vetting",
+    # One thread reads the encoders' pipes of all recordings, away from the clock of the show, and must not wait for one of them
+    # (record_pipe.blood). The entry opens the whole package: bandage no longer reports a system call in its other files, so a
+    # reviewer has to look for one.
+    "freemix.live_sink",
 ]
 reason = "system calls stay in the packages that wrap them"
 

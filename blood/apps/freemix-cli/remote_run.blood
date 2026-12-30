@@ -319,6 +319,21 @@ priv fn remote_edit(edit: Option<u64>) -> str {
     match edit { .Some(id) => "${id}", .None => "none" }
 }
 
+/// The parts of what no file was given and what was repeated.
+priv fn remote_gap_text(s: freemix.protocol.RecorderStatusSample) -> str {
+    let out: str = ""
+    if s.gaps is .Some(g) {
+        if s.skipped_frames() > 0 { out.push(" skipped=${s.skipped_frames()}") }
+        if s.unconfirmed_frames() > 0 { out.push(" unconfirmed=${s.unconfirmed_frames()}") }
+        if g.missing > 0 { out.push(" missing=${g.missing}") }
+        if g.cut_by is .Some(why) { out.push(" cut_by=${why.token()}") }
+        // These keep the file as long as the show. Some may be in a file that failed.
+        if g.repeated > 0 { out.push(" repeated=${g.repeated}") }
+        if g.silent > 0 { out.push(" silent=${g.silent}") }
+    }
+    out
+}
+
 priv fn remote_recorder_text(s: freemix.protocol.RecorderStatusSample) -> str {
     let out = "state=${s.realized.token()} elapsed_ms=${s.elapsed_ms}"
     if s.take is .Some(take) {
@@ -330,15 +345,7 @@ priv fn remote_recorder_text(s: freemix.protocol.RecorderStatusSample) -> str {
     }
     // As on the wire: what no file was given and what was repeated, together. The parts follow, where they are told.
     if s.dropped_frames > 0 { out.push(" dropped=${s.dropped_frames}") }
-    if s.gaps is .Some(g) {
-        if s.skipped_frames() > 0 { out.push(" skipped=${s.skipped_frames()}") }
-        if s.unconfirmed_frames() > 0 { out.push(" unconfirmed=${s.unconfirmed_frames()}") }
-        if g.missing > 0 { out.push(" missing=${g.missing}") }
-        if g.cut_by is .Some(why) { out.push(" cut_by=${why.token()}") }
-        // These keep the file as long as the show. Some may be in a file that failed.
-        if g.repeated > 0 { out.push(" repeated=${g.repeated}") }
-        if g.silent > 0 { out.push(" silent=${g.silent}") }
-    }
+    out.push(remote_gap_text(s))
     if s.free_bytes is .Some(n) { out.push(" free_bytes=${n}") }
     if s.remaining_seconds is .Some(n) { out.push(" remaining_seconds=${n}") }
     if s.failure is .Some(f) { out.push(" failure=${f.token()}") }
