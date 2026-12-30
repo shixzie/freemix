@@ -23,8 +23,14 @@ test "alerts: sound that stops has one word on the wire and one in the alert fil
 
 test "alerts: a stuck T-bar is a count that fires at one, at once, and resolves at none" {
     let .Some(rule) = HealthAlertRule.from_token("tbar_stuck") else { assert false; return }
-    assert rule == .TBarStuck && HealthAlertRule.all()[HEALTH_ALERT_RULE_COUNT - 1] == .TBarStuck
+    assert rule == .TBarStuck
     assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Critical, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+}
+
+test "alerts: a T-bar that was left is a warning that fires at one, at once, and is the last rule" {
+    let .Some(rule) = HealthAlertRule.from_token("tbar_left") else { assert false; return }
+    assert rule == .TBarLeft && HealthAlertRule.all()[HEALTH_ALERT_RULE_COUNT - 1] == .TBarLeft
+    assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Warning, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
 }
 
 test "alerts: statistics cross the wire whole and a value never hides a missing counter" {

@@ -126,6 +126,9 @@ pub service Authority default Authority.Unavailable {
     /// See `glance_now`. None: this authority has only the whole snapshot. A layer around another one must hand this on.
     fn glance(_inputs: bool) -> Option<ShowGlance> { .None }
     fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError }
+    /// These callers are still there, though they ask for nothing. About once a second for each connection. The show
+    /// warns of a held T-bar whose last mover is gone.
+    fn heard(_callers: Vec<CallerContext>) {}
 }
 
 /// How far the authority had taken commands, and written them, at one moment.

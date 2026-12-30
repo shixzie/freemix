@@ -170,3 +170,51 @@ test "web room: of two hands on a T-bar the one that saw less lets go, and whoev
         } } }
     }
 }
+
+priv struct RbSaid {
+    sent: Vec<freemix.ingress.CallerContext> = []
+    heard: Vec<freemix.ingress.CallerContext> = []
+}
+
+priv layer RbHere(said: std.sync.Shared<std.sync.Mutex<RbSaid>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        said.with_mutex { mut s => s.sent.push(caller) }
+        freemix.ingress.Authority.submit(caller, cmd)?
+    }
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { said.with_mutex { mut s => { for c in callers { s.heard.push(c) } } } }
+    ..
+}
+
+priv fn rb_heard(said: std.sync.Shared<std.sync.Mutex<RbSaid>>) -> Vec<freemix.ingress.CallerContext> {
+    said.with_mutex { mut s => std.mem.replace(mut s.heard, []) }
+}
+
+test "web room: while a T-bar is held each page that asks is there for itself, also when it is told what another page was" {
+    let said = std.sync.Shared.new_mutex<RbSaid>(RbSaid {})
+    defer std.sync.Shared.release_mutex(move said)
+    // Two phones, each with an access token of its own and the same role.
+    let crew = rm_crew()
+    crew.push(freemix.api.TokenBinding { token: "second", caller: freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Operator } })
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { MixerFixture(mix_config(6, 2), "") } { provide { RbHere(said) } {
+            provide { freemix.api.TokenAuthenticator.Memory(crew), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+                freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+                provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let jar = extract(authenticate(server, "switch"), COOKIE)
+                    let other = extract(authenticate(server, "second"), COOKIE)
+                    let key = rm_key(page_text(server, "/room", jar))
+                    assert rm_state(server, jar).is_some() && rb_heard(said).is_empty()
+                    assert rm_do(server, jar, key, 1, "op=bar-start&slot=1&kind=wipe").1.ok
+                    let sender = said.with_mutex { s => s.sent[0] }
+                    let _ = rb_heard(said)
+                    // At one moment, so that the second page gets what the first was told.
+                    assert rm_state(server, jar).is_some() && rm_state(server, other).is_some()
+                    let here = rb_heard(said)
+                    assert here.len() == 2 && here[0].web && freemix.ingress.CallerContext.same(here[0], sender)
+                    assert here[1].principal_id == 9 && here[1].web
+                } } }
+            }
+        } }
+    }
+}

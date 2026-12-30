@@ -45,11 +45,13 @@ pub enum HealthAlertRule {
     SoundStopped,
     /// T-bars whose take or cancel from a control surface has been refused for three seconds, while they are held.
     TBarStuck,
+    /// Held T-bars that nobody has moved for thirty seconds and whose last mover is gone.
+    TBarLeft,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 26
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 27
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 26] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 27] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -77,6 +79,7 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 26] {
         .RecordingGap,
         .SoundStopped,
         .TBarStuck,
+        .TBarLeft,
     ]
 }
 
@@ -108,6 +111,7 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .RecordingGap => "recording_gap",
         .SoundStopped => "sound_stopped",
         .TBarStuck => "tbar_stuck",
+        .TBarLeft => "tbar_left",
     }
 }
 
