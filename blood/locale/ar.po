@@ -11737,6 +11737,10 @@ msgctxt "cli.801dd068089c"
 msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported."
 msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: ترميز ألوانه غير مدعوم."
 
+msgctxt "cli.47f13fb863bc"
+msgid "Input {id}: the camera opened in {opened}, not in the saved {saved}."
+msgstr "المدخل {id}: فُتحت الكاميرا بالوضع {opened} وليس بالوضع المحفوظ {saved}."
+
 msgctxt "cli.9bb205e469a1"
 msgid "expected 48 kHz stereo audio"
 msgstr "يلزم صوت ستيريو بتردد 48 كيلوهرتز"

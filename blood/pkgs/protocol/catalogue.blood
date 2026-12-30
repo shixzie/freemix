@@ -310,6 +310,8 @@ pub struct InputAvailabilityMessage {
     @std.Json(omit_empty: true) pub other_version: Vec<WireInputId> = []
     /// Live inputs that play later than at their start.
     @std.Json(omit_empty: true) pub later: Vec<InputLaterStatus> = []
+    /// The mode that each open camera gives, once that is known.
+    @std.Json(omit_empty: true) pub cameras: Vec<InputCameraStatus> = []
 }
 
 priv fn check_ended_rolls(rolls: [WireInputId]) fails { WireError } {
@@ -326,6 +328,7 @@ pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { 
     validate_freezes(msg.freezes)?
     validate_hdr(msg.hdr)?
     validate_links(msg)?
+    validate_cameras(msg.cameras)?
     for i in 0..msg.issues.len() {
         if msg.issues[i].input.value == 0 { fail catalogue_error("input_availability") }
         if msg.issues[i].waits_for.is_some() && msg.issues[i].reason.is_some() { fail catalogue_error("input_availability") }
@@ -357,6 +360,7 @@ pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision:
     for id in msg.silent { if !open.contains(id) { return false } }
     for row in msg.links { if !open.contains(row.input) { return false } }
     for row in msg.later { if !open.contains(row.input) { return false } }
+    for row in msg.cameras { if !open.contains(row.input) { return false } }
     true
 }
 
@@ -370,11 +374,13 @@ pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: Wir
     state.waits_for = .None
     state.later = .None
     state.set_hdr(.None)
+    state.camera = .None
     if state.closed { return }
     for row in msg.links { if row.input == id { state.link = .Some(row.link) } }
     if msg.other_version.contains(id) { state.other_version = .Some(true) }
     for row in msg.hdr { if row.input == id { state.set_hdr(.Some(row.hdr)) } }
     for row in msg.later { if row.input == id { state.later = .Some(row.later) } }
+    for row in msg.cameras { if row.input == id { state.camera = .Some(row.camera.clone()) } }
     if msg.without_sound.contains(id) { state.without_sound = .Some(true) }
     state.silent = msg.silent.contains(id)
     for issue in msg.issues {
@@ -410,6 +416,7 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
     }
     // Absent is the one way to say no.
     if state.hdr_unconverted == .Some(false) { fail catalogue_error("hdr_unconverted") }
+    if state.camera is .Some(camera) && (state.closed || !camera.valid()) { fail catalogue_error("camera") }
     match state.color_label {
         "none" | "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink" => {},
         _ => fail catalogue_error("input_color"),
@@ -438,7 +445,7 @@ priv fn check_public_update(update: InputUpdate) fails { WireError } {
     if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing ||
         update.row.lifecycle.silent || update.row.lifecycle.link.is_some() || update.row.lifecycle.other_version.is_some() ||
         update.row.lifecycle.without_sound.is_some() || update.row.lifecycle.waits_for.is_some() || update.row.lifecycle.later.is_some() ||
-        update.row.lifecycle.hdr.is_some() {
+        update.row.lifecycle.hdr.is_some() || update.row.lifecycle.camera.is_some() {
         fail catalogue_error("input_lifecycle")
     }
 }
@@ -513,6 +520,7 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                 let silent = current.lifecycle.silent
                 let link = current.lifecycle.link
                 let other_version = current.lifecycle.other_version
+                let camera = current.lifecycle.camera.clone()
                 current = row.row.clone()
                 if !replaced && !current.lifecycle.closed {
                     current.lifecycle.offline = offline
@@ -524,6 +532,7 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                     current.lifecycle.silent = silent
                     current.lifecycle.link = link
                     current.lifecycle.other_version = other_version
+                    current.lifecycle.camera = camera
                 }
                 found = true
             }

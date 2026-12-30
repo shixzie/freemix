@@ -90,6 +90,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let links: Vec<freemix.protocol.InputLinkStatus> = []
     let other_version: Vec<freemix.protocol.WireInputId> = []
     let later: Vec<freemix.protocol.InputLaterStatus> = []
+    let cameras: Vec<freemix.protocol.InputCameraStatus> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         let input = freemix.protocol.WireInputId { value: row.id.value }
@@ -108,6 +109,9 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
         }
+        if input_camera(status.inputs, row.id.value) is .Some(camera) {
+            cameras.push(freemix.protocol.InputCameraStatus { input: freemix.protocol.WireInputId { value: row.id.value }, camera: move camera })
+        }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
@@ -115,6 +119,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         without_sound: move soundless,
         links: move links, other_version: move other_version,
         later: move later,
+        cameras: move cameras,
     }))
 }
 
@@ -144,6 +149,8 @@ priv fn follow_source(mut status: FeedStatus, feeds: [FeedStatus], source: u64) 
         if feed.without_sound == .Some(true) { status.without_sound = .Some(true) }
         if feed.later.is_some() { status.later = feed.later }
         if status.hdr.is_none() { status.hdr = feed.hdr }
+        if status.camera.is_none() { status.camera = feed.camera.clone() }
+        if status.camera.is_none() { status.camera = feed.camera.clone() }
         if status.link.is_none() { status.link = feed.link }
         if feed.other_version == .Some(true) { status.other_version = .Some(true) }
         found = true

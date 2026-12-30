@@ -620,6 +620,8 @@ pub struct InputLifecycleStatus {
     @std.Json(omit_empty: true) pub link: Option<InputLink> = .None,
     /// It is offline because its capture node runs another version of FreeMix.
     @std.Json(omit_empty: true) pub other_version: Option<bool> = .None,
+    /// Of a camera that is open: the mode it gives.
+    @std.Json(omit_empty: true) pub camera: Option<InputCamera> = .None,
 }
 
 @derive(Eq, Show, std.Json)

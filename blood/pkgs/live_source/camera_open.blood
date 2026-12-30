@@ -17,6 +17,8 @@ priv struct CameraWay {
     /// The running child was asked for something that the plain way leaves out: a format, or a size and rate that only
     /// a range promised.
     asked: bool = false
+    /// What the running child says that it got.
+    opened: Option<CameraOpened> = .None
 }
 
 /// Faults that say nothing of the format: another program has the camera, it is gone, or nobody may open it.
@@ -30,6 +32,7 @@ priv fn camera_goes_plain(mut s: Source, e: SourceError) -> bool {
     let asked = s.camera.asked
     s.camera.asked = false
     s.camera.mode = .None
+    s.camera.opened = .None
     if s.stage == .Running && frames_in(s) > s.run_frames {
         s.camera.good = true
         // The next opening is news again.
@@ -45,7 +48,7 @@ priv fn camera_goes_plain(mut s: Source, e: SourceError) -> bool {
     s.camera.plain
 }
 
-/// The mode that a camera was opened in.
+/// The mode that a camera was asked for. What it opened in is `CameraOpened`.
 @derive(Copy, Eq, Show)
 pub struct CameraOpen {
     pub mode: freemix.devices.VideoMode
@@ -78,6 +81,7 @@ priv fn note_camera(mut s: Source) {
     if (try freemix.devices.negotiate(d, device_format(s.spec), s.camera.plain)) is .Ok(plan) { taken = plan.native_mode }
     if (try freemix.devices.negotiate(d, device_format(s.spec), true)) is .Ok(plan) { bare = plan.native_mode }
     s.camera.asked = taken != bare
+    s.camera.opened = .None
     s.camera.mode = if taken is .Some(m) && m.pixels != .Other { .Some(m) } else { .None }
     let line = freemix.devices.camera_account(d, mode, s.camera.plain)
     tell(mut s, line)

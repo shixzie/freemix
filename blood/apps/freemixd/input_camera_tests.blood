@@ -1,0 +1,41 @@
+namespace freemixd_main
+
+test "input camera: the snapshot and the report say the mode of a camera, also for an alias, and no longer once it is gone" {
+    let told = freemix.live_source.CameraOpened {
+        width: 1280, height: 720, rate: .Some(freemix.types.FPS_2997), pixels: .Mjpeg,
+        saved: .Some(freemix.devices.VideoMode { width: 1920, height: 1080, fps: 60 }),
+    }
+    let .Some(seen) = wire_camera(.Some(told)) else { assert false; return }
+    assert seen.opened.text() == "1280x720@29.97 mjpeg" && seen.saved is .Some(saved) && saved.text() == "1920x1080@60"
+    assert wire_camera(.None).is_none()
+    let still = freemix.live_source.CameraOpened { width: 640, height: 480 }
+    assert wire_camera(.Some(still)) is .Some(plain) && plain.saved.is_none() && plain.opened.token() == "640x480:other"
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        p.input_lifecycle[2].lifecycle.closed = true
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let live = new_media()
+        live.native = true
+        let desk = FeedStatus { kind: "camera", input: 1, state: "playing", camera: .Some(seen.clone()) }
+        live.inactive_inputs = [
+            desk.clone(), FeedStatus { kind: "camera", input: 2, state: "failed", offline: .Some(.DeviceUnavailable), camera: .Some(seen.clone()) },
+            FeedStatus { kind: "camera", input: 3, state: "playing", camera: .Some(seen.clone()) },
+        ]
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.cameras.len() == 1 && sample.cameras[0].input.value == 1 && sample.cameras[0].camera == seen
+            assert snap.inputs[0].lifecycle.camera == .Some(seen.clone())
+            assert snap.inputs[1].lifecycle.camera.is_none() && snap.inputs[2].lifecycle.camera.is_none()
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+        }
+        let feeds = [desk].to_vec()
+        alias_statuses([AliasBinding { input: freemix.types.InputId { value: 9 }, source: .Some(freemix.types.InputId { value: 1 }) }], mut feeds)
+        assert feeds.len() == 2 && input_camera(feeds, 9) == .Some(seen.clone()) && input_camera(feeds, 7).is_none()
+    }
+}

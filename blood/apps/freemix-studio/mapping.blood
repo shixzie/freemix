@@ -341,6 +341,7 @@ pub fn studio_apply_api_status(
                 other_version: view.other_version,
                 waits_for: view.waits_for,
                 later: view.later,
+                camera: view.camera.clone(),
             },
         })
     }

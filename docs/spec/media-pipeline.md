@@ -126,7 +126,10 @@ the asked rate, or above it, at that size; where the H.264 itself stays below
 the asked rate, its own rate counts. A camera that gives no picture in the
 chosen format is opened again at once without a format, and stays so until it
 is unplugged. The daemon's log says at each opening what was asked, offered and
-taken, and the capture report of the input has the mode.
+taken. What the camera then gives is read from FFmpeg's description of it, since
+a driver may take another size without a word: the capture report has that mode,
+and Studio and `freemix-cli input list` say it where it is not the saved one.
+A rate within a hundredth of the saved one is the same, as 29.97 is 30.
 
 ## 5. Audio pipeline
 

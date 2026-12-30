@@ -1,0 +1,27 @@
+namespace freemixd_main
+
+priv fn wire_camera(opened: Option<freemix.live_source.CameraOpened>) -> Option<freemix.protocol.InputCamera> {
+    let .Some(o) = opened else { return .None }
+    let rate = o.rate ?? freemix.types.FrameRate { num: 0, den: 1 }
+    let saved: Option<freemix.protocol.WireCameraMode> = .None
+    if o.saved is .Some(m) {
+        saved = .Some(freemix.protocol.WireCameraMode {
+            width: m.width.to_u32(), height: m.height.to_u32(), rate_num: m.fps.to_u32(), rate_den: 1,
+            format: if m.pixels == .Other { "" } else { m.pixels.name() },
+        })
+    }
+    .Some(freemix.protocol.InputCamera {
+        opened: freemix.protocol.WireCameraMode {
+            width: o.width.to_u32(), height: o.height.to_u32(), rate_num: rate.num.to_u32(), rate_den: rate.den.to_u32(), format: o.pixels.name(),
+        },
+        saved,
+    })
+}
+
+/// The mode that the camera of an input gives. An input that is lost or closed shows none.
+priv fn input_camera(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputCamera> {
+    for feed in feeds {
+        if feed.input == id && feed.state != "closed" && feed.offline.is_none() && feed.camera.is_some() { return feed.camera.clone() }
+    }
+    .None
+}

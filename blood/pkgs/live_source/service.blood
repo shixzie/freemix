@@ -238,6 +238,7 @@ priv fn status_of(s: Source) -> SourceStatus {
         parked: s.parked
         camera: camera_mode(s)
         silent: s.silent
+        camera_opened: s.camera.opened
     }
 }
 

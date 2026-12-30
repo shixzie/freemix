@@ -126,8 +126,10 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
         row.lifecycle.later = .None
         row.lifecycle.set_hdr(.None)
         row.lifecycle.silent = false
+        row.lifecycle.camera = .None
         if row.lifecycle.closed { continue }
         row.lifecycle.set_hdr(input_hdr(status.inputs, row.input.value))
+        row.lifecycle.camera = input_camera(status.inputs, row.input.value)
         if input_issue(status.inputs, row.input.value) is .Some(issue) {
             if issue.reason is .Some(reason) {
                 row.lifecycle.offline = .Some(reason.token())
@@ -468,6 +470,7 @@ priv fn update_feed_status(mut feed: Feed, block: freemix.live_source.Block, sta
         feed.status.notice = .Some("tls_unchecked")
     }
     feed.status.hdr = wire_hdr_view(status.hdr)
+    feed.status.camera = wire_camera(status.camera_opened)
     feed.status.duration_ms = status.duration_ms
     feed.status.buffered = status.buffered_frames
     feed.lacks_sound = status.lacks_sound

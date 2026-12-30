@@ -1,0 +1,21 @@
+namespace freemix_studio_main
+
+test "input camera: a row says that a camera opened in another mode than the saved one, in both languages" {
+    let view = input_check_view()
+    let row = view.catalogue[3].clone()
+    let before = input_state_text(view, row)
+    let opened = freemix.protocol.WireCameraMode { width: 1280, height: 720, rate_num: 30, rate_den: 1, format: "mjpeg" }
+    row.lifecycle.camera = .Some(freemix.protocol.InputCamera { opened: opened.clone() })
+    assert input_state_text(view, row) == before
+    row.lifecycle.camera = .Some(freemix.protocol.InputCamera { opened, saved: .Some(freemix.protocol.WireCameraMode { width: 1920, height: 1080, rate_num: 60, rate_den: 1 }) })
+    assert input_state_text(view, row).contains("Camera opened in 1280x720@30 mjpeg, not in the saved 1920x1080@60")
+    assert input_state_text(view, row, .Es).contains("La cámara se abrió en 1280x720@30 mjpeg, no en el modo guardado 1920x1080@60")
+}
+
+test "input camera: the console keeps the mode of a camera" {
+    let status = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    let camera = freemix.protocol.InputCamera { opened: freemix.protocol.WireCameraMode { width: 640, height: 480, rate_num: 0, rate_den: 1, format: "other" } }
+    status.inputs[0].camera = .Some(camera.clone())
+    let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
+    assert model.inputs[0].lifecycle.camera == .Some(camera) && model.inputs[1].lifecycle.camera.is_none()
+}

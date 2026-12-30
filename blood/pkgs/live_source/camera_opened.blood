@@ -1,0 +1,119 @@
+namespace freemix.live_source
+
+// What a camera is asked for is not always what it gives. A driver may take another size than the asked one and say
+// so to nobody but its caller, and a camera that is opened without a format gives whatever comes first. FFmpeg writes
+// what it got in the line that describes the stream, before the first picture:
+//
+//     Stream #0:0: Video: mjpeg (Baseline) (MJPG / 0x47504A4D), yuvj422p(pc, bt470bg/unknown/unknown), 1280x720, 30 fps, 30 tbr, 1000k tbn
+//     Stream #0:0: Video: rawvideo (YUY2 / 0x32595559), yuyv422, 640x480, 147456 kb/s, 30 fps, 30 tbr, 1000k tbn
+//
+// When the driver gives no rate, FFmpeg warns of it and then guesses one from the first pictures, in the same place.
+
+/// Before the stream's line: the rate there is a guess.
+priv const NO_RATE: str = "Time per frame unknown"
+
+/// The mode that a camera gives.
+@derive(Copy, Eq, Show)
+pub struct CameraOpened {
+    pub width: u64
+    pub height: u64
+    /// Pictures a second. None when the driver does not say.
+    pub rate: Option<freemix.types.FrameRate> = .None
+    /// `Other` for a packing without a name here, such as grey pictures.
+    pub pixels: freemix.devices.CameraPixels = .Other
+    /// The one that was asked for. What the driver sends is not told.
+    pub scan: freemix.types.ScanMode = .Progressive
+    /// The mode saved with the input, where the camera gives another.
+    pub saved: Option<freemix.devices.VideoMode> = .None
+}
+
+/// In the words of the capture report, as `CameraOpen.token`.
+pub fn CameraOpened.token(c: CameraOpened) -> str {
+    let pixels = match c.pixels { .Yuyv => "yuyv", .Uyvy => "uyvy", _ => c.pixels.name() }
+    let rate = if c.rate is .Some(r) { "${r.num}/${r.den}" } else { "0/1" }
+    "${c.width}x${c.height}@${rate}:${pixels}:${c.scan.word()}"
+}
+
+/// FFmpeg prints a rate with two decimals at most, so 30000/1001 is `29.97`.
+priv fn told_rate(text: str) -> Option<freemix.types.FrameRate> {
+    match text {
+        "23.98" => return .Some(freemix.types.FPS_2398),
+        "29.97" => return .Some(freemix.types.FPS_2997),
+        "59.94" => return .Some(freemix.types.FPS_5994),
+        "119.88" => return .Some(freemix.types.FrameRate { num: 120_000, den: 1001 }),
+        _ => (),
+    }
+    let fps = std.num.parse_f64(text) ?? 0.0
+    if !(fps >= 0.01 && fps <= 1000.0) { return .None }
+    let rate: Option<freemix.types.FrameRate> = try freemix.types.FrameRate.make((fps * 100.0 + 0.5).to_u64(), 100)
+    rate
+}
+
+priv fn told_pixels(word: str) -> freemix.devices.CameraPixels {
+    for p in [freemix.devices.CameraPixels.Yuyv, .Uyvy, .Nv16, .Yuv422, .Nv24, .Nv12, .Yuv420, .Rgb24, .Bgr24, .Bgr0, .Bgra, .Mjpeg, .H264] {
+        if p.name() == word { return p }
+    }
+    .Other
+}
+
+/// The first stream of the input that FFmpeg describes. None until its line is there whole.
+priv fn camera_told(log: str) -> Option<CameraOpened> {
+    let lines = log.split("\n")
+    let input = false
+    // The last piece is a line only once its end has arrived.
+    for i in 0..lines.len() - 1 {
+        let line = lines[i].trim()
+        if line.starts_with("Input #0,") { input = true; continue }
+        if line.starts_with("Output #0,") { return .None }
+        if !input || !line.starts_with("Stream #0:0") { continue }
+        let halves = line.split(": Video: ")
+        if halves.len() < 2 { continue }
+        // The brackets hold commas too, but nothing in them looks like a size or a rate.
+        let parts = halves[1].split(", ")
+        let codec = parts[0].split(" ")[0]
+        let word = if codec == "rawvideo" && parts.len() > 1 { parts[1].split("(")[0] } else { codec }
+        let out = CameraOpened { width: 0, height: 0, pixels: told_pixels(word) }
+        for k in 1..parts.len() {
+            let words = parts[k].split(" ")
+            if out.width == 0 {
+                let size = words[0].split("x")
+                if size.len() != 2 { continue }
+                let width = std.num.parse_u64(size[0]) ?? 0
+                let height = std.num.parse_u64(size[1]) ?? 0
+                if width > 0 && width <= 65_535 && height > 0 && height <= 65_535 {
+                    out.width = width
+                    out.height = height
+                }
+            } else if words.len() == 2 && words[1] == "fps" { out.rate = if log.contains(NO_RATE) { .None } else { told_rate(words[0]) } }
+        }
+        if out.width == 0 { return .None }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Whether the camera gives another mode than the saved one. The saved rate is a whole number, so 29.97 is 30. A
+/// format counts only where somebody chose one, and a rate only where the driver says it.
+priv fn camera_differs(c: CameraOpened, saved: freemix.devices.VideoMode) -> bool {
+    if c.width != saved.width || c.height != saved.height { return true }
+    if c.rate is .Some(r) {
+        let given = r.num
+        let wanted = saved.fps * r.den
+        let apart = if given > wanted { given - wanted } else { wanted - given }
+        if apart * 100 > wanted { return true }
+    }
+    // FFmpeg's `bgr0` is `bgra` without the alpha, which no camera has.
+    saved.pixels != .Other && c.pixels != saved.pixels && !(saved.pixels == .Bgra && c.pixels == .Bgr0)
+}
+
+/// Reads the description of a camera once. The rest of what FFmpeg writes is only counted.
+priv fn hear_camera(mut s: Source, child: u64, bytes: u64) needs { freemix.process.Processes } fails { SourceError } {
+    if bytes == s.heard || s.camera.opened.is_some() || !s.video_on || !is_camera(s.spec.input) { return }
+    // It comes before the first picture. A camera without one is not asked for ever.
+    if frames_in(s) > s.run_frames + 100 { return }
+    s.heard = bytes
+    let .Some(told) = camera_told(last_said(child)?) else { return }
+    told.scan = s.spec.scan
+    if s.spec.device_mode is .Some(saved) && camera_differs(told, saved) { told.saved = .Some(saved) }
+    s.camera.opened = .Some(told)
+}

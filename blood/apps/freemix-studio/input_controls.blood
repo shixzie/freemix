@@ -148,6 +148,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     if s.later is .Some(later) { parts.push(freemix.ui.input_later_text(later).pick(lang)) }
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
     if s.hdr_view() is .Some(hdr) { parts.push((if brief { brief_hdr_text(hdr) } else { input_hdr_text(hdr) }).pick(lang)) }
+    if s.camera is .Some(camera) && camera.saved is .Some(saved) { parts.push(input_camera_text(camera.opened, saved).pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
     if !freeze.is_empty() { parts.push(freeze) }
     let late = input_delay_of(view, row.input.value)
