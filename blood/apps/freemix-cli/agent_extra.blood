@@ -85,7 +85,7 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("guests.list", "Browser guests: who is waiting, who is admitted and with which rights, and open invitations without their codes. lobby is absent while the lobby is closed.", .Operator, "inspect", false))
     let admit: Vec<AgentParam> = [lobby.clone(), guest.clone()]
     for p in grant { admit.push(p.clone()) }
-    out.push(agent_spec("guests.voices", "The voice line of every connected guest: the input that carries it, its levels, whether the guest hears the producer, breaks and lateMs. breaks counts the moments that had too little of this guest's voice on this connection, with the microphone on, once the voice is back: one or two for each break, whatever it lasted, and one more when speech was left out after a longer stall, from about 340 ms on; gaps of a telephone in G.711 are never in it; null when the daemon does not know. lateMs is how much later than usual the voice is after a stall, null when it is not.", .Operator, "inspect", false))
+    out.push(agent_spec("guests.voices", "The voice line of every connected guest: input, levels, whether the guest hears the producer, and how the voice arrives. breaks: moments with too little voice, counted once it is back, one or two each, and one more for speech left out after a stall from about 340 ms on; never counted for a telephone in G.711; null when unknown. lateMs: how much later than usual the voice is. missingSeconds: since when nothing comes from a microphone that is on, from 2. phoneSilentSeconds: the same for a caller; many telephones send nothing in silence. phoneEndsSeconds: at so many the call ends. warning: missing, ending, silent (a telephone, from 30), late (from 300 ms) or null.", .Operator, "inspect", false))
     out.push(agent_run_spec("guests.admit", "Lets a waiting guest in. Do it only for somebody the operator expects.", .Operator, "station", admit))
     out.push(agent_run_spec("guests.allow", "Replaces the rights of a guest.", .Operator, "station", admit))
     out.push(agent_run_spec("guests.remove", "Sends a guest away, or declines one who waits.", .Operator, "station", [lobby.clone(), guest.clone()]))
@@ -393,7 +393,7 @@ priv struct AgentGuests { lobby: Option<str>, guests: Vec<AgentGuest>, invites: 
 @derive(std.Json)
 priv struct AgentGuestDone { done: bool }
 @derive(std.Json)
-priv struct AgentVoice { guest: str, slot: u8, name: str, input: Option<str>, microphone: bool, gainMillidb: i64, muted: bool, hearsProducer: bool, producerListens: bool, delayMs: Option<u32>, breaks: Option<u64>, lateMs: Option<u32> }
+priv struct AgentVoice { guest: str, slot: u8, name: str, input: Option<str>, microphone: bool, gainMillidb: i64, muted: bool, hearsProducer: bool, producerListens: bool, delayMs: Option<u32>, breaks: Option<u64>, lateMs: Option<u32>, missingSeconds: Option<u32>, phoneSilentSeconds: Option<u32>, phoneEndsSeconds: Option<u32>, warning: Option<str> }
 @derive(std.Json)
 priv struct AgentVoices { voices: Vec<AgentVoice> }
 
@@ -437,7 +437,8 @@ priv fn agent_guests(s: freemix.protocol.GuestLobbyStatus) -> AgentGuests {
 priv fn agent_voices(s: freemix.protocol.TalkDeskStatus) -> AgentVoices {
     AgentVoices { voices: s.lines.map { l => AgentVoice { guest: "${l.guest.guest}", slot: l.guest.slot, name: remote_clean(l.name),
         input: if l.input is .Some(row) { .Some("${row.input.value}") } else { .None }, microphone: l.microphone, gainMillidb: l.levels.gain_millidb, muted: l.levels.muted,
-        hearsProducer: l.talking, producerListens: l.listening, delayMs: l.delay_ms, breaks: l.voice_underruns, lateMs: l.voice_late_ms } } }
+        hearsProducer: l.talking, producerListens: l.listening, delayMs: l.delay_ms, breaks: l.voice_underruns, lateMs: l.voice_late_ms, missingSeconds: l.voice_missing_s, phoneSilentSeconds: l.phone_silent_s, phoneEndsSeconds: l.phone_ends_s,
+        warning: match l.voice_warning() { .Some(.Missing) => .Some("missing"), .Some(.Ending) => .Some("ending"), .Some(.Silent) => .Some("silent"), .Some(.Late) => .Some("late"), .None => .None } } } }
 }
 
 priv fn agent_title_warnings(p: freemix.protocol.TitlePreviewPicture) -> Vec<AgentTitleWarning> {

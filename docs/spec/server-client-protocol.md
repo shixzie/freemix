@@ -5710,7 +5710,15 @@ implementation). Each part adds its sentence here when it lands.
   longer stall, from about 340 ms on. It does not say how long a break lasted, and what a decoder made up for lost packets
   is not in it, nor is any gap of a telephone in G.711;
   and `voice_late_ms`: how much later than usual the show has that voice after a stall,
-  absent below 20 ms. A row of the relay's
+  absent below 20 ms and a warning from 300 ms on; and `voice_missing_s`: for how many seconds nothing at all has come from
+  that microphone although it is on, absent below 2 and always a warning. A guest who says nothing sends silence and is not
+  missing, nor is one who switched the microphone off. A telephone may send nothing while its owner is silent, and cannot say
+  that it is muted: its line has `phone_silent_s` instead, the same seconds, a warning only from 30 on, and nothing while on hold. Once there was
+  no other sign of life either for 16 s, no report (RTCP), it also has `phone_ends_s`, a warning: at so many seconds without
+  sound the daemon ends the call, 30 after the last sign of life. A telephone that is silent but still reports is kept. That
+  is a limit: a report is a sign that the telephone or its gateway is there, not that the caller is, and a gateway whose
+  caller is gone keeps the call, because it also answers the SIP question that the daemon asks every 30 s. A
+  page is not missed during the first 6 s of its connection, nor after it said that the microphone is no longer shared. A row of the relay's
   `returns` in the media status may have `underruns`: how often the
   loudspeaker of that capture node found too little sound since the node began,
   as it says once a second. The statistics page has both for every session:

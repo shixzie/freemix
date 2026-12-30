@@ -16,3 +16,22 @@ test "talkback board: a voice that is late after a stall says by how much, and n
     status.lines[0].voice_late_ms = .Some(160)
     assert talk_board_text(status).contains(" voice_underruns=1 voice_late=160ms echo=")
 }
+
+test "talkback board: a voice that is missing or very late is a warning, and a slightly late one is not" {
+    let status = rt_status(false, 1)
+    status.lines[0].voice_late_ms = .Some(299)
+    assert talk_board_text(status).contains(" voice_late=299ms echo=")
+    status.lines[0].voice_late_ms = .Some(650)
+    assert talk_board_text(status).contains(" voice_late=650ms warning=voice_late echo=")
+    status.lines[0].voice_late_ms = .None
+    status.lines[0].voice_missing_s = .Some(5)
+    assert talk_board_text(status).contains(" voice_missing=5s warning=voice_missing echo=")
+    status.lines[0].voice_missing_s = .None
+    status.lines[0].phone_silent_s = .Some(5)
+    assert talk_board_text(status).contains(" phone_silent=5s echo=")
+    status.lines[0].phone_silent_s = .Some(30)
+    assert talk_board_text(status).contains(" phone_silent=30s warning=phone_silent echo=")
+    status.lines[0].phone_silent_s = .Some(17)
+    status.lines[0].phone_ends_s = .Some(30)
+    assert talk_board_text(status).contains(" phone_silent=17s phone_ends=30s warning=phone_ending echo=")
+}

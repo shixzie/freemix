@@ -6,7 +6,7 @@ much less than was sent as waited in the show, or all of it if that was played a
 
 `stalls` is another story: four guests with true clocks behind one line that stands still now and then. See `stalls`."""
 import statistics, types
-from held_line import HeldLine, breaks
+from held_line import HeldLine, breaks, voices
 from intercom_daemon import *
 from program_film import whole_film
 
@@ -157,7 +157,7 @@ class Caller:
             says, count, piece = self.says, waits - gone, b""
             for _ in range(count):
                 at = self.sent * PIECE % 48000 * 2
-                piece += SECOND[at:at + PIECE * 2] if says == "clock" else STEADY if says == "steady" else QUIET
+                piece += SECOND[at:at + PIECE * 2] if says == "clock" else STEADY if says == "steady" else b"" if says == "nothing" else QUIET
                 self.sent += 1
             self.posts += 1
             status, body = self.ask(link, "media/sound", struct.pack("<BBHI", 1, 0, self.term, self.posts) + piece,
@@ -377,6 +377,36 @@ def shortened(name, caller, listener, start):
             if statistics.median(late[k:k + 3]) < statistics.median(late[k - 3:k]) - 5]
 
 
+def away(studio, people):
+    """One guest's microphone is on and gives nothing, another one says nothing: only the first is missed, and not once it is off."""
+    (name, gone, _), (_, silent, _) = people[:2]
+    missing = lambda caller: (caller.line(caller.slot) or {}).get("voice_missing_s")
+    bad, count = [], breaks(studio)[int(gone.id)]
+    if any(missing(caller) for _, caller, _ in people):
+        bad.append("a guest who is heard is missed")
+    silent.says, gone.says = "quiet", "nothing"
+    begin = time.monotonic()
+    wait("the operator is told that %s gives no sound" % name, 6, lambda: missing(gone), 0.1)
+    took = time.monotonic() - begin
+    time.sleep(2)
+    row, seconds, other = voices(studio)[int(gone.id)], missing(gone), missing(silent)
+    print("  no sound from %s: told after %.1f s, then %s s; an agent reads %s and %s" % (name, took, seconds, row["missingSeconds"], row["warning"]), flush=True)
+    if took < 1.8 or not seconds or not 3 <= seconds <= time.monotonic() - begin or row["missingSeconds"] is None or row["warning"] != "missing":
+        bad.append("the time without sound from %s is wrong" % name)
+    if other:
+        bad.append("a guest who says nothing is missed")
+    gone.act({"Report": {"report": dict(READY, audio_on=False)}})
+    time.sleep(3)
+    if missing(gone):
+        bad.append("%s switched the microphone off and is still missed" % name)
+    gone.says = "clock"
+    gone.act({"Report": {"report": READY}})
+    time.sleep(3)
+    if missing(gone) or breaks(studio)[int(gone.id)] != count:
+        bad.append("%s is back, missing %s and with %s breaks instead of %d" % (name, missing(gone), breaks(studio)[int(gone.id)], count))
+    return bad
+
+
 def stalls(held):
     """The network of four guests stands still. A short stall is not heard. A longer one breaks a voice once, for less than
     it lasted, leaves nothing out, and the count of breaks that an agent and an operator read says so."""
@@ -463,6 +493,7 @@ def stalls(held):
         told, last = caller.line(caller.slot), breaks(studio)[int(caller.id)]
         if told is None or told.get("voice_underruns") != last or last < first[int(caller.id)]:
             bad.append("%s: the operator reads %s breaks and an agent %s" % (name, told and told.get("voice_underruns"), last))
+    bad += away(studio, people)
     if bad:
         raise Failed("; ".join(bad))
 

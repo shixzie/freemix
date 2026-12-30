@@ -495,6 +495,28 @@ priv fn producer_panel_level(d: ProducerDesk) -> str {
 
 priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u64, str)>, talks: bool, listens: bool) -> str {
     let parts: Vec<str> = []
+    // First, because the end of a long line is cut off. The numbers are in both halves and at the end of none,
+    // and no Spanish half ends like its English one, or a loaded language would take both for the English one.
+    if line.voice_warning() is .Some(why) {
+        parts.push(match why {
+            .Missing => {
+                let seconds = line.voice_missing_s ?? 0
+                "WARNING: no voice for ${seconds} s / AVISO: ${seconds} s sin voz"
+            }
+            .Ending => {
+                let (seconds, end) = (line.phone_silent_s ?? 0, line.phone_ends_s ?? 0)
+                "WARNING: no sound from the telephone for ${seconds} s; the call ends at ${end} s / AVISO: ${seconds} s sin sonido del teléfono; a los ${end} s termina la llamada"
+            }
+            .Silent => {
+                let seconds = line.phone_silent_s ?? 0
+                "WARNING: no sound from the telephone for ${seconds} s / AVISO: ${seconds} s sin sonido del teléfono"
+            }
+            .Late => {
+                let ms = line.voice_late_ms ?? 0
+                "WARNING: voice ${ms} ms late / AVISO: voz con ${ms} ms de retraso"
+            }
+        })
+    }
     if talks { parts.push(if line.talking { "HEARS YOU / TE OYE" } else { "calling / llamando" }) }
     if listens { parts.push(if line.listening { "you listen / escuchas" } else { "opening / abriendo" }) }
     if !line.microphone { parts.push("mic blocked / micro bloqueado") }
@@ -514,7 +536,9 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
         parts.push(if n == 1 { "voice broke once / la voz se cortó una vez" } else { "voice broke ${n} times / la voz se cortó ${n} veces" })
     }
     // After a stall of the network. The number is in both halves and at the end of none, or a loaded language would lose it.
-    if line.voice_late_ms is .Some(ms) { parts.push("voice ${ms} ms late / voz con ${ms} ms de retraso") }
+    if line.voice_late_ms is .Some(ms) && line.voice_warning() is .None { parts.push("voice ${ms} ms late / voz con ${ms} ms de retraso") }
+    // Ordinary for many telephones, so at first it is said and not warned of.
+    if line.phone_silent_s is .Some(seconds) && seconds < freemix.protocol.TALK_SILENT_WARNING_S && line.phone_ends_s is .None { parts.push("no sound from the telephone for ${seconds} s / ${seconds} s sin sonido del teléfono") }
     std.text.join(parts, "   ·   ")
 }
 

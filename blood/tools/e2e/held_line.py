@@ -6,14 +6,19 @@ same length lasts longer for a guest over HTTPS."""
 import json, os, select, socket, subprocess, threading, time
 
 
-def breaks(studio):
-    """What an agent reads: how often the voice of each guest broke."""
+def voices(studio):
+    """What an agent reads of every guest's voice, by guest."""
     done = subprocess.run([os.environ["FM_BIN"] + "/freemix-cli", "agent", "call", "guests.voices", "{}", "--control", "127.0.0.1:%d" % studio.control],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40, env=dict(studio.env, FREEMIX_CONTROL_TOKEN=studio.keys["OPERATOR"]))
     if done.returncode:
         raise OSError("freemix-cli agent call guests.voices: " + (done.stderr or done.stdout)[-500:])
     answer = json.loads(done.stdout)
-    rows = answer.get("data", answer)["voices"]
+    return {int(row["guest"]): row for row in answer.get("data", answer)["voices"]}
+
+
+def breaks(studio):
+    """How often the voice of each guest broke, as an agent reads it."""
+    rows = voices(studio).values()
     if any(row["breaks"] is None for row in rows):
         raise OSError("the daemon does not count the breaks: %s" % rows)
     return {int(row["guest"]): row["breaks"] for row in rows}
