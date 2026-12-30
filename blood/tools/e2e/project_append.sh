@@ -1,5 +1,6 @@
 #!/bin/sh
-# The headless Studio launcher uses real project locks and a separate checker.
+# The headless Studio launcher and `freemix-cli project` do the same work with real project locks and a separate checker:
+# append, copy, template, relink, check and the recent list.
 # Reopen the result with the CLI, which has an independent path to recovery.
 . tools/e2e/lib.sh
 need python3

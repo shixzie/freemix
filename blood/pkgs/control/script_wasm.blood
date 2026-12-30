@@ -187,6 +187,15 @@ priv fn whole_module(files: ScriptFiles, piece: freemix.protocol.ScriptModulePie
     .Some(whole)
 }
 
+/// It came through a trial of its own, and the file has its digest.
+priv fn note_checked_module(mut core: ControlCore, sha256: str) {
+    if core.script_files.checked is .Some(had) && !had.contains(sha256) {
+        let known = had.clone()
+        known.push(sha256.clone())
+        core.script_files.checked = .Some(known)
+    }
+}
+
 /// Takes one piece. The last one checks, compiles and stores the module.
 priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptModulePiece, request: str)
     -> freemix.protocol.ScriptModuleState
@@ -251,12 +260,7 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
             }
             state.source = .Some(script.manifest.clone())
             core.script_files.lost.retain { lost => lost.sha256 != script.sha256 }
-            // It came through a trial of its own, and the file has its digest.
-            if core.script_files.checked is .Some(had) && !had.contains(script.sha256) {
-                let known = had.clone()
-                known.push(script.sha256.clone())
-                core.script_files.checked = .Some(known)
-            }
+            note_checked_module(mut core, script.sha256)
             if core.script_modules.index(script.sha256).is_none() { core.script_modules.loaded.push(script.clone()) }
             // Drops the longest unused beyond the cap.
             load_script_modules(mut core)

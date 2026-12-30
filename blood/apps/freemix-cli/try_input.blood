@@ -22,7 +22,7 @@ priv fn trial_unit(word: str) -> str {
     match word {
         "project" => "records", "psd" | "svg" | "archived" => "layers", "inputs" => "inputs", "playlist" => "bytes",
         "keys" => "keys", "shortcuts" => "shortcuts", "settings" => "entries", "catalogue" => "messages",
-        "font" => "face_bytes", _ => "",
+        "font" => "face_bytes", "recent" => "projects", _ => "",
     }
 }
 
@@ -79,6 +79,11 @@ priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> {
             .Some(file.shortcuts.len() + file.console.len())
         }
         "font" => trial_font(bytes),
+        "recent" => {
+            let text = freemix.vetting.vet_text(bytes)?
+            let .Ok(list) = (try freemix.persistence.decode_recent_projects(text, freemix.persistence.DEFAULT_RECENT_PROJECTS)) else { return .None }
+            .Some(list.entries.len())
+        }
         _ => freemix.vetting.vet_catalogue(bytes),
     }
 }

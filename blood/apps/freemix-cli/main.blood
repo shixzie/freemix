@@ -31,8 +31,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 for problem in problems { std.sys.Stdio.eprintln("warning: ${problem.message()}") }
                 files = loaded
             }
-            let environment: Vec<str> = []
-            for name in LANGUAGE_VARIABLES { environment.push(std.sys.Env.var(name) ?? "") }
+            let environment = language_environment()
             provide { freemix.catalog.Catalogs.Loaded(move files) } {
                 let tag = language_tag(options.wanted, environment.view_of()) catch {
                     e => {
@@ -52,8 +51,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                 } else if !args.is_empty() && args[0] == "support-bundle" {
                     provide { std.tasks.PoolTasks } { run_support(args) }
-                } else if !args.is_empty() && args[0] == "stream-services" {
-                    run_stream_services(args.view_of())
+                } else if run_file_word(args.view_of()) is .Some(done) {
+                    done
                 } else if is_keymap_listen(args.view_of()) {
                     provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { run_keymap_listen(args) } }
                 } else if is_keymap_press(args.view_of()) {
@@ -67,6 +66,21 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 code
             }
     } }
+}
+
+/// What this process was given for `LANGUAGE_VARIABLES`, in their order; empty where one is not set.
+priv fn language_environment() -> Vec<str> needs { std.sys.Env } {
+    let environment: Vec<str> = []
+    for name in LANGUAGE_VARIABLES { environment.push(std.sys.Env.var(name) ?? "") }
+    environment
+}
+
+/// The commands that need nothing but the files here.
+priv fn run_file_word(args: [str]) -> Option<CliOutcome> needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    if args.is_empty() { return .None }
+    if args[0] == "stream-services" { return .Some(run_stream_services(args)) }
+    if args[0] == PROJECT_WORD { return .Some(run_project(args)) }
+    .None
 }
 
 priv fn print_outcome(outcome: CliOutcome) -> u8 needs { std.sys.Stdio } {
