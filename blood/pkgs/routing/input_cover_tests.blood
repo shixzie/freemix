@@ -1,0 +1,9 @@
+namespace freemix.routing
+
+test "input cover: the listing tells a window whose picture holds whatever covers it" {
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 3 }, name: "Slides", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    assert !catalogue_text([row.clone()], []).contains("cover")
+    row.lifecycle.cover_shown = .Some(true)
+    assert catalogue_text([row], []).ends_with(" cover_shown=true\n")
+}

@@ -29,7 +29,7 @@ priv struct WindowLine {
 }
 
 @derive(std.Json)
-priv struct StateLine { kind: str, ms: u64, state: str, width: u64, height: u64, generation: u64, reopens: u64 }
+priv struct StateLine { kind: str, ms: u64, state: str, width: u64, height: u64, generation: u64, reopens: u64, cover: str }
 
 @derive(std.Json)
 priv struct FrameLine {
@@ -139,11 +139,11 @@ priv fn record(args: Vec<str>) -> u8
         freemix.live_source.ScreenFeeds.poll()
         let block = freemix.live_source.ScreenFeeds.read(id, 1920) catch { _ => break }
         let now = freemix.live_source.ScreenFeeds.status(id) catch { _ => break }
-        let line = "${std.text.show(now.state)} ${now.width}x${now.height} ${now.generation}"
+        let line = "${std.text.show(now.state)} ${now.width}x${now.height} ${now.generation} ${std.text.show(now.cover)}"
         if line != last {
             last = line
             say(std.json.encode(StateLine { kind: "state", ms, state: std.text.show(now.state), width: now.width, height: now.height,
-                generation: now.generation, reopens: now.reopens }))
+                generation: now.generation, reopens: now.reopens, cover: std.text.show(now.cover) }))
         }
         if block.audio is .Some(sound) { for v in sound { heard.push_u32_le(v.to_bits()) } }
         if block.image.take() is .Some(picture) {

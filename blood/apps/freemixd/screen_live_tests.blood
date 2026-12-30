@@ -7,10 +7,12 @@ priv struct ScreenReel {
     paused: bool = false
     closed: u64 = 0
     grants: u64 = 0
+    cover: freemix.live_source.ScreenCover = .Unknown
 }
 
 priv service ScreenReels {
     fn show(state: freemix.live_source.ScreenState, move image: Option<freemix.types.RawVideo>)
+    fn cover(cover: freemix.live_source.ScreenCover)
     fn spec() -> freemix.live_source.ScreenSpec
     fn closed() -> u64
     fn paused() -> bool
@@ -25,6 +27,7 @@ priv layer FixtureScreens: freemix.live_source.ScreenFeeds, ScreenReels {
             r.image = next.clone()
         }
     }
+    fn cover(cover: freemix.live_source.ScreenCover) { reel.with { mut r => r.cover = cover } }
     fn spec() -> freemix.live_source.ScreenSpec { reel.with { mut r => r.opened[0].clone() } }
     fn closed() -> u64 { reel.with { mut r => r.closed } }
     fn paused() -> bool { reel.with { mut r => r.paused } }
@@ -48,7 +51,7 @@ priv layer FixtureScreens: freemix.live_source.ScreenFeeds, ScreenReels {
     fn status(id: u64) -> freemix.live_source.ScreenStatus {
         reel.with { mut r => freemix.live_source.ScreenStatus {
             id, state: r.state, sound: if r.state == .Live { .Live } else { .Opening },
-            width: 0, height: 0, generation: 1, dropped: 0, reopens: 0,
+            width: 0, height: 0, generation: 1, dropped: 0, reopens: 0, cover: r.cover,
         } }
     }
     fn close(id: u64) { reel.with { mut r => r.closed += 1 } }

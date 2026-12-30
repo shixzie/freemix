@@ -6083,6 +6083,12 @@ implementation). Each part adds its sentence here when it lands.
   nobody chose. A reader takes any `format` of up to 16 small letters and digits.
   `InputAvailability.cameras` lists these inputs, each once, as
   `{ input, camera }`. No command carries it.
+- A window input on X11 carries `cover_shown: true` in its `lifecycle` while it
+  is live and the window is drawn on the screen and not into memory of its own:
+  its picture then holds whatever covers it. `InputAvailability.cover_shown`
+  lists the IDs of these inputs, each once. An input that is closed, offline or
+  preparing has none of this, and no command carries it. Without the field
+  nothing is promised: the daemon may not have been able to ask.
 - A field of a mapping that is added while the daemon runs takes two optional
   members: `fallback`, the text shown when the value is missing, or wrong under
   `format` or `date`, and `rule`, the rule of the title data file with the same

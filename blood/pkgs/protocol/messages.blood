@@ -624,6 +624,8 @@ pub struct InputLifecycleStatus {
     @std.Json(omit_empty: true) pub other_version: Option<bool> = .None,
     /// Of a camera that is open: the mode it gives.
     @std.Json(omit_empty: true) pub camera: Option<InputCamera> = .None,
+    /// A live window whose picture holds whatever covers it on its desktop.
+    @std.Json(omit_empty: true) pub cover_shown: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)

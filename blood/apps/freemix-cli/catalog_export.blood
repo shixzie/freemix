@@ -21,6 +21,8 @@ priv fn cli_export_phrases() -> Vec<(str, str)> {
             "La entrada {id} es HDR y se muestra sin convertir, por lo que se ve plana y pálida: la conversión está desactivada para esta entrada."),
         ("Input {id}: the camera opened in {opened}, not in the saved {saved}.",
             "Entrada {id}: la cámara se abrió en {opened}, no en el modo guardado {saved}."),
+        ("Input {id}: whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop.",
+            "Entrada {id}: también se ve lo que tape esta ventana. Déjala descubierta o inicia un compositor en ese escritorio."),
         ("The HAP destination exists. Move it or choose another source.", "Ya existe el archivo HAP de destino. Muévelo o elige otra fuente."),
         ("The source changed during import.", "La fuente cambió durante la importación."),
         ("Cannot inspect this movie.", "No se puede examinar este vídeo."),

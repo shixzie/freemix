@@ -127,9 +127,11 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
         row.lifecycle.set_hdr(.None)
         row.lifecycle.silent = false
         row.lifecycle.camera = .None
+        row.lifecycle.cover_shown = .None
         if row.lifecycle.closed { continue }
         row.lifecycle.set_hdr(input_hdr(status.inputs, row.input.value))
         row.lifecycle.camera = input_camera(status.inputs, row.input.value)
+        if input_cover_shown(status.inputs, row.input.value) { row.lifecycle.cover_shown = .Some(true) }
         if input_issue(status.inputs, row.input.value) is .Some(issue) {
             if issue.reason is .Some(reason) {
                 row.lifecycle.offline = .Some(reason.token())

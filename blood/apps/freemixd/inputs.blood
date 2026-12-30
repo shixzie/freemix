@@ -60,6 +60,8 @@ pub struct FeedStatus {
     @std.Json(omit_empty: true) pub other_version: Option<bool> = .None
     /// The mode that a camera gives, and the saved one where that is another.
     @std.Json(omit_empty: true) pub camera: Option<freemix.protocol.InputCamera> = .None
+    /// A window whose picture holds whatever covers it.
+    @std.Json(omit_empty: true) pub cover_shown: Option<bool> = .None
 }
 
 priv struct Feed {

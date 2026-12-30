@@ -130,6 +130,8 @@ pub struct ApiInputView {
     @std.Json(omit_empty: true) pub other_version: Option<bool> = .None
     /// Of a camera that is open: the mode it gives, and the saved one where that is another.
     @std.Json(omit_empty: true) pub camera: Option<freemix.protocol.InputCamera> = .None
+    /// A live window whose picture holds whatever covers it on its desktop.
+    @std.Json(omit_empty: true) pub cover_shown: Option<bool> = .None
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
     /// Only of a virtual input, and then whole.
@@ -301,6 +303,7 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         closed: status.lifecycle.closed,
         hdr: status.lifecycle.hdr.clone(), hdr_reason: status.lifecycle.hdr_reason.clone(), hdr_unconverted: status.lifecycle.hdr_unconverted,
         camera: status.lifecycle.camera.clone(),
+        cover_shown: status.lifecycle.cover_shown,
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
         silent: status.lifecycle.silent,

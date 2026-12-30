@@ -1,0 +1,23 @@
+namespace freemix_cli_main
+
+test "input cover: the list says it in the row and in a sentence with a Spanish and an Arabic text" {
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 7 }, name: "Slides", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    assert cover_sentences([row.clone()]).is_empty()
+    row.lifecycle.cover_shown = .Some(true)
+    let said = cover_sentences([row])
+    assert said == "Input 7: whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop.\n"
+    assert source_remote_help().contains("  window: without a compositor on the desktop, whatever covers the window is shown too.\n")
+    provide { LanguageDisk } {
+        assert cli_translate(said, "es") == "Entrada 7: también se ve lo que tape esta ventana. Déjala descubierta o inicia un compositor en ese escritorio.\n"
+        let root = ""
+        for at in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break } }
+        let arabic = freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?
+        for text in ["Input {id}: whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop.",
+            "window: without a compositor on the desktop, whatever covers the window is shown too.",
+            "no compositor has announced itself on this X11 desktop; a captured window may show whatever covers it"] {
+            let id = freemix.catalog.catalog_id("cli", text)
+            assert arabic.entries.any { e => e.id == id && !e.texts.is_empty() && !e.texts[0].is_empty() }
+        }
+    }
+}

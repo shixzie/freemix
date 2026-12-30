@@ -126,6 +126,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "camera format=WORD usa ese formato si la cámara lo tiene, en Linux; scan=tff o scan=bff indica que sus imágenes son entrelazadas, con el campo superior o el inferior primero."),
         ("crop=WIDTHxHEIGHT+X+Y shows only that part of a display or window, in its own pixels from its top left corner.",
             "crop=WIDTHxHEIGHT+X+Y muestra solo esa parte de una pantalla o ventana, en sus propios píxeles desde su esquina superior izquierda."),
+        ("window: without a compositor on the desktop, whatever covers the window is shown too.",
+            "window: sin un compositor en el escritorio, también se ve lo que tape la ventana."),
         ("files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH.",
             "files admite archivos dentro de una carpeta de --admission-folder; añade uno con input import ID~-~/PATH."),
         ("revoke takes a source away at once: its inputs stay in the show and go dark.",

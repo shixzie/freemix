@@ -1,0 +1,11 @@
+namespace freemix_cli_main
+
+/// One sentence for each window whose picture holds whatever covers it, to stand under the rows.
+priv fn cover_sentences(inputs: [freemix.protocol.InputStatus]) -> str {
+    let out = ""
+    for row in inputs {
+        if row.lifecycle.cover_shown != .Some(true) { continue }
+        out.push("Input ${row.input.value}: whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop.\n")
+    }
+    out
+}

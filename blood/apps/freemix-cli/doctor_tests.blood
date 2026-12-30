@@ -232,6 +232,11 @@ test "install: PipeWire, portals and fonts are told apart by stable words" {
     let some = doctor_portals(said(0, "org.freedesktop.portal.ScreenCast 5\norg.freedesktop.portal.GlobalShortcuts 0\n"))
     assert found(some, "desktop.portal.screens") == "ok" && found(some, "desktop.portal.keys") == "lacks"
     assert found(doctor_portals(said(3, "")), "desktop.portal") == "unreachable"
+    // The selection says that a program calls itself a compositor, and no more. The row never fails the check.
+    for (text, word) in [("announced\n", "ok"), ("unannounced\n", "missing")] {
+        assert doctor_compositor(said(0, text)) is .Some(row) && row.id == "desktop.compositor" && row.word == word && row.state != .Failed
+    }
+    for (code, text) in [(3i64, ""), (4, ""), (2, "usage"), (0, "")] { assert doctor_compositor(said(code, text)).is_none() }
     let fonts: Vec<DoctorRow> = []
     let answers: Vec<(str, i64, str, str)> = []
     for script in DOCTOR_SCRIPTS { answers.push(("fc-list :lang=${script.0}", 0, if script.0 == "ar" { "" } else { "Noto Sans\n" }, "")) }
@@ -296,6 +301,7 @@ test "install: every warning of the outside programs has a word and Spanish" {
         for code in [0i64, 3, 8] { rows.push(doctor_pipewire(said(code, "x\n"))) }
         for text in ["", "org.freedesktop.portal.ScreenCast 5\norg.freedesktop.portal.GlobalShortcuts 2\n"] { for row in doctor_portals(said(0, text)) { rows.push(row.clone()) } }
         rows.push(doctor_portals(said(3, ""))[0].clone())
+        for text in ["announced", "unannounced"] { if doctor_compositor(said(0, text)) is .Some(row) { rows.push(row.clone()) } }
         provide { std.sys.MemFs, std.sys.Env.Test, StandIns([]) } {
             doctor_web(mut rows)
             doctor_slides(mut rows)

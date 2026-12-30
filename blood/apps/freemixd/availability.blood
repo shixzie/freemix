@@ -76,6 +76,11 @@ priv fn input_later(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.Inp
     .None
 }
 
+/// A live window whose picture holds whatever covers it.
+priv fn input_cover_shown(feeds: [FeedStatus], id: u64) -> bool {
+    input_issue(feeds, id).is_none() && feeds.any { f => f.input == id && f.state != "closed" && f.cover_shown == .Some(true) }
+}
+
 priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
@@ -91,6 +96,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let other_version: Vec<freemix.protocol.WireInputId> = []
     let later: Vec<freemix.protocol.InputLaterStatus> = []
     let cameras: Vec<freemix.protocol.InputCameraStatus> = []
+    let covered: Vec<freemix.protocol.WireInputId> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         let input = freemix.protocol.WireInputId { value: row.id.value }
@@ -112,6 +118,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         if input_camera(status.inputs, row.id.value) is .Some(camera) {
             cameras.push(freemix.protocol.InputCameraStatus { input: freemix.protocol.WireInputId { value: row.id.value }, camera: move camera })
         }
+        if input_cover_shown(status.inputs, row.id.value) { covered.push(freemix.protocol.WireInputId { value: row.id.value }) }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
@@ -120,6 +127,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         links: move links, other_version: move other_version,
         later: move later,
         cameras: move cameras,
+        cover_shown: move covered,
     }))
 }
 
@@ -149,6 +157,8 @@ priv fn follow_source(mut status: FeedStatus, feeds: [FeedStatus], source: u64) 
         if feed.without_sound == .Some(true) { status.without_sound = .Some(true) }
         if feed.later.is_some() { status.later = feed.later }
         if status.hdr.is_none() { status.hdr = feed.hdr }
+        if feed.cover_shown == .Some(true) { status.cover_shown = .Some(true) }
+        if feed.cover_shown == .Some(true) { status.cover_shown = .Some(true) }
         if status.camera.is_none() { status.camera = feed.camera.clone() }
         if status.camera.is_none() { status.camera = feed.camera.clone() }
         if status.link.is_none() { status.link = feed.link }

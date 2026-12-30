@@ -378,6 +378,15 @@ pub fn screen_desktop_tool(target: ScreenTarget, area: ScreenRegion, cursor: boo
     screen_tool("freemix-desktop", args)
 }
 
+/// Asks whether other windows can be in the picture of this one: `own` or `full` if not, `shared` if so, `hidden` while it
+/// is out of sight. None for a target that is no X11 window.
+pub fn screen_cover_query(target: ScreenTarget) -> Option<ScreenTool> {
+    match target {
+        .Window(w) => .Some(screen_tool("freemix-desktop", ["cover", w.display.clone(), "${w.id}"])),
+        .Display(_) => .None,
+    }
+}
+
 /// Records what the default output plays, without the PulseAudio tools.
 pub fn screen_desktop_sound() -> ScreenTool { screen_tool("freemix-desktop", ["sound", "default"]) }
 

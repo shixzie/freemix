@@ -1,0 +1,103 @@
+namespace freemix.live_source
+
+/// A window on show, with a picture that was checked, and what freemix-desktop says from now on.
+priv fn cover_live(answer: str, code: u8) -> u64 needs { ScreenScript, ScreenFeeds, std.sys.Fs } fails { std.sys.IoError, SourceError } {
+    screen_desktop()?
+    ScreenScript.answer("freemix-desktop", answer, code)
+    let id = ScreenFeeds.open(screen_deck(.Off))?
+    ScreenFeeds.poll()
+    assert_quiet(id)?
+    ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.filled(32, 7u8))
+    for _ in 0..3 { ScreenFeeds.poll() }
+    id
+}
+
+/// Nobody is asked before there is a picture.
+priv fn assert_quiet(id: u64) needs { ScreenFeeds } fails { SourceError } {
+    if ScreenFeeds.status(id)?.cover != .Unknown { fail SourceError.InvalidSpec }
+}
+
+test "screen cover: the window itself is asked every two seconds, and a compositor that starts or ends is noticed" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            let id = cover_live("shared\n", 0)?
+            assert ScreenFeeds.status(id)?.state == .Live && ScreenFeeds.status(id)?.cover == .Shown
+            let picture = ScreenScript.running("ffmpeg")
+            // Each question ends its process.
+            assert ScreenScript.running("freemix-desktop") == 0
+            ScreenScript.answer("freemix-desktop", "own\n", 0)
+            later(1000)
+            assert ScreenFeeds.status(id)?.cover == .Shown
+            later(1100)
+            assert ScreenFeeds.status(id)?.cover == .Apart
+            ScreenScript.answer("freemix-desktop", "shared\n", 0)
+            later(2100)
+            assert ScreenFeeds.status(id)?.cover == .Shown
+            // Out of sight there is no new answer, so the last one holds.
+            ScreenScript.answer("freemix-desktop", "hidden\n", 0)
+            later(2100)
+            assert ScreenFeeds.status(id)?.cover == .Shown
+            ScreenScript.answer("freemix-desktop", "full\n", 0)
+            later(2100)
+            assert ScreenFeeds.status(id)?.cover == .Apart
+            assert ScreenScript.running("ffmpeg") == picture && ScreenFeeds.status(id)?.reopens == 0
+            // Another window is another question.
+            ScreenFeeds.grant(id, screen_deck(.Off).target)?
+            assert ScreenFeeds.status(id)?.cover == .Unknown
+            ScreenFeeds.close(id)?
+            assert ScreenScript.live() == 0
+        }
+    }
+}
+
+test "screen cover: a question that fails or hangs is told as such and never touches the picture" {
+    for (answer, code, error) in [("Connection refused: no desktop server", 3u8, SourceError.Unreachable), ("Permission denied", 4, .Denied), ("what\n", 0, .Device(.ProbeFailed))] {
+        provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+            provide { ScreenFeeds.Tools } {
+                let id = cover_live(answer, code)?
+                let picture = ScreenScript.running("ffmpeg")
+                assert ScreenFeeds.status(id)?.cover == (ScreenCover.Unanswered { error })
+                assert ScreenFeeds.status(id)?.state == .Live && ScreenScript.running("freemix-desktop") == 0
+                // It is asked again, and a good answer counts at once.
+                ScreenScript.answer("freemix-desktop", "own\n", 0)
+                later(2100)
+                assert ScreenFeeds.status(id)?.cover == .Apart && ScreenScript.running("ffmpeg") == picture
+                // A window that is gone is the business of its own check.
+                ScreenScript.answer("freemix-desktop", "No such device", 5)
+                later(2100)
+                assert ScreenFeeds.status(id)?.cover == .Apart && ScreenFeeds.status(id)?.state == .Live
+            }
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            screen_desktop()?
+            let id = ScreenFeeds.open(screen_deck(.Off))?
+            ScreenFeeds.poll()
+            let picture = ScreenScript.running("ffmpeg")
+            ScreenScript.send(picture, Vec.filled(32, 7u8))
+            for _ in 0..3 { ScreenFeeds.poll() }
+            // No answer at all: this child runs on.
+            assert ScreenScript.running("freemix-desktop") != 0 && ScreenFeeds.status(id)?.cover == .Unknown
+            for _ in 0..7 { later(500) }
+            assert ScreenFeeds.status(id)?.cover == (ScreenCover.Unanswered { error: .Stalled })
+            assert ScreenFeeds.status(id)?.state == .Live && ScreenScript.running("ffmpeg") == picture
+        }
+    }
+}
+
+test "screen cover: without freemix-desktop nobody is asked and nothing is said, and a display is never asked about" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            let id = cover_live("", SCREEN_KID_MISSING)?
+            assert ScreenFeeds.status(id)?.state == .Live && ScreenFeeds.status(id)?.cover == .Unknown
+            ScreenScript.answer("freemix-desktop", "shared\n", 0)
+            later(2100)
+            assert ScreenFeeds.status(id)?.cover == .Unknown
+        }
+    }
+    let .Some(node) = freemix.devices.desktop_node("quad", "Quad") else { assert false; return }
+    assert freemix.devices.screen_cover_query(.Display(node)).is_none()
+    let .Some(tool) = freemix.devices.screen_cover_query(screen_deck(.Off).target) else { assert false; return }
+    assert tool.program == "freemix-desktop" && tool.args == ["cover", ":0", "100"].to_vec()
+}

@@ -1,0 +1,249 @@
+namespace freemix.io
+
+// Whether a picture of an X11 window can hold other windows, without any I/O.
+//
+// A window that is redirected is drawn into memory of its own, and a picture of
+// it is read from there. Any other window is drawn on the screen, and a picture
+// of it is read from the screen, with whatever covers it. So the question goes to
+// that memory: Composite gives it a name, or refuses. A compositor redirects the
+// frame that the window manager put around a window, so each window up to the one
+// below the root is asked.
+//
+// The selection of a compositor only says that some program calls itself one. It
+// decides nothing here but one case: a compositor stops redirecting a window that
+// fills a display while nothing covers it.
+
+priv const X11_COVER_MAX_REPLY: u64 = 262_144
+/// Windows inside each other. A real one lies two or three deep.
+priv const X11_COVER_DEEPEST: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum X11Cover {
+    /// Drawn into memory of its own: no other window is in its picture.
+    Own
+    /// Drawn on the screen: whatever covers it is in its picture.
+    Shared
+    /// Drawn on the screen for as long as it fills a display and nothing covers it. A compositor sees to that.
+    Full
+    /// Not on show, so it has no picture.
+    Hidden
+    /// Asked without a window: whether a program calls itself the compositor of this screen.
+    Announced
+    Unannounced
+}
+
+@derive(Copy, Eq, Show)
+priv enum X11CoverAsk {
+    Shown
+    Composite
+    CompositeVersion
+    /// These two are answered only when they go wrong.
+    Named
+    Freed
+    Parent
+    Atom
+    Owner
+    Size
+    Place
+    Whole
+    Randr
+    RandrVersion
+    Monitors
+    StillShown
+}
+
+pub struct X11CoverClient {
+    pub inbox: Vec<u8> = []
+    pub outbox: Vec<u8> = []
+    /// The answer. Nothing is asked after it.
+    pub found: Option<X11Cover> = .None
+    screen: u64
+    window: u32
+    begun: bool = false
+    root: u32 = 0
+    /// The one number that this connection gives to a pixmap.
+    pixmap: u32 = 0
+    composite: u8 = 0
+    randr: u8 = 0
+    /// The server refused to name the memory of the window that was asked last.
+    refused: bool = false
+    depth: u64 = 0
+    rect: X11Rect = X11Rect { x: 0, y: 0, width: 0, height: 0 }
+    displays: Vec<X11Rect> = []
+    /// The answer, unless the window went out of sight meanwhile.
+    guess: X11Cover = .Shared
+    sequence: u16 = 0
+    asked: Vec<(u16, X11CoverAsk)> = []
+}
+
+/// Queues the greeting. `window` 0 asks for the compositor's selection alone.
+pub fn x11_cover(screen: u64, window: u32, cookie: Option<Vec<u8>>) -> X11CoverClient {
+    let hello = x11_client(screen, 0, X11Area { x: 0, y: 0, width: 1, height: 1 }, false, cookie)
+    X11CoverClient { screen, window, outbox: hello.outbox.clone() }
+}
+
+@overflow(wrap)
+priv fn X11CoverClient.ask(mut c: X11CoverClient, ask: X11CoverAsk, opcode: u8, detail: u8, body: [u8]) {
+    c.sequence = c.sequence + 1
+    c.asked.push((c.sequence, ask))
+    c.outbox.push_bytes([opcode, detail])
+    c.outbox.push_u16_le((1 + body.len() / 4).to_u16())
+    c.outbox.push_bytes(body)
+}
+
+priv fn X11CoverClient.ask_words(mut c: X11CoverClient, ask: X11CoverAsk, opcode: u8, detail: u8, words: [u32]) {
+    let body: Vec<u8> = []
+    for word in words { body.push_u32_le(word) }
+    c.ask(ask, opcode, detail, body)
+}
+
+priv fn X11CoverClient.ask_name(mut c: X11CoverClient, ask: X11CoverAsk, opcode: u8, detail: u8, name: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(name.len().to_u16())
+    body.push_u16_le(0)
+    body.push_bytes(std.bytes.of_str(name))
+    x11_pad(mut body)
+    c.ask(ask, opcode, detail, body)
+}
+
+/// Whether some program calls itself the compositor of this screen. Asks for the atom only if it exists.
+priv fn X11CoverClient.ask_owner(mut c: X11CoverClient) { c.ask_name(.Atom, 16, 1, "_NET_WM_CM_S${c.screen}") }
+
+/// Reads what has arrived. Any fault is final.
+pub fn X11CoverClient.advance(mut c: X11CoverClient) fails { X11Fault } {
+    if !c.begun {
+        if c.inbox.len() < 8 { return }
+        let size = 8 + std.bytes.load_u16_le(c.inbox, 6).to_u64() * 4
+        if c.inbox.len() < size { return }
+        if c.inbox[0] != 1 { fail X11Fault.Refused }
+        let at = x11_screen_at(c.inbox[0..size], c.screen)?
+        c.root = std.bytes.load_u32_le(c.inbox, at)
+        c.pixmap = std.bytes.load_u32_le(c.inbox, 12) | 1
+        c.begun = true
+        c.inbox.consume(size)
+        if c.window == 0 { c.ask_owner() } else { c.ask_words(.Shown, 3, 0, [c.window]) }
+    }
+    while c.inbox.len() >= 32 {
+        let kind = c.inbox[0]
+        let extra = if kind == 1 || kind & 0x7f == 35 { std.bytes.load_u32_le(c.inbox, 4).to_u64() * 4 } else { 0u64 }
+        if extra > X11_COVER_MAX_REPLY { fail X11Fault.Oversized }
+        if c.inbox.len() < 32 + extra { return }
+        // Some events come to every client.
+        if kind <= 1 { c.answer(kind == 0, 32 + extra)? }
+        c.inbox.consume(32 + extra)
+    }
+}
+
+priv fn X11CoverClient.answer(mut c: X11CoverClient, wrong: bool, size: u64) fails { X11Fault } {
+    let sequence = std.bytes.load_u16_le(c.inbox, 2)
+    let place = c.asked.len()
+    for i in 0..c.asked.len() { if place == c.asked.len() && c.asked[i].0 == sequence { place = i } }
+    if place == c.asked.len() { fail X11Fault.Malformed }
+    let ask = c.asked[place].1
+    for i in 0..place { if !(c.asked[i].1 is .Named | .Freed) { fail X11Fault.Malformed } }
+    c.asked = c.asked[place + 1..].to_vec()
+    if wrong { c.failed(ask, c.inbox[1])?; return }
+    match ask {
+        .Shown => if c.inbox[26] == 2 { c.ask_name(.Composite, 98, 0, "Composite") } else { c.found = .Some(.Hidden) },
+        .StillShown => c.found = .Some(if c.inbox[26] == 2 { c.guess } else { .Hidden }),
+        .Composite => {
+            c.composite = c.inbox[9]
+            // Without the extension no window has memory of its own.
+            if c.inbox[8] == 0 { c.ask_owner() } else { c.ask_words(.CompositeVersion, c.composite, 0, [0, 4]) }
+        },
+        .CompositeVersion => {
+            // 0.2 brought the name of a window's memory.
+            if std.bytes.load_u32_le(c.inbox, 8) == 0 && std.bytes.load_u32_le(c.inbox, 12) < 2 { fail X11Fault.Unsupported }
+            c.climb(c.window)?
+        },
+        .Named | .Freed => fail X11Fault.Malformed,
+        .Parent => {
+            if !c.refused { c.found = .Some(.Own); return }
+            let parent = std.bytes.load_u32_le(c.inbox, 12)
+            if parent == c.root || parent == 0 { c.ask_owner() } else { c.climb(parent)? }
+        },
+        .Atom => {
+            let atom = std.bytes.load_u32_le(c.inbox, 8)
+            if atom == 0 { c.owned(false) } else { c.ask_words(.Owner, 23, 0, [atom]) }
+        },
+        .Owner => c.owned(std.bytes.load_u32_le(c.inbox, 8) != 0),
+        .Size => {
+            c.rect.width = std.bytes.load_u16_le(c.inbox, 16).to_u64()
+            c.rect.height = std.bytes.load_u16_le(c.inbox, 18).to_u64()
+        },
+        .Place => {
+            c.rect.x = x11_short(c.inbox, 12)
+            c.rect.y = x11_short(c.inbox, 14)
+        },
+        .Whole => c.displays.push(X11Rect { x: 0, y: 0, width: std.bytes.load_u16_le(c.inbox, 16).to_u64(), height: std.bytes.load_u16_le(c.inbox, 18).to_u64() }),
+        .Randr => {
+            c.randr = c.inbox[9]
+            if c.inbox[8] == 0 { c.measured() } else { c.ask_words(.RandrVersion, c.randr, 0, [1, 5]) }
+        },
+        .RandrVersion => {
+            // 1.5 brought the list of monitors. Before it the whole screen is the only display.
+            if std.bytes.load_u32_le(c.inbox, 8) != 1 || std.bytes.load_u32_le(c.inbox, 12) < 5 { c.measured() }
+            else { c.ask_words(.Monitors, c.randr, 42, [c.root, 1]) }
+        },
+        .Monitors => {
+            c.monitors(size)?
+            c.measured()
+        },
+    }
+}
+
+priv fn X11CoverClient.failed(mut c: X11CoverClient, ask: X11CoverAsk, code: u8) fails { X11Fault } {
+    // 3 is an unknown window, 9 an unknown drawable.
+    if code == 3 || code == 9 { fail X11Fault.Gone }
+    match ask {
+        // 8 is BadMatch: this window has no memory of its own. 4 is BadPixmap: then there is nothing to give back.
+        .Named if code == 8 => c.refused = true,
+        .Freed if code == 4 && c.refused => (),
+        _ => fail X11Fault.Unsupported,
+    }
+}
+
+/// Asks for the memory of one window. The name holds that memory for as long as it lasts, so the same packet gives it back:
+/// what is left to read is only whether the server refused.
+priv fn X11CoverClient.climb(mut c: X11CoverClient, window: u32) fails { X11Fault } {
+    c.depth += 1
+    if c.depth > X11_COVER_DEEPEST { fail X11Fault.Malformed }
+    c.refused = false
+    c.ask_words(.Named, c.composite, 6, [window, c.pixmap])
+    c.ask_words(.Freed, 54, 0, [c.pixmap])
+    c.ask_words(.Parent, 15, 0, [window])
+}
+
+priv fn X11CoverClient.owned(mut c: X11CoverClient, owned: bool) {
+    if c.window == 0 { c.found = .Some(if owned { .Announced } else { .Unannounced }); return }
+    if !owned { c.settle(.Shared); return }
+    c.ask_words(.Size, 14, 0, [c.window])
+    c.ask_words(.Place, 40, 0, [c.window, c.root, 0])
+    c.ask_words(.Whole, 14, 0, [c.root])
+    c.ask_name(.Randr, 98, 0, "RANDR")
+}
+
+priv fn X11CoverClient.monitors(mut c: X11CoverClient, size: u64) fails { X11Fault } {
+    let count = std.bytes.load_u32_le(c.inbox, 12).to_u64()
+    let at = 32u64
+    for _ in 0..count {
+        if at + 24 > size { fail X11Fault.Malformed }
+        c.displays.push(X11Rect { x: x11_short(c.inbox, at + 8), y: x11_short(c.inbox, at + 10),
+            width: std.bytes.load_u16_le(c.inbox, at + 12).to_u64(), height: std.bytes.load_u16_le(c.inbox, at + 14).to_u64() })
+        at += 24 + std.bytes.load_u16_le(c.inbox, at + 6).to_u64() * 4
+    }
+}
+
+priv fn X11CoverClient.measured(mut c: X11CoverClient) {
+    let w = c.rect
+    let full = c.displays.any { d => d.width > 0 && w.x <= d.x && w.y <= d.y &&
+        w.x + w.width.to_i64() >= d.x + d.width.to_i64() && w.y + w.height.to_i64() >= d.y + d.height.to_i64() }
+    c.settle(if full { .Full } else { .Shared })
+}
+
+/// The server refuses the memory of a window that is out of sight, too. One that was minimized between the questions must
+/// not pass for one that shares the screen.
+priv fn X11CoverClient.settle(mut c: X11CoverClient, guess: X11Cover) {
+    c.guess = guess
+    c.ask_words(.StillShown, 3, 0, [c.window])
+}

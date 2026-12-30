@@ -388,7 +388,7 @@ priv fn sources_target_help(kind: str) -> freemix.ui.GuideText {
         "camera" => freemix.ui.guide_text("Source: the camera's device key.", "Fuente: la clave de la cámara."),
         "sound" => freemix.ui.guide_text("Source: the sound device's key.", "Fuente: la clave del dispositivo de sonido."),
         "screen" => freemix.ui.guide_text("Source: the number of the display, from 1.", "Fuente: el número de la pantalla, desde 1."),
-        "window" => freemix.ui.guide_text("Source: words from the title of one window.", "Fuente: palabras del título de una ventana."),
+        "window" => freemix.ui.guide_text("Source: words from the title of one window. Without a compositor on the desktop, whatever covers the window is shown too.", "Fuente: palabras del título de una ventana. Sin un compositor en el escritorio, también se ve lo que tape la ventana."),
         _ => freemix.ui.guide_text("Source: a file or folder inside a folder that the server was started with.", "Fuente: un archivo o carpeta dentro de una carpeta indicada al iniciar el servidor."),
     }
 }

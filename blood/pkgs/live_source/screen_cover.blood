@@ -1,0 +1,62 @@
+namespace freemix.live_source
+
+// Whether other windows can be in the picture of a captured X11 window. Asked
+// beside the picture and apart from it: no answer, and no failure to get one,
+// touches the capture.
+
+priv const SCREEN_COVER_NS: u64 = 2000 * NS_PER_MS
+
+@derive(Copy, Eq, Show)
+pub enum ScreenCover {
+    /// Not asked yet, or this target has no other windows over it to ask about.
+    Unknown
+    /// The window is drawn apart, or a compositor sees to it.
+    Apart
+    /// Whatever covers the window is in its picture.
+    Shown
+    /// The question failed. Nothing is known.
+    Unanswered { error: SourceError }
+}
+
+priv fn cover_answer(text: str, before: ScreenCover) -> ScreenCover fails { SourceError } {
+    match text.trim() {
+        "own" | "full" => .Apart,
+        "shared" => .Shown,
+        // A minimized window has no picture. What was known of it holds until it is back.
+        "hidden" => before,
+        _ => fail SourceError.Device(.ProbeFailed),
+    }
+}
+
+priv fn ask_cover(mut f: ScreenFeed, mut dead: Vec<u64>, tool: freemix.devices.ScreenTool, now: u64)
+    needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    if f.asking.is_none() {
+        if now < f.next_cover { return }
+        f.next_cover = now + SCREEN_COVER_NS
+        f.asking = .Some(ScreenCheck { tasks: screen_tasks([tool], mut dead)?, began: now, covers: false })
+    }
+    let .Some(check) = f.asking.take() else { return }
+    let ready = try pump_tasks(mut check, now)
+    let child = check.tasks[0].child
+    let exit = check.tasks[0].exit
+    if ready is .Ok(true) && exit == .Some(.Code { code: 0 }) {
+        let outputs = finish_tasks(check, mut dead)?
+        f.cover = cover_answer(outputs[0], f.cover)?
+        return
+    }
+    f.asking = .Some(move check)
+    if ready is .Err(error) { fail error }
+    if ready is .Ok(true) && exit is .Some(ended) { fail child_error(child, ended)? }
+}
+
+/// Only for a window that is on show.
+priv fn pump_cover(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64) needs { freemix.process.Processes, std.sys.Env } {
+    if !f.proven || f.unasked { return }
+    let .Some(tool) = freemix.devices.screen_cover_query(f.spec.target) else { return }
+    if (try ask_cover(mut f, mut dead, tool, now)) is .Err(error) {
+        drop_check(mut f.asking, mut dead)
+        if error == .MissingTool { f.unasked = true; return }
+        // The window is gone. Its own check says so.
+        if error != .NotFound { f.cover = .Unanswered { error } }
+    }
+}

@@ -151,6 +151,60 @@ assert 10 < len(d) < 2500 and all(80 - 32 <= x <= 80 + 32 and 60 - 32 <= y <= 60
 assert at(b, 80, 60) == RED"
 quad warp 700 550
 
+# Other windows over the captured one (cover_shown). No compositor is installed for this: x11_over.py redirects windows as one
+# does. The cover comes after it, for a window that is redirected begins with what the screen showed of it.
+over() { # NAME WIDTHxHEIGHT "X Y W H of the cover, or empty" [redirect|idle named|nameless]
+    name=$1; size=$2; cover=$3; shift 3; HELPERS=""
+    if [ $# -gt 0 ]; then
+        /usr/bin/python3 "$HERE/x11_over.py" compositor "$@" >"$FM_WORK/$name.comp" 2>&1 & HELPERS="$!"; PIDS="$PIDS $!"
+        wait_line "$FM_WORK/$name.comp" ready
+    fi
+    if [ -n "$cover" ]; then
+        /usr/bin/python3 "$HERE/x11_over.py" cover $cover >"$FM_WORK/$name.cover" 2>&1 & HELPERS="$! $HELPERS"; PIDS="$PIDS $!"
+        wait_line "$FM_WORK/$name.cover" ready
+    fi
+    quad warp 700 550
+    record "$name" window "Quad A" 50 15000 "$size" bare
+    "$FM_BIN/freemix-desktop" compositor "$DISPLAY" >"$FM_WORK/$name.said" 2>&1 || true
+    for p in $HELPERS; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
+    quad warp 700 550
+}
+OVER="
+COVER = (0xC8, 0x20, 0xC8)
+def seen(name, corner, cover, said):
+    r = lines(W + '/' + name + '.jsonl'); p = ppm(frames(r)[-1]['file'])
+    last = [x for x in r if x['kind'] == 'state'][-1]
+    word = open(W + '/' + name + '.said').read().strip()
+    print('  ', name, at(p, 40, 30), at(p, 300, 200), last['state'], last['cover'], word)
+    assert at(p, 40, 30) == corner and at(p, 300, 200) == YELLOW, (at(p, 40, 30), at(p, 300, 200))
+    assert 'Live' in last['state'] and cover in last['cover'] and word == said, (last, word)
+"
+over alone 320x240 "100 80 80 60"
+judge "without a compositor the cover is in the picture, and the status says so" "$OVER
+seen('alone', COVER, 'Shown', 'unannounced')"
+over idle 320x240 "100 80 80 60" idle named
+judge "a program that only calls itself a compositor does not silence the status" "$OVER
+seen('idle', COVER, 'Shown', 'announced')"
+if [ "$(/usr/bin/python3 "$HERE/x11_over.py" composite)" = yes ]; then
+    over apart 320x240 "100 80 80 60" redirect named
+    judge "with a compositor the window alone is in the picture, and the status is silent" "$OVER
+seen('apart', RED, 'Apart', 'announced')"
+    over nameless 320x240 "100 80 80 60" redirect nameless
+    judge "a window that is drawn apart is safe whoever did it" "$OVER
+seen('nameless', RED, 'Apart', 'unannounced')"
+else
+    echo "NO VERDICT on a window that is drawn apart: this Xvfb has no Composite extension"
+fi
+quad move 0 0
+quad size 800 600
+over full 800x600 "" idle named
+judge "a window that fills the display under a compositor is let be" "
+r = lines(W + '/full.jsonl'); last = [x for x in r if x['kind'] == 'state'][-1]
+print('  ', last, open(W + '/full.said').read().strip())
+assert frames(r)[-1]['area_width'] == 800 and frames(r)[-1]['area_height'] == 600 and 'Apart' in last['cover'], last"
+quad size 320 240
+quad move 100 80
+
 mkdir -p "$FM_WORK/resize"
 "$PROBE" x11 window "Quad A" 100000 60000 "$FM_WORK/resize" 320x240 bare >"$FM_WORK/resize.jsonl" 2>"$FM_WORK/resize.err" & P=$!; PIDS="$PIDS $P"
 wait_line "$FM_WORK/resize.jsonl" '"index":5,'

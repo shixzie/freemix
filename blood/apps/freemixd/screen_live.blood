@@ -19,6 +19,10 @@ priv struct ScreenTrack {
     queue: PictureDelay = PictureDelay {}
     status: FeedStatus
     device_sync: Option<freemix.live_source.DeviceSync> = .None
+    /// The log was told that other windows are in this one's picture, and that nobody could be asked about it.
+    covered: bool = false
+    blamed: bool = false
+    said: Option<str> = .None
 }
 
 priv struct ScreenLive {
@@ -163,9 +167,27 @@ priv fn note_screen(mut status: FeedStatus, now: freemix.live_source.ScreenStatu
         .Failed => .Some("failed"),
         _ => .None,
     }
+    status.cover_shown = if now.state == .Live && now.cover == .Shown { .Some(true) } else { .None }
     status.generation = now.generation
     status.dropped = now.dropped
     status.reconnects = now.reopens
+}
+
+/// What the log has to say of the windows over this one: once for each change, and once why nobody knows.
+priv fn hear_cover(mut track: ScreenTrack, now: freemix.live_source.ScreenCover) {
+    match now {
+        .Shown => if !track.covered {
+            track.covered = true
+            track.said = .Some("this desktop has no compositor for the window, so whatever covers it is shown too; keep it uncovered, or start a compositor")
+        },
+        .Apart => track.covered = false,
+        // Not asked again since the capture began anew: nothing has changed.
+        .Unknown => (),
+        .Unanswered { error } => if !track.blamed {
+            track.blamed = true
+            track.said = .Some("whether other windows are shown over this one could not be asked: ${std.text.show(error)}")
+        },
+    }
 }
 
 /// Closing a row or replacing it between ticks ends the underlying capture
@@ -199,6 +221,7 @@ priv fn screen_tick(mut host: ScreenLive, show: freemix.engine.ShowState, sample
             host.tracks[i].status.state = "failed"
             host.tracks[i].status.fault = .Some(std.text.show(error))
             host.tracks[i].status.offline = .Some(.DeviceUnavailable)
+            host.tracks[i].status.cover_shown = .None
             host.tracks[i].queue.pending.clear()
             clear_picture(mut frames, id.value)
         }
@@ -214,6 +237,7 @@ priv fn read_screen_block(mut track: ScreenTrack, rate: freemix.types.FrameRate,
         let b = freemix.live_source.ScreenFeeds.read(track.handle, samples)?
         let now = freemix.live_source.ScreenFeeds.status(track.handle)?
         note_screen(mut track.status, now)
+        hear_cover(mut track, now.cover)
         track.device_sync = if !track.paused && b.state == .Live && now.state == .Live && b.generation == now.generation {
             b.device_sync
         } else { .None }
@@ -268,6 +292,8 @@ priv fn regrant_screen(mut host: ScreenLive, row: freemix.model.Input, target: f
             freemix.live_source.ScreenFeeds.grant(t.handle, target) catch { e => fail input_error(row.id, std.text.show(e)) }
             t.rate = screen_picture_rate(target, config.fps.to_u64())
             t.device_sync = .None
+            t.covered = false
+            t.blamed = false
             g.target = target.clone()
             return
         }

@@ -1,0 +1,73 @@
+namespace freemixd_main
+
+test "input cover: a window's status and the log say it once for each change, and why nobody knows only once" {
+    provide { FixtureScreens } {
+        let project = default_demo_project()?
+        project.inputs[0].kind = .ScreenCapture { config: freemix.model.ScreenCaptureConfig { screen: 0, window: "Intro" } }
+        let show = freemix.engine.from_project(project)?
+        let row = project.inputs[0].clone()
+        let ticket = input_ticket(show.inputs[0])
+        let host = ScreenLive {}
+        host.grants.push(ScreenGrant { ticket, source: row.kind.clone(), target: .Window(screen_window(5, "Intro")) })
+        register_screen(mut host, show, row, ticket, native_canvas(project)?)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let audio: Vec<freemix.live_audio.SourceBlock> = []
+        let shown = freemix.live_source.ScreenCover.Shown
+        let lost = freemix.live_source.ScreenCover.Unanswered { error: .Unreachable }
+        // What is known, whether the window is on show, what the status says, and a word of the line in the log.
+        for (cover, live, status, line) in [
+            (freemix.live_source.ScreenCover.Unknown, true, false, ""), (shown, true, true, "start a compositor"), (shown, true, true, ""),
+            (shown, false, false, ""), (shown, true, true, ""), (.Apart, true, false, ""), (shown, true, true, "start a compositor"),
+            (lost, true, false, "could not be asked"), (lost, true, false, ""), (.Apart, true, false, ""), (lost, true, false, ""),
+        ] {
+            ScreenReels.cover(cover)
+            ScreenReels.show(if live { .Live } else { .Hidden }, .None)
+            screen_tick(mut host, show, 800, mut frames, mut audio)
+            assert (screen_statuses(host)[0].cover_shown == .Some(true)) == status
+            let said = host.tracks[0].said.take() ?? ""
+            assert said.is_empty() == line.is_empty() && said.contains(line)
+            // Neither a title nor a display's name belongs in the log.
+            assert !said.contains("Intro")
+        }
+        // Another window under the same input is told again.
+        ScreenReels.cover(shown)
+        ScreenReels.show(.Live, .None)
+        screen_tick(mut host, show, 800, mut frames, mut audio)
+        assert host.tracks[0].said.take().is_some()
+        regrant_screen(mut host, row, .Window(screen_window(9, "Intro")))?
+        screen_tick(mut host, show, 800, mut frames, mut audio)
+        assert host.tracks[0].said.take().is_some()
+    }
+}
+
+test "input cover: the snapshot and the report say it alike, also for an alias, and a fault wins" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        p.input_lifecycle[2].lifecycle.closed = true
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let live = new_media()
+        live.native = true
+        let slides = FeedStatus { kind: "screen", input: 1, state: "playing", cover_shown: .Some(true) }
+        assert std.json.encode(slides).contains("\"cover_shown\":true") && !std.json.encode(FeedStatus { kind: "screen", input: 1 }).contains("cover")
+        live.inactive_inputs = [
+            slides.clone(), FeedStatus { kind: "screen", input: 2, state: "failed", offline: .Some(.SourceMissing), cover_shown: .Some(true) },
+            FeedStatus { kind: "screen", input: 3, state: "playing", cover_shown: .Some(true) },
+        ]
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.cover_shown == [freemix.protocol.WireInputId { value: 1 }]
+            assert snap.inputs[0].lifecycle.cover_shown == .Some(true)
+            assert snap.inputs[1].lifecycle.cover_shown.is_none() && snap.inputs[2].lifecycle.cover_shown.is_none()
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+        }
+        let feeds = [slides].to_vec()
+        alias_statuses([AliasBinding { input: freemix.types.InputId { value: 9 }, source: .Some(freemix.types.InputId { value: 1 }) }], mut feeds)
+        assert feeds.len() == 2 && input_cover_shown(feeds, 9) && !input_cover_shown(feeds, 7)
+    }
+}
