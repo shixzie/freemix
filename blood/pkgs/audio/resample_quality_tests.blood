@@ -103,7 +103,8 @@ test "converter: what the lower rate cannot carry does not fold back" {
     }
 }
 
-// The synchroniser reads between samples on a straight line, without a filter.
+// The synchroniser reads between samples on a straight line, behind a filter
+// only for sources above 56 kHz.
 // That is far from the converter above, and these are its true figures.
 test "source sync: the straight line between samples costs level and adds a rest at 44.1 kHz" {
     for (hz, gain, rest) in [
@@ -126,8 +127,8 @@ test "source sync: a source at 96 kHz keeps its tones, and those above 24 kHz fo
         let r = read_tone(synced(hz, 96_000, 0)?, hz, 48_000)
         assert near(r.gain_db, 0.0, 0.001) && r.rest_db <= -110.0
     }
-    // Every other sample is dropped. A filter here would be an improvement.
+    // Every other sample is dropped, behind the filter of sync_band.blood. Without it both are at 0 dB.
     for hz in [28_000u64, 40_000] {
-        assert read_tone(synced(hz, 96_000, 0)?, 48_000 - hz, 48_000).gain_db <= 0.001
+        assert read_tone(synced(hz, 96_000, 0)?, 48_000 - hz, 48_000).gain_db <= -80.0
     }
 }

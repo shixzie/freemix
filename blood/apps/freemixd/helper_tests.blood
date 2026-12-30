@@ -231,7 +231,7 @@ test "capture: microphone resampling follows fractional blocks and handles stamp
         push_mic(mut clock, fixture_sound(rate, 1, n, 0, 0)?)?
         let first = pull_mic(mut clock, 1601)
         assert first.samples.len() == 3202 && first.at_ns == .Some(0)
-        assert first.samples[3000] == 0.25 && first.samples[3001] == 0.25
+        assert std.f32.abs(first.samples[3000] - 0.25) < 0.000_001 && first.samples[3001] == first.samples[3000]
         push_mic(mut clock, fixture_sound(rate, 1, n, 1, n.to_i64() + 4)?)?
         assert clock.left.telemetry().concealed_frames == 4
         let second = pull_mic(mut clock, 1602)
