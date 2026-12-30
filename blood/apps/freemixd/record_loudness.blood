@@ -20,6 +20,8 @@ priv struct RecordMeter {
     limiter: freemix.true_peak.OutputLimiter
     limited: Vec<f32> = []
     read_at: u64 = 0
+    /// What is left over where a silent tick is not whole samples long, in samples times the frame rate's numerator.
+    silent_rest: u64 = 0
 }
 
 priv fn ceiling_level(millidb: Option<i64>) -> Option<f64> { if millidb is .Some(v) { .Some(v.to_f64() / 1000.0) } else { .None } }
@@ -55,6 +57,21 @@ priv fn record_loudness(mut d: Destination, block: [f32]) needs { freemix.live_s
     let due = m.meter.measured_hops >= m.read_at + RECORD_LOUDNESS_HOPS
     d.loudness = .Some(move m)
     if due { read_record_loudness(mut d) }
+}
+
+/// The recorder put a silent tick into the file for one that the show skipped. Without it the meter would hear the sound
+/// before and after joined, and the jump between them as a peak that no file has.
+priv fn record_silence(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs { freemix.live_sink.Sinks } {
+    let .Some(m) = d.loudness.take() else { return }
+    // The first silent tick still brings the end of the sound out of the limiter.
+    if !freemix.live_sink.Sinks.limited(handle, mut m.limited) {
+        let span = m.silent_rest + 48_000 * d.spec.fps_den
+        m.silent_rest = span % d.spec.fps_num
+        let quiet: Vec<f32> = Vec.filled(span / d.spec.fps_num * 2, 0.0f32)
+        m.limiter.process(quiet, mut m.limited)
+    }
+    let _ = try m.meter.push_interleaved(m.limited, 2, 48_000)
+    d.loudness = .Some(move m)
 }
 
 /// Also at the end of a file, for its last second.
