@@ -127,6 +127,28 @@ test "lighting levels: a press that nobody could answer is not made twice" {
     }
 }
 
+test "lighting levels: every press that is thrown away is counted, and no level" {
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        LightingQueue.offer([ll_press()], 1)
+        assert LightingQueue.exchange(2, 1, .None, false).is_some()
+        LightingQueue.again(2)
+        assert LightingQueue.lost_presses() == 0
+        // The second button, while the first waits for the disk.
+        LightingQueue.offer([ll_press()], 3)
+        assert LightingQueue.lost_presses() == 1
+        assert LightingQueue.exchange(4, 1, .None, false).is_none()
+        // The show changes before the press is read, and then it is read too late.
+        LightingQueue.offer([ll_press()], 5)
+        assert LightingQueue.exchange(6, 2, .None, false).is_none()
+        LightingQueue.offer([ll_press()], 7)
+        assert LightingQueue.exchange(300, 2, .None, false).is_none()
+        LightingQueue.offer([ll_mute()], 301)
+        assert LightingQueue.exchange(302, 3, .None, false).is_some()
+        assert LightingQueue.lost_presses() == 2 && LightingQueue.lost_presses() == 0
+    }
+}
+
 priv fn ll_order(n: u64, muted: bool, device: u64) -> freemix.automation.SurfaceOrder {
     freemix.automation.SurfaceOrder { device, operator: false, command: .Mute { target: ll_strip(n), muted } }
 }

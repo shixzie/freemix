@@ -123,6 +123,7 @@ pub fn statistics_text(page: freemix.protocol.StatisticsPage) -> str {
             "sound.device_gaps" => "  times the sound device got nothing from its player; one hole can count twice",
             "surface.dropped_presses" => "  button presses of control surfaces that waited too long or were too many",
             "surface.dropped_pulls" => "  T-bar pulls that waited too long, or Preview had changed; pull again from the end",
+            "show.refused_presses" => "  presses not carried out because Preview or the show had changed while they waited",
             "texture.frames" => "  on-time frames in this 120-frame rehearsal",
             "texture.sustained" => "  layers that actually played together in rehearsal",
             "texture.estimate" => "  projected with one more layer from an already running reader",

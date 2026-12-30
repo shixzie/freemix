@@ -275,14 +275,12 @@ pub fn tick_control_in_place(
     let tick = advance_frame(mut core, frame, now_ms)
     if core.armed_beat.is_some() { tick_beat(mut core, mut tick, old) }
     observe_frame(mut core, tick)
+    show_early(mut core, mut tick)
     commit_playlist_boundary(mut core, mut tick)
     let has_cues = !core.journal_busy() && !freemix.engine.authority_show_view(core.engine).cues.is_empty()
     if has_cues || !core.cue_retries.lists.is_empty() || core.cue_retries.journal.is_some() {
         let retries = std.mem.replace(mut core.cue_retries, CueClockRetries {})
-        commit_cue_clock(mut core, mut tick, mut retries, { mut c, step =>
-            try submit_plan(mut c, cue_step_submission(step, .CueClock { list: step.list, frame: step.frame }),
-                cue_step_plan(step), step.now_ms)
-        })
+        commit_cue_clock(mut core, mut tick, mut retries, { mut c, step => send_cue_step(mut c, step) })
         core.cue_retries = move retries
     }
     commit_script_clock(mut core, mut tick)
@@ -900,6 +898,10 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result)
     let cause = trigger_cause(core, cmd, plan)
     let bars = held_bars(core)
+    let found = core.revision()
+    let stepped: Option<StepChanges> = if cmd.origin is .CueClock { .. } {
+        .Some(step_changes(freemix.engine.authority_show_view(core.engine), draft.prepared.draft_view()))
+    } else { .None }
     // Commit staged draft in memory.
     let committed = try {
         freemix.engine.commit(mut core.engine, move draft.prepared)?
@@ -915,6 +917,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
             )
         }
     }
+    if stepped is .Some(changes) { note_cue_step(mut core, found, changes.clone()) }
     // The show's own record of an earlier launch changes nothing on the show.
     let recorded = cmd.origin is .BeatLaunch(_)
     if !recorded && (core.armed_beat.is_some() || plan.launch.is_some()) { publish_beat(mut core, plan) }

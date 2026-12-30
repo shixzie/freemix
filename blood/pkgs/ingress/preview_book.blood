@@ -1,11 +1,11 @@
 namespace freemix.ingress
 
-// A take puts on air what stands on Preview. If it had to wait for the project's disk, somebody else can have changed
-// Preview meanwhile, and nobody has looked at that picture. So a take that waited goes to the show with the Preview it
+// A take puts on air what stands on Preview. If it had to wait for the project's disk, somebody else or a cue list can
+// have changed Preview meanwhile, and nobody has looked at that picture. So a take that waited goes to the show with the Preview it
 // was pressed for (`CallerContext.aimed`), and the show refuses it on another one. A take that did not wait has none.
 
 pub const PREVIEW_CHANGED_CODE: str = "preview_changed"
-pub const PREVIEW_CHANGED_WORDS: str = "Preview changed while this take waited for the project's disk; nothing was put on air, look and take again"
+pub const PREVIEW_CHANGED_WORDS: str = "Preview changed while this take waited; nothing was put on air. Look at Preview and press again"
 
 /// What stands on the mixes, as whoever pressed something knows it, with the changes that they made themselves since.
 /// A take on a Preview that is not known is not checked.
@@ -75,6 +75,12 @@ pub fn PreviewBook.take_over(mut book: PreviewBook, earlier: PreviewBook, keep: 
 /// The Preview of a mix, if the book knows it.
 pub fn PreviewBook.preview(book: PreviewBook, mix: u8) -> Option<freemix.protocol.WireSecondaryMixSource> {
     for row in book.rows { if row.mix == mix && row.preview_known { return row.preview } }
+    .None
+}
+
+/// The Program of a mix, if the book knows it.
+pub fn PreviewBook.program(book: PreviewBook, mix: u8) -> Option<freemix.protocol.WireSecondaryMixSource> {
+    for row in book.rows { if row.mix == mix && row.program_known { return row.program } }
     .None
 }
 

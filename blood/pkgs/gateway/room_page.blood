@@ -289,6 +289,7 @@ const NAMED=[t('Longest gap between frames, last minute','Mayor pausa entre foto
 t('Pictures are in time','Las im\u00e1genes salen a tiempo'),t('Pictures are too slow by','Las im\u00e1genes tardan de m\u00e1s'),t('Probably enough to take out','Probablemente basta con quitar'),t('Helps most to take out, but is not enough','Lo que m\u00e1s ayuda quitar, aunque no basta'),t('Half the frame rate would fit','Con la mitad de fotogramas por segundo cabr\u00eda'),
 t('Presses on control surfaces not carried out','Pulsaciones en superficies de control sin efecto'),
 t('T-bar pulls on control surfaces not carried out','Tirones de palanca en superficies de control sin efecto'),
+t('Presses refused because the show had just changed','Pulsaciones rechazadas porque el programa acababa de cambiar'),t('Not carried out:','No se hizo:'),
 t('Answers that held the show','Respuestas que retuvieron el programa'),
 t('Longest hold for an answer','Retenci\u00f3n m\u00e1s larga por una respuesta'),
 t('Busiest reporting GPU','GPU con mayor carga medida'),

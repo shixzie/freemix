@@ -163,10 +163,18 @@ pub fn ControlCore.land_journal(mut core: ControlCore, wait_ns: i64) needs { fre
             .Other => (),
         }
     }
+    if wait_ns == std.i64.MAX { force_early(mut core) }
 }
 
 priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>)
     needs { freemix.persistence.ProjectPersistence } {
+    if core.early.take() is .Some(taken) {
+        // The disk was faster than the show. Nothing of it may be seen before its picture.
+        let early = move taken
+        early.done = .Some(result.clone())
+        core.early = .Some(move early)
+        return
+    }
     core.appends += 1
     if core.deciding.take() is .Some(decision) {
         land_decision(mut core, decision, result)

@@ -37,6 +37,8 @@ pub struct ShowFacts {
     pub corrections: Vec<freemix.protocol.StatisticsRow> = []
     /// With a control surface: presses, and pulls of a T-bar, that came to nothing.
     pub surface: Option<(u64, u64)> = .None
+    /// Presses that were refused because the show had just changed: how many, and the sentence about the last ones.
+    pub refused: Vec<freemix.protocol.StatisticsRow> = []
 }
 
 /// Callers who get one answer and hold the show while the project's disk is slow.
@@ -388,6 +390,7 @@ priv fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.d
         out.push(stat_row("surface.dropped_presses", "count", .Value(presses)))
         out.push(stat_row("surface.dropped_pulls", "count", .Value(pulls)))
     }
+    for row in facts.refused { out.push(row.clone()) }
     // Under pressure omit whole volume groups before sound pairs and troubled pages.
     let host_limit = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(priority)
     for t in h.threads {

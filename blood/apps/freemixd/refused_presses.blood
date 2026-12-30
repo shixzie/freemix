@@ -1,0 +1,93 @@
+namespace freemixd_main
+
+// Presses that waited and were then refused because the show had changed meanwhile. A lighting desk or an OSC sender
+// shows its operator nothing of a refusal, so the statistics have a count and one sentence. See `EarlyPress`.
+
+/// Presses less than this apart share one notice.
+priv const PRESS_NOTICE_GAP_MS: u64 = 1_000
+/// How long the sentence stays after the last of them.
+priv const PRESS_NOTICE_MS: u64 = 60_000
+
+/// What had changed. `Queue`: a lighting desk's press that never got into the show's queue, because the show changed
+/// before it was read, another one of the desk was still waiting, or the queue or the disk was full.
+@derive(Copy, Eq, Show)
+pub enum PressMiss { Preview, Show, Queue }
+
+@derive(Eq, Show)
+pub struct RefusedPresses {
+    /// Since the daemon started.
+    count: u64 = 0
+    notice: Option<PressNotice> = .None
+}
+
+@derive(Eq, Show)
+pub struct PressNotice {
+    count: u64
+    /// `a lighting desk`, or None if there were several kinds.
+    sender: Option<str>
+    why: PressMiss
+    last_ms: u64
+}
+
+fn RefusedPresses.note(mut r: RefusedPresses, sender: str, why: PressMiss, now_ms: u64, count: u64 = 1) {
+    r.count += count
+    let next = PressNotice { count, sender: .Some(sender.clone()), why, last_ms: now_ms }
+    if r.notice is .Some(now) && now_ms.saturating_sub(now.last_ms) < PRESS_NOTICE_GAP_MS {
+        next.count += now.count
+        // The one that is true of all of them.
+        if now.why != why { next.why = if now.why == .Queue || why == .Queue { .Queue } else { .Show } }
+        if now.sender != next.sender { next.sender = .None }
+    }
+    r.notice = .Some(move next)
+}
+
+fn RefusedPresses.age(mut r: RefusedPresses, now_ms: u64) {
+    let old = r.notice is .Some(now) && now_ms.saturating_sub(now.last_ms) >= PRESS_NOTICE_MS
+    if old { r.notice = .None }
+}
+
+priv fn press_notice_words(n: PressNotice) -> str {
+    let who = if n.sender is .Some(name) { name.clone() } else { "several senders" }
+    let what = match n.why {
+        .Preview => "Preview had just changed",
+        .Show => "the show had just changed",
+        .Queue => "the show had just changed, another press was still waiting or no more commands were taken",
+    }
+    if n.count == 1 { return "a press from ${who} was not carried out because ${what}; look and press again" }
+    "${n.count} presses from ${who} were not carried out because ${what}; look and press again"
+}
+
+fn RefusedPresses.rows(r: RefusedPresses) -> Vec<freemix.protocol.StatisticsRow> {
+    let out: Vec<freemix.protocol.StatisticsRow> = []
+    if r.count == 0 { return out }
+    out.push(stat_row("show.refused_presses", "count", .Value(r.count)))
+    if r.notice is .Some(n) { out.push(stat_row("show.press_notice", "count", .Value(n.count), press_notice_words(n))) }
+    out
+}
+
+/// The kind of sender. Never an address or a name.
+priv fn press_sender(call: PeerCall) -> str {
+    let .Some(via) = call.caller.via else { return "an operator" }
+    match via {
+        .Vmix => "a vMix client",
+        .Osc => "an OSC sender",
+        // Both have one identity. The daemon itself gives the names of their commands.
+        .Surface => if call.command.id.starts_with("lighting:") { "a lighting desk" } else { "a control surface" },
+        .Script(_) | .Schedule | .Playlist | .Cue(_) | .Trigger(_) | .Feed(_) | .Playout | .Launch => "an automation",
+    }
+}
+
+/// The answer of a command that waited. Any other refusal has another reason, and its sender gets that.
+priv fn note_refused_press(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, call: PeerCall,
+    done: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
+    let .Ok(.Rejected { code, .. }) = done else { return }
+    let aimed = code == freemix.ingress.PREVIEW_CHANGED_CODE
+    let (missed, now_ms) = state.with { core =>
+        let missed: Option<bool> = if call.early is .Some(press) { core.press_missed(press, call.command.payload) } else { .None }
+        (missed, core.now_ms)
+    }
+    let press = missed.is_some() || call.command.payload is .Shortcut { operation: .Invoke { .. } } | .Cue { .. }
+    if !aimed && !(press && code == "revision_conflict") { return }
+    let preview = aimed || (missed ?? false)
+    media.with { mut live => live.refused.note(press_sender(call), if preview { PressMiss.Preview } else { PressMiss.Show }, now_ms) }
+}
