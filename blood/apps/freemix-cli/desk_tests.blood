@@ -230,6 +230,17 @@ priv fn DtState.snapshot(s: DtState) -> freemix.protocol.SnapshotMessage {
     move state
 }
 
+/// The snapshot, and the playlist record that follows it when it announces one.
+priv fn DtState.snapshot_lines(s: DtState) -> str {
+    let state = s.snapshot()
+    if !state.playlist_follows { return dt_line(.Snapshot(state)) }
+    let playlist = dt_line(.PlaylistState(freemix.protocol.PlaylistStateMessage {
+        revision: s.revision,
+        playlist: freemix.control.show_playlist_status(s.show),
+    }))
+    "${dt_line(.Snapshot(state))}${playlist}"
+}
+
 priv fn DtState.answer(mut s: DtState, line: str) -> str {
     let .Ok(message) = (try freemix.protocol.decode_client_line(line)) else { return "" }
     let muted = s.mute_after && !s.commands.is_empty()
@@ -244,8 +255,7 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
                 server: freemix.control.ControlConfig.default_server(), current_revision: s.revision, outcome: if known is .Some(error) { .Rejected { error: error.clone() } } else { .Snapshot { reason: .NoCursor } },
             }))
             if known.is_some() { return hi }
-            let state = s.snapshot()
-            "${hi}${dt_line(.Snapshot(state))}"
+            "${hi}${s.snapshot_lines()}"
         }
         .CueDeskRequest(req) => {
             if muted { return "" }
@@ -278,7 +288,7 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
                 .Ok(msg) => dt_line(.ListEdit(msg)), .Err(_) => dt_error(req.request_id, "unavailable"),
             }
         }
-        .SnapshotRequest(_) => dt_line(.Snapshot(s.snapshot())),
+        .SnapshotRequest(_) => s.snapshot_lines(),
         .IsoDeskRequest(req) => dt_line(.IsoDesk(s.iso_status(req.request_id))),
         .IsoControlRequest(req) => s.iso_control(req),
         .ScriptDeskRequest(req) => if muted { "" } else { { let server = s.server(); pt_scripts(mut s, server, req) } },

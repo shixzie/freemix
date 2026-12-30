@@ -2869,9 +2869,25 @@ msgctxt "cli.2b1c00139e9d"
 msgid "the old pairing. The daemon needs --capture-relay with a file that names a private folder in `sealed`."
 msgstr "الإقران القديم. يحتاج الخادم إلى --capture-relay مع ملف يسمي مجلدًا خاصًا في `sealed`."
 
-msgctxt "cli.6f60b5653a91"
-msgid "script:ID lets the session run and stop that one script, which it may not replace then."
-msgstr "يسمح script:ID للجلسة بتشغيل ذلك النص البرمجي وحده وإيقافه، ولا يجوز لها عندئذ استبداله."
+msgctxt "cli.92aa67e1b714"
+msgid "automation: may press every shortcut and fire every cue of the show, whatever they contain (a stream start too),"
+msgstr "‏automation: يجوز له ضغط كل اختصار وتشغيل كل cue في العرض، أيًا كان ما يحتوي (بما في ذلك بدء stream)،"
+
+msgctxt "cli.8255da8f65e1"
+msgid "except scripts: a script step runs only if the launch names it with script:ID."
+msgstr "باستثناء scripts: لا تُنفَّذ خطوة script إلا إذا سمّاها الإطلاق بـ script:ID."
+
+msgctxt "cli.6fa93732174d"
+msgid "What an agent changes needs the grant of each action that the show then does, at once, at a time, at an event or at a later press."
+msgstr "ما يغيّره الوكيل يحتاج إلى منح كل إجراء ينفذه العرض بعد ذلك، فورًا أو في وقت محدد أو عند حدث أو عند ضغطة لاحقة."
+
+msgctxt "cli.238eeb71536a"
+msgid "script:ID allows a number, whatever stands there: to run, stop, replace and remove that one script, also as another launch wrote it."
+msgstr "يسمح script:ID برقم، أيًا كان ما يقف فيه: لتشغيل ذلك النص البرمجي وحده وإيقافه واستبداله وإزالته، حتى كما كتبه إطلاق آخر."
+
+msgctxt "cli.bd77cd652543"
+msgid "history undoes and redoes anybody's edits, but brings back nothing that this launch could not save by itself."
+msgstr "‏history يتراجع عن تعديلات أي شخص ويعيدها، لكنه لا يعيد شيئًا لا يستطيع هذا الإطلاق حفظه بنفسه."
 
 msgctxt "cli.a5780fa02e9e"
 msgid "The file may also be in the WebAssembly text format; --wat FILE is the same option. script wat ID prints that text."

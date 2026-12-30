@@ -127,7 +127,7 @@ test "agent audio: every output that a ceiling method offers is one that it take
             }
         }
     }
-    assert tried == 15
+    assert tried == 25
 }
 
 test "agent audio: a missing, mistyped or out of range argument is refused by name" {

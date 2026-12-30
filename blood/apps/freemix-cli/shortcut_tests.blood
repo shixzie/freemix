@@ -31,7 +31,8 @@ test "shortcut control: the CLI saves, lists and rehearses shortcuts without pri
         assert run_cli(["shortcut-set", p.clone(), "4", "do", "preview:3", "cut", "to-black:9"]).exit_code == 0
         assert run_cli(["shortcut-run", p.clone(), "4"]).stdout.contains("program=input:3") && run_cli(["shortcuts", p.clone()]).stdout.contains("runs=preview,cut,to-black")
         assert run_cli(["shortcut-set", p.clone(), "4", "do", "from-black:9", "overlay-off:2"]).exit_code == 0
-        assert run_cli(["shortcut-run", p.clone(), "4"]).stderr.contains("already off")
+        let plain = run_cli(["shortcut-run", p.clone(), "4"])
+        assert plain.exit_code == 0 && plain.stderr == "" && plain.stdout.contains("Simulation only")
         for bad in ["preview", "overlay-off:0", "to-black:0", "from-black:3601"] { assert run_cli(["shortcut-set", p.clone(), "4", "do", bad.clone()]).exit_code != 0 }
         assert run_cli(["shortcut-set", p.clone(), "4", "do", "fade:4:12"]).exit_code == 0
         assert run_cli(["shortcut-add", p.clone(), "5", "Play", "do", "media:1:play"]).exit_code == 0

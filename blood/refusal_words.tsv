@@ -94,3 +94,4 @@ open	invalid_animation invalid_animation_change no_such_color no_such_grade too_
 open	capability_not_permitted	The Scripts page has a sentence for it in its link, not in its table (scripts_page_link.blood).
 open	trials_busy	The Scripts page shows the daemon's message for a trial.
 open	deadline_exceeded	The camera panel has a sentence for it; it reads the code of the refusal.
+open	take_not_under_way virtual_input	Not judged, because no page was followed for it: no table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word.

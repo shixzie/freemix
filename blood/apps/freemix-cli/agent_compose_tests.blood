@@ -95,7 +95,7 @@ test "agent compose: what a mix or an output shows, when the playlist starts and
     // Wiring without a route, a gate, an intercom channel on an output and a microphone out of its group all silence something.
     let route = r#""input":"2","channels":2,"channel":1,"side":"left""#
     acm_needs("edit", "mixer.set_patch", r#""input":"2","channels":2,"routes":[]"#, "audio")
-    acm_needs("edit", "mixer.route", "${route},\"gain_millidb\":0", "audio")
+    acm_needs("edit", "mixer.route", "${route},\"gain_millidb\":0,\"inverted\":false", "audio")
     acm_needs("edit", "mixer.unroute", route, "audio")
     acm_needs("edit", "mixer.reset_patch", r#""input":"2""#, "audio")
     acm_needs("edit", "dsp.setGate", r#""bus":"master","generation":"1","fingerprint":"1","enabled":true,"thresholdMillidb":0,"rangeMillidb":80000,"attackUs":1000,"holdUs":0,"releaseUs":100000"#, "audio")
@@ -240,7 +240,7 @@ priv fn acr_calls(grants: Vec<str>, more: str) -> str { ags_guard(grants, "sip.k
 
 test "agent compose: a key of the console needs the grant of its action, and none covers vMix functions" {
     let rows: [(str, str); 14] = [
-        ("cut", "switch"), ("take 3", "switch"), ("fade 30 preview", "switch"), ("preview 2", "switch"), ("overlay 1 selected", "switch"), ("level -1 master", "audio"), ("mute strip 2", "audio"),
+        ("cut", "switch"), ("take 3", "switch"), ("fade 30 preview", "switch"), ("preview 2", "switch"), ("overlay 1 selected", "switch"), ("level -1 master", "audio"), ("mute input 2", "audio"),
         ("shortcut 5", "automation"), ("camera left 300 2", "media"), ("camera store 2", "edit"), ("camera home 2", "media"), ("play 2", "media"), ("replay mark-in", "replay"), ("black 10", "switch"),
     ]
     for (does, grant) in rows {
@@ -253,12 +253,12 @@ test "agent compose: a key of the console needs the grant of its action, and non
 }
 
 test "agent compose: every call of a script needs the grant of the method that does the same" {
-    let rows: [(str, str); 32] = [
+    let rows: [(str, str); 36] = [
         ("preview", "switch"), ("cut", "switch"), ("transition", "switch"), ("stinger", "switch"), ("overlay", "switch"), ("overlay_off", "switch"), ("title_on", "switch"),
         ("title_text", "edit"), ("title_number", "edit"), ("title_add", "edit"), ("title_off", "switch"), ("ftb", "switch"), ("ftb_off", "switch"), ("playlist_start", "automation"),
         ("playlist_stop", "automation"), ("gain", "audio"), ("mute", "audio"), ("unmute", "audio"), ("record_start", "record"), ("record_stop", "record"), ("stream_start", "stream"),
         ("stream_stop", "stream"), ("play", "media"), ("pause", "media"), ("seek", "media"), ("restart", "media"), ("page_next", "media"), ("page_previous", "media"), ("page_first", "media"),
-        ("page_last", "media"), ("page_goto", "media"), ("clock", "clocks"),
+        ("page_last", "media"), ("page_goto", "media"), ("clock", "clocks"), ("overlay_cut", "switch"), ("overlay_off_cut", "switch"), ("title_on_cut", "switch"), ("title_off_cut", "switch"),
     ]
     let said: Vec<str> = []
     for (word, grant) in rows { said.push("${word} ${grant}") }

@@ -18,3 +18,12 @@ test "catalogs: the label and help of a generic picker are not a translation pai
     assert !all.any({ r => r.es == "Which entry wins?" || r.es == "Program or input." })
     assert all.any({ r => r.en == "Still source" && r.es == "Fuente de la captura" })
 }
+
+test "catalogs: an optional joined suffix leaves as its own part with the dictionary's words" {
+    let window = r##"fn build() { tool_line(mut line, "Shortcut ${row.id}   ·   Runs: ${run_title(row.run)}${if row.cuts { "   ·   Its overlay steps cut" } else { "" }}") }"##
+    let words = r##"fn studio_spanish() { let rows = [("Shortcut {id}", "Atajo {id}"), ("Runs: {value}", "Ejecuta: {value}"), ("Its overlay steps cut", "Sus pasos van al corte")] }"##
+    let all = scan_catalog("studio", [("window.blood", window), ("words.blood", words)])
+    assert !all.any({ row => row.en == "Runs: {value}{value2}" })
+    assert all.any({ row => row.place.starts_with("window.blood:") && row.en == "Runs: {value}" && row.es == "Ejecuta: {value}" })
+    assert all.any({ row => row.place.starts_with("window.blood:") && row.en == "Its overlay steps cut" && row.es == "Sus pasos van al corte" })
+}

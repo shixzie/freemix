@@ -182,6 +182,20 @@ priv fn scan_value_key(value: str) -> str {
     out
 }
 
+/// The optional joined suffix that an `if` chooses from two string literals,
+/// one empty and one that starts with the joined mark and has no value inside.
+priv fn scan_optional_join(hole: str) -> Option<str> {
+    if !hole.starts_with("if ") { return .None }
+    let words: Vec<str> = []
+    for t in scan_tokens(hole) {
+        if t.kind != .Text { continue }
+        if !t.text.is_empty() { words.push(t.text.clone()) }
+    }
+    if words.len() != 1 { return .None }
+    if words[0].starts_with(SCAN_JOIN) && !words[0].contains("$") { return .Some(words[0].clone()) }
+    .None
+}
+
 /// A source text as a pattern. `known` keeps the names of the values, so that
 /// the same value has one name in both languages.
 priv fn scan_pattern(raw: str, mut known: Vec<(str, str)>) -> Option<str> {
@@ -223,6 +237,12 @@ priv fn scan_pattern(raw: str, mut known: Vec<(str, str)>) -> Option<str> {
             let end = if braced { scan_hole_end(raw, i + 1) } else { i + 1 }
             if !braced { while end < raw.len() && catalog_slot_byte(raw.byte(end)) { end += 1 } }
             let value = scan_value_key((if braced { raw[i + 2..end - 1] } else { raw[i + 1..end] }).trim())
+            if braced && scan_optional_join(value) is .Some(suffix) {
+                out.push(suffix)
+                i = end
+                from = i
+                continue
+            }
             let name = ""
             for row in known { if row.0 == value { name = row.1.clone() } }
             if name.is_empty() {

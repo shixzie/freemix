@@ -205,6 +205,7 @@ priv fn aas_answer(path: str, sent: std.json.Value) -> std.json.Value fails { Ag
         "diagnostics.get" => aas_lap<AgentDiagnostics>(sent)?,
         "access.status" | "access.revoke" | "access.cancelPairing" => aas_lap<AgentWebAccess>(sent)?,
         "guests.list" => aas_lap<AgentGuests>(sent)?,
+        "guests.voices" => aas_lap<AgentVoices>(sent)?,
         "guests.admit" | "guests.allow" | "guests.remove" | "guests.say" => aas_lap<AgentGuestDone>(sent)?,
         "titles.preview" => aas_lap<AgentTitlePreview>(sent)?,
         "sip.list" | "sip.answer" | "sip.hold" | "sip.hangup" | "sip.dial" | "sip.press" | "sip.keys" | "sip.music" => aas_lap<AgentPhones>(sent)?,
