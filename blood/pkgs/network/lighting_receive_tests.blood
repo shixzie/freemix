@@ -102,7 +102,10 @@ test "vj lighting: a learn gesture consumes the coarse and fine turns without fi
 }
 
 priv fn learned_art(seq: u8, slots: [u8]) -> LightingPacket {
-    .Art(ArtDmx { physical: 1, sequence: seq, levels: DmxLevels { universe: 1, slots: slots.to_vec() } })
+    // Art-Net counts slots in pairs. The examples here name the channels they move; a pad slot stays still.
+    let full = slots.to_vec()
+    if full.len() % 2 != 0 { full.push(0u8) }
+    .Art(ArtDmx { physical: 1, sequence: seq, levels: DmxLevels { universe: 1, slots: full } })
 }
 
 test "vj lighting: controls learn one after another, and never a channel that another control has" {

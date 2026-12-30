@@ -1,7 +1,8 @@
 namespace freemix.script
 
 test "script input ids: every verb that takes an input takes an ID, and its line reads the same again" {
-    let lines = ["preview id 50", "cut id 50", "transition fade, 25, id 50", "stinger 1, 5, id 50", "overlay 2, id 50", "title_on id 50, 3",
+    let lines = ["preview id 50", "cut id 50", "transition fade, 25, id 50", "stinger 1, 5, id 50", "overlay 2, id 50", "overlay_cut 2, id 50",
+        "title_on id 50, 3", "title_on_cut id 50, 3", "title_off_cut id 50",
         "title_text id 50, 1, \"a\"", "title_number id 50, 1, 42", "title_add id 50, 1, -5", "title_off id 50", "gain id 50, -6000", "mute id 50",
         "unmute id 50", "play id 50", "pause id 50", "restart id 50", "seek id 50, 120", "page_next id 50", "page_previous id 50", "page_first id 50",
         "page_last id 50", "page_goto id 50, 4"]
