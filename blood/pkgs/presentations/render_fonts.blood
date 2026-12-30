@@ -51,6 +51,7 @@ pub fn font_room(files: str, settings: str, home: str) -> FontRoom needs { std.s
         if !path.starts_with("/") { continue }
         // The rules are for the place itself, wherever a link to it lies.
         let .Ok(whole) = (try std.sys.Fs.resolve(path)) else { continue }
+        if !((try std.sys.Fs.exists(whole)) is .Ok(true)) { continue }
         if freemix.confine.converter_sees(whole) { continue }
         let place = font_place(whole, real)
         if room.shown.contains(place) { continue }

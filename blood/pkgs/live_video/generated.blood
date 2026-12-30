@@ -27,8 +27,8 @@ priv fn take_generated(mut cache: Cache, c: Canvas, color: Option<[u8; 4]>) -> O
     .None
 }
 
-priv fn color_picture(mut cache: Cache, c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.types.RawVideo {
-    if take_generated(mut cache, c, .Some([r, g, b, a])) is .Some(kept) { return move kept.frame }
+priv fn color_picture(mut cache: Cache, c: Canvas, r: u8, g: u8, b: u8, a: u8, reuse: bool = true) -> freemix.types.RawVideo {
+    if reuse && take_generated(mut cache, c, .Some([r, g, b, a])) is .Some(kept) { return move kept.frame }
     solid(c, r, g, b, a)
 }
 

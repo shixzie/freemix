@@ -432,6 +432,16 @@ priv fn hold_write(h: X11Hold, mut c: freemix.io.X11Display) {
     if c.record(h.id) != paper { c.write_record(h.id, paper) }
 }
 
+/// A hold whose display is listed, but whose record this connection has not read yet.
+priv fn x11_unread(holds: [X11Hold], displays: [freemix.io.DisplayInfo]) -> bool {
+    for h in holds {
+        for d in displays {
+            if d.id == h.id && (!h.opened || !h.read) { return true }
+        }
+    }
+    false
+}
+
 /// The show is over: every display gets its mode back, if the server answers in time.
 priv fn x11_leave(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], mut tale: X11Tale)
     needs { X11Desk, freemix.devices.PipewireSys, std.sys.Clock, std.sys.Stdio } fails { X11Trouble } {
@@ -440,7 +450,8 @@ priv fn x11_leave(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Displ
     let until = std.sys.Clock.now() + X11_LEAVE_NS
     // Once more, also where it was refused during the show. Not what an earlier show had left: that had its one try.
     for i in 0..tale.holds.len() { if tale.holds[i].gift == .No { tale.holds[i].stuck = false } }
-    while c.stage == .Ready && (x11_owes(tale.holds) || c.keeping()) {
+    // A connection that ends while a fresh one is still reading the record has to finish that first.
+    while c.stage == .Ready && (x11_owes(tale.holds) || c.keeping() || x11_unread(tale.holds, c.displays)) {
         let now = std.sys.Clock.now()
         if now >= until { return }
         let _ = x11_modes(mut c, mut tale.holds, nobody, nothing, now, true)

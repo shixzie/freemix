@@ -368,7 +368,7 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
         s.attempts += 1
         s.reconnects += 1
         let until = now + ms * NS_PER_MS
-        if e == .Disconnected && !s.paused && ms > 0 && available(s, 1) {
+        if (e == .Disconnected || e == .Unreachable) && !s.paused && ms > 0 && available(s, 1) {
             s.stage = .Draining { until }
         } else {
             flush(mut s)

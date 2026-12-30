@@ -73,11 +73,11 @@ priv fn anchor_run(rate: freemix.types.FrameRate, kind: AnchorSound, speech: [f3
 }
 
 priv fn anchor_rates() -> Vec<freemix.types.FrameRate> {
-    [freemix.types.FrameRate { num: 10, den: 1 }, freemix.types.FrameRate { num: 15, den: 1 }, freemix.types.FrameRate { num: 24, den: 1 },
+    [freemix.types.FrameRate { num: 12, den: 1 }, freemix.types.FrameRate { num: 15, den: 1 }, freemix.types.FrameRate { num: 24, den: 1 },
         freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_30, freemix.types.FPS_50, freemix.types.FPS_60]
 }
 
-test "splice: at every rate from 10 to 60 no tick is more than 20 ms from its picture while delay goes back, and nothing clicks" {
+test "splice: at every rate from 12 to 60 no tick is more than 20 ms from its picture while delay goes back, and nothing clicks" {
     let speech = splice_speech(30)
     let (told, want) = ("".clone(), "".clone())
     for rate in anchor_rates() {

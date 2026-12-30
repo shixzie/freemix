@@ -136,8 +136,18 @@ test "name turn: what needs no judge goes to FFmpeg as it stands" {
         let specs = [named_spec("rtmp://127.0.0.1/app/key"), named_spec("srt://localhost:9000"), named_spec("tcp://127.0.0.1:5000"), named_spec("srt://[2001:db8::5]:9000"), move listener, url_spec("rtmp://live.test/app/key")]
         for spec in specs {
             let .Url(place) = spec.input else { assert false; return }
+            let listener = spec.srt_listener
             let id = Sources.open(spec)?
             wide_later(1)
+            if listener {
+                // A listener gets its deinterlacer at once, so FFmpeg is first asked which ones it has.
+                let ask = ScreenScript.running("ffmpeg")
+                assert ask > 0 && ScreenScript.args(ask).contains("-filters")
+                ScreenScript.send(ask, std.bytes.of_str(HAS_FILTERS))
+                ScreenScript.finish(ask, "", 0)
+                // The list is read, the child ends, the decoder starts, and its script is offered.
+                for _ in 0..4 { Sources.poll(0) }
+            }
             let script = ScreenScript.script(ScreenScript.running("ffmpeg"))
             assert ScreenScript.running(JUDGE) == 0 && script.contains("file '${place}'\n") && !script.contains("rtmp_tcurl")
             Sources.close(id)?

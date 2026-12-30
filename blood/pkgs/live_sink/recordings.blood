@@ -134,7 +134,7 @@ pub fn found_recordings(dirs: [str]) -> Vec<FoundRecording> needs { std.sys.Fs }
         let own: Vec<u64> = [i].to_vec()
         if seen[i].book is .Some(first) {
             for j in i + 1..seen.len() {
-                if seen[j].name == seen[i].name && seen[j].book is .Some(other) && other.origin == first.origin { own.push(j) }
+                if seen[j].name == seen[i].name && seen[j].book is .Some(other) && same_recording(first, other) { own.push(j) }
             }
         }
         for j in own { done.push(j) }
@@ -142,6 +142,19 @@ pub fn found_recordings(dirs: [str]) -> Vec<FoundRecording> needs { std.sys.Fs }
     }
     out.sort_by_key({ r => r.name.clone() })
     out
+}
+
+/// Whether two manifests of one name are mirrors of one recording. Two takes of that name on unrelated
+/// disks can share a number, as a lock file that was deleted can give its inode to another.
+priv fn same_recording(a: RecordBook, b: RecordBook) -> bool {
+    if a.origin != b.origin { return false }
+    if a.parts.is_empty() || b.parts.is_empty() { return true }
+    for x in a.parts {
+        for y in b.parts {
+            if x.directory == y.directory && x.number == y.number && x.video == y.video && x.audio == y.audio { return true }
+        }
+    }
+    false
 }
 
 priv fn describe_recording(seen: [SeenManifest], own: [u64], folders: [(str, Stamp)]) -> FoundRecording needs { std.sys.Fs } {

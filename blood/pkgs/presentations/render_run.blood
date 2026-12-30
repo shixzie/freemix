@@ -34,6 +34,7 @@ priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
 /// Whether `program` only starts a LibreOffice that lies where our filter lets no converter read: its own `soffice` has
 /// `soffice.bin` beside it.
 pub fn leads_elsewhere(program: str) -> bool needs { std.sys.Fs } {
+    if !is_program(program) { return false }
     let .Ok(whole) = (try std.sys.Fs.resolve(program)) else { return false }
     may_lead_elsewhere(whole) && !is_program(std.path.join(freemix.persistence.path_parent(whole), "soffice.bin"))
 }

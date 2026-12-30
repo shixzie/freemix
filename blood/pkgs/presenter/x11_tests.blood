@@ -279,7 +279,11 @@ priv fn XwServer.number(mut s: XwServer, name: str) -> u32 {
 
 /// What is written down about the display LEFT.
 priv fn XwServer.note(s: XwServer) -> Option<Vec<u8>> {
-    for row in s.notes { if s.names[(row.0 - 1_000).to_u64()] == "_FREEMIX_MODE:x11:LEFT" { return .Some(row.1.clone()) } }
+    for row in s.notes {
+        if row.0 < 1_000 { continue }
+        let at = (row.0 - 1_000).to_u64()
+        if at < s.names.len() && s.names[at] == "_FREEMIX_MODE:x11:LEFT" { return .Some(row.1.clone()) }
+    }
     .None
 }
 
@@ -1067,7 +1071,7 @@ priv fn xt_home(mut s: XwServer, place: u64) -> str
         turns = [1, 2, 1]
     }
     if place == 1 {
-        if !s.until(100, black) { return "the output on the other display" }
+        if !s.until(80, black) { return "the output on the other display" }
         if !(Presenter.status().outputs[0].state is .Active(b) && b.mode_note.is_none()) { return "the row of the other display" }
     }
     Presenter.shutdown()

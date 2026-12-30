@@ -342,13 +342,18 @@ priv fn scene_layer(
             return (spec, move f)
         }
     }
+    let pixels: Option<freemix.compositor.LayerPixels> = if visual.is_none() && !title {
+        .Some(scene_pixels(cache, c, show, project, sources, id, layer))
+    } else { .None }
+    // A layer that changes its picture keeps the cached generators for a layer that only shows them.
+    let reuse = match pixels { .Some(.Solid(_)) | .Some(.Bars { .. }) => true, _ => false }
     let f = match layer.source {
-        .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1)?
+        .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1, .None, reuse)?
         .Scene { id: child } => scene_picture(mut cache, c, show, project, sources, child, depth + 1)?
     }
     if visual is .Some(n) { present_visual(mut cache.visuals[n], mut f) }
     else if title { spec.content = cache.titles.picture_key }
-    else { spec.pixels = scene_pixels(cache, c, show, project, sources, id, layer) }
+    else if pixels is .Some(shown) { spec.pixels = shown }
     if layer.key is .None && layer.matte is .None && layer.effects.is_empty() {
         spec.crop = crop_rect(area, layer)?
         spec.mask = mask_rect(area, layer)

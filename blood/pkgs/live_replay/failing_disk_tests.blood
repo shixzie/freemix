@@ -64,6 +64,16 @@ priv layer BadSecondDisk: std.sys.Fs needs { std.sys.Fs } {
         } }
         move fd
     }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let file = fd.borrow().raw_fd()
+        let text = path.to_str() ?? ""
+        there.with { mut x => {
+            x.retain { n => n != file }
+            if text.starts_with("/two/") { x.push(file) }
+        } }
+        move fd
+    }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let file = fd.borrow().raw_fd()
         if (there.with { x => x.contains(file) }) { fail std.sys.io(.Denied, "/two") }

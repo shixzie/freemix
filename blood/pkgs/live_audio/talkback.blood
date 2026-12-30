@@ -147,6 +147,8 @@ priv struct ReturnLine {
     heard: Vec<f32> = []
     gate: freemix.true_peak.OutputGate = freemix.true_peak.empty_output_gate()
     length: u64 = 0
+    /// Whether the show had a ceiling for this line in the last tick.
+    ceiling_on: bool = false
     fault: Option<ReturnFault> = .None
     talking: bool = false
     /// Replaced by another line of the same connection: only its source, for the one tick in which that one fades in.
@@ -606,7 +608,7 @@ priv fn finish_return(mut line: ReturnLine, a: LiveAudio, talk: [TalkBlock], oth
     line.taps.retain { t => t.level != 0.0 || routes.contains(t.talker) }
     let limited = !line.gate.passes()
     // The limiter has to see the peaks, and so has whoever carries the line.
-    guard_ears(mut line.samples[0..n], limited)
+    guard_ears(mut line.samples[0..n], limited && line.ceiling_on)
     line.heard.clear()
     if limited {
         for i in 0..n { line.heard.push(line.samples[i]) }
@@ -620,7 +622,9 @@ priv fn finish_return(mut line: ReturnLine, a: LiveAudio, talk: [TalkBlock], oth
 priv fn limit_lines(mut r: Returns, show: freemix.engine.ShowState) {
     for line in mut r.lines {
         if line.leaving { continue }
-        line.gate.set_ceiling(if line.plan.ceiling is .Some(kind) { freemix.model.ceiling_of(show.output_ceilings, kind, 0) } else { .None })
+        let ceiling: Option<i64> = if line.plan.ceiling is .Some(kind) { freemix.model.ceiling_of(show.output_ceilings, kind, 0) } else { .None }
+        line.ceiling_on = ceiling.is_some()
+        line.gate.set_ceiling(ceiling)
     }
 }
 

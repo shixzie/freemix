@@ -218,8 +218,9 @@ test "silent stream: a real one plays from a file server and from a playlist, an
         defer { std.sys.Net.close_quiet(move listener) }
         std.sys.Net.set_nonblocking(listener, true)?
         for (name, mute) in [("mute.ts", true), ("mute.m3u8", true), ("loud.ts", false)] {
+            // The file arrives all at once: enough held pictures to outlast the opening ticks and still play.
             let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/${name}"),
-                video: .Some(SMALL), audio: true, retries: 0 })?
+                video: .Some(SMALL), audio: true, retries: 0, buffer_frames: 60 })?
             let (asked, images, loud, wrong) = (0u64, 0u64, 0u64, 0u64)
             let silent = false
             let end = "none".clone()

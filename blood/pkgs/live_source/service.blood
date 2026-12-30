@@ -226,8 +226,9 @@ priv fn status_of(s: Source) -> SourceStatus {
     let state = state_of(s)
     let more = if has_video(s) { ready_frames(s) > 0 } else { held(s) > 0 }
     let ready = tick_ready(s) || (s.stage == .Stopped && more)
+    // A lost connection that still plays what it buffered is recovering, though its read ticks play.
     if s.paused && (more || s.stage != .Stopped) { state = .Paused }
-    else if ready { state = .Playing }
+    else if ready && !(s.stage is .Draining { .. }) { state = .Playing }
     SourceStatus {
         video_decoder: s.decoder, hardware_failed: s.hardware_failed,
         id: s.id, state, paused: s.paused, generation: s.generation, clip: at.clip, position_ms: at.base_ms,
