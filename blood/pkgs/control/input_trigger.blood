@@ -79,6 +79,8 @@ priv struct InputTriggerRow {
     window: u64 = 0
     hits: u64 = 0
     stopped: bool = false
+    /// Items of a media list that ended without the time it waits for, since it was armed.
+    missed: u32 = 0
 }
 
 pub struct InputTriggers {
@@ -92,6 +94,8 @@ pub struct InputTriggers {
     priv echo: TriggerEcho = TriggerEcho {}
     /// The action whose append is under way.
     priv sent: Option<InputTriggerSent> = .None
+    /// For the log: the first item that each rule missed.
+    priv missed: Vec<str> = []
 }
 
 priv struct InputTriggerSent {
@@ -199,6 +203,8 @@ priv fn commit_input_triggers(mut core: ControlCore, mut tick: freemix.engine.Fr
     let triggers = std.mem.replace(mut core.input_triggers, InputTriggers.off())
     settle_sent_trigger(mut core, mut triggers, mut tick)
     triggers.ingest(core.input_watch.drain(), core.now_frame)
+    for detail in triggers.missed { tick.diagnostics.push(.RefusedWork { frame: core.now_frame, detail: detail.clone() }) }
+    triggers.missed.clear()
     if core.journal_busy() || triggers.sent.is_some() {
         core.input_triggers = move triggers
         return
@@ -271,6 +277,15 @@ priv fn InputTriggers.take_signals(mut triggers: InputTriggers, signals: Vec<fre
         match signal {
             .Reset => { let _ = triggers.cancel(.None, now) },
             .Ended { rule } => { let _ = triggers.cancel(.Some(rule), now) },
+            .Missed { rule, input, item, known } => for at in 0..triggers.rows.len() {
+                if triggers.rows[at].rule.id != rule { continue }
+                triggers.rows[at].missed = triggers.rows[at].missed.saturating_add(1)
+                if triggers.rows[at].missed == 1 {
+                    let why = if known { "the item is too short for its time" } else { "nobody knows how long the item is" }
+                    triggers.missed.push("input trigger ${rule} did not act in item ${item} of input ${input.value}: ${why}. The Triggers page counts the next ones")
+                }
+                break
+            },
             .Hit { rule, input, generation, frame, depth: cause, cue } => for at in 0..triggers.rows.len() {
                 if triggers.rows[at].rule.id != rule { continue }
                 if triggers.accept(at, input, generation, frame, now, std.num.max(depth, cause), cue) is .Some(outcome) { triggers.note(rule, now, outcome) }

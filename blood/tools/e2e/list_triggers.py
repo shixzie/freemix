@@ -52,7 +52,9 @@ def build():
     rules = WORK + "/rules.json"
     with open(rules, "w") as f:
         json.dump({"rules": [{"id": 1, "input": LIST, "event": {"PlaybackTime": {"frames": AWAY}}, "shortcut": 1},
-                             {"id": 2, "input": LIST, "event": {"PlaybackRemaining": {"frames": BACK}}, "shortcut": 2}]}, f)
+                             {"id": 2, "input": LIST, "event": {"PlaybackRemaining": {"frames": BACK}}, "shortcut": 2},
+                             # Longer than every item, so its time never comes.
+                             {"id": 3, "input": LIST, "event": {"PlaybackRemaining": {"frames": 200}}, "shortcut": 1}]}, f)
     return bundle, rules
 
 
@@ -120,6 +122,9 @@ def main():
     d.p.terminate()
     check("the daemon ends", d.p.wait(40) == 0, d.p.returncode)
     judge(read_pictures(whole_film(d.record)))
+    with open(d.log) as f:
+        silent = [line.strip() for line in f if "did not act in item" in line]
+    check("the log names the rule that stayed silent, once and with the item", len(silent) == 1 and "input trigger 3 did not act in item 1 of input %d: the item is too short" % LIST in silent[0], silent)
 
 
 try:

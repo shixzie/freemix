@@ -246,3 +246,49 @@ test "input trigger list: a late shortcut that only moves the list is not worth 
     show.shortcuts[1].action = .Actions { actions: [.Media { input: .Fixed { input: freemix.switcher.input(3) }, operation: .Next }] }
     assert !shortcut_left_to_list(show, 2, late)
 }
+
+/// The rules that missed the item that has just ended, each with the item and whether its length was known.
+priv fn tli_missed(mut watch: InputTriggerWatch) -> Vec<(u64, u32, bool)> {
+    let out: Vec<(u64, u32, bool)> = []
+    for signal in watch.drain() { if signal is .Missed { rule, item, known, .. } { out.push((rule, item, known)) } }
+    out
+}
+
+/// Plays the active item to `last`, and the list goes on by itself. Returns what `tli_missed` does.
+priv fn tli_through(mut watch: InputTriggerWatch, mut show: ShowState, last: u64, duration_ms: Option<u64>) -> Vec<(u64, u32, bool)> {
+    let _ = tli_play(mut watch, mut show, 0, last, duration_ms)
+    let events: Vec<EngineEvent> = []
+    let from = show.media_lists[0].list.active
+    assert apply_media_control(mut show, input5(), .Advance { from }, mut events).is_ok()
+    watch.observe(show, events, show.current_frame)
+    tli_missed(mut watch)
+}
+
+test "input trigger list: an item that ends without a rule's time is told, and one that an operator leaves is not" {
+    let show = tli_show()
+    show.media_lists[0].list.options.auto_next = true
+    show.media_lists[0].list.options.loop_list = true
+    // Three frames from the start, two before the end.
+    let watch = tli_watch(show, tli_marks())
+    let first = show.media_lists[0].list.active
+    assert tli_through(mut watch, mut show, 9, .Some(333)).is_empty()
+    let second = show.media_lists[0].list.active
+    assert second != first && tli_through(mut watch, mut show, 9, .None) == [(2, second, false)]
+    // Two frames long: no more than two were ever left, and the third never came.
+    let third = show.media_lists[0].list.active
+    assert tli_through(mut watch, mut show, 1, .Some(66)) == [(1, third, true), (2, third, true)]
+    // The operator goes on at the same place.
+    let _ = tli_play(mut watch, mut show, 0, 1, .Some(66))
+    let events: Vec<EngineEvent> = []
+    assert apply_media_control(mut show, input5(), .Next, mut events).is_ok()
+    watch.observe(show, events, show.current_frame)
+    assert tli_missed(mut watch).is_empty()
+    // The end of the whole list, once.
+    let last = show.media_lists[0].list.active
+    let _ = tli_play(mut watch, mut show, 0, 1, .Some(66))
+    show.media_lists[0].ended = true
+    watch.observe_media(show, 2)
+    assert tli_missed(mut watch) == [(1, last, true), (2, last, true)]
+    watch.observe_media(show, 3)
+    assert tli_missed(mut watch).is_empty()
+}

@@ -217,3 +217,106 @@ test "trigger board: after an edit of the list its rows are read again, though i
         assert r.port.data.blends == [15, 15, 15]
     }
 }
+
+test "trigger board: a rule says in how many items it cannot fire because they are too short" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
+        // 25 frames a second: a list with items of 100, 50, 49 and 500 frames and one that nobody has measured.
+        let rules: Vec<freemix.protocol.TriggerEditRule> = [tbt_rule(1), freemix.protocol.TriggerEditRule { rule: 2, event: .PlaybackRemaining { frames: 50 }, shortcut: 3 },
+            freemix.protocol.TriggerEditRule { rule: 3, event: .PlaybackTime { frames: 50 }, shortcut: 3 }]
+        let r = tblt_new(rules)
+        tblt_pass(mut r)?
+        td_hello(.Operator)?
+        let _ = tblt_serve(mut r)?
+        let rows = lbt_rows([1, 2, 3, 4, 5])
+        for (i, ms) in [(0u64, 4_000u64), (1, 2_000), (2, 1_960)] { rows[i].played_ms = .Some(ms) }
+        rows[4].played_ms = .None
+        for row in mut rows { row.uri = .None }
+        let sheet = lbt_sheet(rows)
+        sheet.input = 2
+        sheet.unknown = 1
+        tllt_reply(r.link.list.id, .Items { sheet })?
+        tblt_pass(mut r)?
+        assert r.port.data.lengths == [100, 50, 49, 500] && r.port.data.endless == 1
+        let said = r.sheet.rows.map { row => tb_run_text(r.port.data, row) }
+        // An item of exactly 50 frames is too short for 50 before its end, and may reach 50 from its start.
+        assert !said[0].en.contains("skips") && said[1].en.ends_with("skips 3 items") && said[1].es.ends_with("omite 3 elementos") && said[2].en.ends_with("skips 1 item")
+        assert tb_arming_text(r.port.state, r.port.data).en == "Rule 2 cannot fire in 3 items: too short, or their length is not known."
+        // Another input has other items.
+        trigger_board_link_job(mut r.link, .Focus { input: 5 }, r.now)
+        assert trigger_board_link_frame(r.link).data.lengths.is_empty()
+    }
+}
+
+test "trigger board: the line above the rules names the first one that some item is too short for" {
+    let rules: Vec<freemix.protocol.TriggerEditRule> = [freemix.protocol.TriggerEditRule { rule: 1, event: .PlaybackTime { frames: 60 }, shortcut: 3 },
+        freemix.protocol.TriggerEditRule { rule: 2, event: .PlaybackRemaining { frames: 80 }, shortcut: 3 }]
+    let sheet = tbt_sheet(rules, true)
+    let data = tbt_data(.Admin, sheet)
+    let s = tbt_state(data)
+    data.lengths = [100, 60]
+    let one = tb_arming_text(s, data)
+    assert one.en == "2 ARMED. Rule 2 cannot fire in 1 item: it is too short." && one.es == "2 ARMADAS. La regla 2 no puede actuar en 1 elemento: es demasiado corto."
+    data.lengths = [100, 60, 59, 10]
+    assert tb_arming_text(s, data).en == "2 ARMED. Rule 1 cannot fire in 2 items: they are too short."
+    assert tb_short(data, sheet.rows[0]) == 2 && tb_short(data, sheet.rows[1]) == 3
+    // One that is switched off skips nothing, and long items leave the line as it was.
+    rules[0].enabled = false
+    assert tb_short(data, tbt_sheet(rules).rows[0]) == 0
+    data.lengths = [100, 81]
+    assert tb_arming_text(s, data) == tb_arm_text(s)
+}
+
+test "trigger board: a rule that stayed silent on air says how often" {
+    let sheet = tbt_sheet([freemix.protocol.TriggerEditRule { rule: 1, event: .PlaybackRemaining { frames: 50 }, shortcut: 3 }], true)
+    let data = tbt_data(.Operator, sheet)
+    data.lengths = [40, 500]
+    assert !tb_run_text(data, sheet.rows[0]).en.contains("NOT")
+    sheet.rows[0].missed = .Some(1)
+    assert tb_run_text(data, sheet.rows[0]).en.ends_with("skips 1 item   ·   did NOT fire 1 time")
+    // The item is gone from the list, and what happened stays.
+    data.lengths = [500]
+    sheet.rows[0].missed = .Some(3)
+    let said = tb_run_text(data, sheet.rows[0])
+    assert said.en.ends_with("Lower third   ·   did NOT fire 3 times") && said.es.ends_with("NO actuó 3 veces")
+}
+
+test "trigger board: a rule that only counts from the start asks for the list too" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
+        let r = tblt_new([freemix.protocol.TriggerEditRule { rule: 1, event: .PlaybackTime { frames: 600 }, shortcut: 3 }])
+        tblt_pass(mut r)?
+        td_hello(.Operator)?
+        let _ = tblt_serve(mut r)?
+        assert !r.link.list.id.is_empty()
+        let sheet = lbt_sheet(lbt_rows([1, 2]))
+        sheet.input = 2
+        for row in mut sheet.rows { row.uri = .None }
+        tllt_reply(r.link.list.id, .Items { sheet })?
+        tblt_pass(mut r)?
+        // Two items of 500 frames.
+        assert tb_run_text(r.port.data, r.sheet.rows[0]).en.ends_with("skips 2 items")
+    }
+}
+
+test "trigger board: a missed item moves its number and neither the page of rules nor a first press" {
+    let rules: Vec<freemix.protocol.TriggerEditRule> = []
+    for id in 1..=9u64 { rules.push(freemix.protocol.TriggerEditRule { rule: id, event: .PlaybackRemaining { frames: 50 }, shortcut: 3 }) }
+    let sheet = tbt_sheet(rules, true)
+    let data = tbt_data(.Admin, sheet)
+    let s = tbt_state(data)
+    // Eight rules on a page: the ninth is alone on the second, and the chosen one is on the first.
+    assert tbt_press(mut s, data, TB_NEXT).is_none() && s.page == 1 && s.rule == 1
+    assert tbt_press(mut s, data, TB_REMOVE).is_none() && s.again == TB_REMOVE
+    sheet.rows[8].missed = .Some(1)
+    let later = tbt_data(.Admin, sheet)
+    tb_sync(mut s, later, 2_000)
+    assert s.page == 1 && s.rule == 1 && s.again == TB_REMOVE
+    assert tb_rows_shown(s).len() == 1 && tb_run_text(later, tb_rows_shown(s)[0]).en.contains("did NOT fire 1 time")
+    // The second press counts as the second.
+    assert tbt_command(tbt_press(mut s, later, TB_REMOVE)) is .Some(gone) && gone.operation is .Remove { rule: 1 }
+    // An edit still turns the page to the chosen rule.
+    let fresh = tbt_state(data)
+    assert tbt_press(mut fresh, data, TB_NEXT).is_none() && fresh.page == 1
+    rules[8].delay_frames = 5
+    tb_sync(mut fresh, tbt_data(.Admin, tbt_sheet(rules, true), 6), 2_000)
+    assert fresh.page == 0
+}

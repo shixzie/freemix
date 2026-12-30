@@ -281,6 +281,11 @@ priv fn launched_triggers(core: ControlCore, grants: TriggerGrants) -> Vec<u64> 
 
 priv fn trigger_stopped(core: ControlCore, rule: u64) -> bool { core.input_triggers.rows.any { row => row.rule.id == rule && row.stopped } }
 
+priv fn trigger_missed(core: ControlCore, rule: u64) -> Option<u32> {
+    for row in core.input_triggers.rows { if row.rule.id == rule && row.missed != 0 { return .Some(row.missed) } }
+    .None
+}
+
 /// Arms all enabled rules of an input or none. The caller has read exactly
 /// this revision, so nobody changed what a shortcut does in between. Doing it
 /// again changes nothing, except that a stopped rule starts afresh.
@@ -333,7 +338,8 @@ priv fn trigger_sheet(core: ControlCore, grants: TriggerGrants, rows: Vec<freemi
         let state: freemix.protocol.TriggerEditState = if !rule.enabled { .Disabled }
             else if !grants.holds(rule) { .Held }
             else if trigger_stopped(core, rule.id) { .Stopped } else { .Armed }
-        out.push(freemix.protocol.TriggerEditRow { rule: trigger_wire_rule(rule), state, issue: trigger_arm_issue(show, launched, rule) })
+        out.push(freemix.protocol.TriggerEditRow { rule: trigger_wire_rule(rule), state, issue: trigger_arm_issue(show, launched, rule),
+            missed: if state is .Armed | .Stopped { trigger_missed(core, rule.id) } else { .None } })
     }
     .Sheet { sheet: freemix.protocol.TriggerEditSheet {
         input: input.value, generation: show.inputs[at].generation, fingerprint: trigger_rows_fingerprint(rules),

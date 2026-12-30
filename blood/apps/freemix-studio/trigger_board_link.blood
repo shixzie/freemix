@@ -92,6 +92,8 @@ priv struct TbLink {
     resync: bool = false
     synced_at: u64 = 0
     inputs: Vec<(u64, str)> = []
+    // Of the snapshot. The rules count in frames of the show.
+    rate: freemix.types.FrameRate = freemix.types.FPS_25
     // As the snapshot has them, to apply their events to.
     entries: Vec<freemix.protocol.ShortcutEntry> = []
     entry_count: u16 = 0
@@ -485,6 +487,7 @@ priv fn tbl_accept(mut s: TbLink, line: str, now_ms: u64) needs { freemix.client
                 let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
                 if !known || s.revision != snapshot.revision { return tbl_offline(mut s, tb_text("Unexpected show state.", "Estado inesperado del proyecto."), now_ms) }
                 s.inputs = snapshot.inputs.map { row => (row.input.value, row.name.clone()) }
+                s.rate = snapshot.frame_rate
                 s.entries = snapshot.shortcuts.clone()
                 s.entry_count = snapshot.shortcut_count
                 s.phase = .Live
@@ -698,7 +701,8 @@ priv fn trigger_board_link_frame(s: TbLink) -> TbFrame {
     TbFrame {
         data: TbData { online: live, epoch: s.epoch, role: if s.phase == .Greeting && !live { .None } else { s.role }, problem: s.problem.clone(),
             current: s.phase == .Live && !s.resync && !s.stale, stamp: s.stamp, server: s.server.clone(), inputs: s.inputs.clone(), shortcuts,
-            unnamed: s.entries.is_empty() && s.entry_count != 0, overview: s.overview.clone(), view, gone: s.gone, endless: tbl_endless(s), blends: tbl_blends(s) },
+            unnamed: s.entries.is_empty() && s.entry_count != 0, overview: s.overview.clone(), view, gone: s.gone, endless: tbl_endless(s), lengths: tbl_lengths(s),
+            blends: tbl_blends(s) },
         answers: s.answers.clone(),
     }
 }
