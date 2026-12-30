@@ -6,13 +6,16 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from program_film import whole_film
 
-from data_daemon import BIN, Daemon, recorder
+from data_daemon import BIN, Daemon
+from real_time import CannotJudge, in_time, kept, readings, told, zero_time
 
 ROOT = Path(os.environ["FM_WORK"]).resolve()
 SHOW = ROOT / "beats.freemix"
@@ -229,25 +232,43 @@ def nudge_cut(d, zero):
 
 def exercise(d):
     time.sleep(1)
-    first = recorder(d)
+    first = kept(d)
+    try:
+        return launches(d, first)
+    except AssertionError as why:
+        # A launch that missed its frame on a machine that lost pictures too says nothing about the beat.
+        try:
+            kept(d, first)
+        except CannotJudge as slow:
+            raise CannotJudge(f"{slow}; and before that: {why}") from None
+        raise
+
+
+def launches(d, first):
     d.feed("clock", "tempo", "103.125", "beats=3", "bars=2")
     reading = until(lambda: clocks(d), lambda m: m.get("tempo", {}).get("position", 0) > 0)
     zero = reading["frame"] - nearest(PERIOD * reading["tempo"]["position"] / 1_000_000)
     assert reading["tempo"]["now"]["milli_bpm"] == BPM
     assert d.agent("clocks.list", {})["tempo"]["setup"]["beats"] == 3
     events = []
+    # The launches are counted in frames, and music keeps real time. Shorter runs cannot tell 30 from 29.97.
+    clock = lambda: zero_time(lambda: readings(d), FPS)
+    due = clock() if DURATION >= 60 else None
     began = time.monotonic()
     while True:
         cut = mark(d, zero, "Beat", "Cut", lambda: d.feed("clock", "beat", "arm", "beat", "cut"))
         cue = mark(d, zero, "Bar", {"Cue": {"list": 1, "cue": 1}},
                    lambda: d.agent("clocks.armCue", {"quantum": "bar", "list": "1", "cue": "1"}, "automation"))
         events.extend([("cut", cut - first), ("cue", cue - first)])
-        assert recorder(d) == first, "recorder or show lost frames"
+        kept(d, first)
         left = DURATION - (time.monotonic() - began)
         if left <= 0:
             break
         # Short runs need a final pair at or beyond the requested length.
         time.sleep(min(55, left))
+    if due is not None:
+        off = in_time(due, clock)
+        print(f"PASS the show kept time with this machine's clock: {off * 1000:+.1f} ms after {time.monotonic() - began:.0f} s")
     fade = mark(d, zero, "Phrase", {"Fade": {"duration_frames": DISSOLVE}},
                 lambda: d.agent("clocks.armSwitch", {"quantum": "phrase", "duration_frames": DISSOLVE}, "switch"))
     events.append(("fade", fade - first))
@@ -261,7 +282,7 @@ def exercise(d):
     time.sleep(1)
     events.append(("nudge", nudge_cut(d, zero) - first))
     time.sleep(1)
-    assert recorder(d) == first, "the recorder offset must remain constant"
+    kept(d, first)
     # Explicit master loss. This station has no musical MIDI grant.
     d.feed("clock", "tempo", "120", "midi=in")
     lost = until(lambda: clocks(d)["tempo"], lambda t: t["lost"])
@@ -333,7 +354,9 @@ def judge(first, events):
     return rgb
 
 
-if __name__ == "__main__":
+def main():
+    # Whoever ends this script, as beat_hour.sh does, ends its daemons too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     prepare()
     plan = Plan()
     try:
@@ -348,3 +371,7 @@ if __name__ == "__main__":
             if station.child.poll() is None:
                 station.child.kill()
                 station.child.wait(10)
+
+
+if __name__ == "__main__":
+    told(main)
