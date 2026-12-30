@@ -203,7 +203,19 @@ test "x11 seat: without a usable DISPLAY the reason is named" {
 
 // ---- A small X server. The test's own task is both the show and this server.
 
-priv struct XwMonitor { name: str, x: i64, y: i64, width: u64, height: u64 }
+priv struct XwMonitor {
+    name: str
+    x: i64
+    y: i64
+    width: u64
+    height: u64
+    /// What is said about the cable of its one output: 0 in, 1 out. None for a monitor without an output.
+    cable: Option<u8> = .None
+    /// Told as long as the cable is in.
+    edid: Vec<u8> = []
+    /// The same about the cable of its second output, if it has one.
+    second: Option<u8> = .None
+}
 priv struct XwWindow { id: u32, x: i64, y: i64, width: u64, height: u64, shown: bool, pixels: Vec<u8> }
 
 priv struct XwServer {
@@ -213,6 +225,9 @@ priv struct XwServer {
     outbox: Vec<u8> = []
     greeted: bool = false
     sequence: u64 = 0
+    /// How often the monitors were asked for in full, and windows were made.
+    readings: u64 = 0
+    made: u64 = 0
     monitors: Vec<XwMonitor> = []
     windows: Vec<XwWindow> = []
     /// A window came to another place with a picture in it.
@@ -221,6 +236,22 @@ priv struct XwServer {
     raises: u64 = 0
     /// Leaves the question behind a picture, and all that follows it, for later.
     hold: bool = false
+}
+
+/// One of a maker that numbers its monitors, with a model name.
+priv fn xw_edid(serial: u8) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(128, 0u8)
+    for i in 1..7u64 { b[i] = 255 }
+    b[8] = 0x10
+    b[9] = 0xac
+    b[12] = serial
+    b[57] = 0xfc
+    // WALL and the end of the text.
+    for (i, letter) in [(59u64, 87u8), (60, 65), (61, 76), (62, 76), (63, 10)] { b[i] = letter }
+    let sum = 0u64
+    for v in b { sum += v.to_u64() }
+    b[127] = ((256 - sum % 256) % 256).to_u8()
+    b
 }
 
 priv fn xw_greeting() -> Vec<u8> {
@@ -325,21 +356,33 @@ priv fn XwServer.request(mut s: XwServer, b: [u8]) {
         },
         140 => match b[1] {
             0 => s.reply(0, [1, 5], []),
-            25 => s.reply(0, [1, 1, 0, 0], []),
+            25 => { s.readings += 1; s.reply(0, [1, 1, 0, 0], []) },
+            9 => {
+                let cable = if id >= 500 { s.monitors[(id - 500).to_u64()].second } else { s.monitors[(id - 400).to_u64()].cable }
+                s.reply(0, [1, 0, 0, 0, (cable ?? 0).to_u32()], [])
+            },
+            15 => {
+                let row = (id - 400).to_u64()
+                let edid = if s.monitors[row].cable == .Some(0) { s.monitors[row].edid.clone() } else { [] }
+                if edid.is_empty() { s.reply(0, [], []) } else { s.reply(8, [19, 0, 128], edid) }
+            },
             42 => {
                 let data: Vec<u8> = []
                 for i in 0..s.monitors.len() {
                     data.push_u32_le(300 + i.to_u32())
-                    data.push_u32_le(0)
+                    data.push_u32_le((if s.monitors[i].cable.is_some() { 1u32 << 16 } else { 0 }) + (if s.monitors[i].second.is_some() { 1u32 << 16 } else { 0 }))
                     for v in [s.monitors[i].x.to_u64(), s.monitors[i].y.to_u64(), s.monitors[i].width, s.monitors[i].height] { data.push_u16_le(v.to_u16()) }
                     data.push_u32_le(0)
                     data.push_u32_le(0)
+                    if s.monitors[i].cable.is_some() { data.push_u32_le(400 + i.to_u32()) }
+                    if s.monitors[i].second.is_some() { data.push_u32_le(500 + i.to_u32()) }
                 }
                 s.reply(0, [1, s.monitors.len().to_u32(), 0], data)
             },
             _ => (),
         },
         1 => {
+            s.made += 1
             let (width, height) = (std.bytes.load_u16_le(b, 16).to_u64(), std.bytes.load_u16_le(b, 18).to_u64())
             s.windows.push(XwWindow { id, x: xw_signed(std.bytes.load_u16_le(b, 12)), y: xw_signed(std.bytes.load_u16_le(b, 14)), width, height,
                 shown: false, pixels: Vec.zeroed_u8(width * height * 4) })
@@ -499,6 +542,88 @@ priv fn xt_follow(mut s: XwServer) -> str
     ""
 }
 
+/// The desktop leaves an output on whose cable is out, at the start and in the middle of the show.
+priv fn xt_cable(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let black = Option.Some((0u8, 0u8, 0u8))
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([program_on(0), program_on(1)])?
+    let _ = Presenter.poll(0)
+    if !s.until(0, black) { return "the display that is there" }
+    let first = Presenter.status()
+    if s.id_at(80) != 0 || !(first.outputs[1].state is .Waiting(.DisplayAbsent)) { return "a cable that is out at the start" }
+    for (round, colour) in [(1u64, 90u8), (2, 120)] {
+        s.monitors[1].cable = .Some(0)
+        s.changed()
+        for _ in 0..2_000 { if X11Desk.link() is .Up(d) && d.len() == 2 { break }; s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+        let _ = Presenter.poll(round * 2_000)
+        if !s.until(80, black) { return "plugged in, round ${round}" }
+        Presenter.present(1, .Program, xt_colour(64, 48, colour, 0, 0))?
+        if !s.until(80, .Some((colour, 0u8, 0u8))) { return "picture, round ${round}" }
+        s.monitors[1].cable = .Some(1)
+        s.changed()
+        if !s.until(80, .None) { return "pulled, round ${round}" }
+        let _ = Presenter.poll(round * 2_000 + 1_000)
+        let lost = Presenter.status()
+        if !(lost.outputs[1].state is .Waiting(.DisplayAbsent)) || lost.outputs[1].health != .Waiting { return "state with the cable out, round ${round}" }
+        if lost.outputs[0].health == .Waiting || lost.error.is_some() || s.id_at(0) == 0 { return "the other output, round ${round}" }
+    }
+    ""
+}
+
+/// The server tells of a change, and the worker has read the monitors again.
+priv fn xt_read_again(mut s: XwServer) -> bool
+    needs { std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock } fails { std.sys.IoError, freemix.devices.PipewireSysError } {
+    let before = s.readings
+    s.changed()
+    for _ in 0..2_000 { if s.readings > before { break }; s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+    if s.readings == before { return false }
+    // The answers, and one turn of the worker after them.
+    for _ in 0..150 { s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+    true
+}
+
+/// The output is bound to the first of two monitors, which stays lit without its cable: a second screen or a second cable
+/// shows the same place. The cable goes and comes back twice, and then another monitor is in that socket for a while.
+priv fn xt_mirror(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    let .Up(first) = X11Desk.link() else { return "no list" }
+    if first.len() != 2 || first[0].id == first[1].id || !first[0].id.value.starts_with("edid:") { return "the two monitors" }
+    let config = program_on(0)
+    config.display = .Id { id: first[0].id.clone() }
+    Presenter.start([config])?
+    let _ = Presenter.poll(0)
+    Presenter.present(0, .Program, xt_colour(80, 60, 200, 0, 0))?
+    if !s.until(0, .Some((200u8, 0u8, 0u8))) { return "first picture" }
+    let window = s.id_at(0)
+    for (turn, cable, colour) in [(1u64, 1u8, 90u8), (2, 0, 120), (3, 1, 150), (4, 0, 180)] {
+        s.monitors[0].cable = .Some(cable)
+        if !xt_read_again(mut s)? { return "the monitors are not read again, turn ${turn}" }
+        let _ = Presenter.poll(turn * 1_000)
+        let now = Presenter.status()
+        if !(now.outputs[0].state is .Active(a) && a.id == first[0].id) { return "the output lost its display, turn ${turn}" }
+        if s.lights(0) == .None || s.id_at(0) != window || s.made != 1 { return "the window did not stay, turn ${turn}" }
+        Presenter.present(0, .Program, xt_colour(80, 60, colour, 0, 0))?
+        if !s.until(0, .Some((colour, 0u8, 0u8))) { return "the next picture, turn ${turn}" }
+    }
+    let own = s.monitors[0].edid.clone()
+    s.monitors[0].edid = xw_edid(99)
+    if !xt_read_again(mut s)? { return "the monitors are not read again for another monitor" }
+    let _ = Presenter.poll(5_000)
+    if !(Presenter.status().outputs[0].state is .Waiting(.DisplayAbsent)) || !s.until(0, .None) { return "the output is on another monitor" }
+    s.monitors[0].edid = move own
+    if !xt_read_again(mut s)? { return "the monitors are not read again for the first one" }
+    let _ = Presenter.poll(6_000)
+    if !(Presenter.status().outputs[0].state is .Active(a) && a.id == first[0].id) { return "the output does not come back to its monitor" }
+    if !s.until(0, .Some((0u8, 0u8, 0u8))) || s.made != 2 { return "its window does not open again" }
+    ""
+}
+
 /// The server stops reading for good, with a picture under way that fills every buffer.
 priv fn xt_stall(mut s: XwServer) -> str
     needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
@@ -625,13 +750,15 @@ priv fn xt_refuse(mut s: XwServer) -> str
     ""
 }
 
-priv enum XtStory { Follow, Stall, Cover, Steady, Refuse }
+priv enum XtStory { Follow, Cable, Mirror, Stall, Cover, Steady, Refuse }
 
 priv fn xt_tell(story: XtStory, mut s: XwServer) -> str
     needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
     fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
     match story {
         .Follow => xt_follow(mut s)?,
+        .Cable => xt_cable(mut s)?,
+        .Mirror => xt_mirror(mut s)?,
         .Stall => xt_stall(mut s)?,
         .Cover => xt_cover(mut s)?,
         .Steady => xt_steady(mut s)?,
@@ -676,6 +803,47 @@ test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows
         // This server has no MIT-SHM. Said once for each output, over closed windows, a lost monitor and a new connection.
         for output in 1..3u64 { assert log.split("display output ${output} shares no memory with the X11 server: the server does not offer it").len() == 2 }
         assert log.contains("lost: the X11 server ended the connection") && log.contains("the display outputs are back")
+    }
+}
+
+test "x11 output: a display whose cable is out is absent though its output is on, and comes back by itself" {
+    if !std.os.linux() { return }
+    let pair = xt_pair()
+    pair[0].cable = .Some(0)
+    pair[1].cable = .Some(1)
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert xt_run(.Cable, pair)? == ""
+        assert !xt_said().contains("lost")
+    }
+}
+
+test "x11 output: of two mirrored screens the output keeps its display and its window without its own cable, and the log says so" {
+    if !std.os.linux() { return }
+    let pair = xt_pair()
+    for i in 0..2 {
+        pair[i] = XwMonitor { name: pair[i].name.clone(), x: 0, y: 0, width: 80, height: 60, cable: .Some(0), edid: xw_edid(i.to_u8() + 40) }
+    }
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert xt_run(.Mirror, pair)? == ""
+        let log = xt_said()
+        // Said once each time.
+        assert log.split("the cable of monitor LEFT is out; an output on it stays, because monitor RIGHT shows the same area").len() == 3
+        assert log.split("the cable of monitor LEFT is back").len() == 3 && !log.contains("monitor RIGHT is")
+    }
+}
+
+test "x11 output: a display on two cables keeps its output and its window with the first of them out" {
+    if !std.os.linux() { return }
+    let pair = xt_pair()
+    for i in 0..2 {
+        pair[i].cable = .Some(0)
+        pair[i].edid = xw_edid(i.to_u8() + 40)
+    }
+    pair[0].second = .Some(0)
+    provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert xt_run(.Mirror, pair)? == ""
+        // It has a cable all the time.
+        assert !xt_said().contains("the cable of monitor")
     }
 }
 

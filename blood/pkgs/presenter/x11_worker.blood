@@ -30,6 +30,9 @@ priv struct X11Tale {
     /// This connection has listed the monitors; any one has.
     up: bool = false
     ever: bool = false
+    /// The monitors that are listed without their cable, as the log has it, and what each socket's monitor is.
+    kept: Vec<(str, str)> = []
+    faces: Vec<freemix.io.X11Face> = []
     lost: Option<X11Trouble> = .None
     at: u64 = 0
     closed_at: [u64; 2] = [0u64; 2]
@@ -121,9 +124,11 @@ priv fn x11_session(seat: X11Seat, patience: u64, mut tale: X11Tale, mut known: 
     let hands: [X11Hand; 2] = [X11Hand { map: freemix.devices.pipewire_unmapped() }, X11Hand { map: freemix.devices.pipewire_unmapped() }]
     let c = freemix.io.x11_display(seat.screen, freemix.devices.x11_permission_in(seat.authority, seat.display))
     c.known = known.clone()
+    c.faces = tale.faces.clone()
     // The windows, the memory and the wish to stay awake end with the connection.
     let ended = try x11_serve(port, patience, mut c, mut hands, mut tale)
     known = c.known.clone()
+    tale.faces = c.faces.clone()
     for fd in c.fds { freemix.devices.pipewire_close(fd) }
     for i in 0..2 { hands[i].map.close() }
     port.shut()
@@ -185,11 +190,22 @@ priv fn x11_hear(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Displa
             tale.vast = c.vast
             if c.vast is .Some(r) { std.sys.Stdio.eprintln("freemixd: a monitor of ${r.width}x${r.height} is larger than a display output can be") }
         }
+        x11_say_kept(mut tale, c)
         X11Desk.report(.Up(c.displays.clone()))
         tale.up = true
         tale.ever = true
         x11_say_back(mut tale, now)
     }
+}
+
+// One that is gone altogether has the line about its output.
+priv fn x11_say_kept(mut tale: X11Tale, c: freemix.io.X11Display) needs { std.sys.Stdio } {
+    for row in c.kept {
+        if tale.kept.any({ old => old.0 == row.0 }) { continue }
+        std.sys.Stdio.eprintln("freemixd: the cable of monitor ${row.0} is out; an output on it stays, because monitor ${row.1} shows the same area")
+    }
+    for old in tale.kept { if c.plugged(old.0) { std.sys.Stdio.eprintln("freemixd: the cable of monitor ${old.0} is back") } }
+    tale.kept = c.kept.clone()
 }
 
 /// Sends until the server's buffer is full. True if anything left.

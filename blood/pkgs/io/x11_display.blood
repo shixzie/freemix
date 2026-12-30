@@ -12,6 +12,8 @@ namespace freemix.io
 pub const X11_WINDOWS: u64 = MAX_DISPLAY_OUTPUTS
 priv const X11_MOST_REPLY: u64 = 1_048_576
 priv const X11_MOST_MONITORS: u64 = 16
+/// Sockets of one monitor that are asked about their cables. A monitor with more is never taken for unplugged.
+priv const X11_MOST_SOCKETS: u64 = 8
 /// 8192 x 4320, the largest picture that a display takes today, in any shape: a wall of 15360 x 2160 fits too. Each output
 /// holds two pictures of its display's size, so a server that lies about it must not decide how much memory that is.
 pub const X11_MOST_PIXELS: u64 = 35_389_440
@@ -35,6 +37,8 @@ priv enum X11DisplayAsk {
     Modes
     Name(u64)
     Output(u64)
+    /// Another socket that shows the same picture.
+    Mirror(u64)
     Identity(u64)
     Mode(u64)
     /// The segment that was offered.
@@ -53,6 +57,12 @@ priv struct X11Monitor {
     atom: u32
     output: u32
     rect: X11Rect
+    /// The sockets after the first one, how many there are in all, and at how many the cable is out.
+    mirrors: Vec<u32> = []
+    sockets: u64 = 0
+    unplugged: u64 = 0
+    /// The cable is out at the first socket, the one that is asked for the EDID.
+    faceless: bool = false
     label: str = ""
     refresh: u64 = 0
     identity: Option<X11Identity> = .None
@@ -74,6 +84,9 @@ pub struct X11Known {
     pub identity: str
     pub id: str
 }
+
+@derive(Eq, Show)
+pub struct X11Face { pub label: str, pub identity: X11Identity }
 
 @derive(Copy, Eq, Show)
 priv enum X11Memory { None, Asked, Ready, Refused }
@@ -111,6 +124,10 @@ pub struct X11Display {
     pub vast: Option<X11Rect> = .None
     /// Hand it to the next connection: the ids stay the same there.
     pub known: Vec<X11Known> = []
+    /// What the monitor at each socket said about itself when it last could. For the next connection too.
+    pub faces: Vec<X11Face> = []
+    /// Sockets whose cable is out and whose monitor is listed all the same, each with one that shows the same area.
+    pub kept: Vec<(str, str)> = []
     present: Vec<X11Known> = []
     /// Windows that are gone. Errors about them are expected.
     retired: Vec<u32> = []
@@ -365,8 +382,14 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
                 let rect = X11Rect { x: x11_short(c.inbox, at + 8), y: x11_short(c.inbox, at + 10),
                     width: std.bytes.load_u16_le(c.inbox, at + 12).to_u64(), height: std.bytes.load_u16_le(c.inbox, at + 14).to_u64() }
                 if c.monitors.len() < X11_MOST_MONITORS {
+                    let mirrors: Vec<u32> = []
+                    let k = 1u64
+                    while k < outputs && k < X11_MOST_SOCKETS {
+                        mirrors.push(std.bytes.load_u32_le(c.inbox, at + 24 + k * 4))
+                        k += 1
+                    }
                     c.monitors.push(X11Monitor { atom: std.bytes.load_u32_le(c.inbox, at),
-                        output: if outputs > 0 { std.bytes.load_u32_le(c.inbox, at + 24) } else { 0 }, rect })
+                        output: if outputs > 0 { std.bytes.load_u32_le(c.inbox, at + 24) } else { 0 }, rect, mirrors: move mirrors, sockets: outputs })
                 }
                 at += 24 + outputs * 4
             }
@@ -383,6 +406,7 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
                 if c.monitors[i].output == 0 { continue }
                 c.ask_words(.Output(i), c.randr, 9, [c.monitors[i].output, c.stamp])
                 if c.edid != 0 { c.ask_words(.Identity(i), c.randr, 15, [c.monitors[i].output, c.edid, 0, 0, 64, 0]) }
+                for k in 0..c.monitors[i].mirrors.len() { c.ask_words(.Mirror(i), c.randr, 9, [c.monitors[i].mirrors[k], c.stamp]) }
             }
         },
         // An output may vanish between two questions. Its other answers are still good.
@@ -391,9 +415,12 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
             if 32 + count > size { fail X11Fault.Malformed }
             c.monitors[i].label = x11_plain(c.inbox[32..32 + count])
         },
-        .Output(i) => if !wrong && std.bytes.load_u32_le(c.inbox, 12) != 0 {
-            c.ask_words(.Mode(i), c.randr, 20, [std.bytes.load_u32_le(c.inbox, 12), c.stamp])
+        .Output(i) => if !wrong {
+            c.monitors[i].faceless = c.count_cable(i)
+            let crtc = std.bytes.load_u32_le(c.inbox, 12)
+            if crtc != 0 { c.ask_words(.Mode(i), c.randr, 20, [crtc, c.stamp]) }
         },
+        .Mirror(i) => if !wrong { let _ = c.count_cable(i) },
         .Identity(i) => if !wrong && c.inbox[1] == 8 {
             let count = std.bytes.load_u32_le(c.inbox, 16).to_u64()
             if 32 + count > size { fail X11Fault.Malformed }
@@ -406,12 +433,62 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
         _ => fail X11Fault.Malformed,
     }
     // A picture's confirmation may still be on its way.
-    if c.asked.any({ a => a.1 is .Modes | .Name(_) | .Output(_) | .Identity(_) | .Mode(_) }) { return }
+    if c.asked.any({ a => a.1 is .Modes | .Name(_) | .Output(_) | .Mirror(_) | .Identity(_) | .Mode(_) }) { return }
     c.scanning = false
+    c.recall()
+    // A desktop may leave an output switched on after its cable was pulled. The server goes on listing it as a monitor,
+    // but nobody sees it. One that shows its picture at two sockets is gone when both cables are out. Mirrored screens are
+    // mostly two monitors in one place: while one of them has its cable, a window closed for the other would bare the desktop.
+    let seen: Vec<X11Rect> = []
+    for m in c.monitors { if !m.dark() { seen.push(m.rect) } }
+    c.monitors = c.monitors.filter { m => !m.dark() || seen.any { r => r.meets(m.rect) } }
+    c.kept = []
+    for m in c.monitors {
+        if !m.dark() { continue }
+        for other in c.monitors { if !other.dark() && other.rect.meets(m.rect) { c.kept.push((m.label.clone(), other.label.clone())); break } }
+    }
     c.displays = c.inventory()
     c.fresh = true
     c.stage = .Ready
     if c.dirty { c.scan() }
+}
+
+/// The cable is out at every socket.
+priv fn X11Monitor.dark(m: X11Monitor) -> bool { m.sockets > 0 && m.unplugged >= m.sockets }
+
+/// Whether the monitor at that socket is listed and has its cable.
+pub fn X11Display.plugged(c: X11Display, label: str) -> bool { c.monitors.any { m => m.label == label && !m.dark() } }
+
+// The EDID goes with the cable of the first socket, also if a second one still lights the monitor. Without one it is still
+// the monitor that was there, and keeps its id and its name, unless that very monitor has just come in at another socket.
+// Of a kind without numbers nobody can say so.
+priv fn X11Display.recall(mut c: X11Display) {
+    let before = c.faces.clone()
+    for i in 0..c.monitors.len() {
+        if !c.monitors[i].faceless || c.monitors[i].identity.is_some() { continue }
+        let .Some(face) = x11_face(before, c.monitors[i].label) else { continue }
+        let same: Option<X11Identity> = .Some(face.clone())
+        let moved = face.unique && c.monitors.any { m => m.identity == same && x11_face(before, m.label) != same }
+        if !moved { c.monitors[i].identity = move same }
+    }
+    c.faces = []
+    for m in c.monitors { if m.identity is .Some(d) { c.faces.push(X11Face { label: m.label.clone(), identity: d.clone() }) } }
+}
+
+priv fn x11_face(rows: [X11Face], label: str) -> Option<X11Identity> {
+    for row in rows { if row.label == label { return .Some(row.identity.clone()) } }
+    .None
+}
+
+priv fn X11Rect.meets(r: X11Rect, other: X11Rect) -> bool {
+    r.x < other.x + other.width.to_i64() && other.x < r.x + r.width.to_i64() && r.y < other.y + other.height.to_i64() && other.y < r.y + r.height.to_i64()
+}
+
+// Only a plain "disconnected" counts. Many drivers know nothing about the cable and say so: 2.
+priv fn X11Display.count_cable(mut c: X11Display, i: u64) -> bool {
+    let out = c.inbox[1] == 0 && c.inbox[24] == 1
+    if out { c.monitors[i].unplugged += 1 }
+    out
 }
 
 priv fn X11Display.event(mut c: X11Display) {
