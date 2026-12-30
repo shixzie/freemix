@@ -293,7 +293,10 @@ test "wasm scripts: a project without modules is encoded as before" {
 /// What the disk worker would write now, with the log as it stands.
 priv fn sw_flush(mut core: ControlCore, mut runs: Vec<u8>, mut log: Vec<str>) {
     if core.script_disk_work(true) is .Some(work) {
-        if work.runs is .Some(rows) { runs = encode_saved_runs(rows) }
+        if work.runs is .Some(rows) {
+            let before = decode_saved_runs(runs)
+            runs = encode_saved_runs(join_saved_runs(mut before, rows))
+        }
         for line in work.log.split("\n") { if !line.is_empty() { log.push(line.clone()) } }
     }
 }

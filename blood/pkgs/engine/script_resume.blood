@@ -377,9 +377,7 @@ pub fn ScriptAwaitedRun.current(run: ScriptAwaitedRun, show: ShowState) -> bool 
 pub fn ScriptHeld.prune(mut held: ScriptHeld, show: ShowState) {
     if held.rows.is_empty() && held.refused.is_empty() && held.awaited.is_empty() { return }
     held.awaited.retain { run => run.current(show) }
-    let rows: Vec<ScriptHeldRun> = []
-    for run in held.rows { if run.current(show) { rows.push(run.clone()) } }
-    held.rows = rows
+    held.rows.retain { run => run.current(show) }
     let refused: Vec<ScriptHeldRefusal> = []
     for note in held.refused {
         if !(show.script_runs.any { row => row.script == note.script }) { refused.push(note.clone()) }

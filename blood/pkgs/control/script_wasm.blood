@@ -232,6 +232,46 @@ priv fn absent_module(core: ControlCore, source: str) -> (str, str) {
     (lost.issue.clone(), words)
 }
 
+/// The script that a press of this button starts, if that is all it does.
+priv fn started_by_shortcut(show: freemix.engine.ShowState, shortcut: u64) -> Option<u64> {
+    let at = show.shortcut_index(shortcut)?
+    match show.shortcuts[at].action {
+        .Script { script } => .Some(script),
+        .Actions { actions } => {
+            if actions.len() != 1 { return .None }
+            if actions[0] is .Script { script } { return .Some(script) }
+            .None
+        },
+        .Cue { .. } => .None,
+    }
+}
+
+/// A script whose run is kept for its module cannot start without that module either: it would fail, and the kept run be given up
+/// for nothing. A cue, or a button that does more, is not refused for it: see [[tell_given_up_runs]].
+priv fn kept_run_refusal(core: ControlCore, plan: ControlCommandPlan) -> Option<ControlRefusal> {
+    if core.script_held.awaited.is_empty() || plan.commands.len() != 1 { return .None }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let script = match plan.commands[0] {
+        .RunScript { script, .. } => script,
+        .FireShortcut { shortcut, .. } => started_by_shortcut(show, shortcut)?,
+        _ => return .None,
+    }
+    if !(core.script_held.awaited.any { run => run.saved.script == script }) { return .None }
+    let at = show.script_index(script)?
+    let (_, why) = absent_module(core, show.scripts[at].source)
+    .Some(ControlRefusal { code: "conflict", field: "script", issue: "script_run_kept", retryable: false, reason: .Some(.Conflict),
+        message: "not started, for a run of this script is kept until its module is back: ${why}. Send the module again, or edit the script to give the run up" })
+}
+
+/// After a commit, before the kept runs are looked through.
+priv fn tell_given_up_runs(mut core: ControlCore) {
+    for run in core.script_held.awaited {
+        if (freemix.engine.authority_show_view(core.engine).script_runs.any { row => row.script == run.saved.script }) {
+            core.script_log.note(run.saved.run, run.saved.script, core.now_frame, "interrupted", "the script was started again while this run was kept for its module")
+        }
+    }
+}
+
 /// Says in the rows of the desk which scripts cannot run for want of their
 /// module, before anybody starts one on air.
 priv fn name_lost_modules(core: ControlCore, mut row: freemix.protocol.ScriptDeskRow) {

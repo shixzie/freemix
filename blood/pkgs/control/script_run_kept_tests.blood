@@ -47,6 +47,9 @@ test "kept runs: a held run whose module is gone, damaged or unread comes back w
                     core.open_script_files(runs, log)
                     if !(core.script_held.rows.is_empty() && core.script_held.awaited.len() == 1) { std.test.fail_msg("${why}, start ${turn}: held ${core.script_held.rows.len()}, kept ${core.script_held.awaited.len()}") }
                     std.test.assert_eq_str("${why}, start ${turn}", sw_issue(mut core, 1)?, issue)
+                    // It could only fail, and the kept run would be gone.
+                    std.test.assert_eq_str("${why}, start ${turn}: Run", sw_do(mut core, .Operator, "again${turn}", .RunScript { script: 1 })?, "conflict:script:script_run_kept")
+                    assert core.script_held.awaited.len() == 1 && core.show().script_runs.is_empty()
                     // Else the next start would clear a module away that can be read by then.
                     assert core.needed_modules().contains(digest)
                     for frame in core.now_frame + 1..=core.now_frame + 9 { let _ = sp_tick(mut core, frame) }
@@ -198,5 +201,141 @@ test "kept runs: a module that the disk refuses for long is held with its memory
             }
             assert srk_resume(mut back)? == "accepted" && sw_program(back) == 3
         }
+    }
+}
+
+test "kept runs: eight held runs and eight that run beside them are all kept over a restart, and a kept one goes on" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core(true)?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        for script in 1..=16u64 { assert sw_do(mut first, .Admin, "set${script}", sw_set(script, source))? == "accepted" }
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        srk_eight(mut first, 1, mut runs, mut log)?
+        let core = recover_control_core(sw_config(), SW_ROOT)?
+        core.open_script_files(runs, log)
+        std.test.assert_eq("held after the first restart", core.script_held.rows.len(), 8)
+        srk_eight(mut core, 9, mut runs, mut log)?
+        // An edit writes the project's rows anew, with those that nobody has resumed.
+        assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: tk_input(2) })? == "accepted"
+        std.test.assert_eq("runs that the project names", core.project_template.script_run.runs.len(), 16)
+        assert core.project_template.validate().errors.is_empty()
+        sw_flush(mut core, mut runs, mut log)
+        let back = recover_control_core(sw_config(), SW_ROOT)?
+        back.open_script_files(runs, log)
+        std.test.assert_eq("held after the second restart", back.script_held.rows.len(), 16)
+        for script in 1..=16u64 { if back.script_held.index(script).is_none() { std.test.fail_msg("the run of script ${script} is lost") } }
+        assert srk_resume(mut back)? == "accepted"
+    }
+}
+
+/// Runs eight scripts from `from` on until each stands at a `wait` whose memory is in `runs`.
+priv fn srk_eight(mut core: ControlCore, from: u64, mut runs: Vec<u8>, mut log: Vec<str>)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.ingress.AuthorityError } {
+    for script in from..from + 8 { assert sw_do(mut core, .Admin, "run${script}", .RunScript { script })? == "accepted" }
+    // A frame makes four parts.
+    for _ in 0..2 { let _ = sp_tick(mut core, core.now_frame + 1) }
+    // The daemon takes the memory of one run on a frame. Here the frame stands still for all of them.
+    for _ in 0..9 { sw_flush(mut core, mut runs, mut log) }
+    std.test.assert_eq("runs at a wait", core.script_modules.runs.len(), 8)
+}
+
+test "kept runs: the memory of a run goes to the disk worker once, and the file has every run all the same" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core(true)?
+        let source = sw_send(mut core, WASM_CUTTER)?
+        let taken: Vec<Vec<SavedModuleRun>> = []
+        for script in 1..=2u64 {
+            assert sw_do(mut core, .Admin, "set${script}", sw_set(script, source))? == "accepted"
+            assert sw_do(mut core, .Admin, "run${script}", .RunScript { script })? == "accepted"
+            let _ = sp_tick(mut core, script)
+            taken.push(srk_handed(mut core))
+        }
+        std.test.assert_eq("runs in the first and the second", taken[0].len() * 10 + taken[1].len(), 12)
+        assert !taken[0][0].state.is_empty() && taken[1][0].state.is_empty() && !taken[1][1].state.is_empty()
+        assert srk_handed(mut core).is_empty()
+        // Whether the worker took the first by itself or both together.
+        for apart in [true, false] {
+            let none: Vec<SavedModuleRun> = []
+            let kept = if apart { join_saved_runs(mut none, taken[0]) } else { taken[0].clone() }
+            let whole = join_saved_runs(mut kept, taken[1])
+            let back = recover_control_core(sw_config(), SW_ROOT)?
+            back.open_script_files(encode_saved_runs(whole), [])
+            std.test.assert_eq("held", back.script_held.rows.len(), 2)
+        }
+    }
+}
+
+priv fn srk_handed(mut core: ControlCore) -> Vec<SavedModuleRun> {
+    if core.script_disk_work(true) is .Some(work) { return work.runs.clone() ?? [] }
+    []
+}
+
+test "kept runs: a button that only starts the script is refused like Run, and one that does more gives the run up and says so" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        let _ = srk_core(mut runs, mut log)?
+        std.sys.Fs.remove(freemix.persistence.asset_blob_path(SW_ROOT, sw_digest(sw_bytes(WASM_CUTTER)))?)?
+        let core = recover_control_core(sw_config(), SW_ROOT)?
+        core.open_script_files(runs, log)
+        let direct = sc_spec("Direct", "F6", [])
+        direct.action = .Script { script: 1 }
+        let step = sc_spec("Step", "F7", [.RunScript { script: 1 }])
+        let more = sc_spec("More", "F8", [sc_take(.Preview), .RunScript { script: 1 }])
+        let button: u64 = 0
+        for spec in [direct, step, more] {
+            button += 1
+            assert sw_do(mut core, .Admin, "make${button}", .Shortcut { operation: .Create { shortcut: button, spec: spec.clone() } })? == "accepted"
+        }
+        for pressed in 1..=2u64 {
+            std.test.assert_eq_str("button ${pressed}", sw_do(mut core, .Operator, "press${pressed}", .Shortcut { operation: .Invoke { shortcut: pressed, selected: .None } })?, "conflict:script:script_run_kept")
+        }
+        std.test.assert_eq("kept", core.script_held.awaited.len(), 1)
+        assert sw_do(mut core, .Operator, "press3", .Shortcut { operation: .Invoke { shortcut: 3, selected: .None } })? == "accepted"
+        assert core.script_held.awaited.is_empty()
+        assert sw_log(mut core, 1)?.contains("interrupted the script was started again while this run was kept for its module")
+    }
+}
+
+test "kept runs: over sixty frames each memory is handed to the disk worker exactly once, and those of the file on the first" {
+    // This is what the worker gets. What a frame copies and throws away again it never sees, so no test here can count that.
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core(true)?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        for script in 1..=3u64 { assert sw_do(mut first, .Admin, "set${script}", sw_set(script, source))? == "accepted" }
+        for script in 1..=2u64 { assert sw_do(mut first, .Admin, "run${script}", .RunScript { script })? == "accepted" }
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        let _ = sp_tick(mut first, 1)
+        for _ in 0..3 { sw_flush(mut first, mut runs, mut log) }
+        let saved: u64 = 0
+        for run in decode_saved_runs(runs) { saved += run.state.len() }
+        let once = recover_control_core(sw_config(), SW_ROOT)?
+        once.open_script_files(runs, log)
+        sw_flush(mut once, mut runs, mut log)
+        // The second opening without a change between. The wait that is left is in the file already.
+        let core = recover_control_core(sw_config(), SW_ROOT)?
+        core.open_script_files(runs, log)
+        let handed: u64 = 0
+        for run in srk_handed(mut core) { handed += run.state.len() }
+        assert saved > 0 && core.script_held.rows.len() == 2
+        std.test.assert_eq("bytes on the first frame", handed, saved)
+        assert sw_do(mut core, .Admin, "run3", .RunScript { script: 3 })? == "accepted"
+        let owed = saved
+        let waits: Vec<freemix.model.ScriptRun> = []
+        let start = core.now_frame
+        for turn in 1..=60u64 {
+            let _ = sp_tick(mut core, start + turn)
+            if turn % 15 == 0 { assert sw_do(mut core, .Admin, "edit${turn}", sw_set(4, "wait ${turn}"))? == "accepted" }
+            for run in srk_handed(mut core) { handed += run.state.len() }
+            for run in core.script_saves.runs {
+                if run.head.row.script != 3 || waits.contains(run.head.row) { continue }
+                waits.push(run.head.row)
+                owed += run.state.len()
+            }
+        }
+        if waits.len() < 10 { std.test.fail_msg("the running script came to only ${waits.len()} waits") }
+        std.test.assert_eq("bytes handed over", handed, owed)
     }
 }

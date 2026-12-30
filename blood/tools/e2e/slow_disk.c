@@ -7,6 +7,7 @@
  *               1 = syncs only, 2 = also writes, renames, links, unlinks and creating files,
  *               3 = only opening and reading files of SLOW_FILES, 4 = these fail at once with EIO and nothing waits
  *   SLOW_FILES  the part of a path that 3 and 4 are for, such as /assets/; without it both do nothing
+ *   SLOW_FILES_NOT  but not a path with this in it, such as .mp4
  *   SLOW_EVEN   every sync takes this many microseconds longer, for a disk that is as fast in every run
  *   SLOW_READ   every read below SLOW_ROOT takes this many microseconds longer; without it reads are not logged
  *   SLOW_LOG    one line for each call: op, thread, start in ns, time in us, path
@@ -29,7 +30,7 @@ static volatile unsigned long long *gate;
 static int out = -1;
 static char root[1024], see[1024], spare[1024];
 static size_t root_len, see_len, spare_len;
-static const char *files;
+static const char *files, *files_not;
 static unsigned even, reads;
 
 static void real_or_end(const char *name, const char *path) {
@@ -53,6 +54,7 @@ __attribute__((constructor)) static void begin(void) {
     spare_len = strlen(spare);
     if (getenv("SLOW_EVEN")) even = atoi(getenv("SLOW_EVEN"));
     files = getenv("SLOW_FILES");
+    files_not = getenv("SLOW_FILES_NOT");
     if (getenv("SLOW_READ")) reads = atoi(getenv("SLOW_READ"));
     int fd = open(g, O_RDONLY | O_CLOEXEC);
     void *p = fd < 0 ? MAP_FAILED : mmap(0, 16, PROT_READ, MAP_SHARED, fd, 0);
@@ -94,9 +96,11 @@ static void told(const char *op, unsigned long long from, const char *path) {
     if (out >= 0 && write(out, line, n) < 0) return;
 }
 
+static int in_files(const char *path) { return files && strstr(path, files) && !(files_not && strstr(path, files_not)); }
+
 /* Whether such a call has to fail. One that has to wait has waited. */
 static int held_read(const char *path) {
-    if (!files || !gate || gate[1] < 3 || strncmp(path, root, root_len) || !strstr(path, files)) return 0;
+    if (!gate || gate[1] < 3 || strncmp(path, root, root_len) || !in_files(path)) return 0;
     while (gate[1] == 3 && now() < gate[0]) usleep(500);
     if (gate[1] != 4 || now() >= gate[0]) return 0;
     errno = EIO;
@@ -116,7 +120,7 @@ ssize_t pwrite(int fd, const void *b, size_t n, off_t at) { REAL(pwrite); ON_FD(
 ssize_t pwrite64(int fd, const void *b, size_t n, off64_t at) { REAL(pwrite64); ON_FD(2, "write", real(fd, b, n, at)); }
 /* A read of SLOW_FILES is held and told whether or not SLOW_READ is given. */
 #define ON_READ(call) char path[1100]; \
-    if (files && ours_fd(fd, path, sizeof path) && strstr(path, files)) { \
+    if (files && ours_fd(fd, path, sizeof path) && in_files(path)) { \
         unsigned long long at0 = now(); ssize_t k = held_read(path) ? -1 : call; int e = errno; told("read", at0, path); errno = e; return k; } \
     if (!reads || !ours_fd(fd, path, sizeof path) || strncmp(path, root, root_len)) return call; \
     unsigned long long from = now(); usleep(reads); ssize_t got = call; told("read", from, path); return got

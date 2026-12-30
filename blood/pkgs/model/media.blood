@@ -1212,8 +1212,9 @@ pub struct ScriptRunState {
 }
 
 pub fn validate_script_run(state: ScriptRunState, scripts: [Script]) -> () fails { ModelError } {
-    if state.runs.len() > 8 || state.queued.len() > 8 {
-        fail ModelError.TooMany { what: "script_runs", count: state.runs.len() + state.queued.len(), maximum: 16 }
+    // Eight run at once, and each other script can have a run that is held.
+    if state.runs.len() > MAX_SCRIPTS || state.queued.len() > 8 {
+        fail ModelError.TooMany { what: "script_runs", count: state.runs.len() + state.queued.len(), maximum: MAX_SCRIPTS }
     }
     let all_runs: Vec<ScriptRun> = state.runs.clone()
     all_runs.append_move(state.queued.clone())
