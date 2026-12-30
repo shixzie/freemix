@@ -303,7 +303,7 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
 /// Shows the title as it is now, with the draft on top. Sends no order.
 priv fn title_again(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, status: u16, note: str)
     -> http.Response needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
-    let state = match (try freemix.api.ControlApi.status(auth)) {
+    let state = match (try freemix.api.page_status(auth)) {
         .Ok(found) => found,
         .Err(_) => return title_lost(ctx, caller, auth, sent, .Down, note),
     }

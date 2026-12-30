@@ -228,7 +228,7 @@ pub fn apply_switcher(
             }
             .Ok(())
         }
-        .Refused { reason } => .Err(reject_switcher_refusal(reason)),
+        .Refused { reason } => .Err(reject_switcher_refusal(reason, refused_by_tbar(show, reason))),
     }
 }
 

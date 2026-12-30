@@ -1,0 +1,93 @@
+namespace freemix.api
+
+// What the typed routes under `/api/` answer when they refuse. `/api` and `/vmix` themselves answer in words of their own.
+
+/// Nothing of the request was done, so it may be sent again.
+pub const OUTCOME_NOT_DONE: str = "not_done"
+/// It may have been done, or may still be. Only a request with the same `idempotency_key` may be sent again unseen.
+pub const OUTCOME_UNKNOWN: str = "unknown"
+
+/// The body of a refusal, `application/problem+json`.
+@derive(Eq, Show, std.Json)
+pub struct ApiRefusal {
+    /// `detail` is the reason in words.
+    @std.Json(flatten: true) pub problem: http.ProblemDetails
+    pub code: str
+    /// Which one of the refusals with that code, where the show says so: `transition_in_progress`.
+    @std.Json(omit_empty: true) pub reason: Option<str> = .None
+    /// `not_done` or `unknown`.
+    pub outcome: str
+    /// Whether the same request may succeed later, as on a control session.
+    pub retryable: bool
+    /// Only from the show itself.
+    @std.Json(omit_empty: true) pub current_revision: Option<u64> = .None
+}
+
+/// The codes are those of a control session, and three that only HTTP needs: `unauthorized`, `bad_request`, `unsupported`.
+/// `refusal_status` gives the status of the error again for each.
+pub fn ApiError.code(error: ApiError) -> str {
+    match error {
+        .Unauthorized { .. } => "unauthorized"
+        .Forbidden { .. } => "permission_denied"
+        .BadRequest { .. } => "bad_request"
+        .NotFound { .. } => "not_found"
+        .Conflict { .. } => "conflict"
+        .Unprocessable { .. } => "invalid_command"
+        .TooManyRequests { .. } => "resource_exhausted"
+        .Unsupported { .. } => "unsupported"
+        .Unavailable { .. } => "unavailable"
+        .OutcomeUnknown { .. } => "outcome_unknown"
+        .Internal { .. } => "internal"
+        .CommandRejected { code, .. } => code.clone()
+    }
+}
+
+pub fn ApiError.refusal(error: ApiError) -> ApiRefusal {
+    let status = http.status_of(error.clone())
+    let detail = error.message()
+    let retryable = error is .Conflict { .. } | .TooManyRequests { .. } | .Unavailable { .. }
+    let current_revision: Option<u64> = .None
+    let reason: Option<str> = .None
+    let code = error.code()
+    // Where the fault is the daemon's own, nobody can say how far the request came.
+    let unsure = error is .Internal { .. } || code == "outcome_unknown"
+    if error is .CommandRejected { message, current_revision: revision, retryable: again, reason: issue, .. } {
+        detail = message.clone()
+        reason = issue.clone()
+        retryable = again
+        if revision > 0 { current_revision = .Some(revision) }
+    }
+    let problem = http.ProblemDetails.from_status(status)
+    problem.detail = detail
+    ApiRefusal { problem, code, reason, outcome: if unsure { OUTCOME_UNKNOWN } else { OUTCOME_NOT_DONE }, retryable, current_revision }
+}
+
+/// The answer of a typed route that refuses.
+pub fn api_refused(error: ApiError) -> http.Answered {
+    let answer = http.Response.problem_json(http.status_of(error.clone()), error.refusal())
+    http.Answered { answer }
+}
+
+/// The error behind such an answer, for the daemon's own pages: they ask the same routes and use words of their own.
+priv fn api_error_of(answer: http.Response) -> ApiError {
+    let text = match answer.body {
+        .Text(text) => text.clone(),
+        .Bytes(bytes) => std.bytes.to_str(bytes.view_of()) ?? "",
+        .Empty | .SizedEmpty(_) => "",
+    }
+    match (try std.json.decode<ApiRefusal>(text)) {
+        .Ok(said) => ApiError.CommandRejected { code: said.code, message: said.problem.detail, current_revision: said.current_revision ?? 0, retryable: said.retryable,
+            reason: said.reason },
+        .Err(_) => ApiError.Internal { detail: "the API refused without a reason" },
+    }
+}
+
+/// `/api/status` for a page.
+pub fn page_status(auth: Option<str>) -> ApiStatusView needs { ControlApi } fails { ApiError } {
+    try { ControlApi.status(auth)? } catch { http.Answered { answer } => fail api_error_of(answer) }
+}
+
+/// `/v1/whoami` for a page.
+pub fn page_whoami(auth: Option<str>) -> ApiWhoAmI needs { ControlApi } fails { ApiError } {
+    try { ControlApi.whoami(auth)? } catch { http.Answered { answer } => fail api_error_of(answer) }
+}

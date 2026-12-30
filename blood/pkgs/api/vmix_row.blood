@@ -244,7 +244,8 @@ fn VmixRow.follow(mut row: VmixRow) needs { freemix.ingress.Authority } {
         let taken = try freemix.ingress.Authority.follow(row.sender(row.sent), row.commands[row.sent], row.commands[row.sent - 1].idempotency_key)
         let refusal: Option<ApiError> = match taken {
             .Ok(.None) => .None,
-            .Ok(.Some(.Rejected { code, message, current_revision, retryable, .. })) => .Some(ApiError.CommandRejected { code, message, current_revision, retryable }),
+            .Ok(.Some(.Rejected { code, message, current_revision, retryable, fields, .. })) =>
+                .Some(ApiError.CommandRejected { code, message, current_revision, retryable, reason: refusal_reason(fields) }),
             .Ok(.Some(_)) => .Some(api_error_from_authority(.Busy)),
             .Err(why) => .Some(api_error_from_authority(why)),
         }
@@ -273,8 +274,8 @@ fn VmixRow.take(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult,
 /// The same refusal, with what it is about.
 priv fn vmix_named_refusal(name: str, why: ApiError) -> ApiError {
     match why {
-        .CommandRejected { code, message, current_revision, retryable } => .CommandRejected {
-            code: code.clone(), message: "${name}: ${message}", current_revision, retryable },
+        .CommandRejected { code, message, current_revision, retryable, reason } => .CommandRejected {
+            code: code.clone(), message: "${name}: ${message}", current_revision, retryable, reason: reason.clone() },
         .Unauthorized { detail } => .Unauthorized { detail: "${name}: ${detail}" },
         .Internal { detail } => .Internal { detail: "${name}: ${detail}" },
         _ => .Unavailable { detail: "${name}: ${why.message()}" },
@@ -303,8 +304,8 @@ priv fn vmix_accepted(result: freemix.protocol.CommandResult) fails { ApiError }
         .Accepted { outputs, .. } => for row in outputs {
             if !row.outcome.accepted() { fail vmix_unavailable("${row.output.token()} ${row.outcome.token()}") }
         },
-        .Rejected { code, message, current_revision, retryable, .. } => fail ApiError.CommandRejected {
-            code: code.clone(), message: message.clone(), current_revision, retryable,
+        .Rejected { code, message, current_revision, retryable, fields, .. } => fail ApiError.CommandRejected {
+            code: code.clone(), message: message.clone(), current_revision, retryable, reason: refusal_reason(fields),
         },
     }
 }

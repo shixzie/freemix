@@ -194,6 +194,21 @@ priv fn serve(req: http.Request, path: str, tag: str, store: std.sync.Shared<std
     res
 }
 
+/// What a page says, in English and in Spanish, of a take that the show refused because a transition runs or the T-bar is
+/// held. `None` for any other refusal.
+priv fn transition_said(error: freemix.api.ApiError) -> Option<(str, str)> {
+    let .CommandRejected { reason: .Some(why), message, .. } = error else { return .None }
+    if why != "transition_in_progress" { return .None }
+    let held = freemix.ui.switching_refusal_text(.ManualTransitionInFlight)
+    .Some(freemix.webui.room_reason(if message.contains(held) { held } else { freemix.ui.switching_refusal_text(.TransitionInFlight) }))
+}
+
+/// What a page says of a refusal beyond its status. "" where that is enough.
+priv fn refusal_said(es: bool, error: freemix.api.ApiError) -> str {
+    if transition_said(error) is .Some(words) { return tr(es, words.0, words.1) }
+    look_words(es, error)
+}
+
 priv fn submit_form(caller: freemix.ingress.CallerContext, payload: freemix.protocol.CommandPayload, id: str, revision: u64)
     needs { freemix.ingress.Authority } fails { freemix.api.ApiError } {
     if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, id, revision)? } else { let _ = freemix.api.submit_api_command(caller, payload, id, .Some(revision))? }
@@ -206,7 +221,7 @@ priv fn answer(ctx: Context, session: Session, copies: std.sync.Mutex<DeskCopies
     let auth = Option<str>.Some("Bearer ${session.token}")
     try {
         if desk_page(ctx.path) { return desk_answer(ctx, copies, caller, tag)? }
-        let who = freemix.api.ControlApi.whoami(auth)?
+        let who = freemix.api.page_whoami(auth)?
         if ctx.path == "/whoami" { return identity(ctx, who) }
         if ctx.push { return tally_live_page(ctx, who.role == "operator" || who.role == "admin") }
         // The form names which of the two mixer pages it came from.
@@ -214,7 +229,7 @@ priv fn answer(ctx: Context, session: Session, copies: std.sync.Mutex<DeskCopies
         // Before the show is read: a title form is answered with what was typed, also when the show does not answer.
         if posting && ctx.path == "/titles" { return title_action(ctx, caller, auth, form)? }
         let began = std.sys.Clock.now()
-        let state = freemix.api.ControlApi.status(auth)?
+        let state = freemix.api.page_status(auth)?
         PageHand.spent(.Status, std.sys.Clock.now().saturating_sub(began))
         if posting {
             let .Some(id) = nonce() else { return problem(503, es) }
@@ -236,7 +251,7 @@ priv fn answer(ctx: Context, session: Session, copies: std.sync.Mutex<DeskCopies
         let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
         dashboard(ctx, state, who, levels, TallyDesk.alerts(), choices)
     } catch {
-        error => problem(http.status_of(error), es, back, false, look_words(es, error))
+        error => problem(http.status_of(error), es, back, false, refusal_said(es, error))
     }
 }
 

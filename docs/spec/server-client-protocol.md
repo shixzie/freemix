@@ -6427,6 +6427,35 @@ version that `/vmix` answers like). `api` goes up when a route or a field under
 `/api` goes away or changes its meaning. New routes and fields leave it as it is:
 a client ignores what it does not know. An older daemon answers `404`.
 
+Of these routes every refusal is `application/problem+json`: `/api/status`,
+`/api/inputs`, `/api/overlays`, `/api/switch/...`, `/api/record/...`,
+`/api/stream/...`, `/api/media/control`, `/api/media/settings` and `/v1/whoami`.
+It has `detail`, the reason in words, and:
+
+- `code`: as on a control session, and also `unauthorized`, `bad_request` and
+  `unsupported`;
+- `reason`, where the show names one: which of the refusals with that code it is,
+  such as `transition_in_progress` for a take while another still runs or while
+  somebody holds the T-bar (`detail` says which of the two);
+- `outcome`: `not_done` when nothing of this request was done, or `unknown` when
+  it may have been done or may still be;
+- `retryable`: whether the same request may succeed later;
+- `current_revision`, when the show itself refused.
+
+With `not_done` and `retryable` a client may simply send the request again. With
+`unknown` it repeats only with the same `idempotency_key`, or reads the state
+first; both come with status 503, so the status alone does not say which it is.
+`not_done` speaks of this request only: when a request is repeated after an
+`unknown`, its answer can be `not_done` while the first one is still on its way.
+So a client keeps its key until an answer settles it.
+
+The other addresses do not have this form yet. `/api/monitor/...`,
+`/api/audio/meters` and `/api/media/status` refuse with the status alone, or with
+a line of text. `/api` and `/vmix` themselves answer `Error: ` and the words. On
+the routes of the list a refusal without `outcome` came from the web server,
+before the show was asked: a body that is no valid JSON (422), a page of another
+site (403), a wrong path or method (404, 405).
+
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter
 the compatibility surface.

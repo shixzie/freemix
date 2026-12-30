@@ -1,0 +1,55 @@
+namespace freemix.gateway
+
+test "web refusal: a cut during a transition is told on the page that one runs, in the page's language" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = csrf_value(server.call(get("/operator", jar)))
+            std.test.assert_eq("the fade", act(server, jar, key, "revision=${MixerProbe.revision()}&op=fade&ms=1000").status, 303)
+            for (lang, words) in [("en", "A transition is running. Wait for it to end."), ("es", "Hay una transición en curso. Espera a que termine.")] {
+                let told = server.call(post("/action?lang=${lang}", jar, "csrf=${key}&revision=${MixerProbe.revision()}&op=cut"))
+                let html = told.body_text() ?? ""
+                std.test.assert_eq("the status", told.status, 409)
+                std.test.assert_eq("${lang}: ${html}", html.contains("<h1>${words}"), true)
+            }
+            // Another conflict keeps the general words.
+            let late = server.call(post("/action?lang=en", jar, "csrf=${key}&revision=0&op=preview&input=3"))
+            std.test.assert_eq("an old revision", (late.status, (late.body_text() ?? "").contains("State conflict.")), (409, true))
+        } } }
+    }
+}
+
+test "web refusal: nobody is told to wait for a T-bar that somebody holds, on the page or in the control room" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = csrf_value(server.call(get("/operator", jar)))
+            let room = rm_key(page_text(server, "/room", jar))
+            std.test.assert_eq("the T-bar", rm_do(server, jar, room, 1, "op=bar-start&slot=1&kind=wipe").1.ok, true)
+            for (lang, words) in [("en", "Someone is moving the T-bar."), ("es", "Alguien está moviendo la palanca de transición.")] {
+                let html = server.call(post("/action?lang=${lang}", jar, "csrf=${key}&revision=${MixerProbe.revision()}&op=cut")).body_text() ?? ""
+                std.test.assert_eq("held, ${lang}: ${html}", html.contains("<h1>${words}"), true)
+            }
+            let told = rm_do(server, jar, room, 2, "op=cut").1
+            std.test.assert_eq("held, in the control room: ${told.why}", !told.ok && told.why.starts_with("Someone is moving the T-bar.|"), true)
+        } } }
+    }
+}
+
+test "web refusal: the control room and the presenter say the same, and every page has the sentence of the show" {
+    let busy = freemix.api.ApiError.CommandRejected { code: "conflict", message: "", current_revision: 0, retryable: true, reason: .Some("transition_in_progress") }
+    std.test.assert_eq_str("the control room", room_refused(busy).why, "A transition is running. Wait for it to end.|Hay una transición en curso. Espera a que termine.")
+    let other = freemix.api.ApiError.CommandRejected { code: "conflict", message: "", current_revision: 0, retryable: true, reason: .Some("no_tbar") }
+    std.test.assert_eq("another conflict", room_refused(other).why.starts_with("The show changed or does not allow this now."), true)
+    let held = freemix.api.ApiError.CommandRejected { code: "conflict", message: freemix.engine.TBAR_HELD_WORDS.clone(), current_revision: 0, retryable: true, reason: .Some("transition_in_progress") }
+    std.test.assert_eq_str("under a held T-bar", room_refused(held).why, "Someone is moving the T-bar.|Alguien está moviendo la palanca de transición.")
+    // Studio and the pages translate this very sentence, so the show must say it as they do.
+    std.test.assert_eq_str("the show's sentence", freemix.engine.TRANSITION_RUNS_WORDS, freemix.ui.switching_refusal_text(.TransitionInFlight))
+    std.test.assert_eq_str("the show's sentence of the T-bar", freemix.engine.TBAR_HELD_WORDS, freemix.ui.switching_refusal_text(.ManualTransitionInFlight))
+}

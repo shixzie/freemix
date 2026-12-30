@@ -52,7 +52,7 @@ priv fn edit_bank(mut show: ShowState, number: freemix.model.MixBankIndex,
         return .Err(reject_invalid("number", "invalid_mix", "choose a matching secondary mix from 2 to 16"))
     }
     let prior = configured_mix(show, number)
-    if prior.is_none() && config.is_none() { return .Err(reject_switcher_refusal(.UnknownMix { mix })) }
+    if prior.is_none() && config.is_none() { return .Err(reject_switcher_refusal(.UnknownMix { mix }, false)) }
     let saved: Vec<freemix.model.SecondaryMixConfig> = []
     let inserted = false
     for row in show.secondary_mixes {
@@ -91,7 +91,7 @@ priv fn edit_bank(mut show: ShowState, number: freemix.model.MixBankIndex,
 }
 
 priv fn check_pair(show: ShowState, mix: u8) -> Result<(), freemix.command.Rejection> {
-    let .Some(bank) = show.switcher.mix(mix) else { return .Err(reject_switcher_refusal(.UnknownMix { mix })) }
+    let .Some(bank) = show.switcher.mix(mix) else { return .Err(reject_switcher_refusal(.UnknownMix { mix }, false)) }
     source_open(show, bank.program)?
     if bank.preview is .Some(s) { source_open(show, s)? }
     .Ok(())
@@ -99,7 +99,7 @@ priv fn check_pair(show: ShowState, mix: u8) -> Result<(), freemix.command.Rejec
 
 priv fn live_bank(mut show: ShowState, mix: u8, action: SecondaryAction,
     mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
-    if mix < 2 { return .Err(reject_switcher_refusal(.InvalidMix { mix })) }
+    if mix < 2 { return .Err(reject_switcher_refusal(.InvalidMix { mix }, false)) }
     let cmd: freemix.switcher.SwitcherCommand = match action {
         .Preview(source) => {
             source_open(show, source)?
@@ -133,7 +133,7 @@ priv fn live_bank(mut show: ShowState, mix: u8, action: SecondaryAction,
 priv fn apply_effect(mut show: ShowState, targets: [u8], effect: freemix.switcher.MixEffect,
     mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
     if targets.is_empty() || targets.len() > freemix.switcher.MIX_BANK_CAPACITY {
-        return .Err(reject_switcher_refusal(.InvalidMixTargets))
+        return .Err(reject_switcher_refusal(.InvalidMixTargets, false))
     }
     if effect is .Overlay { source: .Some(source), .. } { source_open(show, source)? }
     if effect is .Stinger { .. } { for n in targets { check_pair(show, n)? } }

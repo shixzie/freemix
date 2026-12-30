@@ -11,9 +11,13 @@ pub enum ApiError {
     Unprocessable { detail: str }
     TooManyRequests { detail: str }
     Unsupported { detail: str }
+    /// Nothing was done.
     Unavailable { detail: str }
+    /// It may have been done, or may still be.
+    OutcomeUnknown { detail: str }
     Internal { detail: str }
-    CommandRejected { code: str, message: str, current_revision: u64, retryable: bool }
+    /// `reason` is the code of the first field issue: which conflict it is.
+    CommandRejected { code: str, message: str, current_revision: u64, retryable: bool, reason: Option<str> = .None }
 }
 
 pub fn ApiError.message(error: ApiError) -> str {
@@ -27,9 +31,14 @@ pub fn ApiError.message(error: ApiError) -> str {
         .TooManyRequests { detail } => detail.clone()
         .Unsupported { detail } => detail.clone()
         .Unavailable { detail } => detail.clone()
+        .OutcomeUnknown { detail } => "outcome unknown: ${detail}"
         .Internal { detail } => detail.clone()
         .CommandRejected { code, message, .. } => "${code}: ${message}"
     }
+}
+
+fn refusal_reason(fields: Vec<freemix.protocol.FieldIssue>) -> Option<str> {
+    if fields.is_empty() || fields[0].code.is_empty() { .None } else { .Some(fields[0].code.clone()) }
 }
 
 pub fn refusal_status(code: str) -> u16 {
@@ -44,7 +53,9 @@ pub fn refusal_status(code: str) -> u16 {
         "unavailable" | "outcome_unknown" | "journal_busy" => 503u16,
         "resource_exhausted" => 429u16,
         "internal" => 500u16,
-        "unsupported_protocol_version" => 400u16,
+        "unsupported_protocol_version" | "bad_request" => 400u16,
+        "unauthorized" => 401u16,
+        "unsupported" => 501u16,
         _ => 422u16,
     }
 }
@@ -60,7 +71,7 @@ impl http.Status for ApiError {
             .Unprocessable { .. } => 422u16
             .TooManyRequests { .. } => 429u16
             .Unsupported { .. } => 501u16
-            .Unavailable { .. } => 503u16
+            .Unavailable { .. } | .OutcomeUnknown { .. } => 503u16
             .Internal { .. } => 500u16
             .CommandRejected { code, .. } => refusal_status(code)
         }
@@ -70,8 +81,8 @@ impl http.Status for ApiError {
 pub fn api_error_from_authority(error: freemix.ingress.AuthorityError) -> ApiError {
     match error {
         .Unavailable { detail } => ApiError.Unavailable { detail: detail.clone() }
-        .OutcomeUnknown { detail } => ApiError.Unavailable { detail: "outcome unknown: ${detail}" }
-        .Pending => ApiError.Unavailable { detail: "outcome unknown: ${freemix.ingress.PENDING_WORDS}" }
+        .OutcomeUnknown { detail } => ApiError.OutcomeUnknown { detail: detail.clone() }
+        .Pending => ApiError.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS }
         .Busy => ApiError.CommandRejected { code: freemix.ingress.BUSY_CODE, message: freemix.ingress.BUSY_WORDS, current_revision: 0, retryable: true }
         .Internal { detail } => ApiError.Internal { detail: detail.clone() }
         .SessionInvalid { reason } => ApiError.Unauthorized { detail: reason.clone() }

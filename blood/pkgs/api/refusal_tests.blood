@@ -1,0 +1,160 @@
+namespace freemix.api
+
+/// Every typed route, with a body that its checks accept.
+priv const TYPED_READS: [str; 4] = ["/api/status", "/api/inputs", "/api/overlays", "/v1/whoami"]
+priv const TYPED_COMMANDS: [(str, str); 11] = [
+    ("/api/switch/preview", "{\"input\":2}"), ("/api/switch/cut", "{}"), ("/api/switch/transition", "{\"kind\":\"fade\"}"),
+    ("/api/overlays", "{\"channel\":1,\"source\":2}"), ("/api/record/start", "{\"recorder\":1}"), ("/api/record/stop", "{\"recorder\":1}"),
+    ("/api/stream/start", "{\"target\":1}"), ("/api/stream/stop", "{\"target\":1}"), ("/api/media/control", "{\"input\":1,\"operation\":\"pause\"}"),
+    ("/api/media/settings", "{\"input\":1,\"start_frame\":1}"), ("/api/switch/transition", "{\"kind\":\"wipe\",\"input\":3}"),
+]
+
+/// The status and the body of a refusal, or what else came.
+priv fn rf_ask(method: http.Method, path: str, body: str = "", key: str = "test-token") -> Result<(u16, ApiRefusal), str> needs { http.App } {
+    let headers = if method == .Post { "Authorization: Bearer ${key}\r\nContent-Type: application/json" } else { "Authorization: Bearer ${key}" }
+    let answer = http.call(method, path, headers, body)
+    match (try std.json.decode<ApiRefusal>(response_body(answer))) {
+        .Ok(said) if answer.content_type == "application/problem+json" => .Ok((answer.status, said)),
+        _ => .Err("${path}: ${answer.status} ${answer.content_type} ${response_body(answer)}"),
+    }
+}
+
+/// "" when all of it is as wanted.
+priv fn rf_wrong(path: str, got: Result<(u16, ApiRefusal), str>, status: u16, code: str, detail: str, outcome: str, retryable: bool) -> str {
+    match got {
+        .Err(why) => why.clone(),
+        .Ok((was, said)) => if was == status && said.problem.status == .Some(status) && said.code == code && said.problem.detail.contains(detail) && said.outcome == outcome
+            && said.retryable == retryable { "" } else { "${path}: ${was} ${std.json.encode(said)}" },
+    }
+}
+
+test "http refusal: every typed route says why in words and by code, and that nothing was done" {
+    let wrong: Vec<str> = []
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for path in TYPED_READS { wrong.push(rf_wrong(path, rf_ask(.Get, path, key: "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false)) }
+        for (path, body) in TYPED_COMMANDS { wrong.push(rf_wrong(path, rf_ask(.Post, path, body, "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false)) }
+        // The show itself refuses.
+        for (code, status) in [("permission_denied", 403u16), ("conflict", 409), ("revision_conflict", 409), ("invalid_command", 422), ("unavailable", 503)] {
+            AuthorityProbe.set_reject(.Some(code))
+            for (path, body) in TYPED_COMMANDS { wrong.push(rf_wrong("${path} ${code}", rf_ask(.Post, path, body), status, code, "rejected", "not_done", false)) }
+        }
+        let revision = match rf_ask(.Post, "/api/switch/cut", "{}") { .Ok((_, said)) => said.current_revision, .Err(_) => .None }
+        std.test.assert_eq("the revision that the show named", revision, .Some(7))
+        AuthorityProbe.set_reject(.None)
+        // The daemon has no show to ask.
+        AuthorityProbe.set_unavailable(true)
+        for path in TYPED_READS { if path != "/v1/whoami" { wrong.push(rf_wrong(path, rf_ask(.Get, path), 503, "unavailable", "authority down", "not_done", true)) } }
+        for (path, body) in TYPED_COMMANDS { wrong.push(rf_wrong(path, rf_ask(.Post, path, body), 503, "unavailable", "authority down", "not_done", true)) }
+        AuthorityProbe.set_unavailable(false)
+        // What the route itself does not accept.
+        for (path, body, detail) in [("/api/switch/preview", "{\"input\":0}", "input id must be nonzero"), ("/api/switch/transition", "{\"kind\":\"wobble\"}", "unknown transition kind"),
+            ("/api/overlays", "{\"channel\":9}", "overlay channel must be 1..=8"), ("/api/switch/cut", "{\"idempotency_key\":\"\"}", "idempotency_key must be")] {
+            wrong.push(rf_wrong(path, rf_ask(.Post, path, body), 400, "bad_request", detail, "not_done", false))
+        }
+    }
+    wrong.retain { text => !text.is_empty() }
+    std.test.assert_eq_str("refusals that are not as they should be", std.text.join(wrong, "\n"), "")
+}
+
+/// Asked of the table that the web server is given, so a route that is added later, or comes in by a merge, cannot be left out.
+test "http refusal: no typed route is missing from these tests, and none answers a wrong token with a bare status" {
+    let wrong: Vec<str> = []
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        let table = http.compile_app()?
+        let reads = 0u64
+        for id in 0..table.len() {
+            let .Some(found) = table.route_pattern(id.to_u32()) else { wrong.push("route ${id} has no path"); continue }
+            let path = found.clone()
+            // These two answer in vMix's words.
+            if path == "/api" || path == "/vmix" { continue }
+            if http.call(.Get, path, "Authorization: Bearer guess").status == 405 {
+                if !TYPED_COMMANDS.any({ row => row.0 == path }) { wrong.push("${path}: a command that TYPED_COMMANDS does not name") }
+                continue
+            }
+            reads += 1
+            wrong.push(rf_wrong(path, rf_ask(.Get, path, key: "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false))
+        }
+        std.test.assert_eq("reads found: at least ${TYPED_READS.len()}, not ${reads}", reads >= TYPED_READS.len(), true)
+    }
+    wrong.retain { text => !text.is_empty() }
+    std.test.assert_eq_str("routes that are not as they should be", std.text.join(wrong, "\n"), "")
+}
+
+/// The two that come with the same status, 503, and need the opposite from the client.
+test "http refusal: a client can tell a command that was not taken from one that may still be carried out" {
+    let wrong: Vec<str> = []
+    provide { std.sys.Random.Live, RecordingAuthority, UnsureShow, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for (path, body) in TYPED_COMMANDS { wrong.push(rf_wrong(path, rf_ask(.Post, path, body), 503, "outcome_unknown", "look at the show before you repeat it", "unknown", false)) }
+        wrong.push(rf_wrong("with a key", rf_ask(.Post, "/api/switch/cut", "{\"idempotency_key\":\"k\"}"), 503, "outcome_unknown", "repeat the request with the same idempotency_key", "unknown", false))
+    }
+    let busy = api_error_from_authority(.Busy).refusal()
+    if busy.code != "journal_busy" || busy.outcome != "not_done" || !busy.retryable || !busy.problem.detail.contains("this one was not taken") { wrong.push("busy: ${std.json.encode(busy)}") }
+    // The show answers a request for an old command so.
+    let gone = ApiError.CommandRejected { code: "outcome_unknown", message: "m", current_revision: 0, retryable: true }.refusal()
+    if gone.outcome != "unknown" || gone.current_revision.is_some() { wrong.push("gone: ${std.json.encode(gone)}") }
+    if ApiError.Internal { detail: "d" }.refusal().outcome != "unknown" { wrong.push("internal") }
+    wrong.retain { text => !text.is_empty() }
+    std.test.assert_eq_str("answers that are not as they should be", std.text.join(wrong, "\n"), "")
+}
+
+/// The status of the refusal that a page gets, 200 for none.
+priv fn rf_page(auth: Option<str>) -> u16 needs { ControlApi } {
+    match (try page_status(auth)) { .Ok(_) => 200, .Err(why) => http.status_of(why.clone()) }
+}
+
+/// Takes the command, and has no show to read after it.
+priv layer LostAfterShow: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Unavailable { detail: "gone" } }
+    ..
+}
+
+test "http refusal: media settings that were accepted are not called undone when the show cannot be read after them" {
+    provide { std.sys.Random.Live, RecordingAuthority, LostAfterShow, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        let got = rf_ask(.Post, "/api/media/settings", "{\"input\":1,\"start_frame\":1}")
+        std.test.assert_eq_str("the answer", rf_wrong("settings", got, 503, "outcome_unknown", "the settings were accepted", "unknown", false), "")
+        std.test.assert_eq("commands taken", AuthorityProbe.commands().len(), 1)
+    }
+}
+
+test "http refusal: the daemon's own pages get the same status as before from the routes that they ask" {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        std.test.assert_eq("the state", rf_page(.Some("Bearer test-token")), 200)
+        std.test.assert_eq("without a session", rf_page(.None), 401)
+        std.test.assert_eq("who, without a session", (try page_whoami(.Some("Bearer guess"))) is .Err(why) && http.status_of(why.clone()) == 401, true)
+        AuthorityProbe.set_unavailable(true)
+        std.test.assert_eq("without a show", rf_page(.Some("Bearer test-token")), 503)
+    }
+    for error in [ApiError.Unauthorized { detail: "d" }, .Forbidden { detail: "d" }, .BadRequest { detail: "d" }, .NotFound { detail: "d" }, .Conflict { detail: "d" },
+        .Unprocessable { detail: "d" }, .TooManyRequests { detail: "d" }, .Unsupported { detail: "d" }, .Unavailable { detail: "d" }, .OutcomeUnknown { detail: "d" }, .Internal { detail: "d" }] {
+        std.test.assert_eq("the status behind the code ${error.code()}", refusal_status(error.code()), http.status_of(error.clone()))
+    }
+}
+
+/// The show refuses every take because one still runs.
+priv layer RunningShow: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        .Rejected { id: cmd.id.clone(), code: "conflict", message: "a transition is in progress; wait for it to finish", current_revision: 7, retryable: true, reason: .Some(.Conflict),
+            fields: [freemix.protocol.FieldIssue.new("switcher", "transition_in_progress", "a transition is in progress; wait for it to finish")] }
+    }
+    ..
+}
+
+test "http refusal: a take during a transition says that one runs, to a program by its reason and to a vMix client in words" {
+    provide { std.sys.Random.Live, RecordingAuthority, RunningShow, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for (path, body) in TYPED_COMMANDS {
+            let got = rf_ask(.Post, path, body)
+            std.test.assert_eq_str("the answer", rf_wrong(path, got, 409, "conflict", "a transition is in progress; wait for it to finish", "not_done", true), "")
+            std.test.assert_eq("the reason of ${path}", match got { .Ok((_, said)) => said.reason, .Err(_) => .None }, .Some("transition_in_progress"))
+        }
+        for path in ["/api", "/vmix"] {
+            let said = response_body(http.call(http.Method.Get, "${path}?Function=Cut", "Authorization: Bearer test-token"))
+            std.test.assert_eq("${path} says: ${said}", said.contains("a transition is in progress; wait for it to finish"), true)
+        }
+        // A page of the daemon gets the reason through the same answer.
+        let page = api_error_of(api_refused(ApiError.CommandRejected { code: "conflict", message: "m", current_revision: 7, retryable: true, reason: .Some("transition_in_progress") }).answer)
+        std.test.assert_eq("the reason for a page", page is .CommandRejected { reason: .Some(why), .. } && why == "transition_in_progress", true)
+    }
+    // A function that sends more than one command names the refused one, and keeps the reason.
+    let named = vmix_named_refusal("overlay 2", ApiError.CommandRejected { code: "conflict", message: "m", current_revision: 7, retryable: true, reason: .Some("transition_in_progress") })
+    std.test.assert_eq("the named refusal", named, ApiError.CommandRejected { code: "conflict", message: "overlay 2: m", current_revision: 7, retryable: true, reason: .Some("transition_in_progress") })
+}

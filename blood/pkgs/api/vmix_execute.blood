@@ -37,7 +37,7 @@ pub fn api_command_said(cmd_id: str, said: Result<freemix.protocol.CommandResult
         let way = if cmd_id.starts_with("retry-") { "repeat the request with the same idempotency_key for its answer" }
             else if cmd_id.starts_with("web-") { LOOK_FIRST_WORDS.clone() }
             else { "${LOOK_FIRST_WORDS}; a request with an idempotency_key can be repeated and acts once" }
-        fail ApiError.Unavailable { detail: "outcome unknown: ${detail}; ${way}" }
+        fail ApiError.OutcomeUnknown { detail: "${detail}; ${way}" }
     }
     api_command_ack(said)?
 }
@@ -66,11 +66,12 @@ pub fn api_command_ack(said: Result<freemix.protocol.CommandResult, freemix.ingr
             revision,
             scheduled_frame,
         },
-        .Rejected { code, message, current_revision, retryable, .. } => fail ApiError.CommandRejected {
+        .Rejected { code, message, current_revision, retryable, fields, .. } => fail ApiError.CommandRejected {
             code,
             message,
             current_revision,
             retryable,
+            reason: refusal_reason(fields),
         },
     }
 }
