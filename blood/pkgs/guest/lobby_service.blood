@@ -33,6 +33,9 @@ pub shareable service GuestLobby default GuestLobby.Off {
 
     fn redeem(token: str) -> LobbyMedia fails { LobbyRefusal }
     fn media(guest: GuestId, generation: u64) -> LobbyMedia fails { LobbyRefusal }
+    /// Sound or a picture came over the open path that the guest may send. They are live then, also while their page's
+    /// requests get stuck. Another generation's changes nothing.
+    fn heard(guest: GuestId, generation: u64)
     /// The guest's page says that what it sent so far is withdrawn. Starts a
     /// new term, and allows or forbids nothing.
     fn withdraw(guest: GuestId, generation: u64, audio: bool, video: bool) fails { LobbyRefusal }
@@ -69,6 +72,7 @@ pub layer GuestLobby.Off: GuestLobby {
     fn leave(_link: LobbyLink) fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn redeem(_token: str) -> LobbyMedia fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn media(_guest: GuestId, _generation: u64) -> LobbyMedia fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
+    fn heard(_guest: GuestId, _generation: u64) {}
     fn withdraw(_guest: GuestId, _generation: u64, _audio: bool, _video: bool) fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn withdraw_share(_guest: GuestId, _generation: u64) fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
     fn answer(_guest: GuestId, _generation: u64, _kind: LobbySignalKind, _body: str) fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
@@ -266,6 +270,14 @@ pub layer GuestLobby.Live: GuestLobby needs { std.sys.Clock, std.sys.Random } {
         state.with { mut s =>
             let _ = lobby_sweep(mut s, now)
             lobby_media_of(s, lobby_path(s, guest, generation)?)?
+        }
+    }
+
+    fn heard(guest: GuestId, generation: u64) {
+        let now = lobby_now()
+        state.with { mut s =>
+            let at = lobby_sweep(mut s, now)
+            lobby_heard(mut s, guest, generation, at)
         }
     }
 

@@ -17,6 +17,8 @@ namespace freemix.guest
 pub const MEDIA_KEY_PREFIX: str = "fmm1_"
 /// A page that asks for nothing this long has gone.
 pub const MEDIA_IDLE_MS: u64 = 10_000
+/// How often at most the lobby is told that a guest's sound or pictures come.
+priv const MEDIA_HEARD_EVERY_MS: u64 = 1_000
 /// Sound for one guest that waits to be fetched: 500 ms. Older is dropped.
 pub const MAX_MEDIA_RETURN: u64 = 24_000
 /// A guest's sound starts once this much waits, 120 ms, or more when it
@@ -136,6 +138,9 @@ priv struct MediaRow {
     refused: u64 = 0
     dropped: u64 = 0
     gaps: u64 = 0
+    /// Something came that the show may use, and the lobby does not know yet; and when it was told last.
+    came: bool = false
+    told_ms: u64 = 0
 }
 
 priv struct MediaCore {
@@ -247,6 +252,7 @@ priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u6
         return
     }
     row.samples += samples.len()
+    row.came = true
     row.piece = std.num.max(samples.len(), row.piece * 15 / 16)
     for v in samples { row.voice.push(v) }
     let target = media_voice_target(row)
@@ -289,6 +295,7 @@ priv fn media_picture(mut row: MediaRow, rtc: bool, seq: u64, term: Option<u64>,
             // A picture nobody took yet is out of date.
             row.photo = .Some(jpeg.to_vec())
             row.rtc = rtc
+            row.came = true
         }
     }
     row.picture_seq = seq
@@ -306,6 +313,7 @@ priv fn media_share(mut row: MediaRow, term: u64, jpeg: [u8], now: u64) fails { 
     }
     if media_share_size(jpeg).is_none() { fail LobbyRefusal.Malformed }
     row.share = .Some(jpeg.to_vec())
+    row.came = true
 }
 
 /// Exactly `frames` samples, or none while too few wait.
@@ -459,6 +467,32 @@ priv fn media_listen(state: std.sync.Mutex<MediaCore>) needs { GuestLobby } {
     if !gone.is_empty() { state.with { mut s => media_silence(mut s, gone) } }
 }
 
+/// After a guest's sound or picture was taken: tells the lobby, if the show may use any of it. The page's own requests may be
+/// stuck meanwhile, and somebody on air must not be let go for that.
+priv fn media_heard_from(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64, now: u64) needs { GuestLobby } {
+    let due = state.with { mut s =>
+        if media_row(s, guest, generation) is .Some(i) && s.rows[i].came && now >= s.rows[i].told_ms.saturating_add(MEDIA_HEARD_EVERY_MS) {
+            s.rows[i].came = false
+            s.rows[i].told_ms = now
+            true
+        } else { false }
+    }
+    if due { GuestLobby.heard(guest, generation) }
+}
+
+/// One picture of a shared screen, after the lobby was asked.
+priv fn media_screen(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64, term: u64, jpeg: Vec<u8>) -> LobbyMedia
+    needs { GuestLobby, std.sys.Clock } fails { LobbyRefusal } {
+    let now = lobby_now()
+    let media = state.with { mut s =>
+        let i = media_need(s, guest, generation)?
+        media_share(mut s.rows[i], term, jpeg, now)?
+        s.rows[i].media
+    }
+    media_heard_from(state, guest, generation, now)
+    media
+}
+
 priv fn media_allowed(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64) -> bool needs { GuestLobby } {
     let known = state.with { s => media_row(s, guest, generation).is_some() }
     known && (try media_check(state, guest, generation)).is_ok()
@@ -509,22 +543,26 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let (guest, generation) = media_caller(state, token, stamp, true)?
         media_listen(state)
         let now = lobby_now()
-        state.with { mut s =>
+        let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
             camera_dispatch(mut s, now * 1000)
             media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now)?
         }
+        media_heard_from(state, guest, generation, now)
+        move answer
     }
 
     fn receive_picture(token: str, stamp: MediaStamp, jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } {
         let (guest, generation) = media_caller(state, token, stamp, false)?
         let now = lobby_now()
-        state.with { mut s =>
+        let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
-            let answer = media_picture(mut s.rows[i], stamp.rtc, stamp.seq, .Some(stamp.term), jpeg, now)?
+            let taken = media_picture(mut s.rows[i], stamp.rtc, stamp.seq, .Some(stamp.term), jpeg, now)?
             camera_dispatch(mut s, now * 1000)
-            move answer
+            move taken
         }
+        media_heard_from(state, guest, generation, now)
+        move answer
     }
 
     fn sound(token: str, seq: u64, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } {
@@ -532,45 +570,39 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         media_check(state, guest, generation)?
         media_listen(state)
         let now = lobby_now()
-        state.with { mut s =>
+        let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
             media_sound(mut s.rows[i], seq, .None, samples, now)?
         }
+        media_heard_from(state, guest, generation, now)
+        move answer
     }
 
     fn picture(token: str, seq: u64, jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } {
         let (guest, generation) = state.with { s => media_find(s, token)? }
         media_check(state, guest, generation)?
         let now = lobby_now()
-        state.with { mut s =>
+        let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
-            let answer = media_picture(mut s.rows[i], false, seq, .None, jpeg, now)?
+            let taken = media_picture(mut s.rows[i], false, seq, .None, jpeg, now)?
             camera_dispatch(mut s, now * 1000)
-            move answer
+            move taken
         }
+        media_heard_from(state, guest, generation, now)
+        move answer
     }
 
     fn receive_share(token: str, term: u64, jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal } {
         let (guest, generation) = state.with { s => media_find(s, token)? }
         media_check(state, guest, generation)?
-        let now = lobby_now()
-        state.with { mut s =>
-            let i = media_need(s, guest, generation)?
-            media_share(mut s.rows[i], term, jpeg, now)?
-            s.rows[i].media
-        }
+        media_screen(state, guest, generation, term, jpeg)?
     }
 
     fn ask_share(token: str, stamp: MediaStamp, jpeg: Vec<u8>) -> LobbyMedia fails { LobbyRefusal } {
         let (guest, generation) = state.with { s => media_find(s, token)? }
         if stamp.cut { GuestLobby.withdraw_share(guest, generation)? }
         media_check(state, guest, generation)?
-        let now = lobby_now()
-        state.with { mut s =>
-            let i = media_need(s, guest, generation)?
-            media_share(mut s.rows[i], stamp.term, jpeg, now)?
-            s.rows[i].media
-        }
+        media_screen(state, guest, generation, stamp.term, jpeg)?
     }
 
     fn close(token: str) {

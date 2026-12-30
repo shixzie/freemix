@@ -1,6 +1,6 @@
 #!/bin/sh
 # Real headless Chromium guests in the real daemon, over its own HTTPS page and WebRTC, loopback only.
-#   FM_RTC_RUNS (3) times over; FM_RTC_STORIES (show screen firefox crowd) picks stories of rtc_daemon.py
+#   FM_RTC_RUNS (3) times over; FM_RTC_STORIES (show stuck screen firefox crowd) picks stories of rtc_daemon.py
 # Needs freemixd and freemix-cli in $FM_BIN, chromium, ffmpeg, python3 and certutil.
 . tools/e2e/web_lib.sh
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
