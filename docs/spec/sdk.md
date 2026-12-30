@@ -35,6 +35,12 @@ The reference processors are `freemix.reference.trim` (a fader),
 Limits today:
 
 - Audio plugins only, and stereo only.
+- A live audio plugin (FMPI live audio API 1.3) may open its own editor: the
+  host sends tag 8 (`editor`) and the plugin answers `ok=true`,
+  `"editor-opened"` or `ok=false` with a refusal such as `"no editor"`.
+  Editor requests do not change the active setup or the order of audio blocks;
+  `serve_audio_with_editor` supplies the hook and `serve_audio` answers
+  `"no editor"`.
 - The plugins that may run are named in a file given at launch.
 - **A native plugin is trusted code.** Its process has a memory limit, a deadline
   and a clean environment, but no sandbox. It can do what the account can do.

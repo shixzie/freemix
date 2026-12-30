@@ -14,6 +14,7 @@ pub enum PluginAction {
     /// Becomes an `Edit` when the file has been read.
     LoadState { input: u64, slot: u32, path: str }
     Restart { input: u64, slot: u32 }
+    Editor { input: u64, slot: u32 }
 }
 
 /// What an unanswered edit named.
@@ -24,7 +25,7 @@ pub struct PluginRepeat {
     pub fingerprint: u32
 }
 
-pub const PLUGIN_USAGE: str = "plugins | plugin show INPUT [SLOT] | plugin bypass INPUT SLOT on|off | plugin set INPUT SLOT NAME VALUE | plugin default INPUT SLOT NAME | plugin state INPUT SLOT file:PATH|clear | plugin move INPUT SLOT TO | plugin restart INPUT SLOT"
+pub const PLUGIN_USAGE: str = "plugins | plugin show INPUT [SLOT] | plugin bypass INPUT SLOT on|off | plugin set INPUT SLOT NAME VALUE | plugin default INPUT SLOT NAME | plugin state INPUT SLOT file:PATH|clear | plugin move INPUT SLOT TO | plugin restart INPUT SLOT | plugin editor INPUT SLOT"
 
 /// The largest state whose code fits in one command.
 priv const PLUGIN_STATE_BYTES: u64 = freemix.protocol.MAX_PLUGIN_DESK_STATE_BYTES / 4 * 3
@@ -97,6 +98,10 @@ priv fn plugin_action(words: Vec<str>) -> PluginAction fails { CliUsageError } {
     if n < 4 { fail remote_usage(PLUGIN_USAGE) }
     let slot = plugin_slot(words[3])?
     if words[1] == "restart" && n == 4 { return .Restart { input, slot } }
+    if words[1] == "editor" {
+        if n != 4 { fail remote_usage(PLUGIN_USAGE) }
+        return .Editor { input, slot }
+    }
     if words[1] == "state" && n == 5 && words[4].starts_with("file:") {
         let path = words[4][5..].clone()
         if path.is_empty() { fail remote_usage(PLUGIN_USAGE) }
@@ -126,6 +131,7 @@ priv fn parse_plugin(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { 
     let edits = action is .Edit { .. } | .LoadState { .. }
     if !edits && (o.expected.is_some() || o.key.is_some() || o.repeat.is_some()) {
         fail remote_usage(if action is .Restart { .. } { "a plugin restart is no project change and takes no --expect, --key or --repeat" }
+            else if action is .Editor { .. } { "a plugin editor request is no project change and takes no --expect, --key or --repeat" }
             else { "only plugin edits take --expect, --key or --repeat" })
     }
     let repeat: Option<PluginRepeat> = .None
@@ -139,7 +145,7 @@ priv fn parse_plugin(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { 
     }
 }
 
-/// Audio may read and edit. Starting a process again takes an operator.
+/// Audio may read, edit and open editors. Starting a process again takes an operator.
 pub fn PluginAction.role(action: PluginAction) -> freemix.protocol.Role { if action is .Restart { .. } { .Operator } else { .Audio } }
 
 /// The edit with the bytes of its state file.
@@ -288,6 +294,34 @@ priv fn plugin_restart_send(fd: std.os.Fd, mut w: RemoteWire, chain: freemix.pro
     }
 }
 
+/// Sends the editor request once. It has no key, so nothing may repeat it unseen.
+priv fn plugin_editor_send(fd: std.os.Fd, mut w: RemoteWire, chain: freemix.protocol.PluginDeskChain, slot: u32, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.PluginEditorRequest(freemix.protocol.PluginEditorRequest {
+        request_id: id.clone(), input: chain.input, generation: chain.generation, fingerprint: chain.fingerprint, slot,
+    })) catch { _ => fail CliFailure.domain("invalid plugin editor") }
+    let lost = CliFailure { code: 3, message: "the editor request was sent but not answered. Read `plugins` before you open it again" }
+    w.sent = true
+    if (try remote_write(fd, w, line, until)).is_err() { fail lost.clone() }
+    loop {
+        let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
+        let .Some(frame) = next else { fail lost.clone() }
+        match frame {
+            .CommandResult(.Accepted { id: got, revision, .. }) if got == id => {
+                w.sent = false
+                return revision
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                w.sent = false
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            .Server(.Error(e)) if e.request_id is .None || e.request_id == .Some(id.clone()) => fail lost.clone(),
+            _ => (),
+        }
+    }
+}
+
 priv fn plugin_session(
     fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: PluginAction, repeat: Option<PluginRepeat>, until: u64,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
@@ -347,6 +381,14 @@ priv fn plugin_session(
             let chain = plugin_chain(view, input, .Some(slot))?
             let revision = plugin_restart_send(fd, mut w, chain, slot, until)?
             let receipt = PluginReceipt { command: "plugin_restart", input, slot: slot + 1, revision }
+            plugin_after(fd, mut w, mut receipt)
+            plugin_receipt_out(receipt, call.json)
+        }
+        .Editor { input, slot } => {
+            let view = plugin_read(fd, mut w, until)?
+            let chain = plugin_chain(view, input, .Some(slot))?
+            let revision = plugin_editor_send(fd, mut w, chain, slot, until)?
+            let receipt = PluginReceipt { command: "plugin_editor", input, slot: slot + 1, revision }
             plugin_after(fd, mut w, mut receipt)
             plugin_receipt_out(receipt, call.json)
         }

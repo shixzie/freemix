@@ -5,8 +5,11 @@ namespace freemix_cli_main
 
 priv struct PnState {
     restarts: Vec<freemix.protocol.PluginRestartRequest> = []
-    /// Carry the next restart out but lose the answer.
+    editors: Vec<freemix.protocol.PluginEditorRequest> = []
+    /// Carry the next restart or editor request out but lose the answer.
     lose: bool = false
+    /// Refuse the next editor request.
+    refuse_editor: bool = false
 }
 
 priv fn pn_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
@@ -60,6 +63,25 @@ priv fn pn_restart(mut s: DtState, req: freemix.protocol.PluginRestartRequest) -
     }
 }
 
+priv fn pn_editor(mut s: DtState, req: freemix.protocol.PluginEditorRequest) -> str {
+    s.plugins.editors.push(req.clone())
+    if s.plugins.refuse_editor {
+        s.plugins.refuse_editor = false
+        return pt_result(dt_refused(req.request_id.clone(), s.revision, "unavailable", "no editor"))
+    }
+    match freemix.control.plugin_editor_target(s.show, pn_caller(s.role), req) {
+        .Ok(_) => {
+            if s.plugins.lose {
+                s.plugins.lose = false
+                s.ended = true
+                return ""
+            }
+            pt_result(.Accepted { id: req.request_id.clone(), revision: s.revision, scheduled_frame: .None })
+        },
+        .Err(why) => pt_result(dt_refused(req.request_id, s.revision, why.code, why.message)),
+    }
+}
+
 test "remote production: plugin grammar, least roles and options" {
     let set = remote_parsed("127.0.0.1:9 plugin set 2 1 mix -6.5 --expect 7 --key a --json --timeout-ms 900")?
     assert set.action == .Plugin { repeat: .None, action: .Edit { input: 2, slot: 0, operation: .SetParameter { name: "mix", value_bits: std.f32.to_bits(-6.5) } } }
@@ -69,12 +91,16 @@ test "remote production: plugin grammar, least roles and options" {
         action: .Edit { input: 2, slot: 7, operation: .Bypass { bypassed: false } } }
     assert remote_parsed("127.0.0.1:9 plugin show 2 1")?.action == .Plugin { action: .Show { input: 2, slot: .Some(0) }, repeat: .None }
     assert remote_parsed("127.0.0.1:9 plugin state 2 1 file:a.bin")?.action == .Plugin { action: .LoadState { input: 2, slot: 0, path: "a.bin" }, repeat: .None }
-    for line in ["plugins", "plugin show 2", "plugin move 2 1 2", "plugin default 2 1 mix", "plugin state 2 1 clear"] { assert pt_role(line)? == .Audio }
+    assert remote_parsed("127.0.0.1:9 plugin editor 2 1")?.action == .Plugin { action: .Editor { input: 2, slot: 0 }, repeat: .None }
+    for line in ["plugins", "plugin show 2", "plugin move 2 1 2", "plugin default 2 1 mix", "plugin state 2 1 clear", "plugin editor 2 1"] { assert pt_role(line)? == .Audio }
     assert pt_role("plugin restart 2 1")? == .Operator
     for bad in ["plugins 1", "plugins --key a", "plugin", "plugin show", "plugin show 0", "plugin show 2 0", "plugin show 2 9", "plugin show 2 1 1",
         "plugin show 2 --expect 1", "plugin bypass 2 1", "plugin bypass 2 1 yes", "plugin set 2 1 mix", "plugin set 2 1 mix x", "plugin set 2 1 mix inf",
         "plugin set 2 1 mix nan", "plugin set 2 1 ${std.text.repeat("a", 65)} 1", "plugin state 2 1 AQI", "plugin state 2 1 file:", "plugin move 2 1 9",
-        "plugin restart 2", "plugin restart 2 1 --key a", "plugin restart 2 1 --expect 5", "plugin bypass 2 1 on --repeat 7:3:9",
+        "plugin restart 2", "plugin restart 2 1 --key a", "plugin restart 2 1 --expect 5",
+        "plugin editor 2", "plugin editor 2 0", "plugin editor 2 9", "plugin editor 2 1 2",
+        "plugin editor 2 1 --key a", "plugin editor 2 1 --expect 5", "plugin editor 2 1 --repeat 7:3:9 --key a",
+        "plugin bypass 2 1 on --repeat 7:3:9",
         "plugin bypass 2 1 on --repeat 7:9 --key a", "plugin bypass 2 1 on --repeat 7:3:4294967296 --key a",
         "plugin bypass 2 1 on --repeat 7:3:9 --key a --expect 7", "plugin show 2 --details", "plugin show 2 --as-admin"] {
         assert remote_refused("127.0.0.1:9 ${bad}")
@@ -212,6 +238,34 @@ test "remote production: a plugin restart is sent once and a lost one is not rep
             DtDaemon.set(.Max(.Audio))
             assert dt_run("plugin restart ${id} 2")?.stderr.contains("needs operator access") && DtDaemon.restarts().len() == 2
             assert dt_run("plugins")?.exit_code == 0
+        }
+    }
+}
+
+test "remote production: a plugin editor is sent once and a lost or refused one is not repeated" {
+    let show = pn_show()
+    let id = show.inputs[0].id.value
+    let generation = show.inputs[0].generation
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(show) } {
+        provide { DtNet } {
+            let done = dt_run("plugin editor ${id} 2")?
+            assert done.exit_code == 0 && done.stdout.contains("plugin_editor accepted") && DtDaemon.role() == .Audio
+            let first = DtDaemon.editors()
+            assert first.len() == 1 && first[0].input.value == id && first[0].slot == 1 && first[0].generation == generation
+            assert DtDaemon.commands().is_empty() && DtDaemon.revision() == 5
+            assert dt_run("plugin editor ${id} 3")?.exit_code == 1 && DtDaemon.editors().len() == 1
+            DtDaemon.set(.EditorRefuse)
+            let refused = dt_run("plugin editor ${id} 2")?
+            assert refused.exit_code == 1 && refused.stderr.contains("refused") && !refused.stderr.contains("--key")
+            assert DtDaemon.editors().len() == 2 && DtDaemon.revision() == 5
+            DtDaemon.set(.EditorLose)
+            let lost = dt_run("plugin editor ${id} 2")?
+            assert lost.exit_code == 3 && lost.stderr.contains("Read `plugins`") && !lost.stderr.contains("--key")
+            assert DtDaemon.editors().len() == 3 && DtDaemon.revision() == 5
+            DtDaemon.set(.Max(.Audio))
+            assert dt_run("plugin editor ${id} 2")?.exit_code == 0 && DtDaemon.editors().len() == 4
+            DtDaemon.set(.Max(.Viewer))
+            assert dt_run("plugin editor ${id} 2")?.stderr.contains("needs audio access") && DtDaemon.editors().len() == 4
         }
     }
 }

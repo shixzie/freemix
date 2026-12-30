@@ -127,6 +127,7 @@ priv layer SfMemory(core: freemix.control.ControlCore): DtDaemon, SfDesk {
     fn ptz() -> ZtState { ZtState {} }
     fn delay() -> LtState { LtState {} }
     fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { [] }
+    fn editors() -> Vec<freemix.protocol.PluginEditorRequest> { [] }
     fn guests() -> GtState { GtState {} }
 }
 

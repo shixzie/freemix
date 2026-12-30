@@ -27,6 +27,7 @@ priv layer SixPictureReader: CatchUpReader {
 
 priv layer CatchUpDriver: MediaDriver needs { CatchUpReader } {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
+    fn show_editor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginEditorTarget) -> bool { false }
     fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
     fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> { .None }

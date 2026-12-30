@@ -39473,3 +39473,15 @@ msgstr "لا يستطيع FreeMix تغيير وضع هذه الشاشة"
 msgctxt "studio.6460746f1472"
 msgid "Display mode set by FreeMix"
 msgstr "ضبط FreeMix وضع الشاشة"
+
+msgctxt "cli.f7789afb5af9"
+msgid "invalid plugin editor"
+msgstr "محرر إضافة غير صالح"
+
+msgctxt "cli.9856a7a7eb05"
+msgid "a plugin editor request is no project change and takes no --expect, --key or --repeat"
+msgstr "طلب محرر الإضافة ليس تغييرًا في المشروع ولا يقبل --expect أو --key أو --repeat"
+
+msgctxt "cli.dfe7fcdc756b"
+msgid "the editor request was sent but not answered. Read `plugins` before you open it again"
+msgstr "أُرسل طلب المحرر لكن لم يُرد عليه. اقرأ `plugins` قبل فتحه مرة أخرى"

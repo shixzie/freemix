@@ -17,6 +17,8 @@ BIN = Path(os.environ["FM_BIN"]).resolve()
 CLI = BIN / "freemix-cli"
 HOST = BIN / "freemix-plugin-host"
 SHOW = WORK / "show.freemix"
+# fmpi_delay.py writes this beside itself; setup installs it as WORK/private/delay.
+EDITOR_MARKER = (WORK / "private/delay").with_name("editor-opened")
 TRIM = "freemix.reference.trim"
 DELAY = "test.stereo.delay"
 RATE = 48_000
@@ -148,6 +150,15 @@ def exercise(daemon):
     wait_for("running", 1, time.monotonic() + 30)
     wait_for("running", 1, time.monotonic() + 10, 52, 37)
     time.sleep(1.5)
+    if EDITOR_MARKER.exists():
+        EDITOR_MARKER.unlink()
+    opened = remote("editor", 52)
+    require(opened.returncode == 0, f"row 52 editor failed: {opened.stderr}")
+    deadline = time.monotonic() + 5
+    while not EDITOR_MARKER.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    require(EDITOR_MARKER.exists(), "row 52 editor marker was not written")
+    print("PASS editor request opened the running worker's editor", flush=True)
     change("set", "left", "0.75")
     change("state", f"file:{WORK}/private/X", refused=True)
     change("state", f"file:{WORK}/private/N")

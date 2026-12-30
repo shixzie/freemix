@@ -76,6 +76,11 @@ priv struct PluginWorker {
     buffer: Vec<u8> = Vec.zeroed_u8(16_384)
     outbox: Vec<u8> = []
     jobs: Vec<PluginJob> = []
+    /// The editor request waiting for its reply, by message ID. One at a time;
+    /// cleared by its reply or when the worker ends. An unanswered editor
+    /// request never fails the audio worker by itself, and while it waits no
+    /// second editor request is sent.
+    editor_pending: Option<u64> = .None
     behind: bool = false
     /// Where the next block must start to follow the last one.
     expected: Option<u64> = .None
@@ -108,6 +113,7 @@ priv fn end_plugin(mut w: PluginWorker, mut retiring: Vec<u64>) needs { freemix.
     w.input.reset()
     w.outbox.clear()
     w.jobs.clear()
+    w.editor_pending = .None
     w.behind = false
     w.expected = .None
 }
@@ -168,6 +174,18 @@ priv fn flush_plugin(mut w: PluginWorker) needs { freemix.process.Processes } fa
         .Blocked => (),
         .Closed => fail PluginFault.Exited,
     }
+}
+
+/// Queues one editor request for a live worker. Nothing is sent while another
+/// editor request waits, the worker is behind or it has no running child. It
+/// only appends a bounded frame to the outbox and never waits.
+priv fn plugin_show_editor_request(mut w: PluginWorker) -> bool {
+    if !w.live || w.refused || w.gate.is_quarantined() || w.child.is_none() || w.editor_pending.is_some() || w.behind {
+        return false
+    }
+    let id = post_plugin(mut w, freemix.plugins.encode_host_editor()) catch { _ => return false }
+    w.editor_pending = .Some(id)
+    true
 }
 
 /// Hands over one stereo block. `fresh` when it does not follow the last one,
@@ -236,8 +254,21 @@ priv fn take_setup_answer(mut w: PluginWorker, id: u64, ok: bool, text: str) fai
 // acknowledge every preceding block before that new latency takes effect.
 priv fn expected_plugin_reply(w: PluginWorker, id: u64) -> bool {
     if !w.greeted { return w.next_id > 1 && id == w.next_id - 1 }
-    if w.trying is .Some((setup, _, _)) && (w.jobs.is_empty() || setup < w.jobs[0].id) { return id == setup }
-    !w.jobs.is_empty() && id == w.jobs[0].id
+    let next: u64 = 0
+    let waiting = false
+    if !w.jobs.is_empty() {
+        next = w.jobs[0].id
+        waiting = true
+    }
+    if w.trying is .Some((setup, _, _)) && (!waiting || setup < next) {
+        next = setup
+        waiting = true
+    }
+    if w.editor_pending is .Some(pending) && (!waiting || pending < next) {
+        next = pending
+        waiting = true
+    }
+    waiting && id == next
 }
 
 priv fn take_plugin_message(mut w: PluginWorker, message: freemix.plugins.IpcMessage, mut replies: Vec<PluginReply>)
@@ -252,6 +283,12 @@ priv fn take_plugin_message(mut w: PluginWorker, message: freemix.plugins.IpcMes
             w.greeted = true
         }
         .Reply { request_tag, ok, text } => {
+            if request_tag == freemix.plugins.HOST_MSG_EDITOR.to_u32() {
+                let .Some(pending) = w.editor_pending else { fail PluginFault.Protocol }
+                if pending != message.id || (ok && text != "editor-opened") { fail PluginFault.Protocol }
+                w.editor_pending = .None
+                return
+            }
             if request_tag != freemix.plugins.HOST_MSG_AUDIO_SETUP.to_u32() { fail PluginFault.Protocol }
             take_setup_answer(mut w, message.id, ok, text)?
         }

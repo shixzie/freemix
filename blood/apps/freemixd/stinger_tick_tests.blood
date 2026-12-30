@@ -6,6 +6,7 @@ namespace freemixd_main
 /// The real loader of the clips, and no other source, picture or sound.
 priv layer RoomDriver: MediaDriver needs { StingerPasses, freemix.live_source.Sources, std.sys.Fs } {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
+    fn show_editor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginEditorTarget) -> bool { false }
     fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
     fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> { .None }

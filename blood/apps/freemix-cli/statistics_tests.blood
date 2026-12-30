@@ -142,6 +142,7 @@ priv layer SbtMemory(core: freemix.control.ControlCore, archive: str): DtDaemon,
     fn ptz() -> ZtState { ZtState {} }
     fn delay() -> LtState { LtState {} }
     fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { [] }
+    fn editors() -> Vec<freemix.protocol.PluginEditorRequest> { [] }
     fn guests() -> GtState { GtState {} }
 }
 

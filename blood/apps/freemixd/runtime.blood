@@ -460,6 +460,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => .Some(restart_processor_show(media, core, caller, request)) }
     }
 
+    fn plugin_editor(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginEditorRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        state.with { core => .Some(editor_processor_show(media, core, caller, request)) }
+    }
+
     fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
         -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> {
         state.with { core =>

@@ -159,6 +159,7 @@ priv layer BtMemory(core: freemix.control.ControlCore): DtDaemon, BtDesk {
     fn ptz() -> ZtState { ZtState {} }
     fn delay() -> LtState { LtState {} }
     fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { [] }
+    fn editors() -> Vec<freemix.protocol.PluginEditorRequest> { [] }
     fn guests() -> GtState { GtState {} }
 }
 

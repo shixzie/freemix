@@ -194,6 +194,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => (),
         .AutoKeyRequest(req) => req.validate()?,
         .StillRequest(req) => req.validate()?,
+        .PluginEditorRequest(req) => req.validate()?,
     }
 }
 

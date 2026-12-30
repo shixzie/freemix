@@ -181,6 +181,7 @@ pub service MediaDriver default MediaDriver.Generated {
     fn take_encoder_jobs() -> Option<freemix.live_sink.EncoderJobs> { .None }
     fn beat_ready(_live: MediaState, _movie: freemix.engine.MovieAhead) -> bool { false }
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool
+    fn show_editor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginEditorTarget) -> bool
     fn direct_status(live: MediaState) -> Vec<DirectReport>
     fn publisher_status(live: MediaState) -> Option<RtmpPublishReport>
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation>
@@ -203,6 +204,7 @@ pub service MediaDriver default MediaDriver.Generated {
 
 pub layer MediaDriver.Generated: MediaDriver {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
+    fn show_editor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginEditorTarget) -> bool { false }
     fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
     fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
@@ -728,6 +730,10 @@ pub layer MediaDriver.Connected: MediaDriver needs {
 
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool {
         (try plugin_restart(mut live.plugins, show, target)).is_ok()
+    }
+
+    fn show_editor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginEditorTarget) -> bool {
+        plugin_show_editor(mut live.plugins, show, target)
     }
 
     fn direct_status(live: MediaState) -> Vec<DirectReport> {

@@ -262,3 +262,16 @@ priv fn dispatch_plugin_restart(mut core: ServerCore, index: u64, session: u64,
     }
     answer_order(mut core, index, session, id, allowed, answer, "no plugin service", "plugin restart denied", now_ms)
 }
+
+/// Answered with a command result, also when refused, though it is no edit.
+priv fn dispatch_plugin_editor(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.PluginEditorRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    let caller = match admit_order(mut core, index, session, id, now_ms) { .Ok(admitted) => admitted, .Err(report) => return report }
+    let allowed = !caller.web && caller.role.allows_audio()
+    let answer: Option<freemix.protocol.CommandResult> = if allowed { ProductionHost.plugin_editor(caller, request, now_ms) } else { .None }
+    if answer is .Some(given) && !result_answers(given, id) {
+        return media_refusal(mut core, index, session, id, "internal", "invalid plugin editor answer", now_ms)
+    }
+    answer_order(mut core, index, session, id, allowed, answer, "no plugin service", "plugin editor denied", now_ms)
+}

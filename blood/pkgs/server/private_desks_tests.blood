@@ -46,6 +46,11 @@ priv layer PrivateDesks: ProductionHost needs { ProductionHost } {
         assert !caller.web && caller.role.allows_transition()
         .Some(.Accepted { id: request.request_id.clone(), revision: 20, scheduled_frame: .None })
     }
+    fn plugin_editor(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginEditorRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        assert !caller.web && caller.role.allows_audio()
+        .Some(.Accepted { id: request.request_id.clone(), revision: 20, scheduled_frame: .None })
+    }
     ..
 }
 
@@ -97,10 +102,31 @@ test "private desks: only the right native roles reach each desk and no answer m
                     let result = decode_command_result_line(take_outbound(mut core, id).lines[0])
                     if !web && role.allows_transition() { assert result is .Accepted { id: "again", .. } }
                     else { assert result is .Rejected { id: "again", code: "forbidden", .. } }
+                    let editor: freemix.protocol.ClientMessage = .PluginEditorRequest(freemix.protocol.PluginEditorRequest {
+                        request_id: "open", input: pds_input(), generation: 1, fingerprint: 1, slot: 0 })
+                    let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(editor), 1)
+                    let opened = decode_command_result_line(take_outbound(mut core, id).lines[0])
+                    if !web && role.allows_audio() { assert opened is .Accepted { id: "open", .. } }
+                    else { assert opened is .Rejected { id: "open", code: "forbidden", .. } }
                     assert core.sessions[0].current_revision == 7
                 }
             }
         }
+    }
+}
+
+test "private desks: plugin editor without a host is unavailable and changes nothing" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let core = ready_core(test_config())?
+        let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+        let _ = take_outbound(mut core, id)
+        let ask: freemix.protocol.ClientMessage = .PluginEditorRequest(freemix.protocol.PluginEditorRequest {
+            request_id: "open", input: pds_input(), generation: 1, fingerprint: 1, slot: 0 })
+        let report = dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1)
+        assert report.outcome == .Handled
+        let result = decode_command_result_line(take_outbound(mut core, id).lines[0])
+        assert result is .Rejected { id: "open", code: "unavailable", .. }
+        assert core.sessions[0].current_revision == 7 && core.desk_receipts.is_empty() && core.unanswered.is_empty()
     }
 }
 

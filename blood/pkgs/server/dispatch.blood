@@ -448,6 +448,7 @@ pub fn dispatch_managed_line(
         .VirtualDeskRequest(request) => dispatch_virtual_sets(mut core, index, session_id, request, now_ms),
         .PluginDeskRequest(request) => dispatch_plugins(mut core, index, session_id, request, now_ms),
         .PluginRestartRequest(request) => dispatch_plugin_restart(mut core, index, session_id, request, now_ms),
+        .PluginEditorRequest(request) => dispatch_plugin_editor(mut core, index, session_id, request, now_ms),
         .GradeDeskRequest(request) => dispatch_authoring(mut core, index, session_id, .Grade(request), now_ms),
         .DspDeskRequest(request) => dispatch_authoring(mut core, index, session_id, .Dsp(request), now_ms),
         .AudioRoutesRequest(request) => dispatch_authoring(mut core, index, session_id, .Routes(request), now_ms),

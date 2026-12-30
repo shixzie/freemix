@@ -8,6 +8,7 @@ namespace freemixd_main
 /// What `source_tick` does with guests, without any other source.
 priv layer GuestMixDriver: MediaDriver needs { GuestStudio } {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
+    fn show_editor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginEditorTarget) -> bool { false }
     fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
     fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> { .None }

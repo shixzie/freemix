@@ -1,7 +1,7 @@
 # FreeMix — Pure Blood Workspace
 
 FreeMix is a live production system targeting the
-vMix 29 Pro/Max feature surface, frozen at protocol **2.202** and project/preset schema
+vMix 29 Pro/Max feature surface, frozen at protocol **2.203** and project/preset schema
 **119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.28`
 (Anomaly, pre-alpha).
 

@@ -707,15 +707,16 @@ priv fn sample_messages() -> Vec<WireMessage> {
 
 test "protocol version constants and parse are exact" {
     assert PROTOCOL_MAJOR == 2
-    assert PROTOCOL_MINOR == 202
-    assert CURRENT_PROTOCOL_VERSION.major == 2 && CURRENT_PROTOCOL_VERSION.minor == 202
-    assert CURRENT_PROTOCOL_VERSION.text() == "2.202"
+    assert PROTOCOL_MINOR == 203
+    assert CURRENT_PROTOCOL_VERSION.major == 2 && CURRENT_PROTOCOL_VERSION.minor == 203
+    assert CURRENT_PROTOCOL_VERSION.text() == "2.203"
     assert CURRENT_PROTOCOL_VERSION.is_current()
-    assert ProtocolVersion.new(2, 201).is_current() == false
-    assert ProtocolVersion.parse("2.202") is .Some(v) && v.major == 2 && v.minor == 202
+    assert ProtocolVersion.new(2, 202).is_current() == false
+    assert ProtocolVersion.parse("2.203") is .Some(v) && v.major == 2 && v.minor == 203
+    assert ProtocolVersion.parse("2.202") is .Some(v) && v.minor == 202
     assert ProtocolVersion.parse("2.201") is .Some(v) && v.minor == 201
-    assert ProtocolVersion.parse("02.202") is .None
-    assert ProtocolVersion.parse("2.202.1") is .None
+    assert ProtocolVersion.parse("02.203") is .None
+    assert ProtocolVersion.parse("2.203.1") is .None
     assert ProtocolVersion.parse("2.") is .None
     assert ProtocolVersion.parse("nope") is .None
 }
@@ -728,6 +729,11 @@ test "handshake accepts exact current version and refuses mismatches" {
         _ => false,
     }
     assert refusal_ok
+    let old_ok = try { let _ = check_protocol_version(ProtocolVersion.new(2, 202))?; false } catch {
+        WireError.UnsupportedVersion { requested, expected } => requested.minor == 202 && expected == CURRENT_PROTOCOL_VERSION,
+        _ => false,
+    }
+    assert old_ok
     let stale_request = HandshakeRequest {
         protocol: ProtocolVersion.new(2, 197),
         build: "test",

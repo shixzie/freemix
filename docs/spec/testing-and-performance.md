@@ -172,7 +172,7 @@ Rules for reading results:
 - FFmpeg tests skip without `ffmpeg` and `ffprobe`. Set `FM_REQUIRE_FFMPEG=1` when
   that must fail.
 - Six tests are refused on Linux by design.
-- Tests cover only the current protocol (2.202) and project schema (119).
+- Tests cover only the current protocol (2.203) and project schema (119).
 - Some scripts have no recorded pass on the present tree. The ledger names them.
 
 **CI.** `.github/workflows/blood.yml` judges a change with `fmci`

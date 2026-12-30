@@ -198,6 +198,10 @@ priv fn chain_target(show: freemix.engine.ShowState, plugin: str) -> freemix.con
     freemix.control.PluginRestartTarget { input: show.inputs[0].id, generation: show.inputs[0].generation, plugin: plugin.clone() }
 }
 
+priv fn chain_editor_target(show: freemix.engine.ShowState, plugin: str) -> freemix.control.PluginEditorTarget {
+    freemix.control.PluginEditorTarget { input: show.inputs[0].id, generation: show.inputs[0].generation, plugin: plugin.clone() }
+}
+
 priv fn chain_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0001 }
 
 priv fn chain_slot(desk: PluginDesk, i: u64) -> PluginSlotStatus {
@@ -232,6 +236,76 @@ test "plugin live: neither setup nor audio replies can overtake the latency boun
         take_plugin_message(mut worker, edit, mut replies)?
         take_plugin_message(mut worker, block, mut replies)?
         assert replies.len() == 2 && replies[0].position == 100 && replies[1].position == 163
+    }
+}
+
+test "plugin live: editor replies match their own id and never satisfy audio or setup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/example", b"fixture")?
+        let program = HelperProgram { path: "/example", stamp: std.sys.Fs.lstat("/example")? }
+        let setup = freemix.plugins.AudioPluginSetup { plugin: "test.stereo.delay", latency_limit: 37 }
+        let worker = new_plugin_worker(program.clone(), setup.clone())?
+        let replies: Vec<PluginReply> = []
+        worker.next_id = 10
+        let ready = freemix.plugins.IpcMessage { id: 9, payload: freemix.plugins.encode_child_ready() }
+        take_plugin_message(mut worker, ready, mut replies)?
+        assert !plugin_show_editor_request(mut worker)
+        worker.greeted = true
+        worker.live = true
+        worker.child = .Some(1)
+        assert plugin_show_editor_request(mut worker)
+        assert worker.editor_pending == .Some(10)
+        assert !plugin_show_editor_request(mut worker)
+        worker.trying = .Some((11, 0, setup.clone()))
+        worker.jobs.push(PluginJob { id: 12, revision: 1, position: 100, frames: 1, sent_ms: 0 })
+        worker.next_id = 13
+        let no_editor = freemix.plugins.IpcMessage {
+            id: 10, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_EDITOR, false, "no editor"),
+        }
+        take_plugin_message(mut worker, no_editor, mut replies)?
+        assert worker.editor_pending.is_none() && worker.trying.is_some() && worker.jobs.len() == 1 && replies.is_empty()
+        let duplicate = freemix.plugins.IpcMessage {
+            id: 10, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_EDITOR, false, "no editor"),
+        }
+        assert (try take_plugin_message(mut worker, duplicate, mut replies)) is .Err(.Protocol)
+        let setup_reply = freemix.plugins.IpcMessage {
+            id: 11, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_AUDIO_SETUP, true, "latency 37"),
+        }
+        take_plugin_message(mut worker, setup_reply, mut replies)?
+        let block = freemix.plugins.IpcMessage { id: 12, payload: freemix.plugins.encode_child_rack([0.5f32, 0.25]) }
+        take_plugin_message(mut worker, block, mut replies)?
+        assert replies.len() == 1 && worker.jobs.is_empty()
+        worker.jobs.push(PluginJob { id: 20, revision: 1, position: 200, frames: 1, sent_ms: 0 })
+        let editor_for_job = freemix.plugins.IpcMessage {
+            id: 20, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_EDITOR, true, "editor-opened"),
+        }
+        assert (try take_plugin_message(mut worker, editor_for_job, mut replies)) is .Err(.Protocol)
+        assert worker.jobs.len() == 1
+
+        let second = new_plugin_worker(program, setup.clone())?
+        let second_replies: Vec<PluginReply> = []
+        second.next_id = 10
+        take_plugin_message(mut second, freemix.plugins.IpcMessage { id: 9, payload: freemix.plugins.encode_child_ready() }, mut second_replies)?
+        second.greeted = true
+        second.live = true
+        second.child = .Some(1)
+        assert plugin_show_editor_request(mut second)
+        second.trying = .Some((11, 0, setup))
+        second.next_id = 12
+        let setup_before = freemix.plugins.IpcMessage {
+            id: 11, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_AUDIO_SETUP, true, "latency 37"),
+        }
+        assert (try take_plugin_message(mut second, setup_before, mut second_replies)) is .Err(.Protocol)
+        assert second.editor_pending.is_some()
+        let setup_as_editor = freemix.plugins.IpcMessage {
+            id: 10, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_AUDIO_SETUP, true, "latency 37"),
+        }
+        assert (try take_plugin_message(mut second, setup_as_editor, mut second_replies)) is .Err(.Protocol)
+        let bad_editor_text = freemix.plugins.IpcMessage {
+            id: 10, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_EDITOR, true, "editor"),
+        }
+        assert (try take_plugin_message(mut second, bad_editor_text, mut second_replies)) is .Err(.Protocol)
+        assert second_replies.is_empty()
     }
 }
 
@@ -322,6 +396,17 @@ test "plugin live: a chain runs in order, stays in step, survives crashes and ta
         let sound: (f32, f32) = (0.0, 0.0)
         for _ in 0..8 { now += 33; sound = chain_step(mut desk, show, p, now) }
         assert chain_near(sound.0, -0.05) && sound.1 == 0.5
+        let editor = chain_editor_target(show, CHAIN_TRIM)
+        assert plugin_show_editor(mut desk, show, editor.clone())
+        assert desk.strips[0].workers[0].editor_pending.is_some()
+        assert !plugin_show_editor(mut desk, show, editor.clone())
+        for _ in 0..2 { now += 33; sound = chain_step(mut desk, show, p, now) }
+        assert desk.strips[0].workers[0].editor_pending.is_none() && chain_slot(desk, 0).state == "running"
+        assert chain_near(sound.0, -0.05) && sound.1 == 0.5
+        assert !plugin_show_editor(mut desk, show, chain_editor_target(show, CHAIN_FLIP))
+        assert !plugin_show_editor(mut desk, show, chain_editor_target(show, "vendor.unknown"))
+        let old_editor = freemix.control.PluginEditorTarget { generation: editor.generation + 1, ..editor.clone() }
+        assert !plugin_show_editor(mut desk, show, old_editor)
         let report = describe_plugins(desk) ?? PluginReport { delay_frames: 0, slots: [], late_frames: 0, ended_inputs: [] }
         assert report.delay_frames == 1840 && report.slots.len() == 3
         assert report.slots[0].state == "running" && report.slots[1].state == "built_in" && report.slots[2].state == "not_granted"
@@ -360,6 +445,7 @@ test "plugin live: a chain runs in order, stays in step, survives crashes and ta
             assert state == (if crash < 2 { "running" } else { "quarantined" })
         }
         assert ChainStage.count() == 3 && ChainStage.live() == 0 && chain_slot(desk, 1).fault == .Some("exited")
+        assert !plugin_show_editor(mut desk, show, chain_editor_target(show, CHAIN_TRIM))
         let samples = plugin_desk_samples(desk)
         assert samples[1].live.phase is .Quarantined && samples[0].live.phase is .BuiltIn && samples[2].live.phase is .NotGranted
         let target = chain_target(show, CHAIN_TRIM)

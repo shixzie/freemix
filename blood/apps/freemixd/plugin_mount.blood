@@ -51,3 +51,18 @@ priv fn restart_processor_show(media: std.sync.Mutex<MediaState>, core: freemix.
     }
     .Accepted { id: request.request_id.clone(), revision, scheduled_frame: .None }
 }
+
+priv fn editor_processor_show(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginEditorRequest)
+    -> freemix.protocol.CommandResult needs { MediaDriver } {
+    let revision = core.revision()
+    let show = freemix.engine.authority_show_view(core.engine)
+    let target = match freemix.control.plugin_editor_target(show, caller, request) {
+        .Ok(value) => move value,
+        .Err(why) => return freemix.control.refused_result(request.request_id, why, revision),
+    }
+    if !(media.with { mut live => MediaDriver.show_editor(mut live, show, target) }) {
+        return import_refusal(request.request_id, revision, .Unavailable, "this processor cannot open an editor")
+    }
+    .Accepted { id: request.request_id.clone(), revision, scheduled_frame: .None }
+}

@@ -103,6 +103,23 @@ pub fn PluginRestartRequest.validate(req: PluginRestartRequest) fails { WireErro
     check_plugin_slot(req.slot)?
 }
 
+/// Opens the editor of one running plugin. Not a command: it changes nothing
+/// saved, has no revision and cannot be undone. Native audio roles only.
+@derive(Eq, Show, std.Json)
+pub struct PluginEditorRequest {
+    pub request_id: str
+    pub input: WireInputId
+    pub generation: u64
+    pub fingerprint: u32
+    pub slot: u32
+}
+
+pub fn PluginEditorRequest.validate(req: PluginEditorRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.input.value == 0 { fail bad_plugin_desk("input") }
+    check_plugin_slot(req.slot)?
+}
+
 /// The durable event. It reaches every role, so it says only whose chain
 /// changed; those with the permission read it again.
 @derive(Copy, Eq, Show, std.Json)

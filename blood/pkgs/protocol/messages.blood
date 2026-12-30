@@ -2093,6 +2093,7 @@ pub enum ClientMessage {
     SnapshotRequest(SnapshotRequest)
     AutoKeyRequest(AutoKeyRequest)
     StillRequest(StillRequest)
+    PluginEditorRequest(PluginEditorRequest)
 }
 
 /// Server-to-client messages.

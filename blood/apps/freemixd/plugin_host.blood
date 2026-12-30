@@ -509,6 +509,17 @@ pub fn plugin_restart(mut desk: PluginDesk, show: freemix.engine.ShowState, targ
     plugin_changed(mut desk.strips[s])
 }
 
+/// Opens a running plugin's own editor. Only for `plugin_editor_target`, under
+/// the same lock. It changes no setting and cannot be taken back.
+pub fn plugin_show_editor(mut desk: PluginDesk, show: freemix.engine.ShowState, target: freemix.control.PluginEditorTarget)
+    -> bool {
+    let .Some(s) = desk.strips.find_index { strip => strip.input == target.input } else { return false }
+    if desk.strips[s].owner != target.generation || !plugin_still_ours(desk.strips[s], show) { return false }
+    let .Some(i) = desk.strips[s].stages.find_index { stage => stage.slot.plugin == target.plugin } else { return false }
+    let .Worker(w) = desk.strips[s].stages[i].backing else { return false }
+    plugin_show_editor_request(mut desk.strips[s].workers[w])
+}
+
 priv fn plugin_worker_phase(w: PluginWorker) -> freemix.protocol.PluginDeskPhase {
     if w.refused { .Refused } else if w.gate.is_quarantined() { .Quarantined } else if w.live { .Running }
     else if w.child.is_some() || w.starts == 0 { .Starting } else { .Restarting }

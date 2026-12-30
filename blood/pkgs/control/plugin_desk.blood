@@ -115,6 +115,30 @@ pub fn plugin_restart_target(show: freemix.engine.ShowState, caller: freemix.ing
     })
 }
 
+// -------------------------------- editor ---------------------------------
+
+/// One slot, proven current. It names no program: the host has its own.
+@derive(Eq, Show)
+pub struct PluginEditorTarget {
+    pub input: freemix.types.InputId
+    pub generation: u64
+    pub plugin: str
+}
+
+pub fn plugin_editor_target(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.PluginEditorRequest) -> Result<PluginEditorTarget, ControlRefusal> {
+    if caller.web || !caller.role.allows_audio() {
+        return .Err(plugin_refusal(.PermissionDenied, "caller", "plugins_forbidden", "only a native audio role can open a plugin editor"))
+    }
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("plugins", "invalid_plugin_editor", "the plugin editor request is invalid"))
+    }
+    let slot = plugin_slot_at(show, request.input, request.generation, request.fingerprint, request.slot)?
+    .Ok(PluginEditorTarget {
+        input: freemix.types.InputId { value: request.input.value }, generation: request.generation, plugin: slot.plugin.clone(),
+    })
+}
+
 // ------------------------------- readback -------------------------------
 
 /// What the host says about one slot that it runs.

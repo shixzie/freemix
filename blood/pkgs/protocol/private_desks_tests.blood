@@ -26,8 +26,9 @@ test "private desks: every request and answer keeps one flat tag on the wire" {
         .AnimationRequest(AnimationRequest { request_id: "r", query: AnimationQuery { owner: .Title { input: 2 }, part: .Tracks, offset: 0 } }),
         .PluginDeskRequest(PluginDeskRequest { request_id: "r", query: .Chains { offset: 0 } }),
         .PluginRestartRequest(PluginRestartRequest { request_id: "r", input: id2(), generation: 1, fingerprint: 9, slot: 0 }),
+        .PluginEditorRequest(PluginEditorRequest { request_id: "r", input: id2(), generation: 1, fingerprint: 9, slot: 0 }),
     ]
-    let tags: Vec<str> = ["GuestLobby", "Talkback", "AnimationRequest", "PluginDeskRequest", "PluginRestartRequest"]
+    let tags: Vec<str> = ["GuestLobby", "Talkback", "AnimationRequest", "PluginDeskRequest", "PluginRestartRequest", "PluginEditorRequest"]
     for i in 0..asks.len() {
         let line = encode_client_line(asks[i])?
         assert line.starts_with("{\"Client\":{\"0\":{\"${tags[i]}\":{\"0\":{\"request_id\":\"r\"") && decode_client_line(line)? == asks[i]

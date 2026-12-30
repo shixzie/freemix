@@ -6366,6 +6366,25 @@ The added ceilings of 2.202 (Blood implementation):
   codec: AAC, Opus and a telephone line can pass the ceiling after it.
 - 2.201 is refused.
 
+Protocol 2.203 adds the live plugin editor request (Blood implementation).
+
+- `plugin_editor` (`PluginEditorRequest`) opens the editor of one audio plugin
+  slot of a running input without changing the project, its revision, undo
+  history or any session's event cursor. It carries `request_id`, `input`,
+  `generation`, `fingerprint` and `slot`, with the same chain guards as
+  `plugin_restart`: the input's generation and the chain's fingerprint must be
+  the ones the client read, and `slot` counts from 0 within the chain's eight
+  slots. Only a native client with the audio permission (Audio, Operator or
+  Admin) may ask; browser sessions and Viewer, Graphics and Replay roles are
+  refused with `forbidden`. The answer is a command result: `accepted` with the
+  current revision and no scheduled frame when the request is queued, or
+  `rejected` (`invalid_command` with issue `invalid_plugin_editor` for a bad
+  request, the same stale-chain fields as restart, or `unavailable` when the
+  slot has no running process with an editor, is built-in or was not granted a
+  program). The request is runtime-only: no journal entry or event is written
+  and project schema 119 is unchanged.
+- 2.202 is refused.
+
 ## 5. Versioning
 
 - Protocol uses one explicit current-development major/minor identifier.

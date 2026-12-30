@@ -81,10 +81,11 @@ priv shareable service DtDaemon {
     fn ptz() -> ZtState
     fn delay() -> LtState
     fn restarts() -> Vec<freemix.protocol.PluginRestartRequest>
+    fn editors() -> Vec<freemix.protocol.PluginEditorRequest>
     fn guests() -> GtState
 }
 
-priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), DropOnce, Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet), ReplayNo(str, str), Rules(Vec<freemix.protocol.TriggerEditRule>, Vec<freemix.control.ListEditLength>) }
+priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), DropOnce, Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, EditorLose, EditorRefuse, Guests(GtSet), ReplayNo(str, str), Rules(Vec<freemix.protocol.TriggerEditRule>, Vec<freemix.control.ListEditLength>) }
 
 priv fn dt_line(message: freemix.protocol.ServerMessage) -> str {
     match (try freemix.protocol.encode_server_line(message)) { .Ok(line) => line, .Err(_) => "" }
@@ -302,6 +303,7 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         .LiveDelayRequest(req) => lt_order(mut s, req),
         .PluginDeskRequest(req) => if muted { "" } else { pn_read(s, s.server(), req) },
         .PluginRestartRequest(req) => pn_restart(mut s, req),
+        .PluginEditorRequest(req) => pn_editor(mut s, req),
         .GuestLobby(req) => gt_lobby(mut s, req),
         .Talkback(req) => gt_talk(mut s, s.server(), req),
         .StillRequest(req) => {
@@ -388,6 +390,8 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
                 .Ptz(edit) => zt_set(mut s.ptz, edit),
                 .Delay(edit) => lt_set(mut s.delay, edit),
                 .RestartLose => s.plugins.lose = true,
+                .EditorLose => s.plugins.lose = true,
+                .EditorRefuse => s.plugins.refuse_editor = true,
                 .ReplayNo(word, text) => s.replay_no = .Some((word.clone(), text.clone())),
                 .Guests(edit) => gt_set(mut s.guests, edit),
                 .Rules(rules, lengths) => {
@@ -415,6 +419,7 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
     fn ptz() -> ZtState { state.with { s => s.ptz.clone() } }
     fn delay() -> LtState { state.with { s => s.delay.clone() } }
     fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { state.with { s => s.plugins.restarts.clone() } }
+    fn editors() -> Vec<freemix.protocol.PluginEditorRequest> { state.with { s => s.plugins.editors.clone() } }
     fn guests() -> GtState { state.with { s => s.guests.clone() } }
     fn hellos() -> Vec<Option<freemix.protocol.ReceiptMark>> { state.with { s => s.hellos.clone() } }
     fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }

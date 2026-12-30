@@ -97,6 +97,47 @@ test "plugin desk: only native audio roles edit, and only operators restart" {
     assert plugd_issue(show, plugd_command(show, 2, .Bypass { bypassed: true }), operator) == "unknown_plugin_slot"
 }
 
+test "plugin desk: editor targets need native audio roles and the exact chain" {
+    let show = plugd_show()
+    let cmd = plugd_command(show, 0, .Bypass { bypassed: true })
+    let request = freemix.protocol.PluginEditorRequest {
+        request_id: "e1", input: cmd.input, generation: cmd.generation, fingerprint: cmd.fingerprint, slot: 0,
+    }
+    let chain_before = freemix.engine.saved_plugin_chain(show.inputs[1])
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        let allowed = role.allows_audio()
+        match plugin_editor_target(show, plugd_caller(role), request.clone()) {
+            .Ok(target) => {
+                assert allowed && target.plugin == "vendor.comp" && target.generation == show.inputs[1].generation &&
+                    target.input == show.inputs[1].id
+            },
+            .Err(_) => assert !allowed,
+        }
+        assert plugin_editor_target(show, plugd_caller(role, true), request.clone()) is .Err(why) &&
+            why.issue == "plugins_forbidden"
+    }
+    let audio = plugd_caller(.Audio)
+    let bad = request.clone()
+    bad.request_id = ""
+    assert plugin_editor_target(show, audio, bad) is .Err(why) && why.issue == "invalid_plugin_editor"
+    let stale = request.clone()
+    stale.generation += 1
+    assert plugin_editor_target(show, audio, stale) is .Err(why) && why.issue == "input_changed"
+    let changed = request.clone()
+    changed.fingerprint ^= 1
+    assert plugin_editor_target(show, audio, changed) is .Err(why) && why.issue == "plugins_changed"
+    let unknown = request.clone()
+    unknown.input = snapshot_wire_input(freemix.types.InputId { value: 99 })
+    assert plugin_editor_target(show, audio, unknown) is .Err(why) && why.issue == "unknown_input"
+    let slot = request.clone()
+    slot.slot = 2
+    assert plugin_editor_target(show, audio, slot) is .Err(why) && why.issue == "unknown_plugin_slot"
+    assert show.inputs[1].generation == request.generation &&
+        freemix.engine.saved_plugin_chain(show.inputs[1]) == chain_before &&
+        plugin_desk_fingerprint(chain_before) == request.fingerprint
+}
+
 test "plugin desk: answers hold no state and no path, and status only of this row" {
     let show = plugd_show()
     let row = show.inputs[1].clone()
