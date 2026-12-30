@@ -1,0 +1,45 @@
+namespace freemix.guest
+
+// How large the pieces are in which a guest's sound comes, as a habit.
+//
+// A slow connection sends large pieces all the time, and its voice has to be
+// held longer. A network that stood still once sends one large piece, and
+// after it things are as before. To hold the voice longer for that would only
+// make the break longer and the voice later.
+
+priv const HABIT_SPAN_MS: u64 = 500
+priv const HABIT_SPANS: u64 = 8
+
+/// The largest piece within one half second.
+priv struct MediaSpan { at: u64, largest: u64 }
+
+/// The last half seconds in which sound came: 4 s of it, whatever pauses lie between.
+priv struct MediaHabit { spans: Vec<MediaSpan> = [] }
+
+priv fn note_media_piece(mut h: MediaHabit, now: u64, samples: u64) {
+    let at = now / HABIT_SPAN_MS
+    let n = h.spans.len()
+    if n > 0 && h.spans[n - 1].at == at {
+        h.spans[n - 1].largest = std.num.max<u64>(h.spans[n - 1].largest, samples)
+        return
+    }
+    h.spans.push(MediaSpan { at, largest: samples })
+    if n == HABIT_SPANS { h.spans.drop_front(1) }
+}
+
+/// The size that was reached twice, half a second or more apart: what one stall brings comes within less.
+/// Before there are three half seconds nothing is known, and the largest counts.
+priv fn media_piece_habit(h: MediaHabit) -> u64 {
+    let n = h.spans.len()
+    if n == 0 { return 0 }
+    let young = h.spans[n - 1].at - h.spans[0].at < 2
+    let most = 0u64
+    for i in 0..n {
+        if young { most = std.num.max<u64>(most, h.spans[i].largest) }
+        for k in 0..i {
+            if h.spans[k].at + 2 > h.spans[i].at { continue }
+            most = std.num.max<u64>(most, std.num.min<u64>(h.spans[k].largest, h.spans[i].largest))
+        }
+    }
+    most
+}

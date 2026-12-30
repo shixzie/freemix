@@ -8,6 +8,8 @@ pub struct MediaHeard {
     pub samples: Vec<f32> = []
     /// Samples to hold. 0 without a connection that may be heard.
     pub hold: u64 = 0
+    /// In how large pieces this guest's sound comes, as a habit.
+    pub piece: u64 = 0
     /// How often speech was left out before it came here.
     pub cuts: u64 = 0
     /// How long nothing at all has come from a microphone that is on. A guest who says nothing still sends silence.
@@ -25,7 +27,7 @@ pub const MEDIA_VOICE_KEPT: u64 = 48_000
 
 priv fn media_heard(mut row: MediaRow, now: u64) -> MediaHeard {
     row.queued = true
-    MediaHeard { samples: std.mem.replace(mut row.voice, []), hold: media_voice_target(row), cuts: std.mem.replace(mut row.cuts, 0), gone_ms: now.saturating_sub(row.heard_ms) }
+    MediaHeard { samples: std.mem.replace(mut row.voice, []), hold: media_voice_target(row), piece: media_piece_habit(row.pieces), cuts: std.mem.replace(mut row.cuts, 0), gone_ms: now.saturating_sub(row.heard_ms) }
 }
 
 /// Notes when something last came from this microphone. What came without permission does not count.

@@ -213,9 +213,15 @@ pub struct TalkLine {
     /// decoder made up for lost packets is not in it, nor is any gap of a
     /// telephone in G.711.
     @std.Json(omit_empty: true) pub voice_underruns: Option<u64> = .None
-    /// How much later than usual the show has this guest's voice, after a stall
-    /// of the network. Absent below 20 ms.
+    /// How much later than usual the show has this guest's voice after a stall
+    /// of the network, for whatever reason: all of it, also the part that is
+    /// held on purpose. The warning goes by this number, and so does the wait of
+    /// the guest's pictures. Absent below 20 ms.
     @std.Json(omit_empty: true) pub voice_late_ms: Option<u32> = .None
+    /// The part of `voice_late_ms` that the daemon holds on purpose, so that
+    /// the same stall hardly ever breaks the voice again. 160 at most, so it
+    /// never is a warning by itself. The rest goes by itself, 5 ms a second.
+    @std.Json(omit_empty: true) pub voice_held_ms: Option<u32> = .None
     /// For how many seconds nothing at all has come from this guest's
     /// microphone, which is on. A quiet guest sends silence, and one who switched
     /// the microphone off is not missed. Absent below 2.

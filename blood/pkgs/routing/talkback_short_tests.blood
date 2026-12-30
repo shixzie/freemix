@@ -15,6 +15,8 @@ test "talkback board: a voice that is late after a stall says by how much, and n
     status.lines[0].voice_underruns = .Some(1)
     status.lines[0].voice_late_ms = .Some(160)
     assert talk_board_text(status).contains(" voice_underruns=1 voice_late=160ms echo=")
+    status.lines[0].voice_held_ms = .Some(120)
+    assert talk_board_text(status).contains(" voice_late=160ms voice_held=120ms echo=")
 }
 
 test "talkback board: a voice that is missing or very late is a warning, and a slightly late one is not" {

@@ -1,0 +1,82 @@
+namespace freemixd_main
+
+// Lips and voice. After a stall a guest's voice is late for a while, see
+// `guest_voice`, and their camera pictures wait as long, as JPEGs before the
+// worker: the show has them only once they are due. A guest whose voice is not
+// late has no picture here. Shared screens do not wait.
+//
+// So Program has such a guest's picture up to 160 ms later than usual, and right
+// after a stall as much later as the voice. For 160 ms at 30 pictures a second 6
+// wait, 768 KiB at most, and 6 MiB for eight guests.
+//
+// What waits is checked against the lobby in every tick, like what is decoded.
+
+/// 800 ms at 30 pictures a second, 3 MiB at most, for the time right after a long stall. Of more the oldest goes.
+priv const MAX_GUEST_HELD: u64 = 24
+
+priv struct GuestHeld {
+    guest: u64
+    generation: u64
+    /// The guest's `video_term` when it came.
+    term: u64
+    at_ms: u64
+    jpeg: Vec<u8>
+}
+
+priv fn guest_late_ms(g: GuestPictures, guest: u64) -> u64 {
+    for row in g.late { if row.0 == guest { return row.1 } }
+    0
+}
+
+/// Before the pictures are collected. While a voice is away nobody knows how late it will be, and the pictures go on as they did.
+priv fn note_late_guests(mut g: GuestPictures, t: Talkback, lines: [freemix.guest.LobbyMedia]) {
+    let next: Vec<(u64, u64)> = []
+    for media in lines {
+        let guest = media.guest.value
+        let .Some(i) = talk_path(t, guest, media.generation) else { continue }
+        let ms = if t.paths[i].audio_in && t.paths[i].away > 0 { guest_late_ms(g, guest) } else { (guest_voice_late(t, t.paths[i]) ?? 0).to_u64() }
+        if ms > 0 { next.push((guest, ms)) }
+    }
+    g.late = move next
+}
+
+/// Also once the voice is in time again, until the last one that waits is shown.
+priv fn guest_photo_waits(g: GuestPictures, guest: u64) -> bool { guest_late_ms(g, guest) > 0 || (g.held.any { h => h.guest == guest }) }
+
+priv fn hold_guest_photos(mut g: GuestPictures, lines: [freemix.guest.LobbyMedia], now_ms: u64) needs { freemix.guest.MediaLinks } {
+    g.held.retain { h => guest_shows(lines, h.guest, h.generation, false, h.term) }
+    for media in lines {
+        let guest = media.guest.value
+        if !media.video_in || !guest_photo_waits(g, guest) { continue }
+        let .Some(jpeg) = freemix.guest.MediaLinks.take_photo(media.guest, media.generation) else { continue }
+        g.held.push(GuestHeld { guest, generation: media.generation, term: media.video_term, at_ms: now_ms, jpeg: move jpeg })
+        let count = 0u64
+        let first = g.held.len()
+        for i in 0..g.held.len() {
+            if g.held[i].guest != guest { continue }
+            count += 1
+            if count == 1 { first = i }
+        }
+        if count > MAX_GUEST_HELD { let _ = g.held.try_remove(first) }
+    }
+}
+
+/// The newest picture that waited as long as the voice is late, and with a full queue the oldest. Those before it are never shown.
+priv fn due_guest_photo(mut g: GuestPictures, guest: u64, now_ms: u64) -> Option<Vec<u8>> {
+    let late = guest_late_ms(g, guest)
+    let count = 0u64
+    let first = 0u64
+    let due: Option<u64> = .None
+    for i in 0..g.held.len() {
+        if g.held[i].guest != guest { continue }
+        count += 1
+        if count == 1 { first = i }
+        if g.held[i].at_ms + late <= now_ms { due = .Some(i) }
+    }
+    if due.is_none() && count >= MAX_GUEST_HELD { due = .Some(first) }
+    let .Some(at) = due else { return .None }
+    let jpeg = std.mem.replace(mut g.held[at].jpeg, [])
+    let shown = g.held[at].at_ms
+    g.held.retain { h => h.guest != guest || h.at_ms > shown }
+    .Some(move jpeg)
+}

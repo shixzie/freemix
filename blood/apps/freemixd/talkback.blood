@@ -54,6 +54,15 @@ priv struct TalkPath {
     /// a guest who switches the microphone off has no break, and the word of
     /// that comes after the last sound.
     away: u64 = 0
+    /// Frames that wait beside the usual ones since the voice broke, for how many frames no stall needed that many, and how
+    /// many a smaller one needed meanwhile. See `learn_guest_stall`.
+    extra: u64 = 0
+    calm: u64 = 0
+    later: u64 = 0
+    /// What waited once sound had last come, the frames played since, and whether they were more than the usual hold could give.
+    level: u64 = 0
+    gap: u64 = 0
+    tight: bool = false
     /// How long nothing at all has come from the guest's microphone, which is on.
     gone_ms: u64 = 0
     out: TalkOut = TalkOut {}
@@ -309,14 +318,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         // Also while off, so that nothing old is heard later.
         watch_guest_voice(mut t.paths[i])
         let (voice, short) = pull_talk_in(mut t.paths[i].voice, frames)
-        if !line.audio_in {
-            t.paths[i].away = 0
-        } else if short {
-            t.paths[i].away += 1
-        } else if t.paths[i].voice.is_primed() {
-            t.paths[i].short += t.paths[i].away
-            t.paths[i].away = 0
-        }
+        judge_guest_voice(mut t.paths[i], short, frames)
         if line.audio_in {
             if line.input is .Some(input) {
                 feeds.push(VoiceFeed { input, guest, generation: line.generation, term })

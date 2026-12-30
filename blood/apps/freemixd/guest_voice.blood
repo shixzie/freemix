@@ -11,20 +11,26 @@ namespace freemixd_main
 // hides the drift until it is empty or full.
 //
 // So a stall of the network of 90 ms is hardly ever heard. One of 150 ms or more
-// breaks the voice more often than the older buffer did, which the clocks could
-// push to 300 ms, but for a shorter time. 200 ms would win both, and every guest
-// would answer that much later all the time. `guest_voice_tests` and the stories
-// `stalls` of guest_clock.sh and `stall` of rtc_daemon.sh hold it to that.
+// breaks the voice. 200 ms would end most of that, and every guest would answer
+// that much later all the time. So only a guest whose voice broke waits longer:
+// by what that stall would have needed and one hand-over more, 60 to 160 ms,
+// until three minutes passed that did not need them. The voice comes back only
+// once that much waits, a little later than it could. In return a stall this
+// line has shown within three minutes hardly ever breaks the voice again: up to
+// about 200 ms over HTTPS and 250 over WebRTC. Then the 160 end: one of 300 ms
+// does so more often than not. `guest_adapts_tests` and the stories `stalls` of
+// guest_clock.sh and `stall` of rtc_daemon.sh hold it to that.
 //
 // After a stall all that was said meanwhile comes at once. None of it is thrown
 // away: the most that may wait never falls below what waits, and the drift loop
 // takes the delay back at 5 ms a second at most, which nobody hears. Until then
-// the voice is late, also beside the guest's picture, and the producer reads by
-// how much. Only what was cut before it came here is gone: page, call and Opus
-// telephone keep the newest 400 ms between two hand-overs, which is a stall of
-// the network of about 340 ms over HTTPS and 370 over WebRTC. That counts as a
-// break. A telephone in G.711 never breaks here: `SipPlayout` makes up what is
-// missing, for 60 ms from the last sound and then as silence.
+// the voice is late, and the producer reads by how much. The guest's picture
+// waits as long, see `guest_lips`. Only what was cut before it came here is gone:
+// page, call and Opus telephone keep the newest 400 ms between two hand-overs,
+// which is a stall of the network of about 340 ms over HTTPS and 370 over
+// WebRTC. That counts as a break. A telephone in G.711 never breaks here:
+// `SipPlayout` makes up what is missing, for 60 ms from the last sound and then
+// as silence.
 //
 // What waits here has left `MediaLinks`, which drops its own when a permission
 // ends. It goes in the same tick in every case: `adopt_talk_path` and
@@ -50,12 +56,45 @@ priv fn guest_voice_queue(base: freemix.audio.SourceSyncConfig, hold: u64) -> fr
 /// at 24 would have 42 ms less left for a network that stalls than it seems.
 priv fn guest_voice_hold(t: Talkback, link: u64) -> u64 { if link == 0 { 0 } else { link + talk_tick_frames(t.config) } }
 
-/// Sound that comes in larger pieces, or a slower show, needs more. What waits
-/// stays, and so do the `comes` frames that are pushed next: `hold` falls back
-/// within a second after a stall, long before what came with it is played. A
-/// second is the end, for a guest whose sound is faster than any clock.
-priv fn hold_guest_voice(mut path: TalkPath, hold: u64, comes: u64) {
-    if hold == 0 { return }
+/// What a guest whose voice broke waits beside the usual, in frames: 60 ms at least and 160 at most, in steps of 20,
+/// and for how long after it was last needed: three minutes.
+priv const VOICE_EXTRA_LEAST: u64 = 2_880
+priv const VOICE_EXTRA_MOST: u64 = 7_680
+priv const VOICE_EXTRA_STEP: u64 = 960
+priv const VOICE_CALM: u64 = 8_640_000
+
+/// Before the queue gets new sound: how much longer the guest has to wait so that the stall which ended now could come
+/// again. A stall that only the extra carried counts like one that broke the voice, and a smaller one keeps its part
+/// when the larger is given back.
+///
+/// It is what was missing, or how much of the extra was used, and one hand-over (`piece`) more: the same stall may begin
+/// right before a piece is due the next time, and is that much longer then. What waited when this one began may have been
+/// more than usual, and will not be there again. So it is never less than the whole gap needs that begins with the usual
+/// hold, above which half a piece waits right after one came.
+priv fn learn_guest_stall(mut path: TalkPath, asked: u64, piece: u64) {
+    let used = (path.extra + path.gap + piece).saturating_sub(path.level)
+    let need = std.num.max<u64>(used, (path.gap + piece / 2).saturating_sub(asked))
+    let stalled = path.tight && (path.away > 0 || path.gap * 2 > piece * 3)
+    path.gap = 0
+    path.tight = false
+    if asked == 0 || !stalled { return }
+    let steps = (need + VOICE_EXTRA_STEP - 1) / VOICE_EXTRA_STEP
+    let extra = std.num.min<u64>(std.num.max<u64>(steps * VOICE_EXTRA_STEP, VOICE_EXTRA_LEAST), VOICE_EXTRA_MOST)
+    if extra < path.extra {
+        path.later = std.num.max<u64>(path.later, extra)
+        return
+    }
+    path.extra = extra
+    path.later = 0
+    path.calm = 0
+}
+
+/// Sound that always comes in larger pieces, or a slower show, needs more. What
+/// waits stays, and so do the `comes` frames that are pushed next. A second is
+/// the end, for a guest whose sound is faster than any clock.
+priv fn hold_guest_voice(mut path: TalkPath, asked: u64, comes: u64) {
+    if asked == 0 { return }
+    let hold = asked + path.extra
     let waits = std.num.min<u64>(path.voice.fill_frames() + comes, freemix.guest.MEDIA_VOICE_KEPT)
     let most = std.num.max<u64>(freemix.guest.media_voice_most(hold), waits)
     if hold == path.hold && most == path.voice.config.max_fill_frames { return }
@@ -73,11 +112,45 @@ priv fn watch_guest_voice(mut path: TalkPath) {
     path.waits = if path.waits == 0 { fill } else { (path.waits * 31 + fill) / 32 }
 }
 
-/// How many ms later than usual the show has this guest's voice, from 20 on.
+/// After a pull, which was `short` or not. A break counts once the voice is back. What is no longer needed is given back
+/// at once: the loop plays it off at 5 ms a second at most.
+priv fn judge_guest_voice(mut path: TalkPath, short: bool, frames: u64) {
+    if !path.audio_in {
+        path.away = 0
+        path.gap = 0
+        path.tight = false
+        return
+    }
+    path.gap += frames
+    if short {
+        path.away += 1
+        path.tight = true
+        return
+    }
+    if !path.voice.is_primed() { return }
+    path.short += path.away
+    path.away = 0
+    if path.extra == 0 { return }
+    // With less than the extra left, the voice would have broken without it.
+    if path.voice.fill_frames() < path.extra { path.tight = true }
+    path.calm += frames
+    if path.calm < VOICE_CALM { return }
+    path.extra = path.later
+    path.later = 0
+    path.calm = 0
+}
+
+/// `TalkLine.voice_late_ms`, where it says what late is.
 priv fn guest_voice_late(t: Talkback, path: TalkPath) -> Option<u32> {
     if path.hold == 0 { return .None }
     let late = path.waits.saturating_sub(guest_voice_hold(t, freemix.guest.MEDIA_VOICE_START)) / 48
     if late < 20 { .None } else { .Some(late.to_u32()) }
+}
+
+/// The part of that which `learn_guest_stall` asked for.
+priv fn guest_voice_held(t: Talkback, path: TalkPath) -> Option<u32> {
+    let .Some(late) = guest_voice_late(t, path) else { return .None }
+    if path.extra == 0 { .None } else { .Some(std.num.min<u32>(late, (path.extra / 48).to_u32())) }
 }
 
 /// A page sends 17 or more pieces of sound a second, also of a silent room, and an Opus sender that saves on silence still

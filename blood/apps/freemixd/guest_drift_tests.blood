@@ -125,20 +125,26 @@ test "guest drift: another show rate takes nothing of what a guest says" {
     } } }
 }
 
-test "guest drift: sound in larger pieces is held longer, without a break, and later less again" {
+test "guest drift: one larger piece changes nothing, and when they come again more is held, without a break, and later less" {
     provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let f = gd_guest(mut rig, 0)?
-        let _ = gd_ticks(mut rig, mut f, 50)?
+        let _ = gd_ticks(mut rig, mut f, 150)?
         // 120 ms and a tick.
-        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START + 960
+        let usual = freemix.guest.MEDIA_VOICE_START + 960
+        assert rig.t.paths[0].hold == usual
         // One piece of 160 ms, as after a stall of the network.
+        f.seq += 1
+        let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(7_680, 0.5f32))?
+        assert gd_ticks(mut rig, mut f, 50)? == 0
+        assert rig.t.paths[0].hold == usual && rig.t.paths[0].voice.fill_frames() > 7_680
+        // Again a second later: 240 ms and a tick.
         f.seq += 1
         let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(7_680, 0.5f32))?
         assert gd_ticks(mut rig, mut f, 1)? == 0
         assert rig.t.paths[0].hold == 12_480 && rig.t.paths[0].voice.config.target_fill_frames == 12_480
-        assert rig.t.paths[0].voice.config.max_fill_frames == 24_960 && rig.t.paths[0].voice.fill_frames() > 7_680
-        assert gd_ticks(mut rig, mut f, 100)? == 0
-        assert rig.t.paths[0].hold == freemix.guest.MEDIA_VOICE_START + 960 && rig.t.paths[0].short == 0
+        assert rig.t.paths[0].voice.config.max_fill_frames >= 24_960
+        assert gd_ticks(mut rig, mut f, 300)? == 0
+        assert rig.t.paths[0].hold == usual && rig.t.paths[0].short == 0 && rig.t.paths[0].voice.telemetry().overruns == 0
     } } }
 }

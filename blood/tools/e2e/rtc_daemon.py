@@ -276,16 +276,17 @@ def stall(held):
     calm = breaks(studio)[me]
     time.sleep(10)
     calm = breaks(studio)[me] - calm
-    # By the model of the queue 80 ms never break a voice at 25 pictures a second. 200 ms always do the first time; for a while after
-    # it the voice is late and bears more, so the second may pass.
-    for ms, times, rest in ((80, 5, 3), (200, 2, 40)):
+    # By the model of the queue 80 ms never break a voice at 25 pictures a second. 200 ms always do the first time. After it
+    # she waits as much longer as that stall needed, for three minutes, so neither the second nor 150 ms break it again.
+    for ms, times, rest in ((80, 5, 3), (200, 2, 40), (150, 2, 10)):
         before, pictures = breaks(studio)[me], ana.look()["out_video"]["frames"]
         spans = []
         for _ in range(times):
             spans.append(line.hold(ms))
             if ms == 200 and len(spans) == 1:
-                late = wait("the operator reads that the voice is late", 5, lambda: next(row for row in ana.lines() if row["guest"]["slot"] == ana.slot).get("voice_late_ms"), 0.2)[0]
-                check("by no more than the stall can explain", 20 <= late <= 300, "%d ms" % late)
+                row = wait("the operator reads that the voice is late", 5, lambda: next((row for row in ana.lines() if row["guest"]["slot"] == ana.slot and row.get("voice_late_ms")), None), 0.2)[0]
+                late, purpose = row["voice_late_ms"], row.get("voice_held_ms") or 0
+                check("by no more than the stall can explain, a part of it on purpose", 20 <= purpose <= min(late, 160) and late <= 300, "%d ms, %d on purpose" % (late, purpose))
             time.sleep(rest)
         count, sent = breaks(studio)[me] - before, ana.look()["out_video"]["frames"] - pictures
         rounds.append((ms, spans, count, max((b - a) * 1000 for a, b in spans)))
@@ -332,8 +333,15 @@ def stall(held):
             continue
         if ms == 80:
             check("stalls of 80 ms are not heard and not counted", not silences and count == 0)
+        elif ms == 150:
+            if longest > 170:
+                print("  NOTE the line stood still for %.0f ms, so nothing is said about the usual stall" % longest, flush=True)
+            else:
+                check("since her first break the usual stall of 150 ms is not heard", not silences and count == 0, "%s, %d" % (silences, count))
         else:
             check("the first stall of %d ms breaks the voice" % ms, len(heard[0][1]) == 1, heard[0][1])
+            if longest <= 220:
+                check("the same stall again does not break it", not heard[1][1], heard[1][1])
             check("no stall breaks it twice, and each break is counted", all(len(row) <= 1 for _, row, _ in heard) and len(silences) <= count <= 2 * len(spans), "%d for %d silences" % (count, len(silences)))
         check("nothing that she said during stalls of %d ms is missing" % ms, passed == 0, "%d pitches" % passed)
     return "one guest whose line stands still"

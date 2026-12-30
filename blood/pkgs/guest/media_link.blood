@@ -135,8 +135,8 @@ priv struct MediaRow {
     queued: bool = false
     /// Times that speech was left out since the host last heard of it.
     cuts: u64 = 0
-    /// The largest recent piece, which says how unevenly sound arrives.
-    piece: u64 = 0
+    /// They say how unevenly sound arrives.
+    pieces: MediaHabit = MediaHabit {}
     photo: Option<Vec<u8>> = .None
     share: Option<Vec<u8>> = .None
     share_limit: GuestRateLimiter
@@ -257,7 +257,7 @@ priv fn media_add(mut s: MediaCore, media: LobbyMedia, token: str, now: u64) fai
 }
 
 priv fn media_voice_target(row: MediaRow) -> u64 {
-    std.num.min(std.num.max(MEDIA_VOICE_START, row.piece * 3 / 2), MAX_MEDIA_SAMPLES)
+    std.num.min(std.num.max(MEDIA_VOICE_START, media_piece_habit(row.pieces) * 3 / 2), MAX_MEDIA_SAMPLES)
 }
 
 priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u64, lost: bool) fails { LobbyRefusal } {
@@ -276,10 +276,10 @@ priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u6
     if lost { row.cuts += 1 }
     row.samples += samples.len()
     row.came = true
-    row.piece = std.num.max(samples.len(), row.piece * 15 / 16)
+    note_media_piece(mut row.pieces, now, samples.len())
     for v in samples { row.voice.push(v) }
     let target = media_voice_target(row)
-    if row.voice.len() > (if row.queued { MEDIA_VOICE_KEPT } else { media_voice_most(target) }) {
+    if row.voice.len() > (if row.queued { MEDIA_VOICE_KEPT } else { media_voice_most(std.num.max(target, samples.len())) }) {
         // Catch up in one step, so that delay does not stay.
         let late = row.voice.len() - target
         row.voice.drop_front(late)

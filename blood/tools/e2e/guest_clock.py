@@ -337,11 +337,10 @@ def clocks(held):
         raise Failed("; ".join(bad))
 
 
-# By the model of the queue, at 60 pictures a second and with posts of 60 ms: 80 ms never break a voice, 150 ms two times in
-# three and for 77 ms at most, 200 ms always and for 131 ms at most. After a break the voice is late by up to 130 ms, half
-# of it after 20 s and a tenth after a minute, and bears the next stall better. So only the first stall of a kind is sure,
-# and the long ones wait until that is over.
-STALLS = [(80, 5, 3, 0, 0), (150, 4, 20, 0, 1), (200, 2, 20, 60, 3)]     # ms, how often, seconds after each, seconds before the first, breaks at least
+# By the model of the queue, at 60 pictures a second and with posts of 60 ms: 80 ms never break a voice, and the first 200 ms
+# always do, for 133 ms at most. From then on that guest waits as much longer as that stall needed, for three minutes, and
+# neither the same stall nor one of 150 ms breaks the voice again. One may, for a computer that is late itself.
+STALLS = [(80, 5, 3, 0, 0), (200, 2, 20, 4, 5), (150, 4, 20, 0, 1)]     # ms, how often, seconds after each, breaks at least and at most
 # A break fades out and in, 5 ms each, and is measured in steps of 5 ms.
 EDGES = 15
 
@@ -409,7 +408,7 @@ def away(studio, people):
 
 def stalls(held):
     """The network of four guests stands still. A short stall is not heard. A longer one breaks a voice once, for less than
-    it lasted, leaves nothing out, and the count of breaks that an agent and an operator read says so."""
+    it lasted, and after it the usual one is not heard either; it leaves nothing out, and the count of breaks that an agent and an operator read says so."""
     studio = Stage("stalls", [5, 6, 7, 8], extra=[])
     held.append(studio.stop)
     studio.cli("guest", "open", role="ADMIN")
@@ -433,8 +432,7 @@ def stalls(held):
     # The queues come to rest, and what broke while the guests came does not count.
     time.sleep(20)
     start, first, rounds = time.time(), breaks(studio), []
-    for ms, times, rest, pause, _ in STALLS:
-        time.sleep(pause)
+    for ms, times, rest, _, _ in STALLS:
         before, spans = breaks(studio), []
         for _ in range(times):
             spans.append(line.hold(ms))
@@ -449,9 +447,9 @@ def stalls(held):
     bad, heard = [], {name: silences(name, listener, start) for name, _, listener in people}
     if not any(late.values()):
         bad.append("no voice is said to be late 20 s after a stall that breaks every voice")
-    if max(ms or 0 for ms in late.values()) > 300:
+    if max(ms or 0 for ms in late.values()) > 200:
         bad.append("a voice is %s ms late" % max(ms or 0 for ms in late.values()))
-    for (ms, spans, counted), (_, _, _, _, least) in zip(rounds, STALLS):
+    for (ms, spans, counted), (_, _, _, least, most) in zip(rounds, STALLS):
         lengths = []
         for name, caller, _ in people:
             mine = 0
@@ -475,6 +473,8 @@ def stalls(held):
             bad.append("stalls of %d ms are heard" % ms)
         if len(lengths) < least:
             bad.append("only %d of %d stalls of %d ms break a voice, so nothing is proved about the count" % (len(lengths), chances, ms))
+        if ms > 80 and len(lengths) > most and held_ms <= ms + 20:
+            bad.append("%d of %d stalls of %d ms break a voice that waits longer since its first break" % (len(lengths), chances, ms))
         if lengths and max(lengths) > held_ms - 80 + EDGES + 20:
             bad.append("a stall of %d ms is heard for %d ms" % (ms, max(lengths)))
     for name, caller, listener in people:

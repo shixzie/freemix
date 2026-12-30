@@ -1,0 +1,48 @@
+namespace freemix.guest
+
+/// Pieces of `samples` every `every` ms from `from` until `to`.
+priv fn mb_feed(mut h: MediaHabit, from: u64, to: u64, every: u64, samples: u64) {
+    let at = from
+    while at < to {
+        note_media_piece(mut h, at, samples)
+        at += every
+    }
+}
+
+test "guest media habit: one large piece is none, wherever it falls, and what one stall brings in two is none either" {
+    for at in [2_000u64, 2_240, 2_499, 2_500] {
+        let h = MediaHabit {}
+        mb_feed(mut h, 0, at, 60, 2_880)
+        note_media_piece(mut h, at, 19_200)
+        assert media_piece_habit(h) == 2_880
+        note_media_piece(mut h, at + 100, 8_640)
+        assert media_piece_habit(h) == 2_880
+        mb_feed(mut h, at + 160, at + 8_000, 60, 2_880)
+        assert media_piece_habit(h) == 2_880
+    }
+}
+
+test "guest media habit: a size that comes again counts, the smaller of the two, and is forgotten after four seconds of sound" {
+    let h = MediaHabit {}
+    mb_feed(mut h, 0, 2_000, 60, 2_880)
+    note_media_piece(mut h, 2_000, 9_600)
+    mb_feed(mut h, 2_060, 3_000, 60, 2_880)
+    note_media_piece(mut h, 3_000, 12_000)
+    assert media_piece_habit(h) == 9_600
+    mb_feed(mut h, 3_060, 5_900, 60, 2_880)
+    assert media_piece_habit(h) == 9_600
+    mb_feed(mut h, 5_900, 7_000, 60, 2_880)
+    assert media_piece_habit(h) == 2_880
+}
+
+test "guest media habit: a connection that is slow all the time counts from its first piece, also after a pause" {
+    let h = MediaHabit {}
+    assert media_piece_habit(h) == 0
+    for n in 0..40u64 {
+        note_media_piece(mut h, n * 240, 11_520)
+        assert media_piece_habit(h) == 11_520
+    }
+    // A minute without sound, as with the microphone off. What came first after it is no habit yet.
+    note_media_piece(mut h, 70_000, 19_200)
+    assert media_piece_habit(h) == 11_520 && h.spans.len() == HABIT_SPANS
+}
