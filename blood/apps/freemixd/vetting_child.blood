@@ -23,6 +23,7 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
 /// Reads as the daemon reads, and counts what it went through. What a parser refuses is dropped: only its survival counts.
 priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs { std.sys.Fs } {
     let unit = vet_unit(kind)
+    let note: str = ""
     let walked: Option<u64> = match kind {
         .Project => vet_project(bytes, false),
         .Checkpoint => vet_project(bytes, true),
@@ -43,14 +44,17 @@ priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs {
         .Module => vet_module(bytes),
         .Script => vet_script_file(bytes),
         .Catalogue => vet_catalogue(bytes),
-        .Social => if vet_text(bytes) is .Some(text) { vet_social(text) } else { .None },
+        .Social => if vet_text(bytes) is .Some(text) && vet_social(text) is .Some((n, restored)) {
+            if restored > 0 { note = "restored_blocks=${restored}" }
+            .Some(n)
+        } else { .None },
         .Feed => freemix.data.try_provider_payload(bytes),
         .SelftestTrap => {
             freemix.vetting.vet_trap()
             .None
         },
     }
-    if walked is .Some(n) { freemix.vetting.VetWork.done(unit, n) } else { freemix.vetting.VetWork.refused(unit) }
+    if walked is .Some(n) { freemix.vetting.VetWork { unit, walked: n, taken: true, note } } else { freemix.vetting.VetWork.refused(unit) }
 }
 
 /// What `walked` counts.
@@ -91,11 +95,12 @@ priv fn vet_script(source: str) -> bool {
 }
 
 /// The settings and operators of the launch replace the saved ones after the reading, so the usual ones will do here.
-priv fn vet_social(text: str) -> Option<u64> {
+/// Pictures, and blocks that came back from a saved name.
+priv fn vet_social(text: str) -> Option<(u64, u64)> {
     let social = freemix.social.SocialAggregator.new(SOCIAL_MAX_PENDING, freemix.social.ContentPolicy.default())
     let base = freemix.social.ModerationDesk.new(social, freemix.social.DeskConfig.default(), freemix.social.OperatorId.new("daemon")) catch { _ => return .None }
     let .Ok(archive) = (try freemix.social.SocialArchive.from_document(text, base)) else { return .None }
-    .Some(archive.pictures.len())
+    .Some((archive.pictures.len(), archive.restored.len()))
 }
 
 priv fn vet_module(bytes: [u8]) -> Option<u64> {

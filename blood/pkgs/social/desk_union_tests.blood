@@ -32,7 +32,7 @@ priv fn du_names(desk: ModerationDesk) -> Vec<str> {
     out
 }
 
-test "social desk: a saved desk keeps what blocked authors called themselves, and a name alone blocks nobody" {
+test "social desk: a saved desk keeps what blocked authors called themselves, and a name alone blocks its author" {
     let base = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
     let desk = du_desk([("n1", "bob"), ("n2", "eve"), ("n3", "ann")], ["n1", "n2"], ["n3"])?
     let text = SocialArchive { desk: desk.clone() }.to_document()
@@ -46,9 +46,13 @@ test "social desk: a saved desk keeps what blocked authors called themselves, an
     for line in text.split("\n") { if !line.starts_with("author ") { plain.push(line.clone()) } }
     assert plain.len() + 2 == text.split("\n").len()
     assert du_names(SocialArchive.from_document(std.text.join(plain, "\n"), base)?.desk) == ["bob", "eve"].to_vec()
-    // `zed` of `channel` at `fake` is not blocked.
+    // `zed` of `channel` at `fake` has a name and no block.
     let more = text.replace("freemix-social 1\n", "freemix-social 1\nauthor 66616b65 6368616e6e656c 7a6564 5a6564\n")
-    assert more != text && SocialArchive.from_document(more, base)?.to_document() == text
+    let healed = SocialArchive.from_document(more, base)?
+    assert du_names(healed.desk) == ["Author bob", "Author eve", "Zed"].to_vec() && healed.restored.len() == 1 && healed.restored[0].author_id.as_str() == "zed"
+    // Saved once, the block has its line again.
+    let again = SocialArchive.from_document(healed.to_document(), base)?
+    assert again.restored.is_empty() && du_names(again.desk) == du_names(healed.desk) && back.restored.is_empty()
     for bad in ["author 66616b65 6368616e6e656c 7a6564", "author 66616b65 6368616e6e656c 7a6564 5a6564 5a", "author 66616b65 6368616e6e656c 7a6564 5"] {
         assert (try SocialArchive.from_document(text.replace("freemix-social 1\n", "freemix-social 1\n${bad}\n"), base)).is_err()
     }
@@ -73,4 +77,63 @@ test "social desk: a saved desk whose last line lost its end is refused at every
             assert (try ModerationDesk.from_document(freemix.types.text_between(alone, 0, alone.len() - cut), aggregator(10))).is_err()
         }
     }
+}
+
+priv fn du_blocked(archive: SocialArchive) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in archive.desk.blocked_page() { out.push(row.author.author_id.as_str()) }
+    out
+}
+
+test "social desk: a block whose line was lost, changed or cut comes back from the saved name" {
+    let base = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
+    let text = SocialArchive { desk: du_desk([("n1", "bob"), ("n2", "eve"), ("n3", "ann")], ["n1", "n2"], ["n3"])? }.to_document()
+    let row = "blocked-author 66616b65 6368616e6e656c"
+    // Bob's line is lost from the middle, or names `boc`. Eve's is the last one.
+    let rows: Vec<(str, str, str)> = [("626f62", "", "bob"), ("626f62", "${row} 626f63\n", "bob"), ("657665", "", "eve")]
+    for (id, bad, who) in rows {
+        assert text.contains("${row} ${id}\n")
+        let read = SocialArchive.from_document(text.replace("${row} ${id}\n", bad), base)?
+        let blocked = du_blocked(read)
+        assert blocked.contains("bob") && blocked.contains("eve") && blocked.contains("boc") == !bad.is_empty()
+        assert read.restored.len() == 1 && read.restored[0].author_id.as_str() == who && read.desk.shown_page(9).len() == 1
+    }
+    // Cut in the last line and ended by hand with a line break: refused, or Eve is blocked all the same.
+    assert text.ends_with("${row} 657665\n")
+    let loaded: u64 = 0
+    for cut in 2..row.len() + 9 {
+        if (try SocialArchive.from_document("${freemix.types.text_between(text, 0, text.len() - cut)}\n", base)) is .Ok(read) {
+            loaded += 1
+            let blocked = du_blocked(read)
+            if !blocked.contains("eve") || !blocked.contains("bob") { std.test.assert_eq("ended by hand without ${cut} bytes", "eve is not blocked", "blocked") }
+        }
+    }
+    // Two cuts leave an identifier that reads: `ev` and `e`.
+    assert loaded == 2
+    // Cut in the last row of a name: the desk itself is gone, with a line break or without.
+    let names = text.split("freemix-social-desk 5")[0].clone()
+    assert names.contains("\nauthor ") && names.ends_with("\n")
+    for cut in 0..40u64 {
+        let short: str = freemix.types.text_between(names, 0, names.len() - cut)
+        assert (try SocialArchive.from_document(short, base)).is_err() && (try SocialArchive.from_document("${short}\n", base)).is_err()
+    }
+}
+
+test "social desk: a picture that nobody could check is kept while its message is, and until it is read again" {
+    let desk = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
+    let one = incoming("bluesky", "sky", "m1", "bob", "text", 20)
+    one.pictures.avatar = .Some(pic_url(1))
+    let _ = desk.ingest(one, ts(20))?
+    let row = KeptPicture { account: "sky", source: pic_url(1), key: std.text.repeat("a", 64) }
+    // Of a message that is gone, and the same address at another source.
+    let others = [KeptPicture { account: "sky", source: pic_url(2), key: std.text.repeat("b", 64) }, KeptPicture { account: "far", source: pic_url(1), key: std.text.repeat("c", 64) }]
+    let unjudged = [others[0].clone(), others[1].clone(), row.clone()].to_vec()
+    let cache = PictureCache.new(PictureLimits {})
+    // Nobody has decided about the message yet.
+    assert cache.keepers(desk, unjudged).is_empty()
+    desk.execute(oid("alice"), .Approve(mkey("bluesky", "sky", "m1")), ts(41))?
+    assert cache.keepers(desk, unjudged) == [row.clone()].to_vec() && cache.keepers(desk, others.to_vec()).is_empty()
+    let key = pic_load(mut cache, 1, 2, 0)
+    let now = cache.keepers(desk, unjudged)
+    assert now.len() == 1 && now[0].key == key && key != row.key
 }

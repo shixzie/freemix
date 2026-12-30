@@ -21,7 +21,7 @@ priv const SOCIAL_BATCH_BASE: u64 = 4_503_599_627_370_496
 pub struct SocialJob { source: u64, cursor: Option<str>, at: freemix.social.Timestamp }
 
 @derive(Copy, Eq, Show)
-pub enum SocialRefusal { Denied, Malformed, Gone, Conflict, Full, NotHeld, Unavailable, ListNotLoaded }
+pub enum SocialRefusal { Denied, Malformed, Gone, Conflict, Full, NotHeld, Unavailable, ListNotLoaded, AuthorUnchecked }
 
 pub fn SocialRefusal.token(r: SocialRefusal) -> str {
     match r {
@@ -32,7 +32,7 @@ pub fn SocialRefusal.token(r: SocialRefusal) -> str {
         .Full => "rotation_full"
         .NotHeld => "title_not_held"
         .Unavailable => "unavailable"
-        .ListNotLoaded => "block_list_not_loaded"
+        .ListNotLoaded | .AuthorUnchecked => "block_list_not_loaded"
     }
 }
 
@@ -47,6 +47,8 @@ pub struct SocialAsk {
     message: str = ""
     /// For `unblock` only, in place of `message`.
     author: str = ""
+    /// For `approve` only: the caller permits it although the saved list of blocked authors is not loaded.
+    allow_unchecked_author: bool = false
 }
 
 /// Redacted: codes and counts, never an address, chat name or server text.
@@ -80,7 +82,14 @@ pub struct SocialRow {
 }
 
 @derive(std.Json)
-pub struct SocialBlockedRow { platform: str, source: str, author: str, name: str }
+pub struct SocialBlockedRow {
+    platform: str
+    source: str
+    author: str
+    name: str
+    /// This start blocked them from their saved name, because the file had lost the block.
+    restored: bool = false
+}
 
 @derive(std.Json)
 pub struct SocialView {
@@ -139,6 +148,15 @@ priv struct SocialState {
     /// Keys of the pictures on disk or on their way there.
     kept: Vec<str> = []
     older: SocialOlder = SocialOlder {}
+    /// Whom this start blocked from their saved names, until somebody unblocks them.
+    restored: Vec<freemix.social.BlockedAuthor> = []
+    /// See `SocialDesk.unchecked_lines`.
+    unchecked: Vec<str> = []
+    /// Pictures on disk that this start could not have checked. See `SocialKept`.
+    unjudged: Vec<freemix.social.KeptPicture> = []
+    /// The keys of those whose check began, in vain.
+    tried: Vec<str> = []
+    late: bool = false
 }
 
 pub shareable service SocialDesk default SocialDesk.Off {
@@ -186,6 +204,8 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn not_loaded(why: SocialUnread, leaf: str, last: bool)
     /// So many blocks came from an older file, which is called `leaf` now. Call it before `open`.
     fn blocks_taken(count: u64, leaf: str)
+    /// A line for the log for each approval that was given while a saved list of blocked authors was unread. Each comes once.
+    fn unchecked_lines() -> Vec<str>
 }
 
 pub layer SocialDesk.Off: SocialDesk {
@@ -219,6 +239,7 @@ pub layer SocialDesk.Off: SocialDesk {
     fn unsaved() {}
     fn not_loaded(why: SocialUnread, leaf: str, last: bool) {}
     fn blocks_taken(count: u64, leaf: str) {}
+    fn unchecked_lines() -> Vec<str> { [] }
 }
 
 /// Graphics decides what goes on a title, so it also decides here. An operator
@@ -281,12 +302,12 @@ priv fn social_rows(rows: Vec<freemix.social.DeskRow>, pictures: Vec<SocialPictu
     out
 }
 
-priv fn social_blocked(rows: Vec<freemix.social.BlockedRow>) -> Vec<SocialBlockedRow> {
+priv fn social_blocked(rows: Vec<freemix.social.BlockedRow>, restored: Vec<freemix.social.BlockedAuthor>) -> Vec<SocialBlockedRow> {
     let out: Vec<SocialBlockedRow> = []
     for row in rows {
         out.push(SocialBlockedRow {
             platform: row.author.provider_id.as_str(), source: row.author.account_id.as_str()
-            author: row.author.author_id.as_str(), name: row.name.clone()
+            author: row.author.author_id.as_str(), name: row.name.clone(), restored: restored.contains(row.author)
         })
     }
     out
@@ -396,9 +417,19 @@ priv fn social_state(launch: SocialLaunch) -> std.sync.Mutex<SocialState> {
 priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept) {
     m.desk = kept.archive.desk.clone()
     m.stamp = m.desk.last_time().ms
+    m.restored = kept.archive.restored.clone()
+    m.unjudged = kept.unjudged.clone()
+    m.tried = kept.tried.clone()
+    m.late = kept.late
+    // Saved without waiting for a change, so that the file has the blocks again, and the next start another order of pictures.
+    if !m.restored.is_empty() || !m.tried.is_empty() || m.late { m.changes += 1 }
     for row in kept.archive.pictures {
-        for (key, picture) in kept.pictures { if key == row.key { let _ = m.pictures.restore(row, picture) } }
-        if !m.kept.contains(row.key) { m.kept.push(row.key.clone()) }
+        // An unjudged row has no pixels to give back.
+        for (key, picture) in kept.pictures {
+            if key != row.key { continue }
+            let _ = m.pictures.restore(row, picture)
+            if !m.kept.contains(key) { m.kept.push(key.clone()) }
+        }
     }
     if launch.title is .Some(link) && kept.archive.title is .Some(title) && title.input == link.input.value
         && title.template == link.template_uri && title.pictures.len() == link.pictures.len() {
@@ -417,9 +448,45 @@ priv fn social_kept_title(m: SocialState, launch: SocialLaunch) -> Option<freemi
     })
 }
 
+/// The order in the file, in which the next start checks: what this start could read, then what it did not reach, in the order that
+/// the file had, then what it checked in vain. A start gives up after a few checks in vain, so files that fail every time would
+/// otherwise hide those behind them for good. If it was `late`, what it did not reach comes first: the next start would spend its
+/// time on the same pictures again.
+priv fn social_next_order(rows: Vec<freemix.social.KeptPicture>, unjudged: Vec<freemix.social.KeptPicture>, tried: Vec<str>, late: bool) -> Vec<freemix.social.KeptPicture> {
+    if unjudged.is_empty() { return rows.clone() }
+    let place: Map<str, u64> = Map.new()
+    for i in 0..unjudged.len() { if !place.contains(unjudged[i].key) { place.insert(unjudged[i].key.clone(), i) } }
+    let had = rows.filter { row => !place.contains(row.key) && !tried.contains(row.key) }
+    let ahead = rows.filter { row => place.contains(row.key) && !tried.contains(row.key) }
+    ahead.sort_by { (a: freemix.social.KeptPicture, b: freemix.social.KeptPicture) -> std.Ordering =>
+        let (first, second) = (place.lookup(a.key) ?? 0, place.lookup(b.key) ?? 0)
+        if first < second { .Less } else if first > second { .Greater } else { .Equal }
+    }
+    let out: Vec<freemix.social.KeptPicture> = []
+    let parts: Vec<Vec<freemix.social.KeptPicture>> = if late { [ahead, had] } else { [had, ahead] }
+    for part in parts { for row in part { out.push(row.clone()) } }
+    for row in rows { if tried.contains(row.key) { out.push(row.clone()) } }
+    out
+}
+
+/// What the title shows comes before all others, or a late start would send it behind everything that was not reached, and the
+/// next ones would begin with nothing in its place. Two pictures at most, and none that was checked in vain: two good checks
+/// take less than the time of a start, so each start still gets to another one.
+priv fn social_shown_first(rows: Vec<freemix.social.KeptPicture>, shown: Vec<str>, tried: Vec<str>) -> Vec<freemix.social.KeptPicture> {
+    let first: Vec<str> = []
+    for key in shown {
+        if first.len() < 2 && !first.contains(key) && !tried.contains(key) && (rows.any { row => row.key == key }) { first.push(key.clone()) }
+    }
+    let out: Vec<freemix.social.KeptPicture> = []
+    for key in first { for row in rows { if row.key == key { out.push(row.clone()) } } }
+    for row in rows { if !first.contains(row.key) { out.push(row.clone()) } }
+    out
+}
+
 /// A copy, so that the text is made outside the lock.
 priv fn social_keep(mut m: SocialState, launch: SocialLaunch, stored: [str]) -> SocialKeep {
-    let pictures = m.pictures.keepers(m.desk)
+    let next = social_next_order(m.pictures.keepers(m.desk, m.unjudged), m.unjudged, m.tried, m.late)
+    let pictures = social_shown_first(next, m.title.pictures, m.tried)
     let kept: Vec<str> = []
     let fresh: Vec<(str, freemix.social.Picture)> = []
     for row in pictures {
@@ -442,6 +509,26 @@ priv fn social_chosen(mut m: SocialState, launch: SocialLaunch, command: freemix
         _ => return
     }
     if m.desk.social().message(key) is .Some(message) { let _ = social_want(mut m, launch, message, false, now_ms) }
+}
+
+/// Whoever is unblocked loses the mark of a restored block. Blocked again, they are blocked like anybody else.
+priv fn social_unmark(mut m: SocialState, command: freemix.social.DeskCommand) {
+    let .Unblock { provider_id, account_id, author_id } = command else { return }
+    m.restored.retain { a => a.provider_id != provider_id || a.account_id != account_id || a.author_id != author_id }
+}
+
+/// An approval by somebody who has not permitted it for an author who may be on the unread list. The page's button says so
+/// itself and sends the permission.
+priv fn social_unaware(m: SocialState, command: freemix.social.DeskCommand, ask: SocialAsk) -> bool {
+    command is .Approve(_) && !ask.allow_unchecked_author && m.older.unread.is_some()
+}
+
+/// The desk's own record of an approval does not tell that the list was unread. Neither the text nor the author's name goes
+/// into the log. The identifier comes from the platform, so it is quoted.
+priv fn social_note_unchecked(mut m: SocialState, command: freemix.social.DeskCommand, ask: SocialAsk, who: u64, now: freemix.social.Timestamp) {
+    if !(command is .Approve(_)) || m.older.unread.is_none() { return }
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: (now.ms / 1_000).to_i64() * 1_000_000_000 })
+    m.unchecked.push("freemixd: social: ${at}: principal-${who} approved message ${std.json.encode(ask.message)} of ${ask.source} (${ask.platform}) while a saved list of blocked authors was not loaded")
 }
 
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
@@ -615,12 +702,15 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             let who = freemix.social.OperatorId.new("principal-${caller.principal_id}")
             state.with { mut m =>
                 if m.closed || m.opened is .None { return Option<SocialRefusal>.Some(.Unavailable) }
+                if social_unaware(m, command, ask) { return Option<SocialRefusal>.Some(.AuthorUnchecked) }
                 let now = social_now(mut m, now_ms)
                 match (try m.desk.execute_as(who, role, command, now)) {
                     .Ok(_) => {
                         m.changes += 1
                         // This desk has nothing on air then, and would leave the title alone.
                         if command is .ClearOnAir && social_title_unknown(m) { m.title.shown = SOCIAL_TITLE_STALE }
+                        social_unmark(mut m, command)
+                        social_note_unchecked(mut m, command, ask, caller.principal_id, now)
                         social_chosen(mut m, launch, command, now_ms)
                         Option<SocialRefusal>.None
                     }
@@ -650,12 +740,12 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
                 queue, decided, barred, queue_pictures, decided_pictures)
         }
-        let (not_loaded, blocks_taken) = state.with { m => (social_not_loaded(m), m.older.taken.clone()) }
+        let (not_loaded, blocks_taken, restored) = state.with { m => (social_not_loaded(m), m.older.taken.clone(), m.restored.clone()) }
         let unread = not_loaded.is_some()
         SocialView {
             sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures, unread)
             approved: social_rows(approved, approved_pictures, unread)
-            blocked: social_blocked(blocked), moderate: true, produce, not_loaded, blocks_taken
+            blocked: social_blocked(blocked, restored), moderate: true, produce, not_loaded, blocks_taken
         }
     }
 
@@ -703,6 +793,8 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     fn blocks_taken(count: u64, leaf: str) {
         state.with { mut m => if m.opened is .None { m.older.taken = .Some(SocialBlocksTaken { count, file: "${SOCIAL_STORE_FOLDER}/${leaf}" }) } }
     }
+
+    fn unchecked_lines() -> Vec<str> { state.with { mut m => std.mem.take(mut m.unchecked) } }
 }
 
 /// Pin the original input generation before a peer can edit the catalogue.

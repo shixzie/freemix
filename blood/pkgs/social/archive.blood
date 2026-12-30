@@ -34,6 +34,8 @@ pub struct SocialArchive {
     pub desk: ModerationDesk
     pub pictures: Vec<KeptPicture> = []
     pub title: Option<KeptTitle> = .None
+    /// Who is blocked only because their name was saved: the document had lost their blocks. Not written.
+    pub restored: Vec<BlockedAuthor> = []
 }
 
 /// Messages whose pictures are worth keeping, the most important first: on
@@ -58,9 +60,13 @@ pub fn ModerationDesk.kept_messages(desk: ModerationDesk) -> Vec<SocialMessage> 
     out
 }
 
-/// The pictures to keep now, within both limits.
-pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk) -> Vec<KeptPicture> {
+/// The pictures to keep now, within both limits. `unjudged` are on disk, but nobody could check them in this run: each stays
+/// until its message goes or its address has been read again. Their size is not known, so it does not count. A start that finds
+/// more than KEPT_MAX_BYTES then drops the last ones unread; after a start that was late those can be the newest.
+pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk, unjudged: Vec<KeptPicture>) -> Vec<KeptPicture> {
     let out: Vec<KeptPicture> = []
+    let left: Map<str, str> = Map.new()
+    for row in unjudged { left.insert(picture_id(row.account, row.source), row.key.clone()) }
     let ids: Set<str> = Set.new()
     let keys: Set<str> = Set.new()
     let bytes: u64 = 0
@@ -71,9 +77,13 @@ pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk) -> Vec<KeptPi
         for photo in message.pictures.photos { sources.push(photo.clone()) }
         for source in sources {
             if out.len() >= ARCHIVE_MAX_ROWS { return out }
-            let .Some(found) = c.known(account, source) else { continue }
-            let key: str = found.0.clone()
-            let size = found.1
+            let (key, size) = match c.known(account, source) {
+                .Some((name, held)) => (name.clone(), held)
+                .None => {
+                    let .Some(name) = left.lookup(picture_id(account, source)) else { continue }
+                    (name, 0u64)
+                }
+            }
             if !keys.contains(key) {
                 if keys.len() >= KEPT_MAX_PICTURES || bytes + size > KEPT_MAX_BYTES { continue }
                 keys.insert(key.clone())
@@ -139,11 +149,15 @@ priv fn archive_picture(line: str) -> KeptPicture fails { DeskDocumentError } {
     KeptPicture { account, source, key }
 }
 
-/// The desk's own document decides who is blocked. A name alone blocks nobody.
-priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>) {
+/// `to_document` writes a name only for somebody it blocks. So a name without its block shows that the line of the block was
+/// lost, changed or cut, and says all that the line said: that author is blocked too. Who those are.
+priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>) -> Vec<BlockedAuthor> {
+    let restored: Vec<BlockedAuthor> = []
     for (author, name) in names {
-        if desk.social.blocked_authors.contains(author) { desk.social.blocked_names.insert(author.clone(), name.clone()) }
+        if desk.social.blocked_authors.insert(author.clone()) { restored.push(author.clone()) }
+        desk.social.blocked_names.insert(author.clone(), name.clone())
     }
+    restored
 }
 
 priv fn take_author(mut names: Vec<(BlockedAuthor, str)>, line: str) fails { DeskDocumentError } {
@@ -187,8 +201,8 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
     if desk.rotation.len() > base.config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
     desk.config = base.config
     desk.operators = base.operators.clone()
-    name_blocked(mut desk, names)
-    SocialArchive { desk, pictures, title }
+    let restored = name_blocked(mut desk, names)
+    SocialArchive { desk, pictures, title, restored }
 }
 
 /// The time the desk last saw. Its clock must not go back behind it.

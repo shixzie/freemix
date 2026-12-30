@@ -107,11 +107,17 @@ priv fn social_unread_notice(view: SocialView) -> str {
     if view.blocks_taken is .Some(taken) {
         out.push("<p role='status'>${social_count(taken.count, "{n} author from an older list is blocked again.", "{n} authors from an older list are blocked again.", "{n} autor de una lista anterior vuelve a estar bloqueado.", "{n} autores de una lista anterior vuelven a estar bloqueados.")} ${social_tr("What they had sent since is hidden, and taken off air. The messages in the older file were not taken over.", "Lo que habían enviado desde entonces está oculto y quitado del aire. Los mensajes del archivo anterior no se recuperaron.")} <bdi>${social_esc(taken.file)}</bdi></p>")
     }
+    // The marks stand at the bottom of the page, in a list that can be long. Empty for callers who do not see that list.
+    let restored = view.blocked.filter { row => row.restored }.len()
+    if restored > 0 {
+        out.push("<p role='status'>${social_count(restored, "{n} block was put back from a saved name.", "{n} blocks were put back from saved names.", "{n} bloqueo se recuperó a partir de un nombre guardado.", "{n} bloqueos se recuperaron a partir de nombres guardados.")} ${social_tr("Each one is marked below, in the list of blocked authors.", "Cada uno está marcado abajo, en la lista de autores bloqueados.")}</p>")
+    }
     let .Some(lost) = view.not_loaded else { return out }
     let what = if lost.saving { social_tr("A file with older messages and blocked authors was not loaded.", "No se cargó un archivo con mensajes y autores bloqueados anteriores.") }
         else { social_tr("The saved messages and the list of blocked authors were not loaded.", "No se cargaron los mensajes guardados ni la lista de autores bloqueados.") }
     out.push("<p role='alert'><strong>${what}</strong> ${social_unread_words(lost.code)} <bdi>${social_esc(lost.file)}</bdi></p>")
     out.push("<p>${social_tr("Nobody on that list is blocked. Look at the author before you approve a message.", "Nadie de esa lista está bloqueado. Fíjate en el autor antes de aprobar un mensaje.")}</p>")
+    out.push("<p>${social_tr("Messages that were rejected or hidden before may wait here again, because that was noted in the file that was not loaded.", "Los mensajes que se rechazaron u ocultaron antes pueden volver a la espera, porque eso constaba en el archivo que no se cargó.")}</p>")
     if lost.saving {
         out.push("<p>${social_tr("Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up.", "Los mensajes y los autores que bloquees ahora se guardan en una lista nueva. Repara el archivo donde está. El próximo inicio de FreeMix añadirá sus bloqueos a la lista nueva. Si mueves el archivo a otro sitio, renuncias a sus bloqueos.")}</p>")
     } else {
