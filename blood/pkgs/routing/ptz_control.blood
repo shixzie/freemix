@@ -108,7 +108,7 @@ pub fn bind_ptz_board(status: freemix.protocol.PtzDeskStatus, action: PtzBoardAc
     if status.closing { return .Err(.Closing) }
     match camera.state {
         .Unbound | .Replaced => return .Err(.Unbound),
-        .Connecting | .Lost => return .Err(.Offline),
+        .Connecting | .Lost => return .Err(if camera.last == .Some(freemix.protocol.PTZ_NOT_READY) { .NotReady } else { .Offline }),
         .Ready => {},
     }
     if camera.held && !camera.yours { return .Err(.Busy) }

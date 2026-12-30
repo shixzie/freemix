@@ -139,6 +139,9 @@ priv fn ptz_resting(c: PtzCamera) -> bool {
     if c.grant.endpoint is .Uvc(_) { uvc_resting(c) } else { c.link.resting() }
 }
 
+/// Nothing has to be waited for when the daemon ends.
+priv fn ptz_calm(c: PtzCamera) -> bool { if c.grant.endpoint is .Uvc(_) { uvc_quiet(c) } else { c.link.resting() } }
+
 priv fn ptz_state(c: PtzCamera) -> freemix.protocol.PtzCameraState {
     if c.replaced { return .Replaced }
     if !c.live { return .Unbound }
@@ -178,7 +181,7 @@ priv fn ptz_target_fault(desk: PtzDeskState, camera: PtzCamera, target: freemix.
     if desk.closing { return .Some(.Closing) }
     if !camera.live { return .Some(.Unbound) }
     if target.run != desk.run || target.generation != (camera.generation ?? 0) || target.epoch != camera.epoch { return .Some(.Stale) }
-    if ptz_state(camera) != .Ready { return .Some(.Offline) }
+    if ptz_state(camera) != .Ready { return .Some(if camera.grant.endpoint is .Uvc(_) { uvc_away(camera) } else { .Offline }) }
     if camera.holder is .Some(holder) && holder != who { return .Some(.Busy) }
     .None
 }

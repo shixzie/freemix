@@ -5,7 +5,7 @@ priv fn uv_ready(mut run: UvcRun, core: freemix.control.ControlCore, input: u64)
     fails { freemix.ptz.UvcLoss, freemix.ptz.PtzOpenError } {
     assert freemix.ptz.PtzDesk.open()? == 1
     ptz_bind_show(core, 0)
-    let device = open_uvc(uv_test_permit(input))?
+    let device = uv_open(uv_test_permit(input))?
     assert !uv_test_tick(mut run, device, 0)?
     assert ph_look(core, 0) is .Some(c) && !c.resting && c.position.is_none()
     assert uv_test_tick(mut run, device, 200)?

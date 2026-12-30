@@ -3,7 +3,7 @@ namespace freemixd_main
 // A camera driver in memory. The public typed bytes must agree with
 // these independent ABI values. No device node or network is touched.
 @derive(Copy, Eq)
-priv enum UvcFault { None, Denied, Sibling, Bus, Label, Before617, Disabled, BadId, Input, MissingLens, Stuck, Late, Slow, Travels, Unplug, Interrupted, Cached, Live, NotReady }
+priv enum UvcFault { None, Denied, Sibling, Bus, Label, Before617, Disabled, BadId, Input, MissingLens, Stuck, Late, Slow, Travels, Unplug, Interrupted, Cached, Live, NotReady, ReadOnly }
 
 priv struct UvcFixture {
     now: u64 = 0
@@ -20,6 +20,49 @@ priv struct UvcFixture {
     truth: [i32; 2] = [0, 0]
     speed: i32 = 0
     since: u64 = 0
+    // Orders for pan and tilt together, and the errno that refuses them.
+    pairs: u64 = 0
+    refuse: i32 = 0
+    // What `.NotReady` answers to every order, and to readings if `deaf`.
+    unready: i32 = 16
+    deaf: bool = false
+    // Asleep until `wakes`: every question for a control ends with this
+    // errno, after `drag` ms. Its first answers when awake take as long. Before Linux 6.15 a query does too (`old`),
+    // later ones mark the control as disabled. `blank`: it has no range.
+    asleep: i32 = 0
+    wakes: u64 = 0
+    drag: u64 = 0
+    old: bool = false
+    // It falls asleep with this errno between the two questions for its
+    // autofocus, the only control of which the first one can be answered
+    // without the range. `knows`: the kernel remembers that answer.
+    nods: i32 = 0
+    knows: bool = false
+    // The errno with which it always refuses one control.
+    balks: [i32; 5] = [0; 5]
+    flagged: [bool; 5] = [false; 5]
+    blank: [bool; 5] = [false; 5]
+    // The errno of the question for the active input.
+    selector: i32 = 0
+}
+
+/// VIDIOC_TRY_EXT_CTRLS with one row, against the kernel's own layout. The
+/// number of the control, or 0.
+priv fn uvc_mock_tried(b: [u8]) -> u32 {
+    if b.len() != 52 { return 0 }
+    for n in 0..13u64 { if n != 8 && std.bytes.load_u32_le(b, n * 4) != (if n == 1 { 1 } else { 0 }) { return 0 } }
+    std.bytes.load_u32_le(b, 32)
+}
+
+/// What a camera that is asleep makes of a question for a control.
+priv fn uvc_mock_asleep(mut s: UvcFixture, code: i32, request: u64, i: u64, mut b: [u8]) -> i32 {
+    s.now += s.drag
+    if s.knows && i == 4 && request == 0xc0205649 { return 0 }
+    // Of a focus the kernel first reads the autofocus, and stops there.
+    if request != 0xc0445624 || s.old || i == 3 { return code }
+    s.flagged[i] = true
+    std.bytes.store_u32_le_slice(mut b, 56, 0x1001)
+    0
 }
 
 priv fn uvc_mock_run(mut s: UvcFixture) {
@@ -40,13 +83,15 @@ priv fn uvc_text(mut b: [u8], at: u64, text: str) {
 /// for a control with limits, INACTIVE on a focus that runs by itself, and
 /// never VOLATILE. Read from Linux 7.0 with tools/e2e/uvc_ptz.sh.
 priv fn uvc_mock_flags(s: UvcFixture, i: u64) -> u32 {
-    if s.fault == .Disabled { return 0x1001 }
     let limits: u32 = if s.fault == .Before617 || i == 4 { 0 } else { 0x1000 }
+    if s.flagged[i] || s.fault == .Disabled { limits += 1 }
+    if s.fault == .ReadOnly && i == 2 { limits += 4 }
     if i == 3 && s.values[4] == 1 { limits + 0x10 } else { limits }
 }
 
 priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
-    let id = std.bytes.load_u32_le(b, 0)
+    let tried = request == 0xc0205649
+    let id = if tried { uvc_mock_tried(b) } else { std.bytes.load_u32_le(b, 0) }
     let i: u64 = match id {
         0x009a0908 => 0
         0x009a0909 => 1
@@ -56,6 +101,13 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
         _ => return 22
     }
     if s.fault == .MissingLens && i >= 2 { return 22 }
+    let code = if s.asleep != 0 { s.asleep } else { s.balks[i] }
+    if code != 0 { return uvc_mock_asleep(mut s, code, request, i, mut b) }
+    if tried {
+        s.now += s.drag
+        if i == 4 { s.asleep = s.nods; s.nods = 0 }
+        return if s.fault == .ReadOnly && i == 2 { 13 } else { 0 }
+    }
     if request == 0xc0445624 && b.len() == 68 {
         let (low, high, step) = match i {
             0 | 1 => (-360000i32, 360000i32, 3600i32)
@@ -63,16 +115,18 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
             3 => (0i32, 300i32, 1i32)
             _ => (0i32, 1i32, 1i32)
         }
+        let none = s.blank[i] || s.fault == .Disabled
         std.bytes.store_u32_le_slice(mut b, 4, if i == 4 { 2 } else { 1 })
-        std.bytes.store_u32_le_slice(mut b, 40, low.to_u32())
-        std.bytes.store_u32_le_slice(mut b, 44, high.to_u32())
-        std.bytes.store_u32_le_slice(mut b, 48, step.to_u32())
+        std.bytes.store_u32_le_slice(mut b, 40, if none { 0 } else { low.to_u32() })
+        std.bytes.store_u32_le_slice(mut b, 44, if none { 0 } else { high.to_u32() })
+        std.bytes.store_u32_le_slice(mut b, 48, if none { 0 } else { step.to_u32() })
         std.bytes.store_u32_le_slice(mut b, 56, uvc_mock_flags(s, i))
         if s.fault == .BadId { b[0] = 4 }
         return 0
     }
     if b.len() != 8 { return 22 }
     if request == 0xc008561b {
+        if s.fault == .NotReady && s.deaf { return s.unready }
         if s.fault == .Late && i == 0 { s.now += 250 }
         if s.fault == .Slow && i == 0 { s.now += 60 }
         std.bytes.store_u32_le_slice(mut b, 4, s.values[i].to_u32())
@@ -80,7 +134,7 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     }
     if request != 0xc008561c { return 22 }
     let value = std.bytes.load_u32_le(b, 4).cast_signed()
-    if s.fault == .NotReady { return 16 }
+    if s.fault == .NotReady { return s.unready }
     s.writes.push((id, value))
     if (s.fault == .Cached || s.fault == .Live) && i < 2 {
         // As below: a live camera gets the other axis' present place.
@@ -101,9 +155,33 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     0
 }
 
+/// VIDIOC_S_EXT_CTRLS with pan and tilt, against the layout of the kernel's
+/// own header. Both motors get their places from one order.
+priv fn uvc_mock_pair(mut s: UvcFixture, b: [u8]) -> i32 {
+    s.pairs += 1
+    if s.refuse != 0 { return s.refuse }
+    if b.len() != 72 { return 22 }
+    let word: [u32; 18] = [0; 18]
+    for n in 0..18u64 { word[n] = std.bytes.load_u32_le(b, n * 4) }
+    let (pan, tilt) = (word[11].cast_signed(), word[16].cast_signed())
+    word[11] = 0
+    word[16] = 0
+    if word != [0, 2, 0, 0, 0, 0, 0, 0, 0x009a0908, 0, 0, 0, 0, 0x009a0909, 0, 0, 0, 0] { return 22 }
+    if s.fault == .NotReady { return s.unready }
+    s.writes.push((0x009a0908, pan))
+    s.writes.push((0x009a0909, tilt))
+    if s.fault == .Interrupted { return 4 }
+    if s.fault == .Cached || s.fault == .Live || s.fault == .Travels { s.goals = [pan, tilt] }
+    if s.fault == .Live || s.fault == .Travels || s.fault == .Stuck { return 0 }
+    s.values[0] = pan
+    s.values[1] = tilt
+    0
+}
+
 priv fn uvc_mock_reply(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     s.asked += 1
     uvc_mock_run(mut s)
+    if s.now >= s.wakes { s.asleep = 0 }
     if s.fault == .Unplug { return 19 }
     if request == 0x80685600 && b.len() == 104 {
         uvc_text(mut b, 0, "uvcvideo")
@@ -115,8 +193,9 @@ priv fn uvc_mock_reply(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
     }
     if request == 0x80045626 && b.len() == 4 {
         if s.fault == .Input { b[0] = 1 }
-        return 0
+        return s.selector
     }
+    if request == 0xc0205648 { return uvc_mock_pair(mut s, b) }
     uvc_mock_control(mut s, request, mut b)
 }
 
@@ -132,6 +211,26 @@ priv service UvcLab {
     fn motor(kind: UvcFault, speed: i32)
     /// Where the pan motor truly is, and how far it still has to go.
     fn truth() -> (i32, i32)
+    /// The same of the tilt motor.
+    fn tilt() -> (i32, i32)
+    /// Every order for pan and tilt together ends with this errno.
+    fn refuse(code: i32)
+    /// From now on every order ends with this errno, and so do the readings
+    /// of a deaf camera. `fault` ends it.
+    fn unready(code: i32, deaf: bool)
+    /// How often both were asked for together.
+    fn pairs() -> u64
+    /// Asleep until then, with this errno and `drag` ms for each question.
+    fn doze(code: i32, until: u64, drag: u64)
+    /// Asleep between the two questions for autofocus, until then.
+    fn nod(code: i32, until: u64, knows: bool)
+    /// Awake, but it refuses every question for this control.
+    fn balk(axis: u64, code: i32)
+    /// A kernel that marks no control as disabled.
+    fn older()
+    /// Another program asked for this control while the camera was asleep.
+    fn flag(axis: u64, blank: bool)
+    fn selector(code: i32)
 }
 
 priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
@@ -151,6 +250,16 @@ priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
     fn counts() -> (u64, u64, u64) { state.with { s => (s.opened, s.closed, s.asked) } }
     fn motor(kind: UvcFault, speed: i32) { state.with { mut s => s.fault = kind; s.speed = speed; s.since = s.now } }
     fn truth() -> (i32, i32) { state.with { mut s => uvc_mock_run(mut s); (s.truth[0], s.goals[0] - s.truth[0]) } }
+    fn tilt() -> (i32, i32) { state.with { mut s => uvc_mock_run(mut s); (s.truth[1], s.goals[1] - s.truth[1]) } }
+    fn refuse(code: i32) { state.with { mut s => s.refuse = code } }
+    fn unready(code: i32, deaf: bool) { state.with { mut s => s.fault = .NotReady; s.unready = code; s.deaf = deaf } }
+    fn pairs() -> u64 { state.with { s => s.pairs } }
+    fn doze(code: i32, until: u64, drag: u64) { state.with { mut s => s.asleep = code; s.wakes = until; s.drag = drag } }
+    fn nod(code: i32, until: u64, knows: bool) { state.with { mut s => s.nods = code; s.wakes = until; s.knows = knows } }
+    fn balk(axis: u64, code: i32) { state.with { mut s => s.balks[axis] = code } }
+    fn older() { state.with { mut s => s.old = true } }
+    fn flag(axis: u64, blank: bool) { state.with { mut s => s.flagged[axis] = true; s.blank[axis] = blank } }
+    fn selector(code: i32) { state.with { mut s => s.selector = code } }
     fn now() -> u64 { state.with { s => s.now * 1_000_000 } }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
@@ -178,6 +287,22 @@ priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
 }
 
 priv fn uv_test_permit(input: u64) -> UvcPermit { UvcPermit { input, node: 7, bus: "usb-22", card: .Some("Test camera") } }
+
+/// Opens a camera that is awake. After a failure the node is closed again.
+priv fn uv_open(permit: UvcPermit) -> UvcDevice
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
+    let o = uvc_begin(permit)?
+    let fd = o.fd
+    for _ in 0..5 {
+        match (try uvc_open_turn(mut o)) {
+            .Ok(.Some(device)) => return device
+            .Ok(.None) => ()
+            .Err(e) => { freemix.devices.V4l2Door.close(fd); fail e }
+        }
+    }
+    freemix.devices.V4l2Door.close(fd)
+    fail .Unavailable
+}
 
 priv fn uv_test_config(input: u64) -> freemix.ptz.PtzConfig {
     freemix.ptz.PtzConfig { run: 5, grants: [freemix.ptz.PtzGrant { input, endpoint: .Uvc(7), presets: 0 }] }
