@@ -107,6 +107,7 @@ priv struct LightingPort {
     sequence: u8 = 0
     socket: Option<i32> = .None
     lost: bool = false
+    sent: LightingSent = LightingSent {}
 }
 
 priv struct LightingLaunch {

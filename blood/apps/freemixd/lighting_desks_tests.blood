@@ -447,3 +447,48 @@ test "lighting desks: an answer that cannot be sent is not counted, and is told 
         }
     }
 }
+
+/// One picture for the lights at this time.
+priv fn dk_show(mut plan: LightingLaunch, at: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let _ = lighting_send(mut plan.ports, false)
+    lighting_tell_sends(mut plan.ports, at)
+}
+
+test "lighting desks: levels that cannot be sent are told with the reason, at most once in ten seconds, and so is their return" {
+    let plan = lighting_plan(lighting_fixture(), rend_project()?, [], .None)?
+    plan.ports[0].socket = .Some(900)
+    plan.ports[0].levels = [Vec.filled(4, 9u8)]
+    let start = "freemixd: lighting port 127.0.0.1:6454: levels for 127.0.0.1:6455"
+    let shut = "${start} could not be sent (this computer has no way to that address). The lights keep their last picture or do what they do without a signal. After each failure one black picture is sent, so they can go dark for a moment\n"
+    let back = "${start} leave again. Packets lost in between: "
+    provide { DkWire, OscNet, SuPostBox, std.sys.Stdio.Capture } {
+        provide { DkDeaf } {
+            for at in [1_000u64, 1_040] { dk_show(mut plan, at) }
+            assert std.sys.Stdio.Capture.stderr_text()? == shut
+        }
+        provide { SuNet } {
+            for at in [1_080u64, 1_120, 2_040] { dk_show(mut plan, at) }
+            // Black once, then the picture again.
+            let sent = SuPost.take()
+            assert sent.len() == 3 && std.bytes.ends_with(sent[0].1.view_of(), [0u8; 4]) && std.bytes.ends_with(sent[1].1.view_of(), [9u8; 4])
+            assert std.sys.Stdio.Capture.stderr_text()? == shut
+            dk_show(mut plan, 2_080)
+            assert std.sys.Stdio.Capture.stderr_text()? == "${shut}${back}2\n"
+        }
+        // A single failure soon after waits for its line. It is not forgotten.
+        provide { DkDeaf } { dk_show(mut plan, 3_000) }
+        provide { SuNet } {
+            dk_show(mut plan, 3_040)
+            dk_show(mut plan, 10_999)
+            assert std.sys.Stdio.Capture.stderr_text()? == "${shut}${back}2\n"
+            dk_show(mut plan, 11_000)
+            assert std.sys.Stdio.Capture.stderr_text()? == "${shut}${back}2\n${shut}"
+            dk_show(mut plan, 11_040)
+            assert std.sys.Stdio.Capture.stderr_text()? == "${shut}${back}2\n${shut}${back}1\n"
+            dk_show(mut plan, 30_000)
+            assert std.sys.Stdio.Capture.stderr_text()? == "${shut}${back}2\n${shut}${back}1\n"
+        }
+    }
+    let row = lighting_rows(plan.ports)[0]
+    assert row.metric == "lighting.sends_failed" && row.subject == "1" && row.value == .Some(3)
+}

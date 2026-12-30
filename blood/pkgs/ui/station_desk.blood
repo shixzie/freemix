@@ -483,6 +483,7 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "lighting.live_desk" => guide_text("Lighting desk that is live, by its place in the file, universe", "Mesa de luces activa, por su lugar en el archivo, universo"),
         "lighting.takeovers" => guide_text("Another lighting desk took over, universe", "Otra mesa de luces tomó el control, universo"),
         "lighting.packets_refused" => guide_text("Lighting packets from senders without a grant, port", "Paquetes de luces de emisores sin permiso, puerto"),
+        "lighting.sends_failed" => guide_text("Lighting packets that could not be sent, port", "Paquetes de luces que no se pudieron enviar, puerto"),
         "lighting.reads_cut" => guide_text("More lighting packets than could be read, port", "Más paquetes de luces de los que se pudieron leer, puerto"),
         "input.giving_back" => guide_text("Catching up, frames to go, input", "Recuperando retraso, fotogramas restantes, entrada"),
         "disk.free" => guide_text("Disk space free", "Espacio libre"),

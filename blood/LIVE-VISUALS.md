@@ -469,7 +469,16 @@ port they send from, name them in the row:
   its place in `peers` (`lighting.live_desk`, 0 for none), and how often
   another one took over. For each port it counts the packets from senders
   that no row names (`lighting.packets_refused`) and the turns in which more
-  came than could be read (`lighting.reads_cut`).
+  came than could be read (`lighting.reads_cut`). For each port that sends it
+  counts the packets that this computer could not send
+  (`lighting.sends_failed`).
+- If levels for the lights cannot be sent, the daemon's standard error says so
+  with the reason, at most once in ten seconds for each port, and again when
+  they have left for a second. After a failure the first picture is black, so
+  even one failure can show as a moment of dark. **No line does not mean that
+  the lights hear FreeMix.** A pulled cable, a switch or a light without power
+  and a wrong address on the same network usually give no error. Look at the
+  lights, or at the receiver's own display.
 - The daemon's standard error names the live desk, each takeover with its
   reason, two desks at the same priority, and more than 1,000 packets
   from other senders in ten seconds.
