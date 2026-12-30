@@ -75,8 +75,8 @@ priv struct AuPreviewScopes {
 priv struct AuPreview {
     graded: bool
     approximate: bool
-    /// The saved grade as its keyframes have it in this picture.
-    @std.Json(omit_empty: true) keyed: Option<AuGradeValues> = .None
+    /// The saved grade as its keyframes have it in this picture, or null without keyframes.
+    keyed: Option<AuGradeValues>
     picture: AuPreviewPicture
     saved: freemix.protocol.GradePreviewLevels
     draft: freemix.protocol.GradePreviewLevels

@@ -105,7 +105,7 @@ priv struct AdField {
 priv struct AdGroup {
     group: str
     name: str
-    parent: Option<str>
+    parent: Option<str> = .None
     elements: Vec<str>
     visible: bool
     opacity: u8

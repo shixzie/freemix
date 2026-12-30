@@ -323,6 +323,12 @@ test "agent graphics: a large scene is read in pages and its key can be sent bac
     assert end.len() == 8 && last.get("next")?.is_null() && agent_text(end.at(7)?, "layer")? == "40"
     assert gxt_reply("scenes.layers", "{'scene':'9','offset':32,'at':'6'}", msg) == "stale_page"
     assert gxt_reply("scenes.layers", "{'scene':'8'}", msg) == "bad_answer"
+    // Without a reference size the answer says so with null, as its schema promises.
+    let plain = freemix.protocol.SceneLayout.pack(freemix.protocol.WireSceneId { value: 9 }, 1_920, 1_080, .Auto, [gxt_layer(1)])?
+    let bare = gxt_reply("scenes.layers", "{'scene':'9'}", .SceneLayout(freemix.protocol.SceneLayoutMessage {
+        request_id: "r1", server: gxt_server(), revision: 7, reply: .Layout { layout: plain },
+    }))
+    std.r#test.assert_eq("a scene without a reference size", bare.contains("\"reference\":null"), true)
     // What was read is what the method that sets it takes, nulls included.
     let key = rows.at(0)?.get("key")?.encode()
     let .Some(.Scene { edit }) = gxt_change("scenes.setKey", "{'scene':'9','layer':'1','layerKey':${key}}") else {
