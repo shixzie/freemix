@@ -54,10 +54,13 @@ priv layer BrokenVoice: freemix.av.Opus needs { freemix.av.Opus } {
 
 test "guest voice: worker encodes split stereo, bounds backlog, and erases queued samples across cuts when available" {
     provide { std.Unsafe } { provide { freemix.av.CodecSys, freemix.process.Processes.Unavailable, std.sys.Env.Test } { provide { freemix.av.Opus.Live } {
+        // The rest of the test must not see this computer's settings, so this one is read apart.
+        let required = provide { std.sys.SystemEnv } { std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .Some(_) }
         let v = VoiceOut.new()
         v.mode = voice_mode()
         let _ = voice_pump(mut v, 0)
         if v.direct is .None {
+            assert !required || !freemix.av.libraries_here()
             assert v.codec.failures == 1
             voice_close(mut v)
             return

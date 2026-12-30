@@ -1,13 +1,18 @@
 namespace freemix.av
 
+/// `FM_REQUIRE_FFMPEG=1` demands the libraries only where the product ever loads them.
+priv fn libraries_required() -> bool needs { CodecSys, std.sys.Env } {
+    libraries_here() && std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .Some(_)
+}
+
 priv fn have_opus() -> bool needs { CodecSys, std.sys.Env, std.test.Asserts } {
     let .Some(a) = load_api() else {
-        assert std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .None
+        assert !libraries_required()
         return false
     }
     defer unload_api(a)
     let found = CodecSys.encoder(a.find_encoder, c"libopus") != 0
-    assert found || std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .None
+    assert found || !libraries_required()
     found
 }
 

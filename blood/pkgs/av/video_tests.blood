@@ -1,7 +1,7 @@
 namespace freemix.av
 
 priv fn have_video() -> bool needs { CodecSys, std.sys.Env, std.test.Asserts } {
-    let required = std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .Some(_)
+    let required = libraries_required()
     let .Some(a) = load_api() else {
         assert !required
         return false
