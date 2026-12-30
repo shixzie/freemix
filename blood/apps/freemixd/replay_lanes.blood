@@ -11,7 +11,7 @@ priv const LANE_PATIENCE_MS: u64 = 5_000
 /// False if one of them failed.
 @inline(never)
 priv fn outside_workers(reload: bool, folders: u64) -> bool needs { TlsRotation, WorkerWatch, freemix.live_replay.CameraLanes,
-    freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, tls.Tls } {
     scope {
         let certificates = fork {
             if reload {

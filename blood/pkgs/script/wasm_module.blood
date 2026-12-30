@@ -285,6 +285,6 @@ priv fn wasm_manifest(sha256: str, bytes: u64, calls: Vec<WasmCall>) -> str {
     }
     let words = CapabilitySet.of(needed).words()
     let needs = if words.is_empty() { "none" } else { "" }
-    for i in 0..words.len() { needs.push(if i == 0 { words[i] } else { ", ${words[i]}" }) }
+    for i in 0..words.len() { needs.push(if i == 0 { words[i].clone() } else { ", ${words[i]}" }) }
     "${WASM_MANIFEST_HEAD}${sha256} bytes=${bytes}\nneeds ${needs}\nstop\n${lines}"
 }

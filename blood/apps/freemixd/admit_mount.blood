@@ -171,8 +171,7 @@ priv fn serve_admissions(options: DaemonRuntimeOptions, delivery: Delivery) -> u
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
-    StatisticsDesk,
-} {
+    StatisticsDesk, tls.Tls } {
     let on = options.admissions.file.is_some()
     let place = admission_place(options, freemix.live_source.KitFeeds.available())
     provide { Admissions.Live(options.admissions, options.network_secrets, options.bundle) } {

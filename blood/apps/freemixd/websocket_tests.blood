@@ -172,10 +172,10 @@ priv layer PipePoll: std.sys.Poll needs { Pipes, std.sys.Clock } {
 
 priv fn wt_hex(text: str) -> Vec<u8> { std.text.from_hex(text) ?? [] }
 
-priv fn wt_identity() -> tls.TlsServer fails { tls.ServerConfigError } {
+priv fn wt_identity() -> tls.Server needs { tls.Tls } fails { tls.ServerConfigError, tls.Error } {
     let raw = wt_hex(WT_KEY)
     let key = tls.ServerKey.ed25519(tls.array32(raw.view_of()))
-    tls.TlsServer.from_config(tls.ServerConfig {
+    tls.Tls.open_server(tls.ServerConfig {
         identities: [tls.ServerIdentity { chain: [wt_hex(WT_LEAF)], key, names: ["example.test"] }],
         fallback: .Some(0), alpn: ["http/1.1"],
     })?
@@ -207,15 +207,22 @@ priv service Browsers {
     fn pump()
 }
 
-priv layer WebBrowsers(state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>): Browsers needs { std.sys.Net, Pipes } {
+priv fn wt_dial(move config: tls.ClientConfig, raw: i32) -> Dialed needs { std.sys.Net, tls.Tls } {
+    match (try tls.io.Handshake.client_manual(move config, std.os.from_raw(raw), [raw.to_u8(); 32],
+        std.time.Timestamp { ns: 1800000000i64 * 1000000000 })) {
+        .Ok(hs) => Dialed.Shaking(move hs),
+        .Err(_) => Dialed.Over,
+    }
+}
+
+priv layer WebBrowsers(state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>): Browsers needs { std.sys.Net, Pipes, tls.Tls } {
     fn open(secure: bool) -> u64 {
         let raw = Pipes.dial()
         let line: Dialed = if secure {
             let roots = tls.TrustStore.new()
             let _ = try roots.insert_der(wt_hex(WT_ROOT).view_of())
             let config = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1"] }
-            Dialed.Shaking(tls.io.Handshake.client_manual(move config, std.os.from_raw(raw), [raw.to_u8(); 32],
-                std.time.Timestamp { ns: 1800000000i64 * 1000000000 }))
+            wt_dial(move config, raw)
         } else { Dialed.Plain }
         state.with_mutex { mut all =>
             all.push(Caller { raw, line: move line, unsent: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new() })
@@ -231,7 +238,7 @@ priv layer WebBrowsers(state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>): Bro
     }
 }
 
-priv fn hang_up(move state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>) needs { std.sys.Net } {
+priv fn hang_up(move state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>) needs { std.sys.Net, tls.Tls } {
     std.sync.Shared.release_with<std.sync.Mutex<Vec<Caller>>>(move state, |move all: std.sync.Mutex<Vec<Caller>>| {
         let callers = std.sync.Mutex.into_inner<Vec<Caller>>(move all)
         for caller in move callers {
@@ -241,7 +248,7 @@ priv fn hang_up(move state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>) needs 
     })
 }
 
-priv fn drop_line(move line: Dialed) needs { std.sys.Net } {
+priv fn drop_line(move line: Dialed) needs { std.sys.Net, tls.Tls } {
     match move line {
         .Plain | .Over => (),
         .Shaking(hs) => hs.close(),
@@ -249,7 +256,7 @@ priv fn drop_line(move line: Dialed) needs { std.sys.Net } {
     }
 }
 
-priv fn pump_caller(mut c: Caller) needs { std.sys.Net } {
+priv fn pump_caller(mut c: Caller) needs { std.sys.Net, tls.Tls } {
     let next: Dialed = match std.mem.replace<Dialed>(mut c.line, Dialed.Over) {
         .Over => Dialed.Over,
         .Plain => {
@@ -446,6 +453,7 @@ priv layer SessionStory(secure: bool): http.Ticker
 }
 
 test "websocket gateway: one server serves pages and a control session alike over HTTP and TLS" {
+    provide { tls.Unaudited } {
     for secure in [false, true] {
         provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, freemix.control.ControlMemoryRig } {
             provide { PipeNet, PipePoll } {
@@ -474,5 +482,6 @@ test "websocket gateway: one server serves pages and a control session alike ove
                 } } }
             }
         }
+    }
     }
 }

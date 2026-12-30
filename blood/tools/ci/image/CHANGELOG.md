@@ -2,6 +2,10 @@
 
 A new image is a new number, a line here and new lock files, reviewed like code. An image is never changed in place.
 
+## 8 (not built yet)
+- Blood 0.0.28, by checksum, is the only version, and the packages are those of its `package.lock`. Nothing else is meant to change.
+- Until it is built, machines of image 6 fetch 0.0.28 when they start (`toolchains`).
+
 ## 7 (not built yet)
 - Blood 0.0.26, by checksum, is the only version, and the packages are those of its `package.lock`.
 - Until it is built, machines of image 6 fetch 0.0.26 when they start (`toolchains`).

@@ -113,6 +113,7 @@ priv layer EdgeStory: http.Ticker needs { Story, Browsers, Pipes, freemix.sessio
 }
 
 test "websocket gateway: TLS never answers plaintext, bounds every wait and closes a live session last" {
+    provide { tls.Unaudited } {
     provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, freemix.control.ControlMemoryRig } {
         provide { PipeNet, PipePoll } {
             let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
@@ -143,5 +144,6 @@ test "websocket gateway: TLS never answers plaintext, bounds every wait and clos
                 }
             } } }
         }
+    }
     }
 }

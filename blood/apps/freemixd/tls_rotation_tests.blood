@@ -49,20 +49,20 @@ priv fn sr_gateway(chain: Vec<u8>, days: u64) -> Gateway fails { tls.ServerConfi
     }
 }
 
-priv fn sr_mount(gateway: Gateway) needs { std.sys.Fs, SecureSockets, freemix.web_access.WebAccess }
+priv fn sr_mount(gateway: Gateway) needs { std.sys.Fs, SecureSockets, freemix.web_access.WebAccess, tls.Tls }
     fails { WebError, freemix.web_access.InvalidReach } {
     freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))?
-    SecureSockets.mount(WT_LISTENER, read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?, 500)
+    SecureSockets.mount(WT_LISTENER, read_web_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?, 500)
 }
 
 /// The worker's part, on this thread. Only after a request.
-priv fn sr_work() needs { std.sys.Fs, std.sys.Clock, TlsRotation } {
+priv fn sr_work() needs { std.sys.Fs, std.sys.Clock, TlsRotation, tls.Tls } {
     if TlsRotation.next() is .Some(task) { rotation_turn(task) }
 }
 
 /// One whole look at the files.
 priv fn sr_look(mut watch: IdentityWatch, now: u64, gateway: Gateway)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess, tls.Tls } {
     follow_identity(mut watch, now, gateway, sr_files())
     sr_work()
     follow_identity(mut watch, now + 1, gateway, sr_files())
@@ -71,6 +71,7 @@ priv fn sr_look(mut watch: IdentityWatch, now: u64, gateway: Gateway)
 priv fn sr_said(text: str) -> bool needs { std.sys.Stdio.CaptureControl } { (std.sys.Stdio.Capture.stderr_text() ?? "") == text }
 
 test "secure rotation: changed files are served once both are right, and shown without a new origin" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
         std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
         let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
@@ -121,9 +122,11 @@ test "secure rotation: changed files are served once both are right, and shown w
             assert current_gateway()?.fingerprint == .Some(next.clone()) && sa_talks(mut live, session)
         } } } }
     } }
+    }
 }
 
 test "secure rotation: a late answer is never mounted, and the last good status stays until a newer one" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
         std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
         let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
@@ -159,9 +162,11 @@ test "secure rotation: a late answer is never mounted, and the last good status 
             assert sr_said("${told}freemixd: the TLS certificate files can be read again\n")
         } } } }
     } }
+    }
 }
 
 test "secure rotation: dates are checked again at the mount, and expiry refuses new clients only" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
         std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
         let first = sa_leaf(1, 11, "example.test", 0, 2_040)?
@@ -217,9 +222,11 @@ test "secure rotation: dates are checked again at the mount, and expiry refuses 
             assert sa_talks(mut fresh, served) && sa_talks(mut live, session)
         } } } }
     } }
+    }
 }
 
 test "secure rotation: without files the first expiry in the chain still counts, and nothing is asked" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
         std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
         let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
@@ -247,9 +254,11 @@ test "secure rotation: without files the first expiry in the chain still counts,
             assert sa_accept() is .Some(_)
         } } } }
     } }
+    }
 }
 
 test "secure rotation: a lost worker is told once and nothing more is asked of it" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed, RotationQueue } { provide { PipeNet } {
         std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
         let first = sa_leaf(1, 11, "example.test", 0, 3_000)?
@@ -279,9 +288,11 @@ test "secure rotation: a lost worker is told once and nothing more is asked of i
             assert empty
         } } } }
     } }
+    }
 }
 
 test "secure rotation: a blocked volume holds up neither the reactor nor the close, only the worker" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed,
         std.tasks.PoolTasks, HoldGate, RotationQueue } { provide { PipeNet } {
         std.sys.Clock.sleep(std.time.millis(2_000 * SR_DAY_MS))
@@ -321,6 +332,7 @@ test "secure rotation: a blocked volume holds up neither the reactor nor the clo
             assert empty && sa_talks(mut live, session)
         } } } }
     } }
+    }
 }
 
 test "secure rotation: the stages of a certificate and the one problem that is shown" {

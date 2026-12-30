@@ -343,8 +343,7 @@ priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
-    StatisticsDesk,
-} {
+    StatisticsDesk, tls.Tls } {
     if options.surface_file is .Some(path) && (try found_surface_file(path, options.bundle)) is .Err(fault) {
         std.sys.Stdio.eprintln("freemixd: control surface: ${fault.message()}")
         return 1

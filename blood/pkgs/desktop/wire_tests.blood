@@ -39,6 +39,7 @@ priv fn serve_status(listener: std.os.Fd) -> bool
 }
 
 test "ClientFetch transports the authenticated status request over a real localhost socket" {
+    provide { tls.Unaudited } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(cfg) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
@@ -55,9 +56,11 @@ test "ClientFetch transports the authenticated status request over a real localh
             assert http.ClientFetchCtrl.open_body_count() == 0
         }
     }
+    }
 }
 
 test "a closed port is reported as not sent" {
+    provide { tls.Unaudited } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(cfg) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
@@ -65,5 +68,6 @@ test "a closed port is reported as not sent" {
         std.sys.Net.close_quiet(move listener)
         let outcome = perform(Endpoint { base: "http://127.0.0.1:${port}", token: .None }, .Cut(1))
         assert !outcome.accepted && outcome.fate == .Unsent
+    }
     }
 }

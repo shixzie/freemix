@@ -83,6 +83,7 @@ priv layer PicPrivateNames: http.HostLookup {
 }
 
 test "social pictures: a name that leads to a private address is refused before any connection" {
+    provide { tls.Unaudited } {
     // No layer here can open a socket to a server: a dial would be a different fault.
     provide { PicPrivateNames, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
         http.ClientFetch(social_https_config()) } {
@@ -92,6 +93,7 @@ test "social pictures: a name that leads to a private address is refused before 
         }
         let lost = picture_target("https://z.fbcdn.net/a.png", pic_hosts().view_of())?
         assert (try read_picture(lost, pic_hosts().view_of(), picture_deadline())) is .Err(.Unreachable)
+    }
     }
 }
 
@@ -300,6 +302,7 @@ priv fn pic_answer(head: str, body: Vec<u8>) -> Vec<u8> {
 }
 
 test "social pictures: loopback server: real bytes arrive, a redirect inward and an endless body do not" {
+    provide { tls.Unaudited } {
     // Only this client may use cleartext and a private address. The first
     // target is built by hand because no allow-list could name it.
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -337,5 +340,6 @@ test "social pictures: loopback server: real bytes arrive, a redirect inward and
             extra = true
         }
         assert !extra
+    }
     }
 }

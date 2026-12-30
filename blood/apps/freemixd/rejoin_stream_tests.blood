@@ -87,7 +87,7 @@ priv layer RejoinStory(state: std.sync.Mutex<RejoinState>, old: str, paired: str
 }
 
 priv fn rst_streams(callers: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>, state: std.sync.Mutex<RejoinState>)
-    needs { Pipes, Story, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.r#test.Asserts, freemix.ingress.Authority, freemix.gateway.TallySource }
+    needs { Pipes, Story, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.r#test.Asserts, freemix.ingress.Authority, freemix.gateway.TallySource, tls.Tls }
     fails { std.sys.IoError, http.RouteConflict, freemix.web_access.StoreError, freemix.web_access.InvalidReach, freemix.web_access.PairRefusal } {
     let seed = freemix.web_access.open_web_access(.None)?
     provide { WebBrowsers(callers), freemix.web_access.WebAccess.Live(seed), RejoinTokens(state) } {
@@ -136,6 +136,7 @@ priv fn rst_story(state: std.sync.Mutex<RejoinState>)
 }
 
 test "studio rejoin: new keys end the open control socket and tally stream of the old ones, not a paired device's" {
+    provide { tls.Unaudited } {
     provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, LampSource } {
         provide { PipeNet, PipePoll } {
             let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
@@ -145,6 +146,7 @@ test "studio rejoin: new keys end the open control socket and tally stream of th
             let _ = std.sync.Mutex.into_inner(move state)
             assert done.is_some()
         }
+    }
     }
 }
 test "studio rejoin: the drawing pages take no Studio key, and a paired device keeps drawing" {

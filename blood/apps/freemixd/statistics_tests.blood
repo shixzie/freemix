@@ -113,21 +113,26 @@ priv fn sx_caller(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys
     }
 }
 
-priv fn sx_shake(move fd: std.os.Fd) -> tls.io.Handshake needs { std.sys.Net } fails { tls.ServerConfigError } {
+priv fn sx_shake(move fd: std.os.Fd) -> tls.io.Handshake needs { std.sys.Net, tls.Tls } fails { tls.ServerConfigError, tls.Error } {
     let identity = wt_identity() catch {
         e => {
             std.sys.Net.close_quiet(move fd)
             fail e
         }
     }
-    let shake = tls.io.Handshake.server_manual(identity, move fd, [9u8; 32])
-    identity.close()
+    let shake = tls.io.Handshake.server_manual(identity, move fd, [9u8; 32]) catch {
+        e => {
+            tls.Tls.close_server(move identity)
+            fail e
+        }
+    }
+    tls.Tls.close_server(move identity)
     move shake
 }
 
 /// One connection of a real TLS receiver: the whole request, then 204 with
 /// `more` header lines.
-priv fn sx_receive(listener: std.os.Fd, more: str = "") -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn sx_receive(listener: std.os.Fd, more: str = "") -> str needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
     // Never waits for a caller that does not come.
     std.sys.Net.set_nonblocking(listener, true)?
     let fd = sx_caller(listener)?
@@ -163,6 +168,7 @@ priv fn sx_header(request: str, name: str) -> str {
 }
 
 test "alerts: a signed message reaches a real HTTPS receiver, and a private address needs the grant" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -200,6 +206,7 @@ test "alerts: a signed message reaches a real HTTPS receiver, and a private addr
                 assert after.delivered == 2 && after.failed == 0 && after.queued == 0 && after.last_error is .None && !StatisticsDesk.errand()
             } } }
         }
+    }
     }
 }
 

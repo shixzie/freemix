@@ -49,6 +49,7 @@ test "plain door: a place is free again when its connection closes or goes to a 
 }
 
 test "hostile: at the plain door connection 257 is refused, and gets in when one has been silent for a second" {
+    provide { tls.Unaudited } {
     provide { MemPipes, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table()
         defer close_secure(move table)
@@ -74,6 +75,7 @@ test "hostile: at the plain door connection 257 is refused, and gets in when one
             assert SecureSockets.seat(WT_LISTENER + 1, 1)
         } } } }
     } }
+    }
 }
 
 /// Seven browsers at a door with three places.
@@ -130,6 +132,7 @@ priv layer PlainStory: http.Ticker needs { Story, Browsers } {
 }
 
 test "hostile: a full plain door still answers a new page, and a body that never comes loses its place" {
+    provide { tls.Unaudited } {
     provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed } {
         provide { PipeNet, PipePoll } {
             let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
@@ -148,6 +151,7 @@ test "hostile: a full plain door still answers a new page, and a body that never
                 }
             } } }
         }
+    }
     }
 }
 
@@ -196,6 +200,7 @@ priv layer UnreadStory: http.Ticker needs { Story, Browsers, Pipes } {
 }
 
 test "hostile: a page gets in at a plain door full of connections that ask and never read" {
+    provide { tls.Unaudited } {
     provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed } {
         provide { PipeNet, PipePoll } {
             let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
@@ -214,5 +219,6 @@ test "hostile: a page gets in at a plain door full of connections that ask and n
                 }
             } } }
         }
+    }
     }
 }

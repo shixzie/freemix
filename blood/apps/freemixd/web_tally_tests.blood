@@ -109,6 +109,7 @@ priv layer TallyStory(jar: str): http.Ticker needs { Story, Browsers, Pipes, Lam
 }
 
 test "web tally: the daemon's server pushes cuts, sends a stalled page only the newest state and ends its streams" {
+    provide { tls.Unaudited } {
     provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, LampSource } {
         provide { PipeNet, PipePoll } {
             let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
@@ -131,6 +132,7 @@ test "web tally: the daemon's server pushes cuts, sends a stalled page only the 
                 }
             }
         }
+    }
     }
 }
 

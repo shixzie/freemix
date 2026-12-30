@@ -347,7 +347,7 @@ priv fn webrtc_answer_text(plain: str, tracks: Vec<WebrtcTrack>, mid_extension: 
     let section: u64 = 0
     for raw in plain.split("\r\n") {
         if raw.is_empty() { continue }
-        let line = raw
+        let line = raw.clone()
         if section > 0 && tracks[section - 1].codec != .Opus && line.starts_with("a=fmtp:${tracks[section - 1].types[0]} ") { line = "${raw};x-google-min-bitrate=${WEBRTC_GUEST_LEAST_KBPS}" }
         // RFC 8839 §5.3.
         if line == "a=ice-options:trickle" && section == 0 { out.push_str("a=ice-lite\r\n") }

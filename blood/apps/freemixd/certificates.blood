@@ -86,7 +86,7 @@ priv fn load_chain(mut gateway: Gateway, cert_path: str, key_path: str, ca_path:
     gateway.key_path = key_path.clone()
 }
 
-priv fn read_identity(chain: [u8], key_path: str, hosts: Vec<str>) -> tls.TlsServer
+priv fn identity_config(chain: [u8], key_path: str, hosts: Vec<str>) -> tls.ServerConfig
     needs { std.sys.Fs } fails { WebError } {
     let invalid = WebError { message: "TLS key must be a private regular file (mode 0600)" }
     let fd = std.sys.Fs.open(key_path, .ReadNonBlockNoFollow) catch { _ => fail invalid }
@@ -103,7 +103,19 @@ priv fn read_identity(chain: [u8], key_path: str, hosts: Vec<str>) -> tls.TlsSer
     let identity = tls.ServerIdentity.from_pem(chain, key.view_of(), move names) catch {
         _ => fail WebError { message: "invalid TLS certificate chain or private key, or key does not match" }
     }
-    tls.TlsServer.from_config(tls.ServerConfig {
-        identities: [identity], fallback: .Some(0), alpn: ["http/1.1"],
-    }) catch { _ => fail WebError { message: "invalid TLS identity or server name" } }
+    tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] }
+}
+
+/// The sans-I/O server for telephone calls, whose own handshake is driven by the SIP stack.
+priv fn read_identity(chain: [u8], key_path: str, hosts: Vec<str>) -> tls.TlsServer
+    needs { std.sys.Fs } fails { WebError } {
+    let config = identity_config(chain, key_path, hosts)?
+    tls.TlsServer.from_config(config) catch { _ => fail WebError { message: "invalid TLS identity or server name" } }
+}
+
+/// The server for the web gateway, driven by the provided `tls.Tls` layer.
+priv fn read_web_identity(chain: [u8], key_path: str, hosts: Vec<str>) -> tls.Server
+    needs { std.sys.Fs, tls.Tls } fails { WebError } {
+    let config = identity_config(chain, key_path, hosts)?
+    tls.Tls.open_server(move config) catch { _ => fail WebError { message: "invalid TLS identity or server name" } }
 }

@@ -19,6 +19,7 @@ test "hostile: the address that holds the most gives way, its oldest silent conn
 }
 
 test "hostile: silent connections of two addresses do not keep a third out, and end by themselves" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table_with(SecureLimits { total: 4, per_address: 2, shaking: 2, handshake_ms: 300, silent_ms: 1_000 })
         defer close_secure(move table)
@@ -43,9 +44,11 @@ test "hostile: silent connections of two addresses do not keep a third out, and 
             assert SecureSockets.read(first + 2, 100) is .Failed
         } } } }
     } }
+    }
 }
 
 test "hostile: a client that finishes its handshake and then says nothing is let go" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table_with(SecureLimits { silent_ms: 1_000 })
         defer close_secure(move table)
@@ -70,9 +73,11 @@ test "hostile: a client that finishes its handshake and then says nothing is let
             assert quiet.ended && sa_talks(mut page, web)
         } } } }
     } }
+    }
 }
 
 test "hostile: the server never gets a socket number that would lead it past TLS" {
+    provide { tls.Unaudited } {
     provide { std.sys.Net.Live, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -86,5 +91,6 @@ test "hostile: the server never gets a socket number that would lead it past TLS
             SecureSockets.mount(raw, sa_server(1, 11)?, 60_000)
             assert !http.uring.is_native_fd(raw) && std.sys.Net.native_fd(listener) is .None
         } } } }
+    }
     }
 }

@@ -138,12 +138,12 @@ priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.web_access.WebAccess, freemix.discovery.Discovery,
         std.sys.Net, std.sys.Poll, std.sys.Signals, SecureSockets, http.App, http.Ticker, std.tasks.Tasks, PageDoor, DataFeeds, StatisticsDesk,
         freemix.gateway.TallyDesk, TelestratorDesk, freemix.session_io.ControlDoor, freemix.guest.MediaLinks,
-        freemix.api.TokenAuthenticator, freemix.web_access.ClientAddress }
+        freemix.api.TokenAuthenticator, freemix.web_access.ClientAddress, tls.Tls }
     fails { WebError, std.sys.IoError, http.RouteConflict } {
     let routes = http.RouterBuilder.new()
     http.App.routes(mut routes)?
     let (server, handle) = if gateway.reach.tls() {
-        let identity = read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?
+        let identity = read_web_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?
         bind_secure(serve_options_for(options), move identity)?
     } else {
         bind_plain(serve_options_for(options))?

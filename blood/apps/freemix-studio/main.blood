@@ -5,7 +5,7 @@ namespace freemix_studio_main
 /// 2 usage error.
 pub fn main() -> u8 needs { std.sys.Host } {
     if provide { freemix.vetting.VetSys } { try_input_command(std.os.args()) } is .Some(code) { return code }
-    provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } {
+    provide { tls.Unaudited, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } {
             let args: Vec<str> = std.os.args()
             let bundled = false
             if std.os.target() is .MacOs && finder_launch(args) {
@@ -130,7 +130,7 @@ priv fn control_key() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
-    needs { freemix.vetting.FileTrial, DaemonDoor, RejoinAlertKit, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    needs { freemix.vetting.FileTrial, DaemonDoor, RejoinAlertKit, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes, tls.Tls } {
     let opened = match rejoin_asker(opts, std.sys.Stdio.is_tty(0)) {
         .Alert => if std.os.target() is .MacOs {
             provide { RejoinChoice.Mac(guidance_start(opts.language).language == .Es) } { try open_launch(project, opts.daemon, opts.grants) }
@@ -159,7 +159,7 @@ priv fn tell_launch_failed(opts: StudioCliOptions, why: LaunchFailure) needs { s
 
 /// The exit code, and why neither window nor prompt opened if none did.
 priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> (u8, Option<LaunchFailure>)
-    needs { freemix.vetting.FileTrial, DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    needs { freemix.vetting.FileTrial, DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes, tls.Tls } {
     let control = plan.target() catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) }
     let deck = plan.deck() catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) }
     // Only a supervised launch pairs the HTTP monitor and control socket.
@@ -214,7 +214,7 @@ priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> (u8, Option<Lau
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
     admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>, graphics: Option<DeckTarget> = .None) -> u8
-    needs { freemix.vetting.FileTrial, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    needs { freemix.vetting.FileTrial, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, tls.Tls } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
         return run_outputs(opts, target, deck)
@@ -264,7 +264,7 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
 /// headphones once the operator switches them on. Only those devices use the raw
 /// memory that `main` allows; elsewhere than on a Mac there are none.
 priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>) -> u8
-    needs { freemix.vetting.FileTrial, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    needs { freemix.vetting.FileTrial, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, tls.Tls } {
     let quad = media_quad_target(opts.url, opts.token)
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     let files = guide_files_for(opts.language.is_some(), opts.language_tag, opts.locale_dir, false)
@@ -293,7 +293,7 @@ priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTa
 
 priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>, graphics: Option<DeckTarget>) -> u8
     needs { freemix.client.ClientTransport, SecretInput, std.sys.Host,
-        freemix.studio_admin.AdminLink, freemix.desktop.AppKit, std.tasks.Tasks } {
+        freemix.studio_admin.AdminLink, freemix.desktop.AppKit, std.tasks.Tasks, tls.Tls } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide {
         http.DnsLookup,

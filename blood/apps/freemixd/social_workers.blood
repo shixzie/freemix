@@ -45,7 +45,7 @@ priv enum SocialHeard { Quiet, Control, Closed, Text(str) }
 
 /// Waits a short time for one event. Hearing nothing is not a fault.
 priv fn social_chat_next(mut conn: http.WsConn) -> SocialHeard
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { http.WsConnError } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls } fails { http.WsConnError } {
     let event: Option<http.WsEvent> = try { conn.next_event(social_deadline(SOCIAL_WAIT_MS))? } catch {
         http.WsConnError.Transport(.Timeout { .. }) => return .Quiet
         e => fail e
@@ -60,7 +60,7 @@ priv fn social_chat_next(mut conn: http.WsConn) -> SocialHeard
 /// Reads one open connection until it fails or the daemon closes.
 priv fn social_chat_read(mut conn: http.WsConn, mut chat: freemix.social.SocialChat, source: SocialSource, at: u64)
     -> freemix.social.SocialFault
-    needs { SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { http.WsConnError } {
+    needs { SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls } fails { http.WsConnError } {
     for line in chat.hello(source.secret) {
         if SocialDesk.closed() { return .Unreachable }
         conn.send_text(source.place.chat_frame(line), social_deadline(5_000))?
@@ -100,7 +100,7 @@ priv fn social_chat_read(mut conn: http.WsConn, mut chat: freemix.social.SocialC
 }
 
 priv fn social_chat_once(launch: SocialLaunch, at: u64) -> bool
-    needs { SocialDesk, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    needs { SocialDesk, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let .Some(job) = SocialDesk.claim(.Some(at), social_ms()) else { return false }
     let source = launch.sources[at]
     let fault: freemix.social.SocialFault = try {
@@ -134,8 +134,7 @@ priv fn social_chat_source(launch: SocialLaunch, n: u64) -> Option<u64> {
 
 /// Reads until [[SocialDesk.close]]. A lane with nothing to do ends at once.
 /// After closing, a poll in flight may take its whole ten second limit.
-pub fn social_worker(launch: SocialLaunch, lane: u64) needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
-} {
+pub fn social_worker(launch: SocialLaunch, lane: u64) needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     provide { freemix.social.SocialRoute.Memory } { provide { freemix.social.SocialNet, freemix.social.SocialLookup } { provide { http.ClientFetch(freemix.social.social_https_config()) } {
         if lane >= SOCIAL_PICTURE_LANE {
             if social_has_pictures(launch) { social_picture_lane(launch) }

@@ -1,6 +1,6 @@
-# FreeMix in Blood — Agent Playbook (v0.0.26)
+# FreeMix in Blood — Agent Playbook (v0.0.28)
 
-Read this whole file before writing a single `.blood` line. Everything in the snippets below has been executed and passed on `blood 0.0.19`; the tree itself is checked, tested and built with 0.0.26, and what changed since is under "What 0.0.26 refuses" and "What 0.0.23 refuses".
+Read this whole file before writing a single `.blood` line. Everything in the snippets below has been executed and passed on `blood 0.0.19`; the tree itself is checked, tested and built with 0.0.28, and what changed since is under "What 0.0.28 and 0.0.27 require", "What 0.0.26 refuses" and "What 0.0.23 refuses".
 
 ## Non-negotiable rules
 
@@ -61,6 +61,16 @@ blood guide language               # offline reference cards: language, ownershi
 If you have a checkout of Blood's own source, use it as a READ ONLY reference (never edit it, never run builds in it). It is not part of this repository. Paths inside it:
 - Skill references: `skills/blood/references/{language,errors,traps}.md`
 - Working examples you can copy patterns from: `pkg/verify/*_tests.blood`, `std/json_derive_tests.blood`, `std/cli/cli_tests.blood`, `std/tasks_*_tests.blood`, `std/draw_tests.blood`, `pkg/http/derive_api_tests.blood`.
+
+## What 0.0.28 and 0.0.27 require (0.0.26 took it)
+
+- Every root `Grant` in `workspace.blood` and `package.blood` needs `source: .Blood` or `.Git { ... }`.
+- `tls.Tls` is a service provided at `main`/`test` (for example `tls.Unaudited`, `tls.Disabled`, or in 0.0.28 `tls.awslc.Sys` with `tls.awslc.Live`). Network and TLS callers now declare `needs { tls.Tls }`; any package that names `tls.Tls` or provides a `tls.Tls` layer needs `Dep { name: "tls", source: .Blood, caps: [.Fs] }` in `deps` or `test_deps`. `http.Client.Live`, `http.Client.Reactor`, `http.ClientFetch`, `http.PipeLane.Live`, `http.tls.Live`, `tls.io.Handshake`, `tls.io.Stream` and their callers gained `needs { tls.Tls }`; `http.ClientTls` and `http.Client.ReactorWithTls` are gone. `tls.io.Handshake.server`/`server_manual`, `http.accept_tls` and `http.BoundServer.run_tls*` take `tls.Server` from `tls.Tls.open_server`; `tls.io.Handshake` constructors now fail `tls.Error`. `tls.TlsServer` and `tls.TlsHandshake` remain for sans-I/O use. In 0.0.28 `crypto.openssl`/`tls.openssl` are replaced by `crypto.awslc`/`tls.awslc`.
+- `fork` cannot use a stateful or cleanup-bearing layer from a `provide` opened inside its enclosing `scope`, and detached workers reject layers with `defer`/`errdefer` cleanups. A non-entry function providing raw `extern service` must declare it in its own `needs`; more generally a helper that opens a `provide` needs the services used by that layer in its own `needs`.
+- A local initialized from a literal or constant and then mutated (including a `str` that is pushed or reassigned) becomes owned; copy a borrowed `str` before reassigning (`let cur = s.clone()`). Ownership rejects implicit acquires and copies of owned interior-mutable values. Repeat-fill constructors (`Vec.filled`, `std.arena.Arena.filled`, `std.buf.filled`, `std.slice.new`) need `T: std.Clone`.
+- The 0.0.27 store and cache format (`47`) stays in 0.0.28; stores of 0.0.26 and older are not read by it.
+- `blood lint`: `unwired_export` checks `pkg/` by default (test-only helpers belong in `*_tests.blood` or `priv`); naming rules in `std/` and `pkg/` need `{"lexicon": true}` in `blood-lint.json`, and Blood-repo path rules need `{"blood_repo": true}`.
+- 0.0.28 adds defaulted `notch`/`page` to `ui.Input.Wheel`, defaulted wheel fields to `ui.engine.Ephemera`/`ScrollAt`, a default OTLP `User-Agent`, and `std.cli.report` exits 1 on non-`BrokenPipe` stdout write errors. `blood rewrite --to 0.0.28` stops at the 0.0.27 bridge; migrate through 0.0.27 first.
 
 ## What 0.0.26 refuses (0.0.23 took it)
 

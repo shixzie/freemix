@@ -109,7 +109,7 @@ priv struct IdentityWatch {
 /// look and keeps the shown status true. It never waits for the worker.
 /// Without `files` only the served certificate's end is followed.
 priv fn follow_identity(mut watch: IdentityWatch, now_ms: u64, gateway: Gateway, files: Option<(str, str)>)
-    needs { std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess } {
+    needs { std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess, tls.Tls } {
     if !gateway.reach.tls() { return }
     if !watch.started {
         watch.started = true
@@ -138,7 +138,7 @@ priv fn follow_identity(mut watch: IdentityWatch, now_ms: u64, gateway: Gateway,
 }
 
 priv fn accept_answer(mut watch: IdentityWatch, move answer: RotationAnswer)
-    needs { std.sys.Clock, std.sys.Stdio, SecureSockets } {
+    needs { std.sys.Clock, std.sys.Stdio, SecureSockets, tls.Tls } {
     let RotationAnswer { id, outcome } = move answer
     if id != watch.id || watch.asked_ms is .None {
         drop_outcome(move outcome)
@@ -162,11 +162,11 @@ priv fn accept_answer(mut watch: IdentityWatch, move answer: RotationAnswer)
 /// The worker checked everything against the time and the listener of its own
 /// turn. Both can have changed, so they are checked again here.
 priv fn install_ready(mut watch: IdentityWatch, move ready: ReadyIdentity) -> str
-    needs { std.sys.Clock, std.sys.Stdio, SecureSockets } {
+    needs { std.sys.Clock, std.sys.Stdio, SecureSockets, tls.Tls } {
     let ReadyIdentity { server, chain, facts } = move ready
     let now = wall_ms()
     if now < facts.from_ms || now >= facts.until_ms {
-        server.close()
+        tls.Tls.close_server(move server)
         return OUTSIDE_VALIDITY
     }
     if !SecureSockets.rotate(move server, .Some(facts.until_ms)) { return "no TLS listener is mounted" }
@@ -244,7 +244,7 @@ priv fn identity_until(state: IdentityWatch, gateway: Gateway) -> Option<u64> {
 /// Mount it so that it wraps DiscoveryTicker. `files` are the operator's
 /// certificate and key; with `None` nothing is ever replaced.
 priv layer IdentityTicker(gateway: Gateway, files: Option<(str, str)>): http.Ticker
-    needs { http.Ticker, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess, StatisticsDesk } {
+    needs { http.Ticker, std.sys.Clock, std.sys.Stdio, SecureSockets, TlsRotation, freemix.web_access.WebAccess, StatisticsDesk, tls.Tls } {
     let watch: std.sync.Mutex<IdentityWatch> = std.sync.Mutex.new(IdentityWatch {})
     fn on_tick(now_ms: u64) -> http.TickAction {
         let action = http.Ticker.on_tick(now_ms)

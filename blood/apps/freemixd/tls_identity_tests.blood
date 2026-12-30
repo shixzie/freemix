@@ -51,24 +51,24 @@ priv fn sa_leaf(ca: u8, tag: u8, host: str, from: i64, to: i64) -> Vec<u8> fails
     tls.cert_pem(der.view_of())
 }
 
-priv fn sa_server(ca: u8, tag: u8) -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+priv fn sa_server(ca: u8, tag: u8) -> tls.Server needs { tls.Tls } fails { tls.CertWriteError, tls.ServerConfigError, tls.Error } {
     let key = tls.p256_pkcs8_pem(sa_key(tag))?
     let identity = tls.ServerIdentity.from_pem(sa_leaf(ca, tag, "example.test", 0, 3_000)?.view_of(), key.view_of(), ["example.test"])?
-    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+    tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
 }
 
 /// A browser that trusts one root only, on the far end of a scripted pipe.
-priv fn sa_dial(ca: u8) -> Caller needs { Pipes } fails { tls.CertWriteError, tls.CertRejected } {
+priv fn sa_dial(ca: u8) -> Caller needs { Pipes, std.sys.Net, tls.Tls } fails { tls.CertWriteError, tls.CertRejected, tls.Error } {
     let raw = Pipes.dial()
     let roots = tls.TrustStore.new()
     roots.insert_der(sa_root(ca)?.view_of())?
     let config = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1"] }
     let hs = tls.io.Handshake.client_manual(move config, std.os.from_raw(raw), [raw.to_u8(); 32],
-        std.time.Timestamp { ns: 2_000 * 86_400_000_000_000 })
+        std.time.Timestamp { ns: 2_000 * 86_400_000_000_000 })?
     Caller { raw, line: Dialed.Shaking(move hs), unsent: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new() }
 }
 
-priv fn sa_hang_up(move c: Caller) needs { std.sys.Net } {
+priv fn sa_hang_up(move c: Caller) needs { std.sys.Net, tls.Tls } {
     let Caller { line, .. } = move c
     drop_line(move line)
 }
@@ -107,7 +107,7 @@ priv fn sa_send(raw: i32, text: str) -> bool needs { std.sys.Net } {
 }
 
 /// One message each way, handshake included.
-priv fn sa_talks(mut c: Caller, server: i32) -> bool needs { std.sys.Net } {
+priv fn sa_talks(mut c: Caller, server: i32) -> bool needs { std.sys.Net, tls.Tls } {
     c.unsent.push_str("ping")
     c.heard.clear()
     let asked = false
@@ -121,6 +121,7 @@ priv fn sa_talks(mut c: Caller, server: i32) -> bool needs { std.sys.Net } {
 }
 
 test "the client's address is that of the server's last read, whatever a session reads meanwhile" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table()
         defer close_secure(move table)
@@ -143,9 +144,11 @@ test "the client's address is that of the server's last read, whatever a session
             assert freemix.web_access.ClientAddress.current() == "0.0.0.1"
         } } } }
     } }
+    }
 }
 
 test "secure admission: refused clients get no handshake, and room returns when one leaves" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table_with(SecureLimits { total: 4, per_address: 2, shaking: 2, burst: 4, refill_ms: 1_000 })
         defer close_secure(move table)
@@ -181,9 +184,11 @@ test "secure admission: refused clients get no handshake, and room returns when 
             assert !SecureSockets.admit(first + 4)
         } } } }
     } }
+    }
 }
 
 test "secure admission: rotation serves the new identity and keeps sessions and handshakes under way" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table()
         defer close_secure(move table)
@@ -217,9 +222,11 @@ test "secure admission: rotation serves the new identity and keeps sessions and 
             assert sa_talks(mut live, session)
         } } } }
     } }
+    }
 }
 
 test "secure admission: an old connection ends cleanly in a pause and a silent session is dropped" {
+    provide { tls.Unaudited } {
     provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
         let table = secure_table_with(SecureLimits { lifetime_ms: 1_000, quiet_ms: 100, idle_ms: 5_000 })
         defer close_secure(move table)
@@ -257,6 +264,7 @@ test "secure admission: an old connection ends cleanly in a pause and a silent s
             assert live.ended
         } } } }
     } }
+    }
 }
 
 priv fn sa_refusal(pem: Vec<u8>, hosts: Vec<str>, ca: Vec<u8>) -> str {

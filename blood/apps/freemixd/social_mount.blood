@@ -9,8 +9,7 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
     std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.devices.LinuxDeviceSys, freemix.live_effects.Effects, freemix.live_sink.VolumeSys, freemix.daemon_statistics.SpaceSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
-    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
-} {
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe, tls.Tls } {
     let on = options.social_file.is_some()
     let .Some(launch) = no_social() else {
         std.sys.Stdio.eprintln("freemixd: cannot set up social messages")
@@ -65,8 +64,7 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
     } }
 }
 
-priv fn watch_social(launch: SocialLaunch, lane: u64) needs { Vetting, WorkerWatch, SocialDesk, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
-} {
+priv fn watch_social(launch: SocialLaunch, lane: u64) needs { Vetting, WorkerWatch, SocialDesk, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     if lane >= SOCIAL_PICTURE_LANE {
         if !social_has_pictures(launch) { return }
     } else if lane < SOCIAL_POLL_LANES {
