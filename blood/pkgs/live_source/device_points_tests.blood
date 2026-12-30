@@ -1,0 +1,62 @@
+namespace freemix.live_source
+
+// The sound of a device and of a screen's program, when the clock stands between two samples. Every sample is held
+// against the tone itself at that place, also the first and the last of a pull, which look into the pulls beside it.
+// A straight line from sample to sample is off by up to 0.2 here, at 16 kHz.
+
+/// 10 kHz, 16 kHz and a level, at `place` samples after the start.
+priv fn points_sound(channel: u64, place: f64) -> f64 {
+    if channel == 2 { return 0.25 }
+    std.f64.sin(std.f64.PI * 2.0 * (if channel == 0 { 10_000.0 } else { 16_000.0 }) * place / 48_000.0) * 0.5
+}
+
+/// The furthest that a pull of `width` channels, whose first sample is at `place`, is from its tones.
+priv fn points_off(sound: [f32], width: u64, place: f64) -> f64 {
+    let most = 0.0f64
+    for i in 0..sound.len() / width {
+        for c in 0..width { most = std.f64.max(most, std.f64.abs(sound[i * width + c].to_f64() - points_sound(c, place + i.to_f64()))) }
+    }
+    most
+}
+
+test "device points: a device keeps its treble between two samples, from pull to pull and next to pulls in step" {
+    let .Some(d) = freemix.devices.pulse_device("desk.in") else { assert false; return }
+    let s = Source { id: 1, spec: SourceSpec { input: .Device(d), audio: true, audio_channels: .Discrete { channels: 3 } }, repeat: false, paused: false, probes: Map.new() }
+    let c = DeviceClock { primed: true }
+    let made = 0u64
+    for n in 0..60u64 {
+        while held(s) < 480 + RESERVE {
+            for ch in 0..3u64 { s.sound.push_u32_le(points_sound(ch, made.to_f64()).to_f32().to_bits()) }
+            made += 1
+        }
+        // Five pulls at each of these places, in 32nds of a sample. At 0 the samples are handed over as they are.
+        c.phase = ONE / 32 * ([16u64, 0, 3, 29][n / 5 % 4])
+        let place = (made - held(s)).to_f64() + c.phase.to_f64() / ONE.to_f64()
+        let .Some(out) = device_pull(mut s, mut c, 480) else { assert false; return }
+        assert out.len() == 480 * 3 && c.drift.ppm == 0 && held(s) == RESERVE
+        // Before the first sample there was nothing.
+        if n > 0 { assert points_off(out, 3, place) < 0.001 }
+        for i in 0..480u64 { assert out[3 * i + 2] == 0.25 }
+    }
+}
+
+test "device points: the sound of a screen keeps its treble between two samples, alone and beside another" {
+    let q = tap_with(0, 0.0, 0)
+    q.clock.primed = true
+    let made = 0u64
+    for n in 0..60u64 {
+        while q.held.len() / 2 < 480 + TAP_LEAD {
+            for ch in 0..2u64 { q.held.push(points_sound(ch, made.to_f64()).to_f32()) }
+            made += 1
+        }
+        q.clock.phase = ONE / 32 * ([16u64, 0, 3, 29][n / 5 % 4])
+        let place = (made - q.held.len() / 2).to_f64() + q.clock.phase.to_f64() / ONE.to_f64()
+        // Into a silent block of another program every second time.
+        let block = ScreenBlock { state: .Live }
+        if n % 2 == 1 { block.audio = .Some(Vec.filled(960, 0.0f32)) }
+        screen_audio(mut q, 480, mut block)
+        let .Some(out) = block.audio else { assert false; return }
+        assert out.len() == 960 && q.clock.drift.ppm == 0 && q.held.len() / 2 == TAP_LEAD
+        if n > 0 { assert points_off(out, 2, place) < 0.001 }
+    }
+}

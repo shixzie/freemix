@@ -90,6 +90,7 @@ pub struct SipLine {
     priv play: SipPlayout
     priv down: SipDown
     priv back: Vec<f32> = []
+    priv back_reader: freemix.audio.SoundReader = freemix.audio.SoundReader.new()
     priv flowing: bool = false
     priv ssrc: u32
     priv sequence: u16
@@ -264,6 +265,7 @@ pub fn SipLine.speak(mut l: SipLine, stereo: [f32]) {
 
 pub fn SipLine.hush(mut l: SipLine) {
     l.back = []
+    l.back_reader.forget()
     l.flowing = false
 }
 
@@ -281,18 +283,16 @@ priv fn line_frame(mut l: SipLine) -> Vec<f32> {
     if !l.flowing && l.back.len() >= BACK_START { l.flowing = true }
     if !l.flowing || l.back.len() < SIP_FRAME + 2 {
         l.flowing = false
+        l.back_reader.forget()
         return Vec.filled(SIP_FRAME, 0.0f32)
     }
     let count = if l.back.len() > BACK_START + SIP_FRAME * 2 { SIP_FRAME + 1 } else if l.back.len() < SIP_FRAME * 2 { SIP_FRAME - 1 } else { SIP_FRAME }
-    let out: Vec<f32> = l.back[..SIP_FRAME].to_vec()
-    if count != SIP_FRAME {
-        for i in 0..SIP_FRAME {
-            let at = i * count
-            let k = at / SIP_FRAME
-            let part = (at % SIP_FRAME).to_f32() / SIP_FRAME.to_f32()
-            out[i] = l.back[k] * (1.0 - part) + l.back[k + 1] * part
-        }
-    }
+    let out = Vec.filled(SIP_FRAME, 0.0f32)
+    let step = count * freemix.types.AUDIO_PHASE_ONE / SIP_FRAME
+    l.back_reader.open(0)
+    for i in 0..freemix.audio.sound_needed(0, step, SIP_FRAME, l.back.len()) { l.back_reader.put(l.back[i]) }
+    l.back_reader.read(0, step, SIP_FRAME, mut out)
+    l.back_reader.keep(0, count)
     l.back.drop_front(count)
     out
 }

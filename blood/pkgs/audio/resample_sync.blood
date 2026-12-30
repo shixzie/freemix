@@ -244,11 +244,10 @@ pub struct SyncTelemetry {
 pub struct SourceSyncState {
     pub config: SourceSyncConfig
     ring: AudioRing
-    cursor: u64
     phase_q24: u64
     drift: freemix.types.AudioDrift
     room: SlipRoom
-    reader: CurveReader
+    reader: SoundReader
     /// For a source faster than the show. See sync_band.blood.
     band: BandFilter
     /// The fill that the last pull steered to.
@@ -273,11 +272,10 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
     SourceSyncState {
         config: config,
         ring: ring,
-        cursor: 0,
         phase_q24: 0,
         drift: freemix.types.AudioDrift.new(),
         room: SlipRoom {},
-        reader: CurveReader {},
+        reader: SoundReader.new(),
         band: band_filter(config.input_rate_hz, config.output_rate_hz),
         steered: config.target_fill_frames,
         primed: false,
@@ -324,11 +322,10 @@ pub fn SourceSyncState.telemetry(s: SourceSyncState) -> SyncTelemetry {
 /// samples while a clock jump or starvation leaves nothing to replay.
 priv fn lose_clock(mut s: SourceSyncState, clear: bool = true) {
     if clear { s.ring.clear() }
-    s.cursor = 0
     s.phase_q24 = 0
     s.primed = false
     s.fade_remaining = 0
-    s.reader.before = .None
+    s.reader.forget()
     s.drift = freemix.types.AudioDrift.new()
 }
 
@@ -392,8 +389,19 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     }
 }
 
+/// The oldest `count` samples of a queue with one channel, for its reader.
+priv fn ring_give(r: AudioRing, count: u64, mut reader: SoundReader) {
+    let at = ring_read_pos(r)
+    for _ in 0..count {
+        reader.put(r.samples[at])
+        at += 1
+        if at == r.capacity_frames { at = 0 }
+    }
+}
+
 /// Render `out.len()` mono frames at the master rate, advancing the read
-/// phase by the drift-corrected rational step.
+/// phase by the drift-corrected rational step. See sound_reader.blood
+/// for what is read between two samples.
 pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> SyncPullReport {
     let requested = out.len()
     if requested > MAX_SOURCE_SYNC_PULL_FRAMES {
@@ -410,7 +418,6 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
     if !s.primed {
         if s.fill_frames() >= s.config.target_fill_frames {
             s.primed = true
-            s.cursor = 0
             s.phase_q24 = 0
             s.fade_remaining = s.config.declick_frames
         } else {
@@ -430,48 +437,39 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
     }
     let before = s.stretched_pulls
     let step_q24 = pull_step(mut s, render_n)
-    while f < render_n {
-        let avail = s.ring.len_frames()
-        if avail < s.cursor + 2 {
-            underrun = true
-            s.underruns += 1
-            rendered = f
-            // A partial pull still reached the speakers. Never re-prime
-            // from the samples we have already played. Taper the played
-            // prefix to zero so that recovery can start with a clean ramp.
-            let fade = min_u64(s.config.declick_frames, f)
-            for j in 0..fade {
-                let index = f - fade + j
-                out[index] *= (fade - 1 - j).to_f32() / fade.to_f32()
-            }
-            fade_applied = min_u64(f, fade_applied + fade)
-            lose_clock(mut s)
-            while f < requested { out[f] = 0.0; f += 1 }
-            break
-        }
-        let i0 = s.ring.sample_at(s.cursor, 0)
-        let i1 = s.ring.sample_at(s.cursor + 1, 0)
-        let frac = s.phase_q24.to_f32() / PHASE_ONE.to_f32()
-        let v = if s.reader.on && s.phase_q24 != 0 { curve_read(s.ring, s.reader, s.cursor, i0, i1, frac) } else { i0 + (i1 - i0) * frac }
-        if s.fade_remaining > 0 {
-            let declick = s.config.declick_frames
-            let g = 1.0 - s.fade_remaining.to_f32() / declick.to_f32()
-            v = v * g
-            s.fade_remaining -= 1
-            fade_applied += 1
-        }
-        out[f] = v
-        let total = s.phase_q24 + step_q24
-        let advance = total / PHASE_ONE
-        s.phase_q24 = total % PHASE_ONE
-        s.cursor += advance
-        f += 1
+    let phase = s.phase_q24
+    let avail = s.ring.len_frames()
+    // Each frame lies between two samples of the queue.
+    f = if avail < 2 { 0 } else { min_u64(render_n, ((avail - 1) * PHASE_ONE - 1 - phase) / step_q24 + 1) }
+    let end = phase + step_q24 * f
+    s.reader.open(0)
+    ring_give(s.ring, sound_needed(phase, step_q24, f, avail), mut s.reader)
+    s.reader.read(phase, step_q24, f, mut out)
+    let declick = s.config.declick_frames
+    for i in 0..min_u64(f, s.fade_remaining) {
+        out[i] *= 1.0 - s.fade_remaining.to_f32() / declick.to_f32()
+        s.fade_remaining -= 1
+        fade_applied += 1
     }
-    if !underrun {
-        let drop = s.cursor
-        if s.reader.on && drop > 0 { s.reader.before = .Some(s.ring.sample_at(drop - 1, 0)) }
-        let _ = s.ring.discard_frames(drop)
-        s.cursor = 0
+    if f < render_n {
+        underrun = true
+        s.underruns += 1
+        rendered = f
+        // A partial pull still reached the speakers. Never re-prime
+        // from the samples we have already played. Taper the played
+        // prefix to zero so that recovery can start with a clean ramp.
+        let fade = min_u64(s.config.declick_frames, f)
+        for j in 0..fade {
+            let index = f - fade + j
+            out[index] *= (fade - 1 - j).to_f32() / fade.to_f32()
+        }
+        fade_applied = min_u64(f, fade_applied + fade)
+        lose_clock(mut s)
+        while f < render_n { out[f] = 0.0; f += 1 }
+    } else {
+        s.phase_q24 = end % PHASE_ONE
+        s.reader.keep(0, end / PHASE_ONE)
+        let _ = s.ring.discard_frames(end / PHASE_ONE)
     }
     s.pulls += 1
     let fill_after = s.fill_frames()

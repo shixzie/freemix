@@ -53,6 +53,7 @@ priv struct Source {
     device_latency: Option<u64> = .None
     device_priority: Option<SoundPriority> = .None
     device_clock: Option<DeviceClock> = .None
+    sound_reader: freemix.audio.SoundReader = freemix.audio.SoundReader.new()
     /// What the child has yet to read on standard input. None once that is closed.
     script: Option<Vec<u8>> = .None
     /// The filters that the child has yet to be told, whether this run is told them that way, and whether this

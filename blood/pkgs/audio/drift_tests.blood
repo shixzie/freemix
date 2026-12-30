@@ -488,10 +488,10 @@ test "source sync: a pull that lacks a few frames is read slower once, by 2 per 
         let t = s.telemetry()
         assert r.underrun == broken && r.stretched == (slower > 0) && r.fell_short() == (fill < 800) && t.stretched_pulls == slower && t.short_pulls() == if fill < 800 { 1u64 } else { 0u64 }
         if broken { continue }
-        // The whole block in even steps, none of them under 98 per cent.
+        // The whole block in even steps, none of them under 98 per cent. Nothing is known beyond the queue's two ends, which bends 8 steps there, by up to 0.026 of one.
         let step = (out[799] - out[0]) / 799.0
         assert step * 2_048.0 >= 0.979_9 && step * 2_048.0 <= 1.000_1
-        for i in 1..800 { assert std.f32.abs(out[i] - out[i - 1] - step) < 0.000_002 }
+        for i in 1..800 { assert std.f32.abs(out[i] - out[i - 1] - step) < (if i < 9 || i > 791 { 0.000_02 } else { 0.000_002 }) }
         // The next pull is not touched.
         let _ = s.push_block(ramp)
         assert !s.pull_block(mut out).underrun && s.telemetry().stretched_pulls == slower
@@ -593,16 +593,16 @@ priv fn sound_after_drift(ppm: i64) needs { std.test.Asserts } fails { AudioMixE
                     // The wave before is still in the buffer at first.
                     if passed > 9_600 {
                         let diff = std.f32.abs(v - last)
-                        if diff > most { most = diff }
-                        // Away from its two turns each step of the triangle is one frame.
-                        if bent && diff < least && v > 0.002 && v < 0.998 && last > 0.002 && last < 0.998 { least = diff }
+                        // Away from its two turns each step of the triangle is one frame. Within ten frames of them it is rounded.
+                        let turn = bent && (v < 0.006 || v > 0.994 || last < 0.006 || last > 0.994)
+                        if turn { assert diff * 2_048.0 < step * 1.25 } else { least = std.f32.min(least, diff); most = std.f32.max(most, diff) }
                     }
                     last = v
                 }
             }
             assert no_faults(s)
             // One step is one frame of the source, within the correction.
-            let bend = d.ppm_most.to_f32() / 1_000_000.0 + 0.000_5
+            let bend = d.ppm_most.to_f32() / 1_000_000.0 + 0.001
             if bent {
                 assert most * 2_048.0 <= step * (1.0 + bend) && least * 2_048.0 >= step * (1.0 - bend)
             } else {
