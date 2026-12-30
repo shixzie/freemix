@@ -275,6 +275,7 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # `journalctl -u freemix`, or `journalctl --user -u freemix` for the service of one user. The support bundle leaves these lines out.
 # While it is running, from another shell with the same variables:
 #   curl -H "Authorization: Bearer $FREEMIX_OPERATOR_TOKEN" http://127.0.0.1:19090/api/status
+#   curl http://127.0.0.1:19090/api/version   (with the token it also names the release and the protocol)
 #   dist/freemix-studio --url http://127.0.0.1:19090
 #     (interactive operator console: `status`, `preview 4`, `cut`, `fade 200`, `quit`)
 # Restart on the same bundle to verify persisted program/revision recovery.
