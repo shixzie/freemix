@@ -2,6 +2,7 @@ namespace freemix.live_sink
 
 // The way of a direct copy through the daemon's gate for web streams. The
 // gate judges every server that a camera names, which FFmpeg alone would open.
+// `rtmp` and `srt` do not pass it: see `direct_name.blood`.
 
 /// For `rtsp` the way stands in the place of `rtsp://HOST:PORT`; for `rtsps`
 /// it is a web proxy. Other protocols name no further servers and have none.
@@ -11,8 +12,9 @@ priv fn direct_way_fits(url: str, way: str) -> bool {
     (url.starts_with("rtsp://") && way.starts_with("rtsp://")) || (url.starts_with("rtsps://") && way.starts_with("http://"))
 }
 
-/// What FFmpeg opens.
-priv fn direct_address(s: DirectSource) -> str {
+/// What FFmpeg opens. `at` is where the name of the server leads, or empty.
+priv fn direct_address(s: DirectSource, at: str = "") -> str {
+    if !at.is_empty() { return freemix.types.url_at(s.url, at) }
     let .Some(way) = s.way else { return s.url.clone() }
     if !way.starts_with("rtsp://") { return s.url.clone() }
     let rest = s.url[7..].clone()

@@ -697,6 +697,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
             if spec.access is .Some(a) && !access_fits(url, a) { fail SourceError.InvalidSpec }
             if !address_fits(url, spec.access) { fail SourceError.InvalidSpec }
             if spec.srt_listener && !url.starts_with("srt://") { fail SourceError.InvalidSpec }
+            if spec.name_judge.is_some() && !freemix.types.judges_name(url) { fail SourceError.InvalidSpec }
         }
         .Device(_) => {
             // A device carries pictures or sound, never both. Open two sources instead.

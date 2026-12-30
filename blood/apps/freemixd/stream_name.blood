@@ -1,0 +1,43 @@
+namespace freemixd_main
+
+// `freemixd look-up-stream NAME`: what an RTMP, SRT or TCP input and its direct recording start before each connection. It
+// asks for the name once, judges every answer as the gate for web streams does, and prints the addresses that FFmpeg
+// may open. It is a process of its own because an answer can take many seconds and nothing can end the wait earlier.
+// Every user of the machine can read the name in its arguments, as they can the address of the connection that follows.
+
+/// The program that judges the name in this address. None where there is no name to judge, and without a gate.
+pub fn StreamGate.judge(g: StreamGate, url: str) -> Option<str> {
+    if g.raw < 0 || freemix.types.stream_name(url) is .None { .None } else { .Some(g.program.clone()) }
+}
+
+priv fn stream_name_command(args: Vec<str>) -> Option<u8> needs { std.sys.Dns, std.sys.Stdio } {
+    if args.is_empty() || args[0] != freemix.types.NAME_COMMAND { return .None }
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("freemixd: ${freemix.types.NAME_COMMAND} is for the daemon's own use")
+        return .Some(2)
+    }
+    let (found, kept) = judged_addresses(args[1])
+    if !found.is_empty() { return .Some(write_stdout("${std.text.join(found, "\n")}\n")) }
+    .Some(if kept { freemix.types.NAME_KEPT } else { freemix.types.NAME_UNKNOWN })
+}
+
+/// Where `name` leads now, as far as it may be opened, and whether some answer was refused.
+///
+/// The server is the one that the project names, so it may be on a private network. An answer that is this computer
+/// or its link is refused: see `gate_allows` and `gate_near`.
+priv fn judged_addresses(name: str) -> (Vec<str>, bool) needs { std.sys.Dns } {
+    let out: Vec<str> = []
+    // What is no name of a server is not asked for.
+    if name.contains(":") { return (out, false) }
+    let .Some((host, port)) = gate_place(name, 1) else { return (out, false) }
+    let place = "${host}:${port}"
+    let answers = std.sys.Dns.resolve(host) catch { _ => return (out, false) }
+    let kept = false
+    for text in answers {
+        let read: Option<std.sys.IpAddr> = (try std.sys.IpAddr.parse(text)).ok()
+        let .Some(ip) = read else { continue }
+        if gate_allows(place, place, [], [ip]).is_empty() { kept = true; continue }
+        if !out.contains(text) && out.len() < freemix.types.NAME_PLACES { out.push(text.clone()) }
+    }
+    (move out, kept)
+}

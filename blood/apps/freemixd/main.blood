@@ -23,6 +23,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if confined is .Some(code) { return code }
     if relay_command(args) is .Some(code) { return code }
     if provide { freemix.vetting.VetSys } { try_input_command(args) } is .Some(code) { return code }
+    if stream_name_command(args) is .Some(code) { return code }
     let resolved: Result<DaemonCliCommand, freemix.daemon_arguments.ArgError> = try {
         let (rest, given) = given_tokens(with_own_browser(args))?
         Result.Ok(resolve_options_with_tokens(rest, given.operator, given.viewer, given.admin)?)

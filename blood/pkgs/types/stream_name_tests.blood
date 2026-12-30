@@ -1,0 +1,44 @@
+namespace freemix.types
+
+test "stream name: only the name of an RTMP, SRT or TCP server is looked up" {
+    for (url, name) in [("rtmp://Live.Example/app/key", "live.example"), ("rtmp://live.example:1936/app", "live.example"), ("srt://cam.local:9000", "cam.local"),
+        ("srt://nas", "nas"), ("tcp://enc.example:5000", "enc.example"), ("rtmp://127.1/a", "127.1"), ("srt://2130706433:9000", "2130706433"), ("rtmp://[evil.example]/a", "[evil.example]"), ("rtmp://[x/a", "[x")] {
+        assert stream_name(url) == .Some(name.clone())
+    }
+    for url in ["rtmp://127.0.0.1/a", "rtmp://localhost/a", "srt://LOCALHOST:9000", "srt://10.0.0.8:9000", "tcp://10.0.0.8:5000", "rtmp://[::1]:1935/a", "srt://[fe80::1%eth0]:9000", "srt://0.0.0.0:9000",
+        "rtmps://live.example/a", "rtsp://cam.example/a", "http://cam.example/a", "udp://cam.example:5000", ""] {
+        assert stream_name(url) is .None
+    }
+}
+
+test "stream name: the address takes the place of the name and of nothing else" {
+    assert url_at("rtmp://live.example:1936/live.example/key", "203.0.113.5") == "rtmp://203.0.113.5:1936/live.example/key"
+    assert url_at("srt://cam.example:9000", "2001:db8::5") == "srt://[2001:db8::5]:9000"
+    assert url_at("rtmp://live.example/a", "2001:db8::5") == "rtmp://[2001:db8::5]/a"
+    assert url_at("rtsp://cam.example/a", "203.0.113.5") == "rtsp://cam.example/a"
+}
+
+test "stream name: an answer is a list of addresses or nothing" {
+    assert read_addresses("203.0.113.5\n2001:db8::5\n") == ["203.0.113.5", "2001:db8::5"]
+    for bad in ["", "\n", "203.0.113.5\nlive.example\n", "203.0.113.5/x\n", "203.0.113.5 \n", "error"] { assert read_addresses(bad).is_empty() }
+}
+
+test "stream name: an RTMP server hears the same words as from FFmpeg alone" {
+    // What `rtmp_open` of FFmpeg 8.1 and 9.1 does with each path, read in rtmpproto.c.
+    for (url, target) in [
+        ("rtmp://live.example/app/key", "rtmp://live.example:1935/app")
+        ("rtmp://Live.Example:1936/app/key", "rtmp://Live.Example:1936/app")
+        ("rtmp://live.example/app", "rtmp://live.example:1935/app")
+        ("rtmp://live.example/app/room/key", "rtmp://live.example:1935/app/room")
+        ("rtmp://live.example/app/room/key/more", "rtmp://live.example:1935/app/room")
+        ("rtmp://live.example/app/mp4:room/key", "rtmp://live.example:1935/app")
+        ("rtmp://live.example/ondemand/film/a", "rtmp://live.example:1935/ondemand")
+        ("rtmp://live.example/app/x?slist=a/b", "rtmp://live.example:1935/app/x?slist=a/b")
+        ("rtmp://live.example", "rtmp://live.example:1935/")
+        ("rtmp://live.example/", "rtmp://live.example:1935/")
+        // A login goes another way, and a query of an application alone belongs to it.
+        ("rtmp://joe:p%40ss@live.example/app/key", "rtmp://live.example:1935/app")
+        ("rtmp://live.example/app?token=a@b", "rtmp://live.example:1935/app?token=a@b")
+    ] { assert rtmp_target(url) == target }
+    assert rtmp_target("rtmp://live.example/${std.text.repeat("a", 2000)}").len() == 1023
+}

@@ -364,6 +364,8 @@ priv fn open_network(
     }
     spec.srt_listener = listens
     spec.web_proxy = live.roster.gate.way(net.url)
+    spec.name_judge = live.roster.gate.judge(net.url)
+    if !listens && spec.name_judge.is_none() && freemix.types.stream_name(net.url).is_some() { fail input_error(id, "nobody judges where the name of its server leads") }
     let _ = open_feed(mut live, id, "network", spec, net.loss_slate)?
     if freemix.live_source.tls_unchecked(net.url, live.roster.tls) { live.feeds[live.feeds.len() - 1].status.notice = .Some("tls_unchecked") }
     live.feeds[live.feeds.len() - 1].sound.network = .Some(move spec)

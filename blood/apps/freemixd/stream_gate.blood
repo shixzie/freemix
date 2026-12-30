@@ -9,7 +9,9 @@ namespace freemixd_main
 // to, and exactly that address is dialled. `rtsp` goes the same way, see
 // stream_gate_rtsp.blood. `rtsps` uses the proxy like https: once FFmpeg has
 // begun with TLS it opens every further address of a redirect with it too,
-// even an `rtsp:` one, and asks for media over that connection only.
+// even an `rtsp:` one, and asks for media over that connection only. `rtmp`,
+// `srt` and `tcp` name no further servers. Only the name of their own is judged, by
+// the same rule: see stream_name.blood. `rtmps` passes neither yet.
 //
 // The proxy listens on this computer only. Its password is drawn at each start
 // and goes to FFmpeg's standard input or environment, never to an argument.
@@ -36,6 +38,8 @@ pub struct StreamGate {
     port: u16 = 0
     secret: str = ""
     hosts: Vec<str> = []
+    /// This very program, which looks up the names of RTMP, SRT and TCP servers. See `stream_name.blood`.
+    program: str = ""
 }
 
 /// Takes `--allow-stream-host` out of `args`.
