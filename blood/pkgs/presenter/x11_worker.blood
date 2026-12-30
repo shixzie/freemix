@@ -111,7 +111,8 @@ priv fn x11_serve(port: freemix.devices.PipewirePort, patience: u64, mut c: free
         let now = std.sys.Clock.now()
         if c.stage == .Ready {
             x11_obey(mut c, mut hands, now)?
-            if now >= checked + X11_SECOND_NS { checked = now; c.check(); x11_say_back(mut tale, now) }
+            // The second counts from a question that was asked, not from one that had to wait.
+            if now >= checked + X11_SECOND_NS && c.check() { checked = now; x11_say_back(mut tale, now) }
         }
         let sent = x11_send(port, mut c)?
         if sent || !c.waiting() || c.answers != answers {
