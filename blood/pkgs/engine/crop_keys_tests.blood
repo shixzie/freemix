@@ -1,0 +1,21 @@
+namespace freemix.engine
+
+test "title crop: a title's crop is saved, restored, undone and redone exactly" {
+    let element = freemix.titles.ElementId.new(1)
+    let sides: Vec<freemix.titles.AnimationProperty> = [.CropLeft, .CropTop, .CropRight, .CropBottom]
+    let own = sa_motion(400, sides.map { s => freemix.titles.AnimationTrack.new(element, s,
+        [freemix.titles.Keyframe.new(0, 10_000, .CubicOut), freemix.titles.Keyframe.linear(400, 0)]) })
+    let show = sa_show()
+    let out = ok(show, sa_put(.Some(own.clone()))).show
+    assert out.title_animation(input6()) == .Some(own.clone()) && out.titles[0].runtime.scene.animation == own
+    let saved = sa_saved(out, 4)
+    let text = std.json.encode(saved)
+    for name in ["CropLeft", "CropTop", "CropRight", "CropBottom"] { assert text.contains("\"property\":\"${name}\"") }
+    assert std.json.decode<freemix.model.TitleInput>(text)? == saved
+    // What a build does with a property it does not know: it refuses the record.
+    assert (try std.json.decode<freemix.model.TitleInput>(text.replace("CropTop", "CropMiddle"))).is_err()
+    let .Some(mounted) = sa_mount(input6(), saved) else { assert false; return }
+    assert mounted.runtime.scene.animation == own
+    let undone = sa_undo(out).show
+    assert undone.title_animation(input6()).is_none() && sa_redo(undone).show.title_animation(input6()) == .Some(own)
+}

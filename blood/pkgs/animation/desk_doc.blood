@@ -12,20 +12,24 @@ pub enum KeyChannel {
     /// Colors. A key's value is then `Rgba.packed`. `KeyColor` is what a
     /// layer's chroma key removes; the others are parts of a title element.
     KeyColor, Fill, Stroke, Shadow, Background
+    /// What is cut off at a side of a title element, in basis points of its
+    /// width or height. A layer's crop is the box above.
+    CropLeft, CropTop, CropRight, CropBottom
     /// A number of a layer's grade: the place in `freemix.color.grade_key_name`.
     Grade(u8)
 }
 
-pub const KEY_CHANNEL_COUNT: u64 = 152
+pub const KEY_CHANNEL_COUNT: u64 = 156
 
 /// Channel `i` below `KEY_CHANNEL_COUNT`. The points of a grade's curves come last.
-pub fn key_channel_at(i: u64) -> KeyChannel { if i < 40 { KEY_CHANNELS[i] } else { .Grade((i - 17).to_u8()) } }
+pub fn key_channel_at(i: u64) -> KeyChannel { if i < 44 { KEY_CHANNELS[i] } else { .Grade((i - 21).to_u8()) } }
 
 /// All but the points of a grade's curves.
-pub const KEY_CHANNELS: [KeyChannel; 40] = [
+pub const KEY_CHANNELS: [KeyChannel; 44] = [
     KeyChannel.X, KeyChannel.Y, KeyChannel.Width, KeyChannel.Height, KeyChannel.Scale, KeyChannel.Rotation,
     KeyChannel.Tilt, KeyChannel.Opacity, KeyChannel.CropX, KeyChannel.CropY, KeyChannel.CropWidth, KeyChannel.CropHeight,
     KeyChannel.KeyColor, KeyChannel.Fill, KeyChannel.Stroke, KeyChannel.Shadow, KeyChannel.Background,
+    KeyChannel.CropLeft, KeyChannel.CropTop, KeyChannel.CropRight, KeyChannel.CropBottom,
     KeyChannel.Grade(0), KeyChannel.Grade(1), KeyChannel.Grade(2), KeyChannel.Grade(3), KeyChannel.Grade(4), KeyChannel.Grade(5),
     KeyChannel.Grade(6), KeyChannel.Grade(7), KeyChannel.Grade(8), KeyChannel.Grade(9), KeyChannel.Grade(10), KeyChannel.Grade(11),
     KeyChannel.Grade(12), KeyChannel.Grade(13), KeyChannel.Grade(14), KeyChannel.Grade(15), KeyChannel.Grade(16), KeyChannel.Grade(17),
@@ -38,6 +42,8 @@ pub const KEY_MAX_TRACK_KEYS: u64 = 1_024
 pub const KEY_MAX_KEYS: u64 = 4_096
 priv const KEY_LAST_FRAME: u32 = 1_080_000
 priv const KEY_LAST_MS: u32 = 3_600_000
+/// All of a title element's width or height, in basis points.
+priv const KEY_CROP_WHOLE: i64 = 10_000
 
 @derive(Copy, Eq, Show)
 pub struct KeyPoint { pub time: u32, pub value: i64, pub curve: KeyCurve = KeyCurve.Linear }
@@ -140,6 +146,10 @@ pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
             .Stroke => Option.Some("StrokeColor")
             .Shadow => Option.Some("ShadowColor")
             .Background => Option.Some("BackgroundColor")
+            .CropLeft => Option.Some("CropLeft")
+            .CropTop => Option.Some("CropTop")
+            .CropRight => Option.Some("CropRight")
+            .CropBottom => Option.Some("CropBottom")
             _ => Option.None
         }
     }
@@ -158,14 +168,14 @@ pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
         .CropHeight => "crop_height"
         .KeyColor => "key_color"
         .Grade(n) => return Option.Some(freemix.color.grade_key_name(n.to_u64()))
-        .Fill | .Stroke | .Shadow | .Background => return Option.None
+        .Fill | .Stroke | .Shadow | .Background | .CropLeft | .CropTop | .CropRight | .CropBottom => return Option.None
     })
 }
 
 priv fn key_channel_saved(name: str, kind: KeyKind) -> Option<KeyChannel> {
     if kind == .Scene && freemix.color.grade_key_index(name) is .Some(n) { return Option.Some(KeyChannel.Grade(n.to_u8())) }
     for i in 0..KEY_CHANNEL_COUNT {
-        if i == 40 { break }
+        if i == 44 { break }
         if KEY_CHANNELS[i].saved_name(kind) is .Some(own) && own == name { return Option.Some(KEY_CHANNELS[i]) }
     }
     Option.None
@@ -178,6 +188,7 @@ pub fn KeyChannel.limits(c: KeyChannel) -> (i64, i64) {
         .Rotation | .Tilt => (-36_000_000, 36_000_000)
         .Scale => (0, MAX_SCALE_BP)
         .Opacity => (0, OPACITY_IDENTITY)
+        .CropLeft | .CropTop | .CropRight | .CropBottom => (0, KEY_CROP_WHOLE)
         .KeyColor | .Fill | .Stroke | .Shadow | .Background => (0, 4_294_967_295)
         .Grade(n) => freemix.color.grade_key_limits(n.to_u64())
         _ => (0, 16_384)
@@ -196,6 +207,8 @@ priv fn key_slack(c: KeyChannel) -> f64 {
     match c {
         .Scale => 20.0
         .Rotation | .Tilt => 100.0
+        // One pixel of 2,000.
+        .CropLeft | .CropTop | .CropRight | .CropBottom => 5.0
         // Millionths, but for the five basic values, the LUT's mix and curves.
         .Grade(n) => if n < 5 || n >= 22 { 1.0 } else { 500.0 }
         _ => 1.0
@@ -702,7 +715,7 @@ pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: 
         .CropWidth => crop.2.to_i64()
         .CropHeight => crop.3.to_i64()
         .KeyColor | .Fill | .Stroke | .Shadow | .Background => 255
-        .Grade(_) => 0
+        .Grade(_) | .CropLeft | .CropTop | .CropRight | .CropBottom => 0
     }
 }
 
@@ -756,10 +769,8 @@ pub fn KeyDoc.preset(mut d: KeyDoc, t: KeyTarget, canvas: (u32, u32), preset: An
     if duration == 0 { fail KeyDeskError.NoSpan }
     if duration.to_u64() + at.to_u64() > d.last_time().to_u64() { fail KeyDeskError.TooLate }
     if d.kind == .Title && phase == .Out { fail KeyDeskError.LeavesBackwards }
-    if preset == .Wipe {
-        if d.kind == .Title { fail KeyDeskError.NotSaved }
-        if t.rotation != 0 || t.tilt != 0 { fail KeyDeskError.Turned }
-    }
+    // A title's crop turns with its element; a layer's box does not.
+    if preset == .Wipe && d.kind == .Scene && (t.rotation != 0 || t.tilt != 0) { fail KeyDeskError.Turned }
     // A turned layer leaves the canvas only with its corners.
     let (sin, cos) = sin_cos_q30(t.rotation + t.tilt)
     let across = std.i64.abs(cos)
@@ -780,7 +791,7 @@ pub fn KeyDoc.preset(mut d: KeyDoc, t: KeyTarget, canvas: (u32, u32), preset: An
             .PositionY => [KeyChannel.Y].to_vec()
             .ScaleX => [KeyChannel.Scale].to_vec()
             .Opacity => [KeyChannel.Opacity].to_vec()
-            .CropRight => [KeyChannel.Width, KeyChannel.CropWidth].to_vec()
+            .CropRight => if d.kind == .Title { [KeyChannel.CropRight].to_vec() } else { [KeyChannel.Width, KeyChannel.CropWidth].to_vec() }
             _ => []
         }
         for channel in channels {
@@ -792,6 +803,7 @@ pub fn KeyDoc.preset(mut d: KeyDoc, t: KeyTarget, canvas: (u32, u32), preset: An
                     .X | .Y => rest + v
                     .Opacity => round_half_up(rest * v, OPACITY_IDENTITY)
                     .Scale => v
+                    .CropRight => if bound_w == 0 { rest } else { round_half_up(v * KEY_CROP_WHOLE, bound_w) }
                     // `v` is how much of the right side is cut off.
                     _ => if bound_w == 0 { rest } else { round_half_up(rest * (bound_w - v), bound_w) }
                 }

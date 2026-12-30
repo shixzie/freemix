@@ -109,7 +109,8 @@ pub fn KeySession.motion(s: KeySession, target: u64, leaving: bool) -> KeyMotion
 }
 
 // Translate positions and rotations around the new resting pose. Scale
-// sizes and opacity proportionally. Color and grade settings are absolute.
+// sizes and opacity proportionally. Colors, grade settings and the crop of a
+// title, which is a share of its element, are absolute.
 priv fn motion_onto(c: KeyChannel, from: i64, to: i64, value: i64) -> i64 fails { KeyDeskError } {
     let changed = match c {
         .X | .Y | .Rotation | .Tilt | .CropX | .CropY => value - from + to

@@ -8,20 +8,27 @@ pub enum AnimationPhase { In, Hold, Out }
 /// `Opacity` is `0..=255`; `OffsetX`/`OffsetY` are pixels; `Scale` is basis
 /// points (`10_000` is identity); `Rotation` is millidegrees clockwise.
 ///
+/// `CropLeft`, `CropTop`, `CropRight` and `CropBottom` are how much of the
+/// element is cut off at that side, in basis points of its width or height
+/// (`10_000` is all of it). The cut moves, grows and turns with the element.
+///
 /// The color properties replace the element's own color, also one that comes
 /// from a field. `FillColor` is the text or the inside of a shape,
 /// `StrokeColor` the outline of either, `ShadowColor` the text's shadow and
 /// `BackgroundColor` the box behind the text.
 @derive(Copy, Eq, Show, std.Json)
-pub enum AnimationProperty { Opacity, OffsetX, OffsetY, Scale, Rotation, FillColor, StrokeColor, ShadowColor, BackgroundColor }
+pub enum AnimationProperty { Opacity, OffsetX, OffsetY, Scale, Rotation, FillColor, StrokeColor, ShadowColor, BackgroundColor, CropLeft, CropTop, CropRight, CropBottom }
 
 pub const SCALE_IDENTITY_BP: i64 = 10_000
+/// A crop that leaves nothing.
+pub const CROP_WHOLE_BP: i64 = 10_000
 
 pub fn AnimationProperty.default_value(p: AnimationProperty) -> i64 {
     match p {
         .Opacity => 255
         .Scale => SCALE_IDENTITY_BP
         .OffsetX | .OffsetY | .Rotation => 0
+        .CropLeft | .CropTop | .CropRight | .CropBottom => 0
         .FillColor | .StrokeColor | .ShadowColor | .BackgroundColor => 0
     }
 }
@@ -220,6 +227,21 @@ fn track_last_ms(track: AnimationTrack) -> u64 {
     if n == 0 { 0 } else { track.keyframes[n - 1].time_ms }
 }
 
+/// The shares of an element's width and height that are cut off, 0.0 to 1.0.
+@derive(Copy, Show, std.Json)
+pub struct PoseCrop {
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+}
+
+/// Whether it cuts anything off.
+fn PoseCrop.cuts(c: PoseCrop) -> bool { c.left > 0.0 || c.top > 0.0 || c.right > 0.0 || c.bottom > 0.0 }
+
+// Curves that overshoot stop at nothing and at all of the element.
+fn crop_share(value: f64) -> f64 { value.clamp(0.0, CROP_WHOLE_BP.to_f64()) / CROP_WHOLE_BP.to_f64() }
+
 /// Evaluated animation pose of one element. `opacity` is `0.0..=1.0`,
 /// offsets are pixels, `scale` is a factor (1.0 identity), and `rotation_deg`
 /// is clockwise degrees.
@@ -235,6 +257,8 @@ pub struct ElementPose {
     @std.Json(omit_empty: true) pub stroke: Option<Color> = .None
     @std.Json(omit_empty: true) pub shadow: Option<Color> = .None
     @std.Json(omit_empty: true) pub background: Option<Color> = .None
+    /// `None` while nothing is cut off, so that the element is drawn without a mask.
+    @std.Json(omit_empty: true) pub crop: Option<PoseCrop> = .None
 }
 
 pub fn ElementPose.identity() -> ElementPose {
@@ -301,6 +325,7 @@ pub fn sample_pose(
     let stroke: Option<Color> = .None
     let shadow: Option<Color> = .None
     let background: Option<Color> = .None
+    let cut = PoseCrop {}
     for track in anim.tracks {
         if track.element != element { continue }
         let at_ms = track_time_for_phase(
@@ -323,9 +348,14 @@ pub fn sample_pose(
             .StrokeColor => stroke = sample_color_track(track, at_ms)
             .ShadowColor => shadow = sample_color_track(track, at_ms)
             .BackgroundColor => background = sample_color_track(track, at_ms)
+            .CropLeft => cut.left = crop_share(value)
+            .CropTop => cut.top = crop_share(value)
+            .CropRight => cut.right = crop_share(value)
+            .CropBottom => cut.bottom = crop_share(value)
         }
     }
-    ElementPose { opacity, offset_x, offset_y, scale, rotation_deg, fill, stroke, shadow, background }
+    let crop: Option<PoseCrop> = if cut.cuts() { .Some(cut) } else { .None }
+    ElementPose { opacity, offset_x, offset_y, scale, rotation_deg, fill, stroke, shadow, background, crop }
 }
 
 /// Samples an element at its index in `template.elements`, so stagger uses

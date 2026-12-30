@@ -945,7 +945,7 @@ fn paint_scene(scene: TitleScene, assets: TitleAssets, options: RenderOptions, m
                     fail RenderError.FontSizeTooLarge { element: element.id, size_px: element.style.size_px }
                 }
                 let .Some(placed) = place_element(scene, element_index, options) else { continue }
-                if element.masks.is_empty() {
+                if !placed.is_masked() {
                     render_placed(mut pixels, canvas_w, canvas_h, 0, 0, scene, assets, mut notes, placed, options)?
                 } else {
                     render_masked(mut pixels, canvas_w, canvas_h, scene, assets, mut notes, placed, options, true)?

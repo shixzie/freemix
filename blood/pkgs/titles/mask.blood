@@ -7,6 +7,8 @@ namespace freemix.titles
 // A shape moves, grows and turns with its element. A `fixed` one stays where
 // the design put it, so an element that slides is revealed from behind an edge.
 // Another element used as a mask keeps its own animation, which makes wipes.
+//
+// The crop of an animation is one more mask: a rectangle that goes with its element.
 
 /// Most masks one element of a design may have.
 pub const MAX_ELEMENT_MASKS: u64 = 4
@@ -158,6 +160,9 @@ struct PlacedElement {
     angle: f64
 }
 
+/// Whether it is drawn through a layer and not straight onto the canvas.
+fn PlacedElement.is_masked(p: PlacedElement) -> bool { !p.element.masks.is_empty() || p.pose.crop.is_some() }
+
 /// `None` when the element is too small to draw.
 fn place_element(scene: TitleScene, index: u64, options: RenderOptions) -> Option<PlacedElement> {
     let element = scene.elements[index].clone()
@@ -245,6 +250,31 @@ fn prepare_mask(scene: TitleScene, placed: PlacedElement, mask: ElementMask) -> 
     out
 }
 
+/// The outline in canvas pixels of what a crop leaves; empty when that is
+/// nothing. A side without a crop lies far outside, where it touches no pixel.
+fn crop_edges(placed: PlacedElement, crop: PoseCrop) -> Vec<GlyphEdge> fails { SvgError } {
+    let w = placed.element.bounds.width.to_f64()
+    let h = placed.element.bounds.height.to_f64()
+    let left = if crop.left > 0.0 { w * crop.left } else { 0.0 - w }
+    let top = if crop.top > 0.0 { h * crop.top } else { 0.0 - h }
+    let right = if crop.right > 0.0 { w * (1.0 - crop.right) } else { 2.0 * w }
+    let bottom = if crop.bottom > 0.0 { h * (1.0 - crop.bottom) } else { 2.0 * h }
+    // Turned, the element's own smooth edge reaches out past a side that has no crop.
+    let gone = crop.left >= 1.0 || crop.top >= 1.0 || crop.right >= 1.0 || crop.bottom >= 1.0
+    let list = EdgeList { edges: [] }
+    if !gone && left < right && top < bottom {
+        let place = placed.map(false)
+        let segs: Vec<PathSeg> = []
+        add_rect(mut segs, left, top, right - left, bottom - top, 0.0, 0.0)?
+        list.fill(flatten_path(segs, place.stretch())?, place)?
+    }
+    move list.edges
+}
+
+fn prepare_crop(placed: PlacedElement, crop: PoseCrop) -> PreparedMask {
+    PreparedMask { edges: crop_edges(placed, crop) catch { _ => [] }, even_odd: false, matte: .None, feather: 0, invert: false }
+}
+
 /// A running average over `2 * by + 1` pixels in each row, then each column.
 /// What lies outside counts as empty.
 fn blur_box(mut data: Vec<u8>, width: u64, height: u64, by: u64) {
@@ -279,7 +309,7 @@ fn feather_cover(mut data: Vec<u8>, width: u64, height: u64, feather: u64) {
     blur_box(mut data, width, height, feather / 2)
 }
 
-/// Draws `placed` through its masks. `whole` is false for an element that is
+/// Draws `placed` through its masks and its crop. `whole` is false for an element that is
 /// itself being used as a mask, whose own mattes are then ignored.
 fn render_masked(
     mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, scene: TitleScene, assets: TitleAssets, mut notes: FrameNotes,
@@ -291,6 +321,11 @@ fn render_masked(
         if mask.matte().is_some() && !whole { continue }
         let ready = prepare_mask(scene, placed, mask)
         if !ready.invert && ready.matte.is_none() { window = window.and(edge_box(ready.edges).grown(ready.feather)) }
+        masks.push(ready)
+    }
+    if placed.pose.crop is .Some(crop) {
+        let ready = prepare_crop(placed, crop)
+        window = window.and(edge_box(ready.edges))
         masks.push(ready)
     }
     if window.is_empty() { return }
@@ -358,6 +393,9 @@ fn mask_work(scene: TitleScene, placed: PlacedElement, canvas: PixelBox) -> u64 
         work = work.saturating_add(around * (if ready.feather > 0 { 6 } else { 2 }))
         if ready.matte.is_some() { work = work.saturating_add(around * 4) }
         work = work.saturating_add(edge_work(ready.edges, window.grown(ready.feather)))
+    }
+    if placed.pose.crop is .Some(crop) {
+        work = work.saturating_add(window.area() * 2).saturating_add(edge_work(prepare_crop(placed, crop).edges, window))
     }
     work
 }

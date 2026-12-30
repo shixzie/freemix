@@ -1,0 +1,31 @@
+namespace freemix.control
+
+test "title crop: a save takes the four sides of a title from nothing to all, and refuses the rest" {
+    let show = kfd_show(2)
+    let cases: Vec<(freemix.protocol.AnimationOwner, str, str, str)> = [
+        (kfd_title_owner(), "CropLeft", "0,10000,0;400,0,0", ""),
+        (kfd_title_owner(), "CropTop", "0,0,0", ""),
+        (kfd_title_owner(), "CropRight", "0,2500,19", ""),
+        (kfd_title_owner(), "CropBottom", "0,10000,6", ""),
+        (kfd_title_owner(), "CropLeft", "0,10001,0", "out_of_range"),
+        (kfd_title_owner(), "CropBottom", "0,-1,0", "out_of_range"),
+        (kfd_title_owner(), "CropRight", "0,0,20", "invalid_animation_change"),
+        (kfd_title_owner(), "CropRight", "0,#FF0000FF,0", "invalid_animation_change"),
+        (kfd_title_owner(), "CropMiddle", "0,0,0", "invalid_animation_change"),
+        (kfd_title_owner(), "crop_x", "0,0,0", "invalid_animation_change"),
+        (kfd_scene_owner(), "CropLeft", "0,0,0", "invalid_animation_change"),
+    ]
+    for c in cases { assert kfd_refusal(show, kfd_change(c.0, [kfd_track(1, c.1, c.2)])) == c.3 }
+}
+
+test "title crop: what was saved is read back with the same words" {
+    let show = kfd_show(1)
+    let sent = kfd_track(1, "CropRight", "0,10000,6;400,0,0")
+    let .Ok(plan) = animation_plan(show, kfd_caller(.Admin, false), 7, .Some(7), kfd_change(kfd_title_owner(), [sent.clone()])) else { assert false; return }
+    let .Title { animation, .. } = plan else { assert false; return }
+    show.titles[0].runtime.scene.animation = animation.clone()
+    let .Ok(page) = kfd_ask(show, 7, freemix.protocol.AnimationQuery { owner: kfd_title_owner(), part: .Tracks, offset: 0 }) else { assert false; return }
+    page.validate()?
+    assert page.reply is .Tracks { tracks, .. } && tracks.contains(sent)
+    assert std.json.encode(sent) == "{\"target\":1,\"property\":\"CropRight\",\"keys\":\"0,10000,6;400,0,0\"}"
+}

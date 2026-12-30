@@ -19,6 +19,10 @@ priv fn saved_property(property: freemix.titles.AnimationProperty) -> freemix.mo
         .StrokeColor => .StrokeColor,
         .ShadowColor => .ShadowColor,
         .BackgroundColor => .BackgroundColor,
+        .CropLeft => .CropLeft,
+        .CropTop => .CropTop,
+        .CropRight => .CropRight,
+        .CropBottom => .CropBottom,
     }
 }
 
@@ -33,6 +37,10 @@ priv fn live_property(property: freemix.model.SavedTitleProperty) -> freemix.tit
         .StrokeColor => .StrokeColor,
         .ShadowColor => .ShadowColor,
         .BackgroundColor => .BackgroundColor,
+        .CropLeft => .CropLeft,
+        .CropTop => .CropTop,
+        .CropRight => .CropRight,
+        .CropBottom => .CropBottom,
     }
 }
 

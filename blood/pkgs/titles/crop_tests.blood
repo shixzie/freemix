@@ -1,0 +1,152 @@
+namespace freemix.titles
+
+// The keys that cut an element off at its sides, down to the pixels. The title is
+// the white square of mask_tests.blood: 20 by 20 pixels at (10, 10) of 40 by 40.
+
+/// The square with one key for each of `rows`.
+priv fn ct_title(rows: Vec<(AnimationProperty, i64)>) -> TitleTemplate {
+    let title = mk_title([])
+    title.animation = ct_still(1, rows)
+    title
+}
+
+priv fn ct_still(element: u64, rows: Vec<(AnimationProperty, i64)>) -> TitleAnimation {
+    TitleAnimation { in_duration_ms: 100, out_duration_ms: 100, stagger_ms: 0,
+        tracks: rows.map { r => AnimationTrack.single(ElementId.new(element), r.0, 0, r.1) } }
+}
+
+/// The most any byte of two frames differs.
+priv fn ct_apart(a: freemix.types.RawVideo, b: freemix.types.RawVideo) -> u64 {
+    if a.data.len() != b.data.len() { return 256 }
+    let most: u64 = 0
+    for i in 0..a.data.len() {
+        let x = a.data[i].to_u64()
+        let y = b.data[i].to_u64()
+        most = std.num.max(most, if x > y { x - y } else { y - x })
+    }
+    most
+}
+
+test "title crop: each side cuts off its own share and the others stay" {
+    let left = mk_draw(ct_title([(AnimationProperty.CropLeft, 2_500)]))?
+    assert count_pixels_equal(left, COLOR_WHITE) == 300 && mk_row(left, 10, 14, 16) == [0u8, 255].to_vec() && rgba_at(left, 29, 29) == COLOR_WHITE
+    let top = mk_draw(ct_title([(AnimationProperty.CropTop, 5_000)]))?
+    assert count_pixels_equal(top, COLOR_WHITE) == 200 && rgba_at(top, 10, 19) == COLOR_BLACK && rgba_at(top, 10, 20) == COLOR_WHITE
+    let right = mk_draw(ct_title([(AnimationProperty.CropRight, 2_500)]))?
+    assert count_pixels_equal(right, COLOR_WHITE) == 300 && mk_row(right, 10, 24, 26) == [255u8, 0].to_vec() && rgba_at(right, 10, 29) == COLOR_WHITE
+    let bottom = mk_draw(ct_title([(AnimationProperty.CropBottom, 5_000)]))?
+    assert count_pixels_equal(bottom, COLOR_WHITE) == 200 && rgba_at(bottom, 10, 19) == COLOR_WHITE && rgba_at(bottom, 10, 20) == COLOR_BLACK
+    let all = mk_draw(ct_title([(AnimationProperty.CropLeft, 2_500), (AnimationProperty.CropTop, 5_000), (AnimationProperty.CropRight, 2_500), (AnimationProperty.CropBottom, 2_500)]))?
+    assert count_pixels_equal(all, COLOR_WHITE) == 50 && rgba_at(all, 15, 20) == COLOR_WHITE && rgba_at(all, 24, 24) == COLOR_WHITE
+}
+
+test "title crop: a crop of nothing draws the title as it was, and cuts that meet leave nothing" {
+    let plain = mk_draw(mk_title([]))?
+    // Also a value below zero, which a curve that overshoots gives.
+    for value in [0i64, -1, -4_000] {
+        let title = ct_title([(AnimationProperty.CropLeft, value), (AnimationProperty.CropBottom, value)])
+        assert sample_pose(title.animation, ElementId.new(1), 0, 0, .Hold).crop.is_none()
+        assert mk_draw(title)?.data == plain.data
+    }
+    for pair in [(10_000i64, 0i64), (20_000, 0), (5_000, 5_000), (7_000, 7_000)] {
+        let shown = mk_draw(ct_title([(AnimationProperty.CropLeft, pair.0), (AnimationProperty.CropRight, pair.1)]))?
+        assert count_pixels_equal(shown, COLOR_BLACK) == 1_600
+    }
+    // Turned, too: no line stays along the edge on the other side.
+    for side in [AnimationProperty.CropLeft, .CropTop, .CropRight, .CropBottom] {
+        let turned = mk_draw(ct_title([(side, 10_000), (AnimationProperty.Rotation, 30_000)]))?
+        assert count_pixels_equal(turned, COLOR_BLACK) == 1_600
+    }
+}
+
+test "title crop: an opening crop wipes the element in, and out again" {
+    let title = mk_title([])
+    title.animation = mk_move(1, .CropRight, 10_000, 0)
+    title.animation.out_duration_ms = 100
+    for step in [(0u64, 0u64), (25, 5), (50, 10), (100, 20)] {
+        let shown = mk_draw(title, step.0, .In)?
+        assert count_pixels_equal(shown, COLOR_WHITE) == step.1 * 20
+        if step.1 > 0 && step.1 < 20 { assert mk_row(shown, 20, 9 + step.1, 11 + step.1) == [255u8, 0].to_vec() }
+        let leaving = mk_draw(title, 100 - step.0, .Out)?
+        assert count_pixels_equal(leaving, COLOR_WHITE) == step.1 * 20
+    }
+    assert mk_draw(title, 5_000, .Hold)?.data == mk_draw(mk_title([]))?.data
+    // 27 of 100 ms: 5.4 columns, so the sixth is lit by four tenths.
+    let between = mk_row(mk_draw(title, 27, .In)?, 20, 14, 17)
+    assert between[0] == 255 && between[1] > 95 && between[1] < 109 && between[2] == 0
+}
+
+test "title crop: the cut moves, grows and turns with its element" {
+    let along = mk_draw(ct_title([(AnimationProperty.CropRight, 5_000), (AnimationProperty.OffsetX, -10)]))?
+    assert count_pixels_equal(along, COLOR_WHITE) == 200 && mk_row(along, 15, 0, 1) == [255u8].to_vec() && mk_row(along, 15, 9, 11) == [255u8, 0].to_vec()
+    let large = mk_draw(ct_title([(AnimationProperty.CropRight, 5_000), (AnimationProperty.Scale, 20_000)]))?
+    assert count_pixels_equal(large, COLOR_WHITE) == 800 && rgba_at(large, 19, 39) == COLOR_WHITE && rgba_at(large, 20, 0) == COLOR_BLACK
+    // A quarter turn clockwise takes the left half to the top.
+    let turned = mk_draw(ct_title([(AnimationProperty.CropRight, 5_000), (AnimationProperty.Rotation, 90_000)]))?
+    assert count_pixels_equal(turned, COLOR_WHITE) == 200 && rgba_at(turned, 29, 19) == COLOR_WHITE && rgba_at(turned, 10, 20) == COLOR_BLACK
+    // At any angle and size it is what a mask of the design shows, one that
+    // reaches past the three sides without a crop.
+    for pose in [(30_000i64, 10_000i64), (-77_000, 13_700), (201_000, 6_300)] {
+        let own = ct_title([(AnimationProperty.CropRight, 5_000), (AnimationProperty.Rotation, pose.0), (AnimationProperty.Scale, pose.1)])
+        let masked = mk_title([mk_rect(-20, -20, 30, 60)])
+        masked.animation = ct_still(1, [(AnimationProperty.Rotation, pose.0), (AnimationProperty.Scale, pose.1)])
+        let whole = mk_title([])
+        whole.animation = masked.animation.clone()
+        let cut = mk_draw(own)?
+        assert ct_apart(cut, mk_draw(masked)?) <= 1 && ct_apart(cut, mk_draw(whole)?) > 200
+    }
+}
+
+test "title crop: it works with masks, on text and on an element that masks another" {
+    let title = ct_title([(AnimationProperty.CropRight, 5_000)])
+    title.elements[0].masks = [mk_rect(0, 0, 20, 5)]
+    assert count_pixels_equal(mk_draw(title)?, COLOR_WHITE) == 50
+    // The hidden box over the square lets its left half through.
+    let wiped = mk_title([ElementMask.element(ElementId.new(2))])
+    let matte = mk_box(2, Bounds.new(10, 0, 20, 40), COLOR_RED)
+    matte.visible = false
+    wiped.elements.push(matte)
+    wiped.animation = ct_still(2, [(AnimationProperty.CropRight, 5_000)])
+    let shown = mk_draw(wiped)?
+    assert count_pixels_equal(shown, COLOR_WHITE) == 200 && mk_row(shown, 20, 19, 21) == [255u8, 0].to_vec()
+    let words = mk_title([])
+    words.elements = [Element.new_text_runs(ElementId.new(1), "Words", Bounds.new(0, 10, 40, 20), [TextRun { size_px: 14, ..TextRun.plain("HHHH") }], TextStyle.default())]
+    let full = mk_draw(words)?
+    words.animation = ct_still(1, [(AnimationProperty.CropRight, 5_000)])
+    let half = mk_draw(words)?
+    let inked: u64 = 0
+    let gone: u64 = 0
+    for y in 0..40u64 {
+        for x in 0..40u64 {
+            let before = rgba_at(full, x, y)
+            if x < 20 {
+                assert std.i64.abs(rgba_at(half, x, y).r.to_i64() - before.r.to_i64()) <= 1
+                if before != COLOR_BLACK { inked += 1 }
+            } else {
+                assert rgba_at(half, x, y) == COLOR_BLACK
+                if before != COLOR_BLACK { gone += 1 }
+            }
+        }
+    }
+    assert inked > 0 && gone > 0
+}
+
+test "title crop: its drawing is counted as work, and only while something is cut" {
+    let assets = TitleAssets.empty()
+    let options = RenderOptions.hold(0)
+    let plain = assets.draw_work(mk_title([]).instantiate(TitleId.new(1))?, options, 1_000_000)?
+    assert assets.draw_work(ct_title([(AnimationProperty.CropLeft, 0)]).instantiate(TitleId.new(1))?, options, 1_000_000)? == plain
+    assert assets.draw_work(ct_title([(AnimationProperty.CropLeft, 5_000)]).instantiate(TitleId.new(1))?, options, 1_000_000)? >= plain + 200
+}
+
+test "title crop: a template keeps the four names, and an unknown one or a color is refused" {
+    let title = ct_title([(AnimationProperty.CropLeft, 1), (AnimationProperty.CropTop, 2), (AnimationProperty.CropRight, 3), (AnimationProperty.CropBottom, 4)])
+    let errors = validate_template_structure(title)
+    assert errors.is_empty()
+    let text = std.json.encode(title.animation)
+    for name in ["CropLeft", "CropTop", "CropRight", "CropBottom"] { assert text.contains("\"property\":\"${name}\"") }
+    assert std.json.decode<TitleAnimation>(text)? == title.animation
+    assert (try std.json.decode<TitleAnimation>(text.replace("CropTop", "CropMiddle"))).is_err()
+    title.animation.tracks = [AnimationTrack.new(ElementId.new(1), .CropLeft, [Keyframe.colored(0, COLOR_RED, .Linear)])]
+    assert validate_template_structure(title) == [ValidationError.AnimationKeyMismatch { element: ElementId.new(1), property: .CropLeft }].to_vec()
+}
