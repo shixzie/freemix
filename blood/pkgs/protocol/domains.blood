@@ -838,6 +838,46 @@ pub struct DisplayOutputStatus {
     pub state: WireDisplayOutputState,
 }
 
+/// What there is to say about the mode of a display. `Set` and `Found` go with a mode that is as wished, `Absent` to
+/// `Unrecorded` with one that is not. `Returned` and `Leftover` go with an output that takes the display as it is: an earlier
+/// show had left another mode there. The last four say why a display offers no other.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DisplayModeNote {
+    Set,
+    Found,
+    Absent,
+    Beside,
+    Refused,
+    Changed,
+    Held,
+    Unrecorded,
+    Returned,
+    Leftover,
+    Rotated,
+    Scaled,
+    Shared,
+    Fixed,
+}
+
+pub fn DisplayModeNote.token(note: DisplayModeNote) -> str {
+    match note {
+        .Set => "set",
+        .Found => "found",
+        .Absent => "absent",
+        .Beside => "beside",
+        .Refused => "refused",
+        .Changed => "changed",
+        .Held => "held",
+        .Unrecorded => "unrecorded",
+        .Returned => "returned",
+        .Leftover => "leftover",
+        .Rotated => "rotated",
+        .Scaled => "scaled",
+        .Shared => "shared",
+        .Fixed => "fixed",
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct DisplayInventoryEntry {
     pub id: str,
@@ -847,6 +887,8 @@ pub struct DisplayInventoryEntry {
     pub current_mode: DisplayMode,
     pub modes: Vec<DisplayMode>,
     pub hdr_capability: HdrState,
+    /// Why there is no other mode to choose.
+    @std.Json(omit_empty: true) pub mode_fixed: Option<DisplayModeNote> = .None,
 }
 
 @derive(Eq, Show, std.Json)

@@ -45,6 +45,10 @@ def seen(data, what):
     if kind == "one": return program(data, ONE, number)
     if kind == "left": return program(data, LEFT, number)
     if kind == "right": return number_of(block(data, 800, 0, 800, HEIGHT)) == number  # stretched
+    if kind == "small":  # the output fills a mode of 1024x576, and the desktop beside it is untouched
+        bare = open(os.environ["FM_WORK"] + "/bare", "rb").read()
+        beside = all(data[(y * WIDTH + 1024) * 4:(y + 1) * WIDTH * 4] == bare[(y * WIDTH + 1024) * 4:(y + 1) * WIDTH * 4] for y in range(HEIGHT))
+        return number_of(block(data, 0, 0, 1024, 576)) == number and beside
     if kind == "bare": return data == open(os.environ["FM_WORK"] + "/bare", "rb").read()
     raise SystemExit("what is " + what)
 

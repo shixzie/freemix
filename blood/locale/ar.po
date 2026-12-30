@@ -39318,3 +39318,142 @@ msgstr "انتهى تسجيل الدخول هذا. لم يُرسل شيء. سج�
 msgctxt "web.80c6e7caffee"
 msgid "Signed out"
 msgstr "انتهى تسجيل الدخول"
+msgctxt "cli.17fcd0a8c611"
+msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz)"
+msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz)"
+
+msgctxt "cli.9ed51be5b000"
+msgid "The display had this mode already; FreeMix did not set it"
+msgstr "كانت الشاشة في هذا الوضع أصلًا؛ ولم يضبطه FreeMix"
+
+msgctxt "cli.b2beb7f8757a"
+msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz; a show that ended without giving it back had left {left} at {was} Hz)"
+msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz)"
+
+msgctxt "cli.88e7e67e0e79"
+msgid "The chosen mode is not set: another program looks after this display"
+msgstr "لم يُضبط الوضع المختار: برنامج آخر يتولى هذه الشاشة"
+
+msgctxt "cli.5654230ca34e"
+msgid "The chosen mode is not set: the desktop keeps no note of the mode before it"
+msgstr "لم يُضبط الوضع المختار: لا يحتفظ سطح المكتب بملاحظة عن الوضع السابق"
+
+msgctxt "cli.a7e6bf69d942"
+msgid "The display has its own mode back: {size} at {rate} Hz; a show that ended without giving it back had left {left} at {was} Hz"
+msgstr "عادت الشاشة إلى وضعها: {size} عند {rate} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz"
+
+msgctxt "cli.5dea31ec9710"
+msgid "The display is still in the mode of a show that ended without giving its own back: {size} at {rate} Hz (its own is {before} at {old} Hz). INSTALL.md says how to put it back"
+msgstr "ما زالت الشاشة في وضع عرض انتهى دون إعادة وضعها: {size} عند {rate} Hz (وضعها هو {before} عند {old} Hz). يشرح INSTALL.md كيفية إعادته"
+
+msgctxt "cli.72f99c3176bd"
+msgid "The display has its own mode back"
+msgstr "عادت الشاشة إلى وضعها"
+
+msgctxt "cli.766d27ee9ec5"
+msgid "The display is still in the mode that an earlier show had left"
+msgstr "ما زالت الشاشة في الوضع الذي تركه عرض سابق"
+
+msgctxt "cli.b6db80ab4b06"
+msgid "The display does not offer the chosen mode"
+msgstr "لا توفر الشاشة الوضع المختار"
+
+msgctxt "cli.72340c79e1a5"
+msgid "The chosen mode is not set: it would overlap the display beside it"
+msgstr "لم يُضبط الوضع المختار: سيتداخل مع الشاشة المجاورة"
+
+msgctxt "cli.b5e6ce98b998"
+msgid "The desktop refused the chosen mode"
+msgstr "رفض سطح المكتب الوضع المختار"
+
+msgctxt "cli.e945a26eca74"
+msgid "The desktop changed the mode during the show; FreeMix leaves it"
+msgstr "غيّر سطح المكتب الوضع أثناء العرض؛ ويتركه FreeMix كما هو"
+
+msgctxt "cli.5ef63fc8fc0e"
+msgid "This display is rotated: FreeMix does not change its mode"
+msgstr "هذه الشاشة مدوّرة: لا يغيّر FreeMix وضعها"
+
+msgctxt "cli.919dd9196608"
+msgid "This display is scaled: FreeMix does not change its mode"
+msgstr "هذه الشاشة مغيّرة المقياس: لا يغيّر FreeMix وضعها"
+
+msgctxt "cli.104c3aa3897e"
+msgid "This display is a part or a mirror of another one: FreeMix does not change its mode"
+msgstr "هذه الشاشة جزء من شاشة أخرى أو نسخة عنها: لا يغيّر FreeMix وضعها"
+
+msgctxt "cli.d0fb40fb3b3a"
+msgid "FreeMix cannot change the mode of this display"
+msgstr "لا يستطيع FreeMix تغيير وضع هذه الشاشة"
+
+msgctxt "studio.17fcd0a8c611"
+msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz)"
+msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz)"
+
+msgctxt "studio.9ed51be5b000"
+msgid "The display had this mode already; FreeMix did not set it"
+msgstr "كانت الشاشة في هذا الوضع أصلًا؛ ولم يضبطه FreeMix"
+
+msgctxt "studio.b2beb7f8757a"
+msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz; a show that ended without giving it back had left {left} at {was} Hz)"
+msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz)"
+
+msgctxt "studio.88e7e67e0e79"
+msgid "The chosen mode is not set: another program looks after this display"
+msgstr "لم يُضبط الوضع المختار: برنامج آخر يتولى هذه الشاشة"
+
+msgctxt "studio.5654230ca34e"
+msgid "The chosen mode is not set: the desktop keeps no note of the mode before it"
+msgstr "لم يُضبط الوضع المختار: لا يحتفظ سطح المكتب بملاحظة عن الوضع السابق"
+
+msgctxt "studio.a7e6bf69d942"
+msgid "The display has its own mode back: {size} at {rate} Hz; a show that ended without giving it back had left {left} at {was} Hz"
+msgstr "عادت الشاشة إلى وضعها: {size} عند {rate} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz"
+
+msgctxt "studio.5dea31ec9710"
+msgid "The display is still in the mode of a show that ended without giving its own back: {size} at {rate} Hz (its own is {before} at {old} Hz). INSTALL.md says how to put it back"
+msgstr "ما زالت الشاشة في وضع عرض انتهى دون إعادة وضعها: {size} عند {rate} Hz (وضعها هو {before} عند {old} Hz). يشرح INSTALL.md كيفية إعادته"
+
+msgctxt "studio.72f99c3176bd"
+msgid "The display has its own mode back"
+msgstr "عادت الشاشة إلى وضعها"
+
+msgctxt "studio.766d27ee9ec5"
+msgid "The display is still in the mode that an earlier show had left"
+msgstr "ما زالت الشاشة في الوضع الذي تركه عرض سابق"
+
+msgctxt "studio.b6db80ab4b06"
+msgid "The display does not offer the chosen mode"
+msgstr "لا توفر الشاشة الوضع المختار"
+
+msgctxt "studio.72340c79e1a5"
+msgid "The chosen mode is not set: it would overlap the display beside it"
+msgstr "لم يُضبط الوضع المختار: سيتداخل مع الشاشة المجاورة"
+
+msgctxt "studio.b5e6ce98b998"
+msgid "The desktop refused the chosen mode"
+msgstr "رفض سطح المكتب الوضع المختار"
+
+msgctxt "studio.e945a26eca74"
+msgid "The desktop changed the mode during the show; FreeMix leaves it"
+msgstr "غيّر سطح المكتب الوضع أثناء العرض؛ ويتركه FreeMix كما هو"
+
+msgctxt "studio.5ef63fc8fc0e"
+msgid "This display is rotated: FreeMix does not change its mode"
+msgstr "هذه الشاشة مدوّرة: لا يغيّر FreeMix وضعها"
+
+msgctxt "studio.919dd9196608"
+msgid "This display is scaled: FreeMix does not change its mode"
+msgstr "هذه الشاشة مغيّرة المقياس: لا يغيّر FreeMix وضعها"
+
+msgctxt "studio.104c3aa3897e"
+msgid "This display is a part or a mirror of another one: FreeMix does not change its mode"
+msgstr "هذه الشاشة جزء من شاشة أخرى أو نسخة عنها: لا يغيّر FreeMix وضعها"
+
+msgctxt "studio.d0fb40fb3b3a"
+msgid "FreeMix cannot change the mode of this display"
+msgstr "لا يستطيع FreeMix تغيير وضع هذه الشاشة"
+
+msgctxt "studio.6460746f1472"
+msgid "Display mode set by FreeMix"
+msgstr "ضبط FreeMix وضع الشاشة"

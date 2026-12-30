@@ -162,7 +162,17 @@ priv fn display_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
         }
         return "${std.json.encode(list)}\n"
     }
-    "revision=${s.revision}\n${freemix.routing.displays_text(s.display_outputs, s.display_output_status)}"
+    "revision=${s.revision}\n${freemix.routing.displays_text(s.display_outputs, s.display_output_status)}${display_mode_sentences(s.display_output_status)}"
+}
+
+/// One sentence for each output about whose display's mode there is something to say, to stand under their rows. Two
+/// spaces end what is the same in every language.
+priv fn display_mode_sentences(signals: [freemix.protocol.DisplaySignalStatus]) -> str {
+    let out = ""
+    for row in signals {
+        if freemix.ui.display_mode_words(row) is .Some(said) { out.push("display ${row.slot.number()}  ${said.en}\n") }
+    }
+    out
 }
 
 /// Physical selectors are available from a local bundle or a correlated,

@@ -65,6 +65,8 @@ pub service Stage {
     /// Pictures that reached the screen since the start, on a system that confirms them. Elsewhere those that `paint`
     /// took are counted.
     fn landed(output: u64) -> Option<u64>
+    /// Every output was attached to the display that it fills, as the displays are now, or there is no output.
+    fn decided()
     /// Returns whether the operator pressed Escape.
     fn pump() -> bool
     fn end()
@@ -225,7 +227,8 @@ priv fn core_poll(mut c: Core, now: u64) -> PollReport needs { Stage, Projection
     if !c.tracker.is_empty() && now >= c.due {
         c.due = now.saturating_add(RECONCILE_MS)
         report.changes = reconcile(mut c)
-    }
+        if c.error.is_none() { Stage.decided() }
+    } else if c.tracker.is_empty() { Stage.decided() }
     for i in 0..c.slots.len() {
         if c.slots[i].attached && c.slots[i].projection.is_some() { paint_projection(mut c, i) }
     }

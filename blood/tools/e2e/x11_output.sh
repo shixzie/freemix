@@ -9,7 +9,7 @@
 command -v Xvfb >/dev/null 2>&1 || lacks "Xvfb"
 command -v xrandr >/dev/null 2>&1 || lacks "xrandr"
 /usr/bin/python3 -c 'import Xlib.ext.xfixes' 2>/dev/null || lacks "python3-xlib"
-need curl python3 ps ffmpeg
+need curl python3 ps ffmpeg xprop
 need_binary freemixd
 need_binary freemix-cli
 unset WAYLAND_DISPLAY DISPLAY XAUTHORITY
@@ -103,6 +103,64 @@ ends "one display"
 shows "the desktop is not as it was" 5 bare
 see cursor 800 300 seen || fail "this script cannot see a pointer"
 pass "one display: the desktop and its pointer are back after the show"
+
+# ---- The mode of the display: Xvfb takes a smaller one.
+x xrandr --newmode fm50 36 1024 1040 1100 1200 576 577 580 600 && x xrandr --addmode screen fm50 || fail "Xvfb does not take another mode"
+mode_now() { x xrandr | awk '/\*/ { print $1; exit }'; }
+turned() { n=0; until [ "$(mode_now)" = "$2" ]; do n=$((n + 1)); [ $n -lt 50 ] || fail "$1: the display has $(mode_now)"; sleep 0.1; done; }
+# 800x450 at 25 Hz: what another show wants.
+x xrandr --newmode fm25 12.5 800 816 880 1000 450 451 455 500 && x xrandr --addmode screen fm25 || fail "Xvfb does not take a second mode"
+noted() { x xprop -root | grep -q "^_FREEMIX_MODE:"; }
+OWN=$(mode_now)
+[ -n "$OWN" ] && [ "$OWN" != fm50 ] || fail "the mode of the bare screen"
+rm -rf "$BUNDLE"
+seated --display-output display=index:0,source=program,mode=1024x576@50
+until_display "the mode of the output" 1 "r['mode'] == '1024x576@50000' and r['mode_note'] == 'set' and r['mode_before'].startswith('1600x600@') and not r['mode_fallback']"
+turned "the output has its mode" fm50
+noted || fail "the display's own mode is not written down on the server"
+bus preview 2; bus cut; bus preview 3
+shows "Program does not fill the smaller mode" 10 small:2
+grep -q "mode set to 1024x576 at 50 Hz, was 1600x600" "$LOG" || fail "the old mode is not in the log"
+FREEMIX_CONTROL_TOKEN="$VIEWER" "$FM_BIN/freemix-cli" remote "$CONTROL" display list >"$FM_WORK/list" || fail "display list"
+grep -q "Display mode set by FreeMix: 1024x576 at 50 Hz (was 1600x600" "$FM_WORK/list" || { cat "$FM_WORK/list" >&2; fail "the command line does not say who set the mode"; }
+ends "an exact mode"
+turned "after the show" "$OWN"
+shows "the desktop is not as it was after a mode" 5 bare
+! noted || fail "the note outlives the mode"
+pass "an exact mode is set for the show, the row and the log name the old one, and it comes back"
+seated --display-output display=index:0,source=program,mode=1024x576@50
+turned "the second show" fm50
+x xrandr --output screen --mode "$OWN" || fail "the desktop cannot change the mode"
+until_display "a mode that the desktop changed" 1 "r['mode_note'] == 'changed' and r['mode_fallback']"
+sleep 3; [ "$(mode_now)" = "$OWN" ] || fail "the daemon fights over the mode"
+ends "a changed mode"
+turned "a changed mode after the show" "$OWN"
+pass "a mode that the desktop changes during the show stays, and the row says so"
+for next in 1024x576@50 800x450@25; do
+    seated --display-output display=index:0,source=program,mode=1024x576@50
+    turned "the show that crashes" fm50
+    kill -KILL "$DAEMON"; wait "$DAEMON" 2>/dev/null || true; DAEMON=""
+    [ "$(mode_now)" = fm50 ] && noted || fail "a killed daemon leaves its mode and the note"
+    seated --display-output display=index:0,source=program,mode=$next
+    until_display "after a crash, $next" 1 "r['mode'] == '${next}000' and r['mode_note'] == 'set' and r['mode_before'].startswith('1600x600@') and r['mode_left'] == '1024x576@50000' and not r['mode_fallback']"
+    ends "the show after a crash, $next"
+    turned "the show after a crash, $next" "$OWN"
+    ! noted || fail "the note outlives the mode after a crash"
+done
+pass "after a crash the next show names the display's own mode, whatever it wants itself, and gives it back"
+for wish in "--display-output display=index:0,source=program" --display-presenter; do
+    seated --display-output display=index:0,source=program,mode=1024x576@50
+    turned "the show that crashes" fm50
+    kill -KILL "$DAEMON"; wait "$DAEMON" 2>/dev/null || true; DAEMON=""
+    seated $wish
+    turned "after a crash, $wish" "$OWN"
+    grep -q "given back 1600x600; a show that ended without giving it back had left 1024x576 at 50 Hz" "$LOG" || fail "after a crash, $wish: the log does not say what was given back"
+    [ "$wish" = --display-presenter ] || until_display "after a crash, $wish" 1 "r['mode'].startswith('1600x600@') and r['mode_note'] == 'returned' and r['mode_left'] == '1024x576@50000' and not r['mode_fallback']"
+    n=0; while noted; do n=$((n + 1)); [ $n -lt 50 ] || fail "after a crash, $wish: the note stays"; sleep 0.1; done
+    ends "after a crash, $wish"
+    turned "after a crash and a show, $wish" "$OWN"
+done
+pass "after a crash a start gives the display its own mode back, though no output wants a mode there"
 
 # ---- Two displays.
 two_monitors

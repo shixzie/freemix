@@ -87,3 +87,34 @@ test "display wire edits check selectors, source bounds, private inventory and s
     c.mode = .Exact(DisplayMode { width: 16385, ..mode })
     assert !c.is_valid()
 }
+
+test "display modes on the wire: a row and an inventory say why, an older text without it is read, and a bad mode is refused" {
+    let mode = DisplayMode { width: 1920, height: 1080, refresh_millihertz: 50000 }
+    let plain = DisplaySignalStatus { slot: .Primary, source: .Program, signal: .Active { mode, mode_fallback: false, hdr: .Sdr, live: true } }
+    let old = std.json.encode(plain)
+    assert !old.contains("mode_note") && !old.contains("mode_before") && !old.contains("mode_left")
+    assert std.json.decode<DisplaySignalStatus>(old)? == plain
+    let row = DisplaySignalStatus { mode_note: .Some(.Set), mode_before: .Some(DisplayMode { width: 3840, height: 2160, ..mode }), ..plain }
+    let message = ServerMessage.DisplayOutputStatus(DisplayStatusMessage { server: test_server(), sequence: 7, slots: [row] })
+    let line = encode_server_line(message)?
+    assert decode_server_line(line)? == message && line.contains("\"mode_note\":\"Set\"") && line.contains("\"mode_before\":{\"width\":3840")
+    row.mode_left = .Some(mode)
+    validate_display_signals([row])?
+    assert std.json.decode<DisplaySignalStatus>(std.json.encode(row))? == row
+    for note in [DisplayModeNote.Returned, .Leftover] {
+        row.mode_note = .Some(note)
+        assert std.json.decode<DisplaySignalStatus>(std.json.encode(row))? == row
+    }
+    row.mode_left = .Some(DisplayMode { width: 0, ..mode })
+    assert (try validate_display_signals([row])).is_err()
+    row.mode_left = .None
+    row.mode_before = .Some(DisplayMode { width: 0, ..mode })
+    assert (try validate_display_signals([row])).is_err()
+    let screen = DisplayInventoryEntry { id: "a", name: "A", x: 0, y: 0, current_mode: mode, modes: [mode], hdr_capability: .Sdr }
+    assert !std.json.encode(screen).contains("mode_fixed")
+    screen.mode_fixed = .Some(.Rotated)
+    let inventory = ServerMessage.DisplayInventory(DisplayInventoryMessage {
+        request_id: "r", inventory: DisplayInventory { presenter: true, error: .None, displays: [screen] } })
+    let told = encode_server_line(inventory)?
+    assert decode_server_line(told)? == inventory && told.contains("\"mode_fixed\":\"Rotated\"")
+}

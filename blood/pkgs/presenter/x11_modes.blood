@@ -1,0 +1,463 @@
+namespace freemix.presenter
+
+// The modes of the displays on an X11 server. A mode is set once, when an output takes its display or its wish changes, and
+// the old one comes back when the output leaves. Nobody is fought over it: a mode that somebody else sets stays.
+//
+// The server does not undo a mode when a client ends, so the mode before is written down on the server itself before it is
+// changed, and the note is taken away when the display has its own mode again: see `pkgs/io/x11_record.blood`. A new
+// connection and the next daemon after a crash read it there. Where it cannot be written, no mode is set. What a crash has left
+// is given back at the start, before an output opens, whether or not an output of the new show wants that display.
+
+/// So long an output may be without its display, as with a loose cable or two outputs that change places, before the display
+/// gets its own mode back.
+priv const X11_LINGER_NS: u64 = 2_000_000_000
+/// At the end of the show the old modes are waited for, but not longer.
+priv const X11_LEAVE_NS: u64 = 3_000_000_000
+/// A server stands still while a monitor changes its mode.
+priv const X11_TURN_NS: u64 = 15_000_000_000
+/// A display that goes so soon after its mode was set went because of it.
+priv const X11_DROP_NS: u64 = 10_000_000_000
+/// So long the row of an output says that its display got its own mode back at the start.
+priv const X11_GIVEN_NS: u64 = 60_000_000_000
+/// How often a mode is asked for if the server has news about the monitors each time.
+priv const X11_TRIES: u64 = 3
+
+/// What an earlier show had left on a display, and becomes of it at the start of this one.
+@derive(Copy, Eq, Show)
+priv enum X11Gift {
+    No
+    /// Its own mode is to be given back.
+    Owed
+    /// It has it again, and `given` says since when.
+    Given
+    /// The mode that was left stands there still: the server refused the own one, or the desktop has taken it away again.
+    /// Once is enough, so nobody asks a second time. The record stays, for the next start.
+    Kept
+}
+
+@derive(Copy, Eq, Show)
+priv struct X11Given { own: freemix.io.DisplayMode, left: freemix.io.DisplayMode, at: u64 }
+
+/// One display that an output wants, or has changed, or that an earlier show has left changed.
+priv struct X11Hold {
+    id: freemix.io.DisplayId
+    name: str
+    /// The wish that has its answer: a mode, or a reason in `note`.
+    asked: Option<freemix.io.DisplayMode> = .None
+    note: Option<freemix.io.DisplayModeNote> = .None
+    /// What FreeMix has set, as long as it holds, and how it was before.
+    mode: Option<freemix.io.DisplayMode> = .None
+    before: Option<freemix.io.DisplayMode> = .None
+    code: u32 = 0
+    room: Option<freemix.io.X11Room> = .None
+    /// The mode that an earlier show had left, if `before` was found on the server.
+    left: Option<freemix.io.DisplayMode> = .None
+    /// When `mode` was set.
+    set_at: u64 = 0
+    /// The way back was refused: not asked for again before the next wish.
+    stuck: bool = false
+    /// On its way, and what the display had when it was asked for.
+    trying: Option<freemix.io.DisplayMode> = .None
+    had: Option<freemix.io.DisplayMode> = .None
+    had_code: u32 = 0
+    tries: u64 = 0
+    /// Since when no output wants the display. 0 while one does.
+    idle: u64 = 0
+    /// It was not listed, or this is a new connection.
+    away: bool = false
+    /// It went when its mode was set.
+    dropped: bool = false
+    /// The record on the server was asked for on this connection, and its answer was used.
+    opened: bool = false
+    read: bool = false
+    /// Another program had the display, and was looked for once more.
+    looked: bool = false
+    /// An output wants a mode here, or did when the display was last seen.
+    wished: bool = true
+    gift: X11Gift = .No
+    given: Option<X11Given> = .None
+}
+
+/// On a new connection nothing is on its way, and it may be another server.
+priv fn x11_reopen(mut holds: Vec<X11Hold>) {
+    for i in 0..holds.len() {
+        holds[i].away = true
+        holds[i].opened = false
+        holds[i].read = false
+        holds[i].looked = false
+        // The connection ended while the display was given its own mode.
+        if holds[i].gift == .Owed && holds[i].trying.is_some() { holds[i].stuck = true }
+    }
+}
+
+/// Something has to be put back, on a display that is there.
+priv fn x11_owes(holds: [X11Hold]) -> bool { holds.any { h => !h.away && !h.stuck && (h.before.is_some() || h.trying.is_some()) } }
+
+/// The displays with what there is to say about their modes. `left` is what an earlier show has written down, as long as
+/// nobody has done anything about it.
+priv fn x11_told(displays: [freemix.io.DisplayInfo], holds: [X11Hold], left: [(freemix.io.DisplayId, freemix.io.X11Record)])
+    -> Vec<freemix.io.DisplayInfo> {
+    let out: Vec<freemix.io.DisplayInfo> = displays.to_vec()
+    for i in 0..out.len() {
+        for h in holds {
+            if h.id != out[i].id || out[i].note.is_some() { continue }
+            out[i].note = h.note
+            out[i].before = h.before
+            out[i].left = h.left
+            if h.note.is_some() { continue }
+            if h.gift == .Kept { out[i].note = .Some(.Leftover) }
+            if h.gift == .Given && h.given is .Some(g) { out[i].note = .Some(.Returned); out[i].left = .Some(g.left) }
+        }
+        for (id, record) in left {
+            if id != out[i].id || !record.stands(out[i].current_mode) { continue }
+            out[i].before = .Some(record.own)
+            out[i].left = .Some(out[i].current_mode)
+        }
+    }
+    out
+}
+
+/// Looks at what became of the modes and asks for the next one, one at a time. `targets` are the displays of the outputs and
+/// `wishes` their modes. True if there is something new to tell.
+priv fn x11_modes(mut c: freemix.io.X11Display, mut holds: Vec<X11Hold>, targets: [Option<freemix.io.DisplayId>], wishes: [Option<freemix.io.DisplayMode>],
+    now: u64, leaving: bool) -> bool needs { std.sys.Stdio } {
+    if !c.settled() { return false }
+    let result = c.switched.take()
+    for d in c.displays {
+        for i in 0..2 {
+            if targets[i] == .Some(d.id.clone()) && wishes[i].is_some() && !(holds.any { h => h.id == d.id }) {
+                holds.push(X11Hold { id: d.id.clone(), name: d.name.clone() })
+            }
+        }
+    }
+    let fresh = false
+    for k in 0..holds.len() {
+        let here: Option<freemix.io.DisplayMode> = .None
+        for d in c.displays { if d.id == holds[k].id { here = .Some(d.current_mode) } }
+        let own: Option<freemix.io.X11Switched> = if result is .Some(r) && r.id == holds[k].id { .Some(r.clone()) } else { .None }
+        let .Some(has) = here else {
+            hold_gone(mut holds[k], own, now)
+            continue
+        }
+        if !holds[k].opened {
+            // The record on the server comes first: what an earlier show has left there, and whether another program has it.
+            if c.settled() { holds[k].opened = true; c.open_record(holds[k].id) }
+            continue
+        }
+        let (old, gift) = (holds[k].note, holds[k].gift)
+        if holds[k].read { hold_review(mut holds[k], has, own, now) }
+        else {
+            holds[k].read = true
+            hold_adopt(mut holds[k], has, c.holder(holds[k].id), c.record(holds[k].id), now)
+        }
+        let taken = false
+        let wish: Option<freemix.io.DisplayMode> = .None
+        for i in 0..2 { if targets[i] == .Some(holds[k].id.clone()) { taken = true; wish = wishes[i] } }
+        holds[k].wished = wish.is_some()
+        holds[k].idle = if taken { 0 } else if holds[k].idle == 0 { now } else { holds[k].idle }
+        let over = taken || leaving || now >= holds[k].idle + X11_LINGER_NS
+        if c.settled() { hold_wish(mut holds[k], mut c, has, wish, over) }
+        hold_gift(mut holds[k], has, now)
+        if c.settled() { hold_write(holds[k], mut c) }
+        if holds[k].note != old || holds[k].gift != gift { fresh = true }
+    }
+    // One that was let go and owes nothing.
+    for h in holds { if h.done() { c.release_record(h.id) } }
+    holds = holds.filter { h => !h.done() }
+    fresh
+}
+
+priv fn X11Hold.done(h: X11Hold) -> bool {
+    !h.wished && h.asked.is_none() && h.before.is_none() && h.trying.is_none() && (h.gift == .No || h.gift == .Kept)
+}
+
+// What became of a mode that an earlier show had left. After the first look nothing is owed any more if the record is gone, or
+// another program has the display.
+priv fn hold_gift(mut h: X11Hold, has: freemix.io.DisplayMode, now: u64) needs { std.sys.Stdio } {
+    match h.gift {
+        .No => (),
+        .Owed => if h.stuck && h.before is .Some(own) { hold_keep(mut h, own, has) } else if h.before.is_none() && h.trying.is_none() { h.gift = .No },
+        .Given => {
+            let .Some(g) = h.given else { h.gift = .No; return }
+            if now >= g.at + X11_GIVEN_NS || has != g.own && has != g.left { h.gift = .No; return }
+            if has == g.own { return }
+            // The desktop has taken it away again. The next start may try once more, so it is written down again.
+            h.mode = .Some(g.left)
+            h.before = .Some(g.own)
+            h.left = .Some(g.left)
+            h.stuck = true
+            hold_keep(mut h, g.own, g.left)
+        },
+        .Kept => if h.before.is_none() { h.gift = .No },
+    }
+}
+
+priv fn hold_keep(mut h: X11Hold, own: freemix.io.DisplayMode, left: freemix.io.DisplayMode) needs { std.sys.Stdio } {
+    h.gift = .Kept
+    std.sys.Stdio.eprintln("freemixd: display ${h.name} is still in the mode ${left.words()}, which a show that ended without giving it back had left; its own is ${own.words()}. INSTALL.md says how to put it back with xrandr")
+}
+
+// The display is not listed. One that goes when its mode is set, as some televisions do, comes back with the mode that the
+// desktop gives it, and would go again with the next one.
+priv fn hold_gone(mut h: X11Hold, own: Option<freemix.io.X11Switched>, now: u64) needs { std.sys.Stdio } {
+    if h.trying is .Some(want) && own is .Some(r) {
+        h.trying = .None
+        if r.result == .Done { hold_set(mut h, want, r.room, now) } else { h.note = .Some(.Refused) }
+    }
+    if h.away { return }
+    h.away = true
+    h.dropped = h.mode.is_some() && now < h.set_at + X11_DROP_NS
+}
+
+// The first look at a display on this connection. What is written down on the server decides.
+priv fn hold_adopt(mut h: X11Hold, has: freemix.io.DisplayMode, holder: freemix.io.X11Holder, record: Option<freemix.io.X11Record>, now: u64)
+    needs { std.sys.Stdio } {
+    let trying = h.trying.take()
+    let known = h.before.is_some() || trying.is_some()
+    h.away = false
+    h.dropped = false
+    if record is .Some(r) && (r.set == has || r.held == .Some(has)) {
+        h.mode = .Some(has)
+        h.before = .Some(r.own)
+        h.code = r.code
+        h.room = r.room
+        if !known {
+            h.left = .Some(has)
+            // A mode that is given back at once has its line when that is done.
+            if h.gift == .No {
+                std.sys.Stdio.eprintln("freemixd: display ${h.name}: a show that ended without giving it back had left the mode ${has.words()}; the display's own is ${r.own.words()}")
+            }
+        }
+        if trying is .Some(want) && want != r.own {
+            if want == has { h.asked = .None; std.sys.Stdio.eprintln("freemixd: display ${h.name}: mode set to ${want.words()}, was ${r.own.words()}") }
+            else { hold_cut(mut h, want) }
+        }
+        return
+    }
+    // Nothing can be read: what this show knows still stands, as long as the display does.
+    if holder == .Failed && h.mode == .Some(has) && trying.is_none() { return }
+    if holder == .Other {
+        h.asked = .None
+        h.note = .None
+        hold_forget(mut h)
+        return
+    }
+    if trying is .Some(want) {
+        // It was given back all the same.
+        if h.gift == .Owed && want == has { hold_set(mut h, want, .None, now); return }
+        if h.before != .Some(want) {
+            if want == has { h.asked = .None } else { hold_cut(mut h, want) }
+        }
+        hold_forget(mut h)
+        return
+    }
+    if h.mode is .Some(set) {
+        if record.is_some() || now < h.set_at + X11_DROP_NS {
+            // The same server, or one that ended when the mode was set.
+            if set != has { hold_changed(mut h, set, has); return }
+        }
+        // Another server, where nothing was asked for yet.
+        h.asked = .None
+        h.note = .None
+        hold_forget(mut h)
+        return
+    }
+    // A wish that has its answer keeps it over a new connection.
+    if h.note == .Some(.Found) && h.asked != .Some(has) { h.note = .Some(.Changed) }
+}
+
+// Once is enough for a mode that ends the connection.
+priv fn hold_cut(mut h: X11Hold, want: freemix.io.DisplayMode) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("freemixd: display ${h.name}: the connection to the X11 server ended while the mode ${want.words()} was set; it is not asked for again")
+    h.asked = .Some(want)
+    h.note = .Some(.Refused)
+}
+
+// What became of the last question, and whether the mode is still the one that FreeMix has set. `has` was read after it.
+priv fn hold_review(mut h: X11Hold, has: freemix.io.DisplayMode, own: Option<freemix.io.X11Switched>, now: u64) needs { std.sys.Stdio } {
+    if h.trying is .Some(want) && own is .Some(r) {
+        h.trying = .None
+        if r.result == .Done { hold_set(mut h, want, r.room, now) } else { hold_refused(mut h, has, want, r.result == .Stale) }
+    }
+    if h.away {
+        h.away = false
+        let kept = h.mode == .Some(has) || h.mode.is_some() && h.dropped || h.note == .Some(.Changed) || h.note == .Some(.Refused)
+        if !kept {
+            // It was unplugged and plugged in again, and got what the desktop thinks right: a new start.
+            h.asked = .None
+            h.note = .None
+            hold_forget(mut h)
+        }
+    }
+    if h.mode is .Some(set) && set != has { hold_changed(mut h, set, has) }
+    if h.note == .Some(.Found) && h.asked != .Some(has) { h.note = .Some(.Changed) }
+}
+
+priv fn hold_changed(mut h: X11Hold, set: freemix.io.DisplayMode, has: freemix.io.DisplayMode) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("freemixd: display ${h.name}: the desktop changed the mode from ${set.words()} to ${has.words()}; FreeMix leaves it")
+    h.note = .Some(.Changed)
+    hold_forget(mut h)
+}
+
+priv fn hold_forget(mut h: X11Hold) {
+    h.mode = .None
+    h.before = .None
+    h.left = .None
+    h.room = .None
+    h.stuck = false
+}
+
+priv fn hold_set(mut h: X11Hold, want: freemix.io.DisplayMode, room: Option<freemix.io.X11Room>, now: u64) needs { std.sys.Stdio } {
+    let old = h.had ?? want
+    h.tries = 0
+    h.stuck = false
+    if h.before == .Some(want) {
+        if h.gift == .Owed {
+            let left = h.left ?? old
+            std.sys.Stdio.eprintln("freemixd: display ${h.name}: given back ${want.words()}; a show that ended without giving it back had left ${left.words()}")
+            h.gift = .Given
+            h.given = .Some(X11Given { own: want, left, at: now })
+        } else { std.sys.Stdio.eprintln("freemixd: display ${h.name}: mode set back to ${want.words()}") }
+        hold_forget(mut h)
+        return
+    }
+    let own = if h.before is .Some(first) && first != old { "; the display's own is ${first.words()}" } else { "" }
+    std.sys.Stdio.eprintln("freemixd: display ${h.name}: mode set to ${want.words()}, was ${old.words()}${own}")
+    if h.before.is_none() {
+        h.before = .Some(old)
+        h.code = h.had_code
+    }
+    // The desktop as it was before the first of several modes.
+    if room is .Some(r) { h.room = .Some(freemix.io.X11Room { from: if h.room is .Some(first) { first.from } else { r.from }, to: r.to }) }
+    h.mode = .Some(want)
+    h.set_at = now
+    h.note = .Some(.Set)
+}
+
+priv fn hold_refused(mut h: X11Hold, has: freemix.io.DisplayMode, want: freemix.io.DisplayMode, stale: bool) needs { std.sys.Stdio } {
+    if stale && h.tries < X11_TRIES {
+        h.tries += 1
+        // For the way back the question is asked again by itself.
+        if h.asked == .Some(want) { h.asked = .None }
+        return
+    }
+    h.tries = 0
+    std.sys.Stdio.eprintln("freemixd: display ${h.name}: the X11 server refused the mode ${want.words()}; it stays at ${has.words()}")
+    // What is written down stays, for the end of the show or the next one.
+    if h.before == .Some(want) { h.stuck = true }
+    if h.asked == .Some(want) { h.note = .Some(.Refused) }
+}
+
+// Asks for what the output wants, or, once that is `over`, for the way back.
+priv fn hold_wish(mut h: X11Hold, mut c: freemix.io.X11Display, has: freemix.io.DisplayMode, wish: Option<freemix.io.DisplayMode>, over: bool)
+    needs { std.sys.Stdio } {
+    if wish is .Some(want) {
+        if h.asked != wish {
+            h.note = .None
+            // From here on it is the wish that counts, and the way back is asked for again after it.
+            if h.gift == .Kept { h.stuck = false }
+            h.gift = .No
+            if want == has {
+                h.asked = wish
+                h.note = if h.mode.is_some() { .Some(.Set) } else { .Some(.Found) }
+                return
+            }
+            if c.holder(h.id) == .Other {
+                // It may have left the display since. One look for each time that somebody asks.
+                if !h.looked { h.looked = true; h.opened = false; h.read = false; return }
+                h.looked = false
+                h.asked = wish
+                h.note = .Some(.Held)
+                std.sys.Stdio.eprintln("freemixd: display ${h.name}: the mode ${want.words()} is not set, because another program, such as a second freemixd, looks after this display")
+                return
+            }
+            h.looked = false
+            h.asked = wish
+            hold_ask(mut h, mut c, has, want)
+            return
+        }
+        // A new wish that cannot be: not the mode of the old one either.
+        let failed = h.note is .Some(n) && n != .Set && n != .Found
+        if !failed { return }
+    } else {
+        if !over { return }
+        h.asked = .None
+        h.note = .None
+    }
+    if h.before is .Some(old) && !h.stuck { hold_ask(mut h, mut c, has, old) }
+}
+
+// The display's own mode may be the wish too, and is the way back all the same.
+priv fn hold_ask(mut h: X11Hold, mut c: freemix.io.X11Display, has: freemix.io.DisplayMode, want: freemix.io.DisplayMode) needs { std.sys.Stdio } {
+    let back = h.before == .Some(want)
+    let had_code = c.code(h.id)
+    let why = c.stops(h.id, want, if back { h.code } else { 0 })
+    if why.is_none() && !back {
+        // Written down before the mode is set, so that a crash leaves nothing that nobody can give back.
+        let paper = freemix.io.X11Record { set: want, held: h.mode, own: h.before ?? has, code: if h.before.is_some() { h.code } else { had_code }, room: h.room }
+        if c.holder(h.id) != .Ours { why = .Some(.Unrecorded) }
+        else if c.record(h.id) != .Some(paper) {
+            c.write_record(h.id, .Some(paper))
+            // Asked again once it stands there.
+            h.asked = .None
+            return
+        }
+    }
+    if why.is_none() {
+        why = c.turn(h.id, want, if back { h.code } else { 0 }, if back { h.room } else { .None })
+        if why.is_none() {
+            h.trying = .Some(want)
+            h.had = .Some(has)
+            h.had_code = had_code
+            return
+        }
+    }
+    let words = match why {
+        .Some(.Beside) => "it would overlap the display beside it",
+        .Some(.Unrecorded) => "the X11 server does not keep a note of the mode before it",
+        _ => "the display does not offer it",
+    }
+    std.sys.Stdio.eprintln("freemixd: display ${h.name}: the mode ${want.words()} is not set, because ${words}; it stays at ${has.words()}")
+    if back { h.stuck = true }
+    if h.asked == .Some(want) { h.note = why }
+}
+
+// What is written down follows what is so: the mode that was set, or nothing once the display has its own mode, or one that
+// somebody else has set.
+priv fn hold_write(h: X11Hold, mut c: freemix.io.X11Display) {
+    if h.trying.is_some() || c.holder(h.id) != .Ours { return }
+    let paper: Option<freemix.io.X11Record> = if h.mode is .Some(set) && h.before is .Some(own) {
+        .Some(freemix.io.X11Record { set, own, code: h.code, room: h.room })
+    } else { .None }
+    if c.record(h.id) != paper { c.write_record(h.id, paper) }
+}
+
+/// The show is over: every display gets its mode back, if the server answers in time.
+priv fn x11_leave(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], mut tale: X11Tale)
+    needs { X11Desk, freemix.devices.PipewireSys, std.sys.Clock, std.sys.Stdio } fails { X11Trouble } {
+    let nobody: [Option<freemix.io.DisplayId>; 2] = [.None, .None]
+    let nothing: [Option<freemix.io.DisplayMode>; 2] = [.None, .None]
+    let until = std.sys.Clock.now() + X11_LEAVE_NS
+    // Once more, also where it was refused during the show. Not what an earlier show had left: that had its one try.
+    for i in 0..tale.holds.len() { if tale.holds[i].gift == .No { tale.holds[i].stuck = false } }
+    while c.stage == .Ready && (x11_owes(tale.holds) || c.keeping()) {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let _ = x11_modes(mut c, mut tale.holds, nobody, nothing, now, true)
+        let _ = x11_send(port, mut c)?
+        let rows = [freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, 50) catch { _ => fail X11Trouble.Broken }
+        if rows[0].readable || rows[0].closed { x11_hear(port, mut c, mut hands, mut tale, now)? }
+    }
+}
+
+/// What could not be put back, for whoever wonders about the desktop.
+priv fn x11_say_left(holds: [X11Hold]) needs { std.sys.Stdio } {
+    for h in holds {
+        // That was said at the start.
+        if h.gift == .Kept { continue }
+        if h.mode is .Some(set) && h.before is .Some(old) {
+            std.sys.Stdio.eprintln("freemixd: display ${h.name} keeps the mode ${set.words()} of the show; its own is ${old.words()}. The next daemon that uses the displays of this desktop gives it back")
+        }
+    }
+}

@@ -691,3 +691,350 @@ test "hostile: 6000 damaged servers of a display output end the connection or li
     }
     hz_done(m, 200, 6_000)
 }
+
+/// A monitor of the tests about modes: its CRTC is 0x40 and its place, its output 0x60 and its place.
+priv struct XdtScreen { x: u32, width: u32, height: u32, mode: u32, offers: Vec<u32> = [], turned: u16 = 1, outputs: u16 = 1, scaled: u32 = 0, own: u32 = 0 }
+
+/// 1: 1920x1080 at 60. 2: the same at 59.94. 3: 1280x720 at 50. 4: 3840x2160 at 30. 5: like 1, interlaced. 6: like 3, with
+/// every line twice. 7: a mode without a clock.
+priv fn xdt_table() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for (code, w, h, clock, flags) in [(1u32, 1920u32, 1080u32, 148_500_000u32, 0u32), (2, 1920, 1080, 148_351_648, 0), (3, 1280, 720, 74_250_000, 0),
+        (4, 3840, 2160, 297_000_000, 0), (5, 1920, 1080, 74_250_000, 0x10), (6, 1280, 720, 148_500_000, 0x20), (7, 800, 600, 0, 0)] {
+        let (across, down) = match code { 3 | 6 => (1980u32, 750u32), 4 => (4400, 2250), _ => (2200, 1125) }
+        for word in [code, h << 16 | w, clock, 0, across, 0, down, flags] { data.push_u32_le(word) }
+    }
+    data
+}
+
+/// The server tells of a change and answers every question. Its configuration has the time 9.
+priv fn xdt_screens(mut c: X11Display, rows: [XdtScreen]) fails { X11Fault } {
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.advance()?
+    xdt_answer_screens(mut c, rows, [])?
+}
+
+/// `tiles` are the places of those whose output is one part of a monitor.
+priv fn xdt_answer_screens(mut c: X11Display, rows: [XdtScreen], tiles: [u64]) fails { X11Fault } {
+    let data: Vec<u8> = []
+    for i in 0..rows.len() {
+        for word in [300 + i.to_u32(), 1u32 << 16, rows[i].x, rows[i].height << 16 | rows[i].width, 600, 340, 0x60 + i.to_u32()] { data.push_u32_le(word) }
+    }
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [6, rows.len().to_u32(), 0], data))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [6, 9, 0, 7], xdt_table()))
+    c.advance()?
+    while !c.asked.is_empty() {
+        let (sequence, ask) = (c.asked[0].0, c.asked[0].1)
+        match ask {
+            .Name(i) => c.inbox.push_bytes(x11t_reply(0, sequence, [4], [('D'), 'P', '-', ('1') + i.to_u8()])),
+            .Output(i) => {
+                // The numbers of one CRTC stand before those of the modes.
+                let more: Vec<u8> = []
+                for word in [0u32, 0x40 + i.to_u32()] { more.push_u32_le(word) }
+                for code in rows[i].offers { more.push_u32_le(code) }
+                c.inbox.push_bytes(x11t_reply(0, sequence, [9, 0x40 + i.to_u32(), 0, 0, 1u32 << 16, rows[i].offers.len().to_u32()], more))
+            },
+            .Mode(i) => {
+                let s = rows[i]
+                let width = if s.scaled > 0 { s.scaled } else { s.width }
+                let place = if s.own > 0 { s.own } else { s.x }
+                c.inbox.push_bytes(x11t_reply(0, sequence, [9, place, s.height << 16 | width, s.mode, s.turned.to_u32(), s.outputs.to_u32()], []))
+            },
+            .Tile(i) if tiles.contains(i) => {
+                let group: Vec<u8> = []
+                for word in [1u32, 1, 2, 1, 1, 0, 1920, 1080] { group.push_u32_le(word) }
+                c.inbox.push_bytes(x11t_reply(32, sequence, [19, 0, 8], group))
+            },
+            _ => c.inbox.push_bytes(x11t_reply(0, sequence, [], [])),
+        }
+        c.advance()?
+    }
+}
+
+priv fn xdt_first() -> XdtScreen { XdtScreen { x: 0, width: 1920, height: 1080, mode: 1, offers: [1, 2, 3, 4, 5, 6, 7, 2, 99] } }
+
+priv fn xdt_dp(i: u64) -> DisplayId { DisplayId { value: "x11:DP-${i + 1}" } }
+
+test "x11 modes: a display offers its own modes once, and only those that a mode's name can tell apart" {
+    let c = xdt_ready(true)?
+    xdt_screens(mut c, [xdt_first(), XdtScreen { x: 1920, width: 1280, height: 720, mode: 3, offers: [3, 1] }])?
+    let (hd, slow, small, large) = (DisplayMode.new(1920, 1080, 60_000), DisplayMode.new(1920, 1080, 59_940), DisplayMode.new(1280, 720, 50_000), DisplayMode.new(3840, 2160, 30_000))
+    assert c.displays[0].modes == [hd, slow, small, large].to_vec() && c.displays[0].current_mode == hd
+    assert c.displays[1].modes == [small, hd].to_vec() && c.displays[1].sets_modes && c.displays[1].fixed().is_none()
+    // An interlaced one that is set already is listed, as it is what the display has.
+    xdt_screens(mut c, [XdtScreen { mode: 5, offers: [3, 5], ..xdt_first() }])?
+    assert c.displays[0].modes == [hd, small].to_vec()
+}
+
+test "x11 modes: a display that is turned, scaled, shared or without a CRTC offers its own mode only and says why" {
+    let c = xdt_ready(true)?
+    let one = xdt_first()
+    for (screen, why) in [(XdtScreen { turned: 2, ..one.clone() }, DisplayModeNote.Rotated), (XdtScreen { turned: 17, ..one.clone() }, .Rotated),
+        (XdtScreen { scaled: 1536, ..one.clone() }, .Scaled), (XdtScreen { outputs: 2, ..one.clone() }, .Shared), (XdtScreen { own: 960, ..one.clone() }, .Shared)] {
+        xdt_screens(mut c, [screen])?
+        assert c.displays[0].fixed() == .Some(why) && c.displays[0].modes.len() == 1
+        assert c.turn(xdt_dp(0), DisplayMode.new(1280, 720, 50_000), 0, .None) == .Some(.Fixed) && c.settled()
+    }
+    // Two monitors in one place.
+    xdt_screens(mut c, [one.clone(), one.clone()])?
+    assert c.displays[0].fixed() == .Some(.Shared) && c.displays[1].fixed() == .Some(.Shared)
+    xdt_screens(mut c, [one])?
+    assert c.displays[0].fixed().is_none() && c.displays[0].modes.len() == 4
+}
+
+/// What the server gets with the answer about the size of the desktop.
+priv fn xdt_size(mut c: X11Display, w: u32, h: u32) -> Vec<(u8, u8, u64)> fails { X11Fault } {
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_reply(24, c.sequence, [0x50f, 0, h << 16 | w], []))
+    c.advance()?
+    xdt_requests(c.outbox)
+}
+
+test "x11 modes: a mode is set once with the server's own numbers, and the monitors are read again before it counts" {
+    let c = xdt_ready(true)?
+    xdt_screens(mut c, [xdt_first(), XdtScreen { x: 1920, width: 1280, height: 720, mode: 3, offers: [3] }])?
+    c.fresh = false
+    c.outbox.clear()
+    let small = DisplayMode.new(1280, 720, 50_000)
+    assert c.code(xdt_dp(0)) == 1 && c.turn(xdt_dp(0), small, 0, .None).is_none() && c.turning() && !c.settled()
+    // GetGeometry of the root window.
+    assert xdt_requests(c.outbox) == [(14u8, 0u8, 8u64)].to_vec() && std.bytes.load_u32_le(c.outbox, 4) == 0x50f
+    // Smaller: the desktop keeps its size. The CRTC, now, the time of the configuration, the place, the mode, not turned, the output.
+    assert xdt_size(mut c, 3200, 1080)? == [(XDT_RANDR, 21u8, 32u64)].to_vec()
+    assert xdt_words(c.outbox, 4, 7) == [0x40u32, 0, 9, 0, 3, 1, 0x60].to_vec()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [10], []))
+    c.advance()?
+    assert c.switched == .Some(X11Switched { id: xdt_dp(0), mode: small, result: .Done }) && !c.turning() && !c.settled() && !c.fresh
+    xdt_answer_screens(mut c, [XdtScreen { width: 1280, height: 720, mode: 3, ..xdt_first() }], [])?
+    assert c.settled() && c.fresh && c.displays[0].current_mode == small
+}
+
+test "x11 modes: a mode that would reach over the display beside it, or that is not offered, is not asked for" {
+    let c = xdt_ready(true)?
+    let right = XdtScreen { x: 1920, width: 1920, height: 1080, mode: 1, offers: [1, 4] }
+    xdt_screens(mut c, [xdt_first(), right])?
+    c.outbox.clear()
+    let large = DisplayMode.new(3840, 2160, 30_000)
+    assert c.turn(xdt_dp(0), large, 0, .None) == .Some(.Beside)
+    assert c.turn(xdt_dp(1), DisplayMode.new(1280, 720, 50_000), 0, .None) == .Some(.Absent)
+    assert c.turn(xdt_dp(7), large, 0, .None) == .Some(.Fixed)
+    assert c.outbox.is_empty() && c.settled()
+    // The one on the right has room, once the desktop is larger: 5760 x 2160, as many millimetres to a pixel as before.
+    assert c.turn(xdt_dp(1), large, 0, .None).is_none()
+    assert xdt_size(mut c, 3840, 1080)? == [(XDT_RANDR, 7u8, 20u64), (XDT_RANDR, 21, 32)].to_vec()
+    assert xdt_words(c.outbox, 4, 4) == [0x50fu32, 2160u32 << 16 | 5760, 1440, 540].to_vec()
+    assert xdt_words(c.outbox, 24, 7) == [0x41u32, 0, 9, 1920, 4, 1, 0x61].to_vec()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [10], []))
+    c.advance()?
+    assert c.switched is .Some(s) && s.room == .Some(X11Room { from: (3840, 1080), to: (5760, 2160) })
+}
+
+test "x11 modes: a refusal gives the desktop its size back, a late question is told apart, and the connection lives" {
+    let c = xdt_ready(true)?
+    let large = DisplayMode.new(3840, 2160, 30_000)
+    for (detail, wrong, want, scans) in [(3u8, false, X11Turned.Refused, false), (0, true, .Refused, false), (1, false, .Stale, true), (2, false, .Stale, true)] {
+        xdt_screens(mut c, [xdt_first()])?
+        assert c.turn(xdt_dp(0), large, 0, .None).is_none()
+        let _ = xdt_size(mut c, 1920, 1080)?
+        // The larger desktop is refused as well in the second round.
+        if wrong { c.inbox.push_bytes(x11t_error(8, c.sequence - 1)); c.inbox.push_bytes(x11t_error(8, c.sequence)) }
+        else { c.inbox.push_bytes(x11t_reply(detail, c.sequence, [10], [])) }
+        c.outbox.clear()
+        c.advance()?
+        assert c.switched is .Some(s) && s.result == want && s.room.is_none()
+        let sent = xdt_requests(c.outbox)
+        assert sent[0..2].to_vec() == [(XDT_RANDR, 7u8, 20u64), (43, 0, 4)].to_vec() && c.scanning == scans
+        assert std.bytes.load_u32_le(c.outbox, 8) == 1080u32 << 16 | 1920
+        // The question behind the size, and then the monitors, if they are read.
+        c.inbox.push_bytes(x11t_reply(0, if scans { c.sequence - 2 } else { c.sequence }, [], []))
+        c.advance()?
+        if scans { xdt_answer_screens(mut c, [xdt_first()], [])? }
+        assert c.settled() && c.asked.is_empty()
+    }
+    // The monitors change between the two questions: nothing is asked with an old time.
+    assert c.turn(xdt_dp(0), large, 0, .None).is_none()
+    let size = c.sequence
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_reply(24, size, [0x50f, 0, 1080u32 << 16 | 1920], []))
+    c.advance()?
+    assert c.switched is .Some(late) && late.result == .Stale && xdt_requests(c.outbox) == [(XDT_RANDR, 42u8, 12u64), (XDT_RANDR, 25, 8)].to_vec()
+}
+
+test "x11 modes: the way back takes the very mode, also an interlaced one, and gives back a desktop that is still ours" {
+    let c = xdt_ready(true)?
+    let (own, room) = (DisplayMode.new(1920, 1080, 60_000), X11Room { from: (1920, 1080), to: (3840, 2160) })
+    for (sides, after) in [((3840u32, 2160u32), [(XDT_RANDR, 7u8, 20u64), (43, 0, 4)].to_vec()), ((4000, 2160), Vec<(u8, u8, u64)>.new())] {
+        xdt_screens(mut c, [XdtScreen { width: 3840, height: 2160, mode: 4, ..xdt_first() }])?
+        assert c.turn(xdt_dp(0), own, 5, .Some(room)).is_none()
+        assert xdt_size(mut c, sides.0, sides.1)? == [(XDT_RANDR, 21u8, 32u64)].to_vec() && std.bytes.load_u32_le(c.outbox, 20) == 5
+        c.outbox.clear()
+        c.inbox.push_bytes(x11t_reply(0, c.sequence, [10], []))
+        c.advance()?
+        let sent = xdt_requests(c.outbox)
+        assert sent[0..sent.len() - 2].to_vec() == after
+        if !after.is_empty() {
+            assert std.bytes.load_u32_le(c.outbox, 8) == 1080u32 << 16 | 1920
+            c.inbox.push_bytes(x11t_reply(0, c.sequence - 2, [], []))
+            c.advance()?
+        }
+        xdt_answer_screens(mut c, [XdtScreen { mode: 5, ..xdt_first() }], [])?
+        assert c.settled()
+    }
+    // Without its number an interlaced mode is not taken for the usual one.
+    xdt_screens(mut c, [XdtScreen { width: 3840, height: 2160, mode: 4, offers: [3, 5], ..xdt_first() }])?
+    assert c.turn(xdt_dp(0), own, 0, .None) == .Some(.Absent)
+}
+
+test "x11 modes: a part of a tiled monitor offers its own mode only, whether or not the desktop has joined the parts" {
+    let c = xdt_ready(true)?
+    let half = XdtScreen { x: 1920, ..xdt_first() }
+    c.tile = 0x123
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.advance()?
+    let rows = [xdt_first(), half]
+    c.outbox.clear()
+    xdt_answer_screens(mut c, rows, [1])?
+    // RRGetOutputProperty of the second one: its output, the property, any type, eight words.
+    let asked = xdt_requests(c.outbox)
+    assert asked[asked.len() - 1] == (XDT_RANDR, 15u8, 28u64)
+    assert xdt_words(c.outbox, c.outbox.len() - 24, 6) == [0x61u32, 0x123, 0, 0, 8, 0].to_vec()
+    assert c.displays[0].fixed().is_none() && c.displays[0].modes.len() == 4
+    assert c.displays[1].fixed() == .Some(.Shared) && c.displays[1].modes.len() == 1
+    assert c.turn(xdt_dp(1), DisplayMode.new(1280, 720, 50_000), 0, .None) == .Some(.Fixed)
+}
+
+/// Answers the questions about a record: the number of its name is 0x200, `owner` has it, and `held` stands there.
+priv fn xdt_paper(mut c: X11Display, owner: u32, claimed: u32, held: [u32]) fails { X11Fault } {
+    let data: Vec<u8> = []
+    for word in held { data.push_u32_le(word) }
+    while c.keeping() {
+        // What goes without an answer is passed over by the next one.
+        let at = 0u64
+        while c.asked[at].1 is .Keep { at += 1 }
+        let (sequence, ask) = (c.asked[at].0, c.asked[at].1)
+        match ask {
+            .Paper(_) => c.inbox.push_bytes(x11t_reply(0, sequence, [0x200], [])),
+            .Owner(_) => c.inbox.push_bytes(x11t_reply(0, sequence, [owner], [])),
+            .Claimed(_) => c.inbox.push_bytes(x11t_reply(0, sequence, [claimed], [])),
+            .Record(_) => c.inbox.push_bytes(if held.is_empty() { x11t_reply(0, sequence, [], []) } else { x11t_reply(32, sequence, [6, 0, held.len().to_u32()], data) }),
+            _ => c.inbox.push_bytes(x11t_reply(0, sequence, [], [])),
+        }
+        c.advance()?
+    }
+}
+
+/// 1920x1080 at 25 is on its way over 1920x1080 at 50; the display's own is 3840x2160 at 60, number 4.
+priv fn xdt_record() -> X11Record {
+    X11Record { set: DisplayMode.new(1920, 1080, 25_000), held: .Some(DisplayMode.new(1920, 1080, 50_000)), own: DisplayMode.new(3840, 2160, 60_000), code: 4,
+        room: .Some(X11Room { from: (3840, 2160), to: (5760, 2160) }) }
+}
+
+test "x11 record: it is taken over, written, read again and taken away, byte by byte" {
+    let c = xdt_ready(true)?
+    let (id, r) = (xdt_dp(0), xdt_record())
+    let words = [1u32, 1920, 1080, 25_000, 1920, 1080, 50_000, 3840, 2160, 60_000, 4, 2160u32 << 16 | 3840, 2160u32 << 16 | 5760].to_vec()
+    assert r.words() == words && c.holder(id) == .Unknown && c.record(id).is_none()
+    c.open_record(id)
+    assert c.keeping() && !c.settled()
+    // A window without a picture that is never shown, and the number of the name.
+    let sent = xdt_requests(c.outbox)
+    assert sent.len() == 2 && sent[0] == (1u8, 0u8, 32u64) && sent[1].0 == 16
+    assert xdt_words(c.outbox, 8, 6) == [0x50fu32, 0, 1u32 << 16 | 1, 2u32 << 16, 0, 0].to_vec()
+    assert std.text.from_utf8_lossy(c.outbox[40..40 + 22]) == "_FREEMIX_MODE:x11:DP-1"
+    let window = std.bytes.load_u32_le(c.outbox, 4)
+    c.outbox.clear()
+    xdt_paper(mut c, 0, window, [])?
+    // Who has it; we; is it so; the record.
+    assert xdt_requests(c.outbox) == [(23u8, 0u8, 8u64), (22, 0, 16), (23, 0, 8), (20, 0, 24)].to_vec()
+    assert xdt_words(c.outbox, 12, 3) == [window, 0x200, 0].to_vec() && xdt_words(c.outbox, 36, 5) == [0x50fu32, 0x200, 0, 0, 64].to_vec()
+    assert c.holder(id) == .Ours && c.record(id).is_none() && c.settled()
+    c.outbox.clear()
+    c.write_record(id, .Some(r))
+    // ChangeProperty: the root, the name, CARDINAL, 32 bits, 13 of them.
+    assert xdt_requests(c.outbox) == [(18u8, 0u8, 76u64), (20, 0, 24)].to_vec() && !c.settled()
+    assert xdt_words(c.outbox, 4, 5) == [0x50fu32, 0x200, 6, 32, 13].to_vec() && xdt_words(c.outbox, 24, 13) == words
+    xdt_paper(mut c, 0, 0, words)?
+    assert c.holder(id) == .Ours && c.record(id) == .Some(r) && c.settled()
+    c.outbox.clear()
+    c.write_record(id, .None)
+    assert xdt_requests(c.outbox) == [(19u8, 0u8, 12u64), (20, 0, 24)].to_vec()
+    xdt_paper(mut c, 0, 0, [])?
+    assert c.holder(id) == .Ours && c.record(id).is_none()
+    c.outbox.clear()
+    c.release_record(id)
+    assert xdt_requests(c.outbox) == [(22u8, 0u8, 16u64), (43, 0, 4)].to_vec() && xdt_words(c.outbox, 4, 3) == [0u32, 0x200, 0].to_vec() && c.holder(id) == .Unknown
+}
+
+test "x11 record: what a crash has left is read, another owner is told apart, and a server that keeps nothing is found out" {
+    let (id, words) = (xdt_dp(0), xdt_record().words())
+    let c = xdt_ready(true)?
+    c.open_record(id)
+    let ours = c.keeper
+    xdt_paper(mut c, 0, ours, words)?
+    assert c.holder(id) == .Ours && c.record(id) == .Some(xdt_record())
+    // Another program has it, or was faster.
+    for (owner, claimed) in [(0x999u32, 0u32), (0, 0x999)] {
+        c.open_record(id)
+        xdt_paper(mut c, owner, claimed, words)?
+        assert c.holder(id) == .Other && c.record(id).is_none() && c.settled()
+        c.outbox.clear()
+        c.write_record(id, .Some(xdt_record()))
+        assert c.outbox.is_empty()
+    }
+    // Written, and not there afterwards; or refused.
+    for refused in [false, true] {
+        c.open_record(id)
+        xdt_paper(mut c, 0, ours, [])?
+        c.write_record(id, .Some(xdt_record()))
+        if refused { c.inbox.push_bytes(x11t_error(11, c.asked[0].0)); c.advance()? }
+        xdt_paper(mut c, 0, 0, [])?
+        assert c.holder(id) == .Failed && c.settled()
+    }
+    // Any program can write there: a wrong form, length or mode is no record.
+    for (at, value) in [(0u64, 2u32), (1, 0), (7, 0), (8, 1_000_000)] {
+        let bad = words.clone()
+        bad[at] = value
+        c.open_record(id)
+        xdt_paper(mut c, 0, ours, bad)?
+        assert c.holder(id) == .Ours && c.record(id).is_none()
+    }
+    c.open_record(id)
+    xdt_paper(mut c, 0, ours, words[0..12])?
+    assert c.record(id).is_none()
+}
+
+test "x11 record: a start looks for what a show has left without taking anything over, and leaves a living owner alone" {
+    for (owner, count) in [(0u32, 1u64), (0x999, 0)] {
+        let c = xdt_ready(true)?
+        let first = c.displays[0].id.clone()
+        c.peek_records()
+        // InternAtom, only if the name has a number.
+        let sent = xdt_requests(c.outbox)
+        assert c.keeping() && sent.len() == c.displays.len() && sent[0].0 == 16 && sent[0].1 == 1 && c.leftovers().is_empty()
+        c.outbox.clear()
+        for k in 0..sent.len() { c.inbox.push_bytes(x11t_reply(0, c.asked[k].0, [if k == 0 { 0x200u32 } else { 0 }], [])) }
+        c.advance()?
+        // Of the others there was never a record. Of this one: who has it, and what it says.
+        assert xdt_requests(c.outbox) == [(23u8, 0u8, 8u64), (20, 0, 24)].to_vec()
+        assert xdt_words(c.outbox, 4, 1) == [0x200u32].to_vec() && xdt_words(c.outbox, 12, 5) == [0x50fu32, 0x200, 0, 0, 64].to_vec()
+        let data: Vec<u8> = []
+        for word in xdt_record().words() { data.push_u32_le(word) }
+        c.inbox.push_bytes(x11t_reply(0, c.asked[0].0, [owner], []))
+        c.inbox.push_bytes(x11t_reply(32, c.asked[1].0, [6, 0, 13], data))
+        c.outbox.clear()
+        c.advance()?
+        let found = c.leftovers()
+        assert !c.keeping() && c.settled() && c.outbox.is_empty() && c.keeper == 0 && found.len() == count
+        assert count == 0 || found[0].0 == first && found[0].1 == xdt_record()
+    }
+    // What still stands there: the mode that was set, or the one before it if the show ended between the two.
+    let r = xdt_record()
+    assert r.stands(r.set) && r.stands(DisplayMode.new(1920, 1080, 50_000)) && !r.stands(r.own) && !r.stands(DisplayMode.new(1280, 720, 50_000))
+}

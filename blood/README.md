@@ -584,13 +584,43 @@ its own:
 On Linux this needs an X11 server: the daemon takes `DISPLAY` and `XAUTHORITY`
 from its environment, and says at the start which of them is missing or wrong.
 A display keeps its ID (`edid:...`, or `x11:` and the name of its socket) over
-a restart. The mode is the one that the desktop has set; another `mode=` is
-reported as `mode_fallback`. A display whose cable is out is `display-absent`,
-also when the desktop leaves its output on, and opens again with the cable. The
-desktop can then be seen for up to half a second. Of two mirrored screens neither
-is absent while one has its cable: the other keeps the ID that it had with its
-cable, and the log says that it is out. A display with two cables stays `active`
-with one of them out, though half of it is dark.
+a restart.
+
+With `mode=current`, the default, FreeMix leaves the display as the desktop has
+set it. An exact mode, such as `mode=1920x1080@50`, is set when the output
+takes the display, and the display gets its own mode back when the output
+leaves it (after two seconds) or the show ends. While it holds, the output's
+row says so and names the mode before. Of two rates the nearer one is taken. A
+mode is not set, and `mode_fallback` with a reason (`mode_note`) stands in the
+row, if the display does not offer it, if it would overlap the display beside
+it, if the server refuses it, if another program looks after the display, or if
+the display is rotated, scaled, or a part or mirror of another. Interlaced
+modes are not offered.
+
+Before it sets a mode, FreeMix writes the display's own one down on the X
+server, in a property of the root window (`_FREEMIX_MODE:` and the ID of the
+display). If the server does not keep the note, no mode is set. After a crash
+the next daemon that uses the displays of that desktop reads it, also if its
+outputs are on `mode=current` or on other displays. It gives the display its
+own mode back once, at the start and before any output opens, and the row says
+so for a minute (`mode_note` `returned`). If that is refused, or the desktop
+undoes it, the row says `leftover`, and nothing is tried again before the next
+start. An output that wants an exact mode there gets it instead, and the
+display its own at the end.
+
+If the desktop changes the mode during the show, or if the display goes for a
+moment when its mode is set and comes back with another, FreeMix leaves it so
+until the output's mode is edited or the output leaves the display for more
+than two seconds. While a screen changes its mode the X server may stand still,
+and with it the other display output and a capture of that desktop; Program,
+recordings and streams go on.
+
+A display whose cable is out is `display-absent`, also when the desktop leaves
+its output on, and opens again with the cable. The desktop can then be seen for
+up to half a second. Of two mirrored screens neither is absent while one has
+its cable: the other keeps the ID that it had with its cable, and the log says
+that it is out. A display with two cables stays `active` with one of them out,
+though half of it is dark.
 The windows take no key and no click. There is no
 output on Wayland alone; under Xwayland the compositor decides what is seen.
 The pictures lie in memory that the X11 server reads (MIT-SHM 1.2). Where that
