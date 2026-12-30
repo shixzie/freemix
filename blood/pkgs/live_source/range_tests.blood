@@ -1,0 +1,201 @@
+namespace freemix.live_source
+
+// The levels of a picture, limited or full, in each way that files and streams store them. The tests of the chroma's
+// place cannot see them: they look for the middle of an edge, which stays where it is when both its sides move, and
+// their pure red and blue are cut off at 0 and 255 when they are read with too much contrast.
+//
+// So these colours lie well inside. Read in the wrong range, the light grey is 16 to 19 codes off and no colour less
+// than 9. Read right, storing them in 8 bits costs up to 1.2 codes, and FFmpeg's quick way to RGBA up to 3 in all.
+
+/// As FFmpeg's `color` takes it, then red, green and blue.
+priv const LEVEL_PATCHES: [(str, u8, u8, u8); 8] = [
+    ("202020", 32, 32, 32), ("E0E0E0", 224, 224, 224), ("C04040", 192, 64, 64), ("40C040", 64, 192, 64),
+    ("4040C0", 64, 64, 192), ("C0C040", 192, 192, 64), ("40C0C0", 64, 192, 192), ("C040C0", 192, 64, 192),
+]
+
+/// Less than a third of what a wrong range does to the light grey.
+priv const LEVELS_MAY_BE_OFF: f64 = 5.0
+
+/// The eight colours side by side, 32 columns each and 64 lines high, stored as `pixel`.
+priv fn level_bars(pixel: str, range: str, matrix: str) -> str {
+    let out = ""
+    let all = ""
+    for i in 0..8u64 {
+        out.push("color=c=0x${LEVEL_PATCHES[i].0}:s=32x64:r=25:d=0.2,format=gbrp[p${i}];")
+        all.push("[p${i}]")
+    }
+    if pixel.starts_with("gbr") { return "${out}${all}hstack=inputs=8,format=${pixel}" }
+    "${out}${all}hstack=inputs=8,scale=flags=bilinear+full_chroma_inp:out_color_matrix=${matrix}:out_range=${range},format=${pixel},setparams=range=${range}:color_primaries=bt709:color_trc=bt709:colorspace=${matrix}"
+}
+
+/// Red, green and blue at one place, as codes of 0 to 255, by what the picture says of itself.
+priv fn shown_levels(f: freemix.types.RawVideo, x: u64, y: u64, mut row: Vec<f32>) -> [f64; 3] fails { freemix.video.VideoError } {
+    if f.format.pixel == .Rgba8 {
+        // Always full range. Only a linear show reads the label, and it knows (`live_video/float.blood`).
+        let at = (y * f.format.dims.width + x) * 4
+        return [f.data[at].to_f64(), f.data[at + 1].to_f64(), f.data[at + 2].to_f64()]
+    }
+    freemix.video.float_signal_row(f, y, f.format.color.range, .Left, mut row)?
+    let (first, second, third) = (row[x * 4].to_f64(), row[x * 4 + 1].to_f64(), row[x * 4 + 2].to_f64())
+    if !freemix.video.float_is_ycbcr(f.format.pixel) { return [first * 255.0, second * 255.0, third * 255.0] }
+    let (kr, kb) = if f.format.color.matrix == .Bt709 { (0.2126f64, 0.0722f64) } else { (0.299f64, 0.114f64) }
+    let red = first + 2.0 * (1.0 - kr) * third
+    let blue = first + 2.0 * (1.0 - kb) * second
+    [red * 255.0, (first - kr * red - kb * blue) / (1.0 - kr - kb) * 255.0, blue * 255.0]
+}
+
+/// The most that a channel of the eight colours is off, in codes of 255. `down` if they follow each other downwards.
+priv fn levels_off(f: freemix.types.RawVideo, zoom: u64, down: bool) -> f64 fails { freemix.video.VideoError } {
+    let (width, height) = (f.format.dims.width, f.format.dims.height)
+    let row: Vec<f32> = Vec.filled(width * 4, 0.0f32)
+    let worst = 0.0f64
+    for i in 0..8u64 {
+        let along = (i * 32 + 16) * zoom
+        let (x, y) = if down { (width / 2, along) } else { (along, height / 2) }
+        let seen = shown_levels(f, x, y, mut row)?
+        let want: [f64; 3] = [LEVEL_PATCHES[i].1.to_f64(), LEVEL_PATCHES[i].2.to_f64(), LEVEL_PATCHES[i].3.to_f64()]
+        for c in 0..3u64 {
+            let off = (seen[c] - want[c]).abs()
+            if off > worst { worst = off }
+        }
+    }
+    worst
+}
+
+priv struct RangeClip {
+    name: str
+    pixel: str
+    range: str = "tv"
+    matrix: str = "bt709"
+    coder: str
+    /// Says nothing about its range.
+    silent: bool = false
+    /// A quarter turn, after which the first colour is on top.
+    turned: bool = false
+    /// Played by a linear show.
+    deep: bool = false
+    /// How much larger the canvas is.
+    zoom: u64 = 1
+    /// Lines of the canvas that the picture leaves empty.
+    bars: u64 = 0
+}
+
+priv fn make_range_clip(path: str, clip: RangeClip) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let flat = if clip.turned { "${path}.flat.mov" } else { path.clone() }
+    let source = level_bars(clip.pixel, clip.range, clip.matrix)
+    if clip.silent { source.push(",setparams=color_primaries=unspecified:color_trc=unspecified:colorspace=unspecified") }
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source]
+    for word in clip.coder.split(" ") { args.push(word.clone()) }
+    if !clip.silent && !clip.pixel.starts_with("gbr") { pair(mut args, "-color_range", clip.range) }
+    args.push(flat.clone())
+    if !run("ffmpeg", args)? { return false }
+    if !clip.turned { return true }
+    run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-display_rotation:v:0", "270", "-i", flat, "-c", "copy", path.clone()])?
+}
+
+test "colour range: every file shows the levels it was made with, limited or full" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmrange")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let x264 = "-c:v libx264 -qp 0"
+        let ffv1 = "-c:v ffv1"
+        let prores = "-c:v prores_ks -profile:v 3"
+        let made: Vec<RangeClip> = [
+            RangeClip { name: "limited.mp4", pixel: "yuv420p", coder: x264.clone() },
+            // What says nothing is limited.
+            RangeClip { name: "silent.mp4", pixel: "yuv420p", matrix: "smpte170m", coder: x264.clone(), silent: true },
+            RangeClip { name: "full.mp4", pixel: "yuvj420p", range: "pc", coder: x264.clone() },
+            // Full by its label alone, and not by the name of its format.
+            RangeClip { name: "full-label.mkv", pixel: "yuv420p", range: "pc", coder: ffv1.clone() },
+            RangeClip { name: "limited-half-width.mp4", pixel: "yuv422p", coder: x264.clone() },
+            RangeClip { name: "motion.avi", pixel: "yuvj420p", range: "pc", matrix: "smpte170m", coder: "-c:v mjpeg -q:v 1" },
+            RangeClip { name: "prores.mov", pixel: "yuv422p10le", coder: prores.clone() },
+            RangeClip { name: "full-ten.mkv", pixel: "yuv420p10le", range: "pc", coder: ffv1.clone() },
+            // Through the scaler and not through its quick way.
+            RangeClip { name: "limited-small.mp4", pixel: "yuv420p", coder: x264.clone(), zoom: 2 },
+            RangeClip { name: "full-small.mp4", pixel: "yuvj420p", range: "pc", coder: x264.clone(), zoom: 2 },
+            RangeClip { name: "full-letterbox.mp4", pixel: "yuvj420p", range: "pc", coder: x264.clone(), bars: 32 },
+            // Made 4:4:4 before it is turned.
+            RangeClip { name: "full-turned.mov", pixel: "yuvj422p", range: "pc", coder: x264.clone(), turned: true },
+            RangeClip { name: "linear-limited.mp4", pixel: "yuv420p", coder: x264.clone(), deep: true },
+            RangeClip { name: "linear-full.mp4", pixel: "yuvj420p", range: "pc", coder: x264.clone(), deep: true },
+            // These reach the show as they are stored, and it reads their range itself.
+            RangeClip { name: "deep-prores.mov", pixel: "yuv422p10le", coder: prores.clone(), deep: true },
+            RangeClip { name: "deep-limited.mkv", pixel: "yuv420p10le", coder: ffv1.clone(), deep: true },
+            RangeClip { name: "deep-full.mkv", pixel: "yuv420p10le", range: "pc", coder: ffv1.clone(), deep: true },
+            RangeClip { name: "deep-full-half-width.mkv", pixel: "yuv422p10le", range: "pc", coder: ffv1.clone(), deep: true },
+            RangeClip { name: "deep-full-small.mkv", pixel: "yuv420p10le", range: "pc", coder: ffv1.clone(), deep: true, zoom: 2 },
+            RangeClip { name: "deep-full-letterbox.mkv", pixel: "yuv420p10le", range: "pc", coder: ffv1.clone(), deep: true, bars: 32 },
+            RangeClip { name: "deep-rgb.mkv", pixel: "gbrp10le", coder: ffv1.clone(), deep: true },
+        ]
+        let wrong: Vec<str> = []
+        for clip in made {
+            let path = std.path.join(std.test.TempDir.path(dir), clip.name)
+            if !make_range_clip(path, clip)? {
+                std.sys.Stdio.eprintln("colour range ${clip.name}: skipped, this FFmpeg cannot write it")
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                continue
+            }
+            let (across, down) = if clip.turned { (64u64, 256u64) } else { (256u64, 64u64) }
+            let f = first_picture(path, Canvas { width: across * clip.zoom, height: down * clip.zoom + clip.bars, rate: freemix.types.FPS_25, deep: clip.deep })?
+            // Else this would judge the same way twice.
+            assert (f.format.pixel != .Rgba8) == clip.name.starts_with("deep-")
+            let off = levels_off(f, clip.zoom, clip.turned)?
+            std.sys.Stdio.eprintln("colour range ${clip.name}: ${f.format.pixel}, at most ${off} codes off")
+            if off > LEVELS_MAY_BE_OFF { wrong.push("${clip.name}: ${off}") }
+        }
+        assert wrong == Vec.new<str>()
+    } } }
+}
+
+test "colour range: a stream shows the levels it was sent with, limited or full, in an ordinary and in a linear show" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmrangestream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let out = std.path.join(std.test.TempDir.path(dir), "out.raw")
+        // The last is the smallest pipe that holds the format, if there is one.
+        let sent: Vec<(str, str, Option<freemix.types.PixelFormat>)> = [
+            ("yuv420p", "tv", .Some(.P010)), ("yuvj420p", "pc", .Some(.P010)), ("yuv420p", "pc", .Some(.P010)),
+            ("yuv420p10le", "tv", .Some(.P010)), ("yuv420p10le", "pc", .Some(.P010)),
+            ("yuv422p", "tv", .Some(.P210)), ("yuvj422p", "pc", .Some(.P210)), ("yuv422p10le", "pc", .Some(.P210)),
+            ("yuv444p", "tv", .None), ("yuvj444p", "pc", .None), ("gbrp", "pc", .None),
+        ]
+        let spec = SourceSpec { input: .Url("srt://h:1"), video: .Some(Canvas { width: 256, height: 64, rate: freemix.types.FPS_25 }) }
+        let dims = freemix.types.VideoDimensions { width: 256, height: 64 }
+        let wrong: Vec<str> = []
+        for (pixel, range, tight) in sent {
+            // What the show takes the pictures for once it has read FFmpeg's line about the first one.
+            let told = shown_signal(pixel, 64, range, "bt709", "bt709", "bt709")
+            let looks: Vec<Option<freemix.video.DeepSignal>> = [.None, .Some(told)]
+            if tight.is_some() {
+                let small = told
+                small.tight = tight
+                looks.push(.Some(small))
+            }
+            for look in looks {
+                // The product's own filters, from the first to the last.
+                let chain = chain_of(decode_args(spec, 0, Span { at_us: 0 }, true, false, 2, Picture { deep: look })?)
+                assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", level_bars(pixel, range, "bt709"), "-vf", chain,
+                    "-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", out.clone()])?
+                let data = std.sys.Fs.read(out)?
+                let f = if look is .Some(signal) {
+                    freemix.video.deep_video(move data, dims, freemix.types.FPS_25, signal, 0, 40_000_000)?
+                } else {
+                    assert data.len() == 256 * 64 * 4
+                    freemix.types.RawVideo {
+                        data: move data
+                        format: freemix.types.VideoFormat { dims, rate: freemix.types.FPS_25, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+                        pts_ns: 0
+                        duration_ns: 40_000_000
+                    }
+                }
+                let off = levels_off(f, 1, false)?
+                std.sys.Stdio.eprintln("colour range stream ${pixel} ${range} as ${f.format.pixel}: at most ${off} codes off")
+                if off > LEVELS_MAY_BE_OFF { wrong.push("${pixel} ${range} as ${f.format.pixel}: ${off}") }
+            }
+        }
+        assert wrong == Vec.new<str>()
+    } }
+}
