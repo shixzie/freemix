@@ -23,6 +23,13 @@ priv fn scripts_page_issue(token: str) -> freemix.ui.GuideText {
     }
 }
 
+/// The key may save scripts, but not one that may do more than itself. `why` is the daemon's message, with the line and the order.
+/// It is the author's own script, so nothing is told that the key may not read.
+priv fn scripts_page_ceiling(why: str) -> freemix.ui.GuideText {
+    let said = scripts_page_plain(why)
+    freemix.ui.guide_text("This script may do more than your key. Take that out, or ask an administrator to save it: ${said}", "Este guion puede hacer más que tu clave. Quita eso o que lo guarde un administrador (en inglés: ${said})")
+}
+
 /// The CLI's rules refused the script as it stands now.
 priv fn scripts_page_moved(row: Option<freemix.protocol.ScriptDeskRow>) -> freemix.ui.GuideText {
     let .Some(r) = row else { return scripts_page_issue("script_missing") }

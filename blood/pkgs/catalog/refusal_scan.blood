@@ -1,0 +1,100 @@
+namespace freemix.catalog
+
+// Finds the words of the daemon's refusals in Blood source, and the words for
+// which a page has a sentence. It reads literals only: a word that comes out of
+// a variable, such as `cue_blocked(issue)` or `why.token()`, is not found.
+
+/// A function that takes the word of a refusal, and the place of that parameter.
+@derive(Eq, Show)
+pub struct RefusalMaker { pub name: str, pub at: u64 }
+
+/// The functions of this source with a parameter `issue: str`, and `refuse(code: str, ...)` of the replay worker.
+pub fn refusal_makers(source: str) -> Vec<RefusalMaker> {
+    let tokens = scan_tokens(source)
+    let t = tokens.view_of()
+    let out: Vec<RefusalMaker> = []
+    for i in 0..t.len {
+        if t[i].kind != .Word || t[i].text != "fn" || i + 2 >= t.len || !scan_is(t, i + 2, "(") { continue }
+        let name = scan_last_name(t[i + 1].text)
+        let rows = scan_arguments(t, i + 2)
+        for n in 0..rows.len() {
+            let from = rows[n].0
+            if t[from].text == "move" { from += 1 }
+            if from + 2 >= rows[n].1 || t[from + 2].text != "str" { continue }
+            if t[from].text == "issue" || (name == "refuse" && t[from].text == "code") { out.push(RefusalMaker { name: name.clone(), at: n }) }
+        }
+    }
+    out
+}
+
+priv fn refusal_word(text: str) -> bool {
+    !text.is_empty() && text.byte(0) >= 'a' && text.byte(0) <= 'z' && std.bytes.of_str(text).all { b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' }
+}
+
+/// The word that is written out at the call at `i`, whose word stands at `place`.
+priv fn refusal_argument(t: [Token], i: u64, place: u64) -> Option<(str, u64)> {
+    let rows = scan_arguments(t, i + 1)
+    if place >= rows.len() { return .None }
+    let at = rows[place].0
+    if rows[place].1 != at + 1 || t[at].kind != .Text || !refusal_word(t[at].text) { return .None }
+    .Some((t[at].text.clone(), t[i].line))
+}
+
+/// The word of `issue: "word"` and of `Refused { code: "word"`, whose name stands at `i`.
+priv fn refusal_named(t: [Token], i: u64) -> Option<(str, u64)> {
+    let refused = t[i].text == "code" && i >= 2 && scan_is(t, i - 1, "{") && scan_last_name(t[i - 2].text) == "Refused"
+    if t[i].text != "issue" && !refused { return .None }
+    if t[i + 2].kind != .Text || !refusal_word(t[i + 2].text) { return .None }
+    .Some((t[i + 2].text.clone(), t[i].line))
+}
+
+/// The words that the call at `i` is given. Functions of two packages can have one name and different places.
+priv fn refusal_given(t: [Token], i: u64, makers: [RefusalMaker]) -> Vec<(str, u64)> {
+    if t[i].text.ends_with("FieldIssue.new") { return if refusal_argument(t, i, 1) is .Some(found) { [found].to_vec() } else { [] } }
+    let name = scan_last_name(t[i].text)
+    let out: Vec<(str, u64)> = []
+    for maker in makers {
+        if maker.name == name && refusal_argument(t, i, maker.at) is .Some(found) { out.push(found) }
+    }
+    out
+}
+
+/// Each word that this source refuses with, and its line: `FieldIssue.new("field", "word", ...)`, a call of one of
+/// `makers`, `issue: "word"`, and `Refused { code: "word"`.
+pub fn refusal_words(source: str, makers: [RefusalMaker]) -> Vec<(str, u64)> {
+    let tokens = scan_tokens(source)
+    let t = tokens.view_of()
+    let out: Vec<(str, u64)> = []
+    for i in 0..t.len {
+        if t[i].kind != .Word || i + 2 >= t.len || (i > 0 && t[i - 1].text == "fn") { continue }
+        if scan_is(t, i + 1, ":") {
+            if refusal_named(t, i) is .Some(found) { out.push(found) }
+        } else if scan_is(t, i + 1, "(") {
+            for found in refusal_given(t, i, makers) { out.push(found.clone()) }
+        }
+    }
+    out
+}
+
+/// The words that the function `name` tells apart: the arms of its `match`, and comparisons with `==` and `is`.
+/// `None` if the source has no such function.
+pub fn refusal_arms(source: str, name: str) -> Option<Vec<str>> {
+    let tokens = scan_tokens(source)
+    let t = tokens.view_of()
+    for i in 0..t.len {
+        if t[i].text != "fn" || t[i].kind != .Word || i + 2 >= t.len || t[i + 1].text != name || !scan_is(t, i + 2, "(") { continue }
+        let open = scan_close(t, i + 2)
+        while open < t.len && !scan_is(t, open, "{") { open += 1 }
+        let out: Vec<str> = []
+        for k in open..scan_close(t, open) {
+            if t[k].kind != .Text || !refusal_word(t[k].text) { continue }
+            let arm = scan_is(t, k + 1, "=>") || scan_is(t, k + 1, "|") || scan_is(t, k - 1, "|")
+            let asked = t[k - 1].text == "is" || (scan_is(t, k - 1, "=") && scan_is(t, k - 2, "="))
+            // `"word" if save =>`
+            let when = t[k + 1].kind == .Word && t[k + 1].text == "if"
+            if (arm || asked || when) && !out.contains(t[k].text) { out.push(t[k].text.clone()) }
+        }
+        return .Some(out)
+    }
+    .None
+}

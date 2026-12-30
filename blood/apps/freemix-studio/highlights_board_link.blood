@@ -378,10 +378,10 @@ priv fn hb_link_accept(mut s: HbLink, line: str, now_ms: u64) needs { freemix.cl
 priv fn hb_link_outcome(result: freemix.protocol.CommandResult) -> HbOutcome {
     match result {
         .Accepted { .. } => .Accepted,
-        .Rejected { code, message, reason, .. } => {
+        .Rejected { code, message, fields, reason, .. } => {
             if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
             if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
-            .Refused { issue: code.clone() }
+            .Refused { issue: code.clone(), reason: if fields.is_empty() { "" } else { fields[0].code.clone() } }
         }
     }
 }

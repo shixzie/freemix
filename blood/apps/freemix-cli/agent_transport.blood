@@ -77,15 +77,20 @@ priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, r
     AgentError { code: kind, message, currentRevision: agent_wide(revision), retryable: safe_retry }
 }
 
+/// A field's stable word, unless it has an unexpected shape or a secret in it.
+priv fn agent_word(w: RemoteWire, word: str) -> Option<str> {
+    if word.is_empty() || word.len() > 64 || !(std.bytes.of_str(word).all { b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '.' }) { return .None }
+    if remote_text(w, word) == word { .Some(word.clone()) } else { .None }
+}
+
 /// Adds why the daemon refused: its stable word, and for loops, replay and LUT files also its sentence, which is written to say
 /// what to do and holds no path. Anything of an unexpected shape or with a secret stays out.
 priv fn agent_reasoned(error: AgentError, w: RemoteWire, fields: Vec<freemix.protocol.FieldIssue>) -> AgentError {
     if fields.is_empty() { return error.clone() }
-    let word = fields[0].code.clone()
-    if word.is_empty() || word.len() > 64 || !(std.bytes.of_str(word).all { b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '.' }) { return error.clone() }
-    if remote_text(w, word) != word { return error.clone() }
+    let .Some(word) = agent_word(w, fields[0].code) else { return error.clone() }
     let out = error.clone()
     out.reason = .Some(word.clone())
+    if word == "beat_target" && fields.len() > 1 && fields[1].field == "target" { out.targetReason = agent_word(w, fields[1].code) }
     // A LUT file's sentence names a line and quotes nothing.
     if (word is "source_cycle" | "replay_feedback" || fields[0].field == "replay" || (fields[0].field == "asset" && word.starts_with("lut_"))) && fields[0].message.len() <= 200 {
         out.message = "The daemon refused: ${remote_text(w, fields[0].message)}."

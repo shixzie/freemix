@@ -1,0 +1,91 @@
+namespace freemix.control
+
+// `bt_*` is the show of the Tempo tests, `cg_*` its clip grid.
+
+/// What an operator is told who arms this: the code, then each field with its word.
+priv fn btt_told(mut core: ControlCore, key: str, target: freemix.types.BeatTarget) -> str
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.protocol.WireError, freemix.ingress.AuthorityError } {
+    let order = bt_order(key, core.revision(), .Arm { quantum: .Beat, target })?
+    let answer = recovery_submit(mut core, pc_caller(.Operator), order)?
+    let .Rejected { code, fields, .. } = answer else { return "accepted" }
+    assert !(core.beat_launches() is .Some(log) && log.armed.is_some())
+    let said = code.clone()
+    for row in fields {
+        assert !row.message.is_empty()
+        said.push(" ${row.field}=${row.code}")
+    }
+    said
+}
+
+/// The show of the Tempo tests with one thing wrong. Its Preview is input 2.
+priv fn btt_core(wrong: str) -> ControlCore needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError, freemix.playback.MediaControlError, freemix.protocol.WireError } {
+    let steps: Vec<freemix.model.CueAction> = if wrong == "conflicting_takes" { [.Cut, .Take { input: cw_fix(4) }] } else { [.Take { input: cw_fix(4) }] }
+    let core = bt_core(steps)?
+    if wrong is "grid_closed" | "clip_not_ready" | "clip_length" | "empty_pad" { cg_stage(mut core)? }
+    if wrong == "clip_length" { cg_sources(mut core, .None) }
+    core.engine.runtime_update { mut show =>
+        match wrong {
+            "input_closed" => show.inputs[1].lifecycle.closed = true,
+            "input_paused" => {
+                // Its copy still runs, so the movie itself does, too.
+                show.inputs[0].lifecycle.paused = true
+                show.inputs[3].saved_kind = .Some(.Alias { target: freemix.types.InputId { value: 1 } })
+            },
+            "playlist_paused" => {
+                show.playlist.entries = [freemix.model.PlaylistEntry { id: 1, input: freemix.types.InputId { value: 1 }, follow_media: true }]
+                show.playlist.state = .Paused { entry: 1, take: 1, cycle: 0, elapsed_frames: 0 }
+            },
+            "grid_closed" => show.inputs[3].lifecycle.closed = true,
+            "clip_length" => {
+                if show.clip_grid.take() is .Some(grid) {
+                    // Input 1 has 20 pictures.
+                    for i in 0..grid.setup.pads.len() { if grid.setup.pads[i].input == 1 { grid.setup.pads[i].length = 21 } }
+                    show.clip_grid = .Some(move grid)
+                }
+            },
+            _ => {},
+        }
+    }
+    move core
+}
+
+test "beat target: a launch that the show refuses on a trial names the show's own word in a second field" {
+    for (word, target) in [
+        ("input_closed", freemix.types.BeatTarget.Cut),
+        ("input_closed", .Fade { duration_frames: 12 }),
+        ("input_paused", .Clip { input: 1 }),
+        ("playlist_paused", .Clip { input: 1 }),
+        ("conflicting_takes", .Cue { list: 4, cue: 9 }),
+        ("grid_off", .Pad { column: 1 }),
+        ("grid_closed", .Pad { column: 1 }),
+        ("clip_not_ready", .Pad { column: 2 }),
+        ("clip_length", .Pad { column: 2, layer: .Some(4) }),
+        ("empty_pad", .Pad { column: 5 }),
+        ("empty_pad", .Pad { column: 1, layer: .Some(2) }),
+    ] {
+        provide { CueClockTestHost } {
+            let core = btt_core(word)?
+            std.test.assert_eq("${word} ${target}", btt_told(mut core, "arm", target)?, "conflict beat=beat_target target=${word}")
+        }
+    }
+}
+
+test "beat target: what is refused before the trial has one field as before, and a good target is armed" {
+    provide { CueClockTestHost } {
+        let core = btt_core("")?
+        std.test.assert_eq("no movie", btt_told(mut core, "clip", .Clip { input: 4 })?, "unavailable input=beat_clip")
+        std.test.assert_eq("a cue that waits", btt_told(mut core, "cue", .Cue { list: 4, cue: 10 })?, "unavailable cue=beat_cue")
+        std.test.assert_eq("a good target", btt_told(mut core, "cut", .Cut)?, "accepted")
+        let order = bt_order("again", core.revision(), .Arm { quantum: .Beat, target: .Cut })?
+        assert recovery_submit(mut core, pc_caller(.Operator), order)? is .Rejected { fields, .. } && fields.len() == 1 && fields[0].code == "already_armed"
+    }
+}
+
+test "beat target: a refusal without a word of its own gets no second field" {
+    let why = freemix.command.Rejection.new(.Conflict, "the project padlock is engaged")
+    let refusal = beat_target_refusal(why)
+    assert refusal.issue == "beat_target" && refusal.also.is_none()
+    assert refused_result("a", refusal, 3) is .Rejected { fields, .. } && fields.len() == 1
+}

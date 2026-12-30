@@ -1,0 +1,48 @@
+namespace freemix.catalog
+
+priv const RST_DAEMON: str = r#"
+fn reject_conflict(field: str, issue: str, message: str) -> Rejection { rejection_with(.Conflict, field, issue, message) }
+fn refuse(code: str, detail: str) fails { Error } {}
+fn cue_blocked(issue: str) -> Refusal { reject_conflict("list", issue, "no") }
+fn a(show: Show) {
+    // reject_conflict("input", "in_a_comment", "no")
+    let _ = reject_conflict("input", "input_closed", "input ${reject_conflict("x", "in_a_text", "no")} is closed")
+    let _ = freemix.engine.reject_conflict("input",
+        "over_two_lines", "no")
+    refuse("no_reel", "no")?
+    fail Error.Refused { code: "no_event", detail: "no" }
+    let _ = freemix.protocol.FieldIssue.new("field", "field_word", "no")
+    let _ = Refusal { code: "conflict", issue: "in_a_struct" }
+    let _ = cue_blocked(why)
+    let _ = reject_conflict("input", why.token(), "Not a word")
+}
+"#
+
+priv const RST_PAGE: str = r#"
+fn other(issue: str) -> str { match issue { "not_here" => "x", _ => "" } }
+fn reason(issue: str, save: bool) -> str {
+    if issue == "asked" { return "said" }
+    if issue is "one_of" | "two_of" { return "said" }
+    match issue {
+        // "in_a_comment" => "x",
+        "one" | "two" => "said_word",
+        "three" if save => "said",
+        _ => "general",
+    }
+}
+"#
+
+test "refusal words: each literal word of a refusal is found with its line, and no word of a comment or a variable" {
+    let makers = refusal_makers(RST_DAEMON)
+    assert makers == [RefusalMaker { name: "reject_conflict", at: 1 }, RefusalMaker { name: "refuse", at: 0 }, RefusalMaker { name: "cue_blocked", at: 0 }].to_vec()
+    let found = refusal_words(RST_DAEMON, makers.view_of())
+    // What stands inside a text comes last.
+    assert found.map({ row => row.0.clone() }) == ["input_closed", "over_two_lines", "no_reel", "no_event", "field_word", "in_a_struct", "in_a_text"].to_vec()
+    assert found[0].1 == 7 && found[1].1 == 8 && found[2].1 == 10
+}
+
+test "refusal words: the words that a page tells apart are its arms and comparisons, not its sentences" {
+    let .Some(said) = refusal_arms(RST_PAGE, "reason") else { assert false; return }
+    assert said == ["asked", "one_of", "two_of", "one", "two", "three"].to_vec()
+    assert refusal_arms(RST_PAGE, "reasons").is_none()
+}

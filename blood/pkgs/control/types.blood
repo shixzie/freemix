@@ -28,6 +28,8 @@ pub struct ControlRefusal {
     pub issue: str
     pub retryable: bool
     pub reason: Option<freemix.protocol.RefusalCode>
+    /// A second field after `field`, where the first alone does not say what to do about it.
+    pub also: Option<freemix.protocol.FieldIssue> = .None
 }
 
 pub fn ControlRefusal.invalid(field: str, issue: str, message: str) -> ControlRefusal {

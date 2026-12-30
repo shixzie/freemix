@@ -27,7 +27,8 @@ ported from is in history (last commit `40aeab3a`).
   run that once, and check that `git diff --exit-code package.lock` prints nothing.
 - Build a program by its entry: `blood build --db "$TMPDIR/db-me" freemixd_main.main -o dist/freemixd`. Plan 10 GiB
   for the daemon build; `tools/e2e/mem_daemon.sh` is the guarded build (limit 11,264 MiB).
-- Ledger gate: build `freemix_verify.main`, then `freemix-verify check ..` and `freemix-verify deps ..`. After changing a
+- Ledger gate: build `freemix_verify.main`, then `freemix-verify check ..`, `freemix-verify deps ..` and
+  `freemix-verify refusals ..`. After changing a
   cited test, moving lines, adding a package or editing `roadmap.toml`, regenerate `coverage.md` with
   `freemix-verify matrix ..`. `freemix-verify run .. DB FEATURE-ID...` executes a row's evidence.
 - Real-daemon scripts are listed in `tools/e2e/MANIFEST.tsv` with the programs each needs and its time limit.
