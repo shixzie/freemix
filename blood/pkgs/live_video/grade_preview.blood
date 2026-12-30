@@ -162,7 +162,7 @@ pub fn snapshot_grade_preview(
 priv fn grade_preview_error(error: VideoError) -> GradePreviewError {
     match error {
         .ProviderRequired(_) | .MissingInput(_) | .MissingScene(_) | .MissingBus => .NotReady,
-        .GraphLimit => .TooComplex,
+        .GraphLimit | .SetLimit => .TooComplex,
         .InvalidGrade => .NotDrawable,
         _ => .Render,
     }

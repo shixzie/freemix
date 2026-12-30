@@ -172,16 +172,22 @@ priv fn virtual_set_frame(
         freemix.virtualset.StackLayer.new(freemix.virtualset.LayerId { value: 1 }, .Background, one, 0, freemix.virtualset.SetRect.full()).with_parallax(0),
     ]
     let pictures: Vec<freemix.virtualset.SetSource> = []
+    let before = cache.held
     push_picture(mut pictures, one, 1, 1, [bg.red, bg.green, bg.blue, bg.alpha].to_vec())?
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
     for n in draw_order(cache.mixes.opacity, c, show, show.scenes[index]) {
         let .Some((layer, row, corners)) = set_layer(cache.mixes.opacity, c, show, show.scenes[index], n, at, set, parts.len())? else { continue }
+        let held = cache.held
         let drawn = try set_picture(mut cache, c, show, project, sources, set.scene, layer, corners, depth)
+        // Wherever the drawing of a layer stopped, one that is left out keeps nothing.
+        cache.held = held
         match move drawn {
             .Ok(.Some(picture)) => {
                 let number = parts.len() + 1
                 let d = picture.frame.format.dims
+                // The camera needs all of them at once: a set is not drawn in parts.
+                hold(mut cache, picture.frame.data.len()) catch { _ => fail VideoError.SetLimit }
                 parts.push(set_part(c, number, layer, row, picture.plane))
                 push_picture(mut pictures, freemix.types.InputId { value: number }, d.width, d.height, move picture.frame.data)?
             }
@@ -194,6 +200,7 @@ priv fn virtual_set_frame(
             freemix.virtualset.OutputSize.new(c.width, c.height)?, now)?
     } catch { _ => fail set_refused() }
     let surface = Raster.set(plan, pictures) catch { _ => fail set_refused() }
+    cache.held = before
     freemix.types.RawVideo {
         data: (move surface).into_pixels(), format: freemix.sim.sim_video_format(c.width, c.height, c.rate),
         pts_ns: c.rate.pts_ns(c.frame), duration_ns: freemix.sim.sim_frame_duration_ns(c.rate, c.frame)

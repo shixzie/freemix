@@ -204,7 +204,9 @@ priv fn switched(
         let side = if plan.base() == .Program { from } else { to }
         let base = bus_source(mut cache, c, show, project, sources, side, depth + 1)?
         if !paint_cached_stinger(cache, c, show, desc.media_input, num, mut base)? {
+            hold(mut cache, base.data.len())?
             let media = stinger_frame(mut cache, c, show, project, sources, desc.media_input, num, den, depth + 1)?
+            let_go(mut cache, base.data.len())
             paint_stinger(mut base, media)?
         } else { visit(mut cache, depth + 1)? }
         return move base
@@ -216,7 +218,9 @@ priv fn switched(
     }
     if borrowed_transition(mut cache, c, show, sources, from, to, work, depth + 1)? is .Some(done) { return move done }
     let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
+    hold(mut cache, left.data.len())?
     let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
+    let_go(mut cache, left.data.len())
     draw_transition(c, work, left, right)?
 }
 
@@ -285,6 +289,7 @@ priv fn keyed(
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     if mix.number == 1 { return overlays(mut cache, c, show, project, sources, only, move base)? }
     let layer = freemix.compositor.LayerSpec { scale_width: c.width, scale_height: c.height }
+    hold(mut cache, base.data.len())?
     for n in 0..mix.keys.len() {
         let .Some(key) = mix.keys[n] else { continue }
         if key.opacity == 0 { continue }
@@ -295,6 +300,7 @@ priv fn keyed(
         }
         Raster.rows(mut base.data, c.width * 4, .Overlay { from: frame.data, c, layer, alpha: key.opacity })
     }
+    let_go(mut cache, base.data.len())
     move base
 }
 
@@ -345,12 +351,14 @@ priv fn previewed(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], only: Option<Vec<bool>>, move base: freemix.types.RawVideo,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    hold(mut cache, base.data.len())?
     for n in 0..show.switcher.overlays.len() {
         if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
         let .Some(id) = show.switcher.overlays[n].preview else { continue }
         let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
         Raster.rows(mut base.data, c.width * 4, .Overlay { from: frame.data, c, layer: overlay_layer(c, show.switcher.overlays[n]), alpha: 255 })
     }
+    let_go(mut cache, base.data.len())
     move base
 }
 
@@ -359,6 +367,7 @@ priv fn overlays(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], only: Option<Vec<bool>>, move base: freemix.types.RawVideo,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    hold(mut cache, base.data.len())?
     for n in 0..show.switcher.overlays.len() {
         if only is .Some(chosen) {
             if n >= chosen.len() || !chosen[n] { continue }
@@ -396,5 +405,6 @@ priv fn overlays(
         // Nothing above changed the picture, so an unmoved title is used again as it is.
         if plain_title(show, id) && cache.titles.picture_key is .Some(known) { cache.titles.give_back(known, move frame) }
     }
+    let_go(mut cache, base.data.len())
     move base
 }

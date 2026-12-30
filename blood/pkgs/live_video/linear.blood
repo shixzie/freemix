@@ -13,7 +13,7 @@ pub struct LinearVideoStatus {
 /// frame, unavailable source or invalid route still fails the request.
 priv fn linear_fallback(mut stats: LinearVideoStatus, error: VideoError) fails { VideoError } {
     match error {
-        .UnsupportedTransition(_) | .UnsupportedOverlay(_) | .GraphLimit
+        .UnsupportedTransition(_) | .UnsupportedOverlay(_) | .GraphLimit | .SetLimit
         | .Composite(.UnsupportedPixelFormat { .. }) => {
             stats.fallbacks = stats.fallbacks.saturating_add(1)
         }

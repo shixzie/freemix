@@ -256,3 +256,37 @@ test "layer parts: ten moving foreground layers with keys and colour match on Me
         std.sys.Stdio.eprintln("1080p | best us | median us | worst us | allocations | MB allocated\n${clock.rows[0]}")
     }
 }
+
+/// Whole see-through layers of two cameras, drawn at once and drawn in parts.
+priv fn lb_passes(mut b: LayerClock, mut parts: Vec<u64>) needs { Raster, Bands } fails { VideoError } {
+    let bus: Bus = .Scene(freemix.types.SceneId { value: 1 })
+    for (w, h, count) in [(1920u64, 1080u64, 30u64), (1920, 1080, 64), (3840, 2160, 6), (3840, 2160, 24)] {
+        let sources = [freemix.render.SourceFrame.new(2, lb_picture(w, h, 1)), freemix.render.SourceFrame.new(3, lb_picture(w, h, 2))].to_vec()
+        let (show, project) = lb_scene(count, false, 140)
+        project.settings.video.dims = freemix.types.VideoDimensions { width: w, height: h }
+        for l in mut show.scenes[0].layers {
+            l.geometry.width = w.to_u32()
+            l.geometry.height = h.to_u32()
+        }
+        for (room, how) in [(HELD_ROOM * 16, "at once"), (HELD_ROOM, "as the show does")] {
+            let cache = Cache.new()
+            cache.room = room
+            while b.more("${w}x${h}, ${count} layers, ${how}") {
+                let _ = render_on(mut cache, show, project, sources, bus, w, h)?.data.len().black_box()
+            }
+            parts.push(cache.passes)
+        }
+    }
+}
+
+// lint-ignore conditional_assert -- a stopwatch: it measures and judges nothing
+test "pass bench: scenes of many layers, when asked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let .Some(path) = std.sys.Env.var_non_empty("FM_PASS_BENCH") else { return }
+        let (b, parts) = (LayerClock {}, Vec.new())
+        provide { Raster.Cpu, Bands.Pooled } { lb_passes(mut b, mut parts)? }
+        let text = "whole layers | best us | median us | worst us | allocations | MB allocated | passes beyond the first\n"
+        for i in 0..b.rows.len() { text = "${text}${b.rows[i]} | ${parts[i]}\n" }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}

@@ -39,7 +39,9 @@ priv fn visual_fade(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState,
         return generated_video(c.width, c.height, c.rate, c.tick, move data)?
     }
     let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
+    hold(mut cache, left.data.len())?
     let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
+    let_go(mut cache, left.data.len())
     let plain = draw_transition(c, work, left, right)?
     let progress = (num.to_u64() * 1_000_000 + den.to_u64() / 2) / den.to_u64()
     cache.visuals[slot].pair = .Some(VisualPair { left: move left.data, right: move right.data, progress })

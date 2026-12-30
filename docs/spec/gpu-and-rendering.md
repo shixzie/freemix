@@ -126,6 +126,14 @@ Today two paths exist, both on the CPU:
   to ask for it. Pictures that this path cannot handle fall back to 8 bits and are
   counted. Capture devices, ISO files and saved delay clips stay at 8 bits.
 
+The 8-bit path holds the pictures of a scene's layers until it draws them. When they
+would pass 256 MiB (32 whole pictures at 1920x1080, 8 at 3840x2160), it draws what it
+has and goes on over that picture. The result has the same bytes, and each such pass
+costs about as much as one more layer of the size of the canvas. Two limits stay:
+scenes nested in scenes may be 32 levels deep and have 512 drawn parts in a picture,
+and a virtual set, whose camera needs all its pictures at once, may hold 512 MiB
+(about 15 layers of the size of the canvas at 3840x2160).
+
 Recordings, streams, played files and device bridges keep the siting that their
 standards name. Known fault of the present pictures: chroma of OMT, guests, FFmpeg input
 devices, RTSP cameras with H.264 and same-size 8-bit 4:2:2 files is sited about half a

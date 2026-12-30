@@ -91,7 +91,7 @@ priv fn feed_destination(
         .Err(.ProviderRequired(_)) if slot.handle is .None => slot.status.state = "waiting_for_source",
         .Err(error) => {
             finish_segment(mut slot, now_ms)
-            output_failed(mut slot, std.text.show(error), now_ms)
+            output_failed(mut slot, picture_fault(error), now_ms)
         },
     }
 }

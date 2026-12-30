@@ -48,10 +48,10 @@ pub struct MediaStatus {
 priv fn note_shed(mut live: MediaState, show: freemix.engine.ShowState, began: u64, now_ms: u64) needs { std.sys.Clock, std.sys.Stdio } {
     if show.frame_rate.num == 0 { return }
     let ended = std.sys.Clock.now()
-    let step = live.shed.step
+    let (step, spent) = (live.shed.step, live.shed.spent)
     shed_tick(mut live.shed, ended.saturating_sub(began), ended.saturating_sub(now_ms.saturating_mul(1_000_000)),
         1_000_000_000 * show.frame_rate.den / show.frame_rate.num)
-    if live.shed.step != step { std.sys.Stdio.eprintln(shed_line(live.shed)) }
+    if live.shed.step != step || live.shed.spent != spent { std.sys.Stdio.eprintln(shed_line(live.shed, program_layers(show))) }
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
