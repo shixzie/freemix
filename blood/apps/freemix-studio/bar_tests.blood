@@ -99,6 +99,24 @@ test "continuous bar: changed sources, roles and idle mixes stop a gesture befor
     assert t_next(mut hand).is_none()
 }
 
+test "continuous bar: Main is held, dragged and finished like any other mix, and is no other mix" {
+    let view = main_bar_view(3000)
+    let hand = BarHand {}
+    assert bar_ready(hand, view, 1) && !bar_ready(hand, view, 5) && !bar_ready(hand, mix_check_view(), 1)
+    assert begin_drag(mut hand, view, 1, 200.0) && bar_position(hand, view, 1) == 3000 && bar_position(hand, view, 5) == 0
+    drag_bar(mut hand, 221.0)
+    bar_command(mut hand, view, 1, MIX_COMMIT)
+    let .Some(first) = bar_request(hand) else { assert false; return }
+    assert first.hold.number == 1 && first.intent == .Move(4000)
+    assert t_next(mut hand) == .Some(.Move(4000)) && t_next(mut hand) == .Some(.Commit) && t_next(mut hand).is_none()
+    // Another hand ended it while this one was dragging.
+    let other = BarHand {}
+    assert begin_drag(mut other, view, 1, 200.0)
+    drag_bar(mut other, 221.0)
+    sync_bar(mut other, mix_check_view())
+    assert !other.dragging && t_next(mut other) == .Some(.Release)
+}
+
 test "continuous bar: menu keys are unique and none belongs to text editing or another menu" {
     let rows = bar_menu()
     for row in input_menu() { rows.push(row.clone()) }

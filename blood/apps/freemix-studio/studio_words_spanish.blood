@@ -21,7 +21,7 @@ priv fn studio_spanish() -> Vec<(str, str)> {
         ("Replace the file if it exists", "Reemplazar el archivo si existe"),
         ("Outputs page", "Página de salidas"), ("LiveLAN source", "Fuente de LiveLAN"),
         ("LiveLAN viewer limit", "Límite de espectadores"), ("Logical slot", "Ruta lógica"),
-        ("Display slot", "Pantalla asignada"), ("Secondary mix", "Mezcla secundaria"),
+        ("Display slot", "Pantalla asignada"), ("Mix", "Mezcla"),
         ("Bus mode", "Modo del bus"), ("Playlist start time", "Hora de inicio"),
         ("Preview and Program", "Previo y Programa"), ("Output only", "Solo salida"),
         ("Refreshing display settings", "Actualizando las pantallas"),

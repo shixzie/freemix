@@ -183,7 +183,9 @@ priv fn drive_bar(mut s: OutputSession, now_ms: u64) needs { freemix.client.Clie
         s.resync = true
     }
     if !s.settled() { return }
-    match s.bar.next(s.model.secondary_mix_states, now_ms >= s.bar_at + bar_interval(s.model.show_rate)) {
+    let states = s.model.secondary_mix_states.clone()
+    if freemix.ui.studio_main_mix(s.model) is .Some(main) { states.push(main) }
+    match s.bar.next(states, now_ms >= s.bar_at + bar_interval(s.model.show_rate)) {
         .Wait => (),
         .Lost(why) => {
             s.refused_changes = s.refused_changes.saturating_add(1)

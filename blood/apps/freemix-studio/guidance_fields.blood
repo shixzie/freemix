@@ -60,7 +60,7 @@ priv fn guide_output_fields(mut o: Vec<GuideEntry>) {
 }
 
 priv fn guide_mix_fields(mut o: Vec<GuideEntry>) {
-    guide_field(mut o, "mix.bank", .Open, "Secondary mix", "Mezcla secundaria", "Selects the live mix and loads its saved buses.", "Selecciona la mezcla y carga sus buses guardados.")
+    guide_field(mut o, "mix.bank", .Open, "Mix", "Mezcla", "Selects the live mix and loads its saved buses. Main has its T-bar here.", "Selecciona la mezcla y carga sus buses guardados. La principal tiene aquí su palanca.")
     guide_field(mut o, "mix.source", .Preview, "Live source", "Fuente en directo", "For Preview, or to take directly on an output-only mix.", "Para el Previo, o para pasar directamente en una mezcla de solo salida.")
     guide_field(mut o, "mix.style", .Take, "Transition", "Transición", "Effect of Auto and the T-bar.", "Efecto de la transición automática y de la palanca.")
     guide_field(mut o, "mix.frames", .Take, "Transition frames", "Fotogramas de transición", "1 to 3600, also for black.", "De 1 a 3600, también para el negro.")

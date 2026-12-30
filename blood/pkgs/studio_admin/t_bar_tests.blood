@@ -263,3 +263,82 @@ test "continuous bar: a lost connection or a viewer ends the gesture without a l
         assert freemix.client.ClientTransport.outbound_len() == 0 && s.view().bar.lost == 1 && s.view().tone == .Warn
     }
 }
+
+priv fn tb_main(position: u16) -> freemix.protocol.ManualTransitionStatus {
+    .Active { state: freemix.protocol.ManualTransitionState { kind: .Fade,
+        from: freemix.protocol.WireInputId { value: 1 }, to: freemix.protocol.WireInputId { value: 2 },
+        interval_start: freemix.protocol.ManualTransitionPosition { basis_points: 0 },
+        position: freemix.protocol.ManualTransitionPosition { basis_points: position } } }
+}
+
+priv fn tb_switched(program: u64, preview: u64, bar: freemix.protocol.ManualTransitionStatus) -> freemix.protocol.EventPayload {
+    .DesiredSwitcher { program: freemix.protocol.WireInputId { value: program }, preview: freemix.protocol.WireInputId { value: preview },
+        manual_transition: bar, fade_to_black: freemix.protocol.FadeToBlackState { target_active: false, position: freemix.protocol.FadeToBlackPosition.live() },
+        overlays: [] }
+}
+
+test "continuous bar: the T-bar of Main is started, moved and finished from here, and a recorder stops in the middle" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let .Some(rest) = s.view().main_mix else { assert false; return }
+        assert !rest.manual && bar_hold(rest).is_none()
+        assert s.act(.Bank { operation: .SecondaryMixStartTBar { number, kind: .Fade }, revision: 5 }, 10)
+        assert s.view().note == "main mix tbar start: sending"
+        let begun = last_command()?
+        assert begun.payload == .Bank { operation: .SecondaryMixStartTBar { number, kind: .Fade } }
+        answer(.Accepted { id: begun.id, revision: 6, scheduled_frame: .None })?
+        inject(batch(6, tb_switched(1, 2, tb_main(0))))?
+        s.step(target()?, 20)
+        let .Some(live) = s.view().main_mix else { assert false; return }
+        let .Some(hold) = bar_hold(live) else { assert false; return }
+        assert hold.number == 1 && hold.position == 0
+        s.drag(BarRequest { grab: 1, hold, intent: .Move(2_500) })
+        s.step(target()?, 100)
+        let moved = last_command()?
+        assert moved.expected_revision == .Some(6) && !s.view().busy
+        assert moved.payload == .Bank { operation: .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: 2_500 } } }
+        answer(.Accepted { id: moved.id, revision: 7, scheduled_frame: .None })?
+        inject(batch(7, tb_switched(1, 2, tb_main(2_500))))?
+        s.step(target()?, 110)
+        assert s.view().bar.active && s.view().bar.unchanged_since == .Some(6) && s.view().run_refusal.is_none()
+        assert s.act(.Record { slot: 1, on: false }, 120)
+        let stop = last_command()?
+        assert stop.payload is .RecordStop { .. }
+        answer(.Accepted { id: stop.id, revision: 8, scheduled_frame: .None })?
+        inject(batch(8, .RecordingChanged { recorder: freemix.protocol.WireRecorderSlot { value: 1 }, desired_active: false }))?
+        s.drag(BarRequest { grab: 1, hold, intent: .Commit })
+        s.step(target()?, 200)
+        let ended = last_command()?
+        assert ended.payload == .Bank { operation: .SecondaryMixCommitTBar { number } } && ended.expected_revision == .Some(8)
+        answer(.Accepted { id: ended.id, revision: 9, scheduled_frame: .None })?
+        inject(batch(9, tb_switched(2, 1, .Inactive)))?
+        s.step(target()?, 210)
+        let .Some(after) = s.view().main_mix else { assert false; return }
+        assert !after.manual && after.program == .Some(.Input(freemix.protocol.WireInputId { value: 2 })) && !s.view().bar.active && s.view().bar.lost == 0
+    }
+}
+
+test "continuous bar: a session that joins while somebody holds the T-bar of Main can take it over" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        let .Snapshot(data) = picture(6, freemix.protocol.LiveLanEntry {}) else { assert false; return }
+        data.desired_manual_transition = tb_main(4_000)
+        data.realized_manual_transition = tb_main(4_000)
+        inject(.Snapshot(data))?
+        s.step(target()?, 3)
+        let v = s.view()
+        let .Some(live) = v.main_mix else { assert false; return }
+        let .Some(hold) = bar_hold(live) else { assert false; return }
+        assert v.online && hold.position == 4_000 && v.run_refusal.is_none() && v.preview_refusal is .Some(_)
+        s.drag(BarRequest { grab: 1, hold, intent: .Cancel })
+        s.step(target()?, 50)
+        let ended = last_command()?
+        assert ended.payload == .Bank { operation: .SecondaryMixCancelTBar { number: freemix.protocol.WireMixNumber { number: 1 } } }
+        answer(.Accepted { id: ended.id, revision: 7, scheduled_frame: .None })?
+        inject(batch(7, tb_switched(1, 2, .Inactive)))?
+        s.step(target()?, 60)
+        // Nothing of it stays behind.
+        assert s.view().preview_refusal.is_none() && s.view().main_mix is .Some(rest) && !rest.manual
+    }
+}

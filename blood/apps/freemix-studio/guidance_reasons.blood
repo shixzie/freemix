@@ -74,6 +74,8 @@ priv fn guide_live_phrases() -> Vec<(str, str)> {
         ("This mix is already black or going there.", "Esta mezcla ya está en negro o va hacia él."), ("This mix is already live.", "Esta mezcla ya está en directo."),
         ("Enter 1 to 3600 frames.", "Escribe de 1 a 3600 fotogramas."), ("Start the T-bar first.", "Inicia antes la palanca."),
         ("Commit or cancel the T-bar first.", "Confirma o cancela antes la palanca."),
+        ("For Main, this page has only the T-bar.", "De la principal, esta página solo tiene la palanca."),
+        ("Main is always there and has no saved buses.", "La principal existe siempre y no guarda buses."),
         ("This mix has no Preview bus.", "Esta mezcla no tiene bus de Previo."),
         ("Choose a live source that is not already there.", "Elige una fuente en directo que no esté ya ahí."),
         ("Slot in use. Editing locked.", "Cortinilla en uso. Edición bloqueada."), ("Choose input and cut frame (0–3600)", "Elige la entrada y el fotograma de corte (0–3600)"),

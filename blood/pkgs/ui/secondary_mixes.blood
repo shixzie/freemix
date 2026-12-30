@@ -93,6 +93,28 @@ pub fn stinger_take_problem(slot: freemix.protocol.WireStingerSlotId, duration: 
     .None
 }
 
+/// The main mix in the form of the other mixes, for a page that shows them together. The daemon tells its buses and its
+/// T-bar in events of their own. A Preview that repeats Program is none, and a timed transition is only in `main_mix_busy`.
+pub fn studio_main_mix(model: StudioModel) -> Option<freemix.protocol.WireSecondaryMixState> {
+    if !model.has_view { return .None }
+    let out = freemix.protocol.WireSecondaryMixState {
+        number: freemix.protocol.WireMixNumber { number: 1 },
+        program: .Some(.Input(wire_input(model.program))),
+        preview: if model.preview == model.program { .None } else { .Some(.Input(wire_input(model.preview))) },
+        fade_to_black: model.desired_fade_to_black,
+    }
+    if model.desired_manual_transition is .Active { state: bar } {
+        out.program = .Some(.Input(bar.from))
+        out.preview = .Some(.Input(bar.to))
+        out.destination = .Some(.Input(bar.to))
+        out.kind = .Some(bar.kind)
+        out.manual = true
+        out.numerator = bar.position.basis_points.to_u32()
+        out.denominator = 10_000
+    }
+    .Some(move out)
+}
+
 /// The T-bar of Program, by the same rules as a Cut.
 priv fn main_bar_problem(model: StudioModel, operation: freemix.protocol.BankCommand) -> Option<str> {
     if !(operation is .SecondaryMixStartTBar { .. }) {

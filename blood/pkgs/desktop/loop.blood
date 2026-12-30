@@ -369,9 +369,13 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
     dirty
 }
 
-priv fn dispatch(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, command: Option<Command>) {
+// `looked`: the operator pressed with this Preview on the screen. A key that waited for its
+// Preview was pressed before that, so its take is never sent a second time.
+priv fn dispatch(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, command: Option<Command>, looked: bool = true) {
     if command is .Some(value) {
-        if lanes.command.try_send(.Send(value)) is .Ok(_) { traffic.sending = true }
+        let seen: Option<Sight> = .None
+        if looked && desk.status is .Some(status) { seen = sight(status, value) }
+        if lanes.command.try_send(.Send(value, move seen)) is .Ok(_) { traffic.sending = true }
     }
 }
 
@@ -610,7 +614,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         if advance_admin(mut desk.admin, mut shown_left, rows, now) { changed = true }
         if receive(mut desk, mut traffic, canvas, lanes, reference, now) { changed = true }
         if desk.follow is .Some(_) && desk.pending is .None {
-            dispatch(mut desk, mut traffic, lanes, follow_up(mut desk))
+            dispatch(mut desk, mut traffic, lanes, follow_up(mut desk), false)
             changed = true
         }
         let preview = expire(mut traffic.preview, canvas.preview, desk.preview_image, desk, now, desk.look.inspect)

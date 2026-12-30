@@ -122,6 +122,9 @@ priv fn execute(endpoint: Endpoint, path: str, body: Option<str>) -> http.Client
     reply
 }
 
+priv const CUT_CHANGED: str = "Show changed · check Preview and cut again"
+priv const AUTO_CHANGED: str = "Show changed · check Preview and press AUTO again"
+
 // Returns the committed revision. FadeToBlack has only the text compatibility route,
 // which reports success without one.
 priv fn issue(endpoint: Endpoint, command: Command) -> Option<u64> needs { http.Client } fails { Notice } {
@@ -149,9 +152,9 @@ priv fn issue(endpoint: Endpoint, command: Command) -> Option<u64> needs { http.
         error => {
             if error.status != 409 { fail error }
             let message = match command {
-                .Cut(_) => "Show changed · check Preview and cut again",
+                .Cut(_) => CUT_CHANGED,
                 .Mix(value, _) => if STYLES[value.style] is .Stinger(_) { "Check Preview, the Stinger slot and its cut point" }
-                    else { "Show changed · check Preview and press AUTO again" },
+                    else { AUTO_CHANGED },
                 .Preview(_) => "Input is already on Program or not available",
                 .Record(on) => if on { "No recorder is available or it is already running" } else { "Recorder is not running" },
                 .Stream(on) => if on { "No stream target is available or it is already live" } else { "Stream is not running" },
@@ -167,8 +170,98 @@ priv fn issue(endpoint: Endpoint, command: Command) -> Option<u64> needs { http.
     .Some(ack.revision)
 }
 
-// A write is never retried: losing its acknowledgement does not tell us whether
-// the daemon applied it. The operator sees that distinction.
+// THE RULE OF THE SECOND SENDING. A command is sent a second time only when this window can
+// show that what the operator saw is what is there now. In doubt it is not sent, and the
+// operator reads that the press was not carried out and why. A press that does nothing is a
+// small harm; a wrong picture on air is not.
+//
+// Not seen here, because `/api/status` does not tell it: another source under the same number
+// when the input's row stays alike, a text typed into a title, a layer moved in a scene.
+
+// What decides the picture of an AUTO or a Cut, as the operator saw it at the press.
+@derive(Eq, Show)
+priv struct Sight {
+    show: str
+    program: u64
+    preview: u64
+    live_program: u64
+    live_preview: u64
+    /// Of a Stinger: its clip, cut point and sound.
+    stinger: Option<freemix.protocol.StingerStatus>
+    /// Program, Preview and the Stinger's clip, and what they show if they are virtual. An
+    /// input keeps its number when it is reframed or gets another source.
+    inputs: Vec<freemix.api.ApiInputView>
+}
+
+priv fn input_row(status: freemix.api.ApiStatusView, id: u64) -> Option<freemix.api.ApiInputView> {
+    for row in status.inputs { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+// None for every other command, and for a take of an input that the status does not list.
+priv fn sight(status: freemix.api.ApiStatusView, command: Command) -> Option<Sight> {
+    let stinger: Option<freemix.protocol.StingerStatus> = .None
+    match command {
+        .Cut(_) => (),
+        .Mix(value, _) => if STYLES[value.style] is .Stinger(slot) {
+            for row in status.stingers { if row.slot == slot { stinger = .Some(row) } }
+        },
+        _ => return .None,
+    }
+    let wanted: Vec<u64> = [status.desired_program, status.desired_preview]
+    if stinger is .Some(row) { wanted.push(row.media_input.value) }
+    let inputs: Vec<freemix.api.ApiInputView> = []
+    for id in wanted {
+        let row = input_row(status, id)?
+        let shown = row.shows
+        inputs.push(row)
+        if shown is .Some(source) { inputs.push(input_row(status, source)?) }
+    }
+    .Some(Sight { show: status.show_name.clone(), program: status.desired_program, preview: status.desired_preview,
+        live_program: status.realized_program, live_preview: status.realized_preview, stinger, inputs })
+}
+
+// The revision is one number for the whole show, so a title typed elsewhere refuses a take
+// too. The same take on the new revision, or None if it may no longer be what was seen.
+priv fn resend(command: Command, seen: Sight, status: freemix.api.ApiStatusView) -> Option<Command> {
+    let .Some(present) = sight(status, command) else { return .None }
+    if present != seen || !moved_on(command, status) { return .None }
+    match command {
+        .Cut(_) => .Some(.Cut(status.revision)),
+        .Mix(value, _) => .Some(.Mix(value, status.revision)),
+        _ => .None,
+    }
+}
+
+// A lower revision is another run of the daemon.
+priv fn moved_on(command: Command, status: freemix.api.ApiStatusView) -> bool {
+    match command { .Cut(revision) | .Mix(_, revision) => status.revision > revision, _ => false }
+}
+
+// Each request may take 1.5 seconds, and a take that comes late is no longer the one meant.
+priv const RESEND_WITHIN_NS: u64 = 1_000_000_000
+
+// Status 409 proves that nothing was done, so a take may be sent again, once.
+priv fn issue_seen(endpoint: Endpoint, command: Command, seen: Option<Sight>, pressed: u64) -> Option<u64>
+    needs { http.Client, std.sys.Clock } fails { Notice } {
+    match (try issue(endpoint, command)) {
+        .Ok(revision) => revision,
+        .Err(refused) => {
+            if refused.status != 409 { fail refused }
+            let .Some(before) = seen else { fail refused }
+            let Probe { status: found, .. } = poll(endpoint, false)
+            let .Some(status) = found else { fail refused }
+            let again = if std.sys.Clock.now() - pressed > RESEND_WITHIN_NS { .None } else { resend(command, before, status) }
+            if again is .Some(take) { return issue(endpoint, take)? }
+            // A Stinger's own words for 409 do not name this reason.
+            if moved_on(command, status) { fail Notice { message: if command is .Cut(_) { CUT_CHANGED } else { AUTO_CHANGED }, fate: .Refused, status: 409 } }
+            fail refused
+        }
+    }
+}
+
+// Otherwise a write is never retried: losing its acknowledgement does not tell us
+// whether the daemon applied it. The operator sees that distinction.
 priv struct Outcome {
     priv command: Command
     priv accepted: bool
@@ -178,9 +271,9 @@ priv struct Outcome {
     priv ms: u64 = 0
 }
 
-priv fn perform(endpoint: Endpoint, command: Command) -> Outcome needs { http.Client, std.sys.Clock } {
+priv fn perform(endpoint: Endpoint, command: Command, seen: Option<Sight> = .None) -> Outcome needs { http.Client, std.sys.Clock } {
     let began = std.sys.Clock.now()
-    match (try issue(endpoint, command)) {
+    match (try issue_seen(endpoint, command, seen, began)) {
         .Ok(revision) => Outcome {
             command, accepted: true, revision, ms: (std.sys.Clock.now() - began) / 1_000_000,
         },
@@ -245,7 +338,7 @@ priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
 }
 
 // `reference` travels once per grab; the worker keeps it.
-priv enum Job { Status(bool), Send(Command), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Guides, Audio }
+priv enum Job { Status(bool), Send(Command, Option<Sight>), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Guides, Audio }
 
 @derive(Copy, Eq)
 priv struct MonitorStamp { revision: u64, input: Option<u64> = .None }
@@ -260,7 +353,7 @@ priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.syn
     while (try jobs.recv()) is .Ok(job) {
         let reply = match move job {
             .Status(identify) => Reply.Status(poll(endpoint, identify)),
-            .Send(command) => Reply.Done(perform(endpoint, command)),
+            .Send(command, seen) => Reply.Done(perform(endpoint, command, seen)),
             .Monitor { program, ask, reference } => {
                 let (stamp, png) = monitor_picture(endpoint, program, ask.inspect)
                 let found = inspect(mut bench, png, program, ask, move reference)
