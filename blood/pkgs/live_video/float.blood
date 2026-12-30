@@ -515,8 +515,9 @@ priv fn float_bus_source(
         .Mix(number) => {
             if !freemix.switcher.mix_configured(show.switcher, number) { fail VideoError.MissingBus }
             if left_out(cache.mixes, c, number) && show.switcher.mix(number) is .Some(mix) {
-                let base = float_switched(mut cache, mut run, c, show, project, sources, mix, depth + 1)?
-                let now = float_keyed(mut cache, mut run, c, show, project, sources, mix, .None, move base)?
+                let bank = bank_canvas(c)
+                let base = float_switched(mut cache, mut run, bank, show, project, sources, mix, depth + 1)?
+                let now = float_keyed(mut cache, mut run, bank, show, project, sources, mix, .None, move base)?
                 return float_program_look(mut cache, run, show, move now, mix.fade_to_black.position, false)?
             }
             previous_light(run, cache.mixes, c, number)?
@@ -722,7 +723,7 @@ priv fn float_bus(
             move p
         }
         .Input(id) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(id), 0)?
-        .Preview => float_preview(mut cache, mut run, c, show, project, sources, mix)?
+        .Preview => float_preview(mut cache, mut run, preview_canvas(c), show, project, sources, mix)?
         .Program | .Mix(_) => {
             let number = if bus is .Mix(n) { n } else { 1u8 }
             let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }
@@ -906,14 +907,14 @@ priv fn float_feed(
         }
         .Preview => {
             let .Some(source) = mix.preview else { fail VideoError.MissingBus }
-            float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
+            float_bus_source(mut cache, mut run, preview_canvas(c), show, project, sources, source, 0)?
         }
         .Input(input) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(input), 0)?
         .Scene(_) => fail VideoError.InvalidOutput(id.value)
     }
     let on_air = if bus is .Preview { without_previewed(show, channels) } else { channels.clone() }
     out = float_keyed(mut cache, mut run, c, show, project, sources, mix, .Some(move on_air), move out)?
-    if bus is .Preview { out = float_previewed(mut cache, mut run, c, show, project, sources, .Some(move channels), move out)? }
+    if bus is .Preview { out = float_previewed(mut cache, mut run, preview_canvas(c), show, project, sources, .Some(move channels), move out)? }
     out = float_program_look(mut cache, run, show, move out, black, true)?
     float_written(c, options, move out)?
 }
