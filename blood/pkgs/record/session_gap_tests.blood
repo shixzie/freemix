@@ -42,3 +42,74 @@ test "session gaps: after a kill the gaps come from the disk" {
     gaps.retain { g => g.kind == .RecordingGap }
     assert gaps == [SessionGap { kind: .RecordingGap, start: 3, end: 5 }, SessionGap { kind: .RecordingGap, start: 22, end: 26 }]
 }
+
+test "hostile: a session whose file claims more frames than numbers hold is refused and ends nobody" {
+    let log = sg_log()
+    log.close(0, "stopped")
+    log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(38), size: .Some(9) }], true, false, [])
+    let m = log.manifest("/rec", true)
+    check_session(m)?
+    // Two frames are missing in it. Together with them the sum has no room.
+    for frames in [std.u64.MAX, std.u64.MAX - 1, 39] {
+        let bad = m.clone()
+        bad.files[0].frames = .Some(frames)
+        assert (try decode_session(encode_session(bad))) is .Err(.Invalid { .. })
+    }
+}
+
+test "hostile: an unfinished session whose parts list the same missing frames is repaired and ends nobody" {
+    let log = sg_log()
+    log.show(0)
+    // The first part has frames 0 to 14 and the hole at 10; the second one goes on.
+    log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(13), size: .Some(9) }, SessionPiece { path: "/rec/a-part002.mp4", frames: .None }], false, false, [])
+    let good = log.manifest("/rec", false)
+    check_session(good)?
+    let gap = SessionGap { kind: .FramesMissing, start: 10, end: 12 }
+    // What we write names a missing frame in one part only, wherever the first part ends.
+    assert good.files.len() == 2 && good.files[0].gaps == [gap] && good.files[1].gaps.is_empty()
+    for frames in 1u64..39 {
+        log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(frames), size: .Some(9) }, SessionPiece { path: "/rec/a-part002.mp4", frames: .None }], false, false, [])
+        let named: u64 = 0
+        for f in log.manifest("/rec", false).files { named += session_missing(f.gaps, 0, 40) }
+        if named > 2 { std.test.assert_eq("a first part of ${frames} frames", named, 2) }
+    }
+    // Somebody else's file: both parts have one long gap, and together they lack more frames than there are.
+    let bad = good.clone()
+    for f in mut bad.files {
+        f.start = .Some(0)
+        f.end = .None
+        f.start_timecode = good.start_timecode.clone()
+        f.behind = .None
+        f.gaps = [SessionGap { kind: .FramesMissing, start: 1, end: 40 }]
+        f.gaps_known_to = 40
+    }
+    check_session(bad)?
+    let fixed = repair_session(bad, [SessionTakeFound { take: 1, pieces: [SessionPiece { path: "/rec/a.mp4", frames: .None, size: .Some(9) }] }], "/rec")
+    assert fixed.state == .Recovered && fixed.files.len() == 1
+}
+
+test "hostile: a session with a number that no recording reaches is refused before anything is added up" {
+    let log = sg_log()
+    log.close(0, "stopped")
+    log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(38), size: .Some(9) }], true, false, [])
+    let m = log.manifest("/rec", true)
+    check_session(m)?
+    // Which number, and the largest that is good.
+    let rows: Vec<(str, u64)> = [("the end of a gap", SESSION_FRAMES_MOST), ("the end of what is known", SESSION_FRAMES_MOST), ("frames", SESSION_FRAMES_MOST), ("switches", SESSION_FRAMES_MOST), ("the start", SESSION_START_MOST_MS)]
+    for (what, most) in rows {
+        for (n, good) in [(most, true), (most + 1, false), (std.u64.MAX, false)] {
+            let other = m.clone()
+            // Its length is not known, so nothing else in it has to fit.
+            other.files[0].end = .None
+            match what {
+                "the end of a gap" => other.files[0].gaps = [SessionGap { kind: .FramesMissing, start: 10, end: n }]
+                "the end of what is known" => other.files[0].gaps_known_to = n
+                "frames" => other.files[0].frames = .Some(n)
+                "switches" => other.switches_known_to = n
+                _ => other.start_unix_ms = .Some(n)
+            }
+            let read = try decode_session(encode_session(other))
+            if read.is_ok() != good { std.test.assert_eq("${what}: ${n}", read.is_ok(), good) }
+        }
+    }
+}

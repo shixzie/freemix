@@ -325,22 +325,68 @@ priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Proce
     if pages.is_none() { pages = freemix.presentations.find_program(std.sys.Env.var(freemix.presentations.MUTOOL_ENV), ["mutool"], path.clone(), |p| doctor_runs(p)) }
     if pages is .Some(tool) { out.push(doctor_fine("slides.pages", "PDF pages are drawn by ${tool}")) }
     else { out.push(DoctorRow { id: "slides.pages", state: .Warning, word: "missing", text: "neither pdftoppm nor mutool; PDF files and presentations cannot be inputs", fix: "Install the system's package poppler-utils." }) }
-    if !std.os.linux() { return }
-    let walls: Vec<freemix.presentations.NetworkWall> = []
-    if freemix.presentations.find_program(.None, ["unshare"], path, |p| doctor_runs(p)) is .Some(program) {
-        for user in [true, false] { walls.push(.Namespace { program: program.clone(), user }) }
+    let files = doctor_slide_walls(path, mut out)
+    if files != .Open { out.push(doctor_slide_fonts()) }
+    if files != .Open && office is .Some(found) && freemix.presentations.leads_elsewhere(found.program()) {
+        out.push(DoctorRow { id: "slides.starter", state: .Warning, word: "elsewhere", text: "${found.program()} is not LibreOffice's own soffice, and FreeMix lets it read only its own folder", fix: "Set FREEMIX_SOFFICE to the soffice in LibreOffice's folder program." })
     }
+}
+
+/// Whether a shell ends well with these words behind the wall. None if it did not end by itself.
+priv fn doctor_behind(wall: freemix.presentations.NetworkWall, words: str) -> Option<bool> needs { std.sys.Process } {
+    let said = doctor_try("/bin/sh", freemix.presentations.walled_args(wall, "/bin/sh", ["-c", words.clone()]).view_of())
+    if !said.there { return .Some(false) }
+    if said.code is .Some(code) { .Some(code == 0) } else { .None }
+}
+
+/// Said here always, for the daemon says it only when it draws slides.
+priv fn doctor_slide_files(files: freemix.presentations.FileRule) -> DoctorRow {
+    if files == .Closed { return doctor_fine("slides.files", "converters read only the system's files and their own installation") }
+    if files == .Unknown {
+        return DoctorRow { id: "slides.files", state: .Warning, word: "unknown", text: "it could not be found out whether LibreOffice and the PDF tools are kept from this account's files", fix: "Run doctor again when this computer has less to do. Until then, open only presentations that you trust." }
+    }
+    DoctorRow { id: "slides.files", state: .Warning, word: "open", text: "this system cannot keep LibreOffice and the PDF tools from this account's files", fix: "Open only presentations that you trust. Linux 5.13 or newer with Landlock switched on keeps them apart." }
+}
+
+/// Asked as the daemon asks before it draws, but that has a fresh home and maybe other settings.
+priv fn doctor_slide_fonts() -> DoctorRow needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C.UTF-8", "HOME=/nonexistent", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"]
+    for row in freemix.presentations.font_env() { env.push(row.clone()) }
+    let files = doctor_try("fc-list", freemix.presentations.FONT_FILES, .Some(env.clone()))
+    let settings = doctor_try("fc-conflist", [], .Some(env))
+    if files.code != .Some(0) || settings.code != .Some(0) { return doctor_font_row(.None) }
+    doctor_font_row(.Some(freemix.presentations.font_room(files.out, settings.out, std.sys.Env.var("HOME") ?? "/")))
+}
+
+priv fn doctor_font_row(room: Option<freemix.presentations.FontRoom>) -> DoctorRow {
+    let .Some(got) = room else {
+        return DoctorRow { id: "slides.fonts", state: .Warning, word: "unknown", text: "fc-list or fc-conflist does not run, so converters find only the fonts in the system's folders", fix: "Install the system's package fontconfig." }
+    }
+    if got.left.is_empty() { return doctor_fine("slides.fonts", "converters get every font that fontconfig names; places outside the system's folders: ${got.shown.len()}") }
+    DoctorRow { id: "slides.fonts", state: .Warning, word: "left", text: "converters do not get every font that fontconfig names; left out: ${got.left[0]}", fix: "Put those fonts into /usr/local/share/fonts." }
+}
+
+/// What keeps converters from the network, and whether the account's files are closed to them.
+priv fn doctor_slide_walls(path: Option<str>, mut out: Vec<DoctorRow>) -> freemix.presentations.FileRule needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.linux() {
+        out.push(doctor_slide_files(.Open))
+        return .Open
+    }
+    let walls: Vec<freemix.presentations.NetworkWall> = []
     // As the daemon does it, with this program in the daemon's place.
     let own: Option<str> = try std.sys.Process.self_path()
     if own is .Some(program) { walls.push(.Filter { program: program.clone() }) }
-    let walled = false
-    for wall in walls {
-        if walled { break }
-        let words = freemix.presentations.walled_args(wall, "/bin/sh", ["-c", "exit 0"])
-        walled = doctor_try("/bin/sh", words.view_of()).code == .Some(0)
+    if freemix.presentations.find_program(.None, ["unshare"], path, |p| doctor_runs(p)) is .Some(program) {
+        for user in [true, false] { walls.push(.Namespace { program: program.clone(), user }) }
     }
-    if walled { out.push(doctor_fine("slides.wall", "converters run without any network")) }
+    let found: Option<freemix.presentations.NetworkWall> = .None
+    for wall in walls { if found.is_none() && doctor_behind(wall, "exit 0") == .Some(true) { found = .Some(wall.clone()) } }
+    let files = freemix.presentations.FileRule.Open
+    if found is .Some(wall) { files = freemix.presentations.probed_files(doctor_behind(wall, freemix.presentations.FILES_CLOSED)) }
+    out.push(doctor_slide_files(files))
+    if found.is_some() { out.push(doctor_fine("slides.wall", "converters run without any network")) }
     else { out.push(DoctorRow { id: "slides.wall", state: .Warning, word: "blocked", text: "this system forbids network namespaces; only the converters' own settings keep them off the network", fix: "Allow this user network namespaces, or open only presentations that you trust." }) }
+    files
 }
 
 priv fn doctor_runs(path: str) -> bool needs { std.sys.Fs } {

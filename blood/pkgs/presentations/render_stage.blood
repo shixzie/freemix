@@ -6,6 +6,45 @@ namespace freemix.presentations
 priv const DRAWN_VERSION: u64 = 1
 priv const MAX_DRAWN_LIST_BYTES: u64 = 262_144
 
+/// Lets another process read first what a project says of slides that were drawn before.
+pub service DrawnTrial default DrawnTrial.Off {
+    /// Whether these bytes, which `try_drawn` reads, must not be read here.
+    fn refuse(bytes: [u8]) -> bool
+}
+pub layer DrawnTrial.Off: DrawnTrial { fn refuse(bytes: [u8]) -> bool { false } }
+
+/// Most bytes of kept pictures that are tried at once.
+priv const DRAWN_TRIAL_BYTES: u64 = 67_108_864
+
+/// One part of a trial, with its length in front: eight bytes, little end first.
+priv fn drawn_part(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u64_le(bytes.len())
+    out.push_bytes(bytes)
+}
+
+/// For the process that reads first: the list, or an empty part in its place, and then whole pictures. Counts the slides.
+/// None if a reader refuses one of them, or the bytes were cut short.
+pub fn try_drawn(bytes: [u8]) -> Option<u64> {
+    let count: u64 = 0
+    let at: u64 = 0
+    let first = true
+    while bytes.len() - at >= 8 {
+        let len = std.bytes.load_u64_le(bytes, at)
+        at += 8
+        if len > bytes.len() - at { return .None }
+        let part = bytes[at..at + len]
+        if first {
+            if len > 0 { count += (decode_drawn_list(part) ?? return .None).pages.len() }
+        } else {
+            if (try inspect_picture(part.to_vec())).is_err() { return .None }
+            count += 1
+        }
+        first = false
+        at += len
+    }
+    if first || at != bytes.len() { .None } else { .Some(count) }
+}
+
 @derive(Eq, Show, std.Json)
 priv struct DrawnPage { source: u64, file: str, sha256: str }
 
@@ -26,33 +65,61 @@ priv fn must_draw(page: DeckPage, named: str, settings: PlayoutSettings) -> bool
 }
 
 /// The kept pictures of the wanted slides, each compared with its digest. None if anything is off.
-priv fn kept_pages(root: str, list: DrawnList, wanted: Vec<bool>) -> Option<Vec<(u64, PagePicture)>> needs { std.sys.Fs } {
+priv fn kept_pages(root: str, list: DrawnList, wanted: Vec<bool>) -> Option<Vec<(u64, PagePicture)>> needs { std.sys.Fs, DrawnTrial } {
     if list.version != DRAWN_VERSION || list.slides != wanted.len() || !list.folder.starts_with("${DECKS_DIRECTORY}/") ||
         !freemix.persistence.is_safe_relative(list.folder) { return .None }
     let folder = std.path.join(std.path.join(root, freemix.persistence.ASSETS_DIRECTORY), list.folder)
     if !is_folder(folder) { return .None }
-    let out: Vec<(u64, PagePicture)> = []
+    let read: Vec<(u64, Vec<u8>)> = []
     for i in 0..wanted.len() {
         if !wanted[i] { continue }
-        let found: Option<PagePicture> = .None
+        let found: Option<Vec<u8>> = .None
         for page in list.pages {
             if page.source != i || page.file != page_leaf(i, "png") { continue }
             let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(folder, page.file), MAX_PICTURE_BYTES)) else { return .None }
             if freemix.persistence.asset_digest(bytes.view_of()) != page.sha256 { return .None }
             let data: Vec<u8> = []
             data.push_bytes(bytes.view_of())
-            let .Ok(picture) = (try inspect_picture(move data)) else { return .None }
-            found = .Some(move picture)
+            found = .Some(move data)
         }
-        let .Some(picture) = found else { return .None }
+        let .Some(data) = found else { return .None }
+        read.push((i, move data))
+    }
+    if pictures_refused(read) { return .None }
+    let out: Vec<(u64, PagePicture)> = []
+    for (i, data) in move read {
+        let .Ok(picture) = (try inspect_picture(move data)) else { return .None }
         out.push((i, picture))
     }
     .Some(out)
 }
 
-priv fn read_drawn_list(path: str) -> Option<DrawnList> needs { std.sys.Fs } {
+/// The digests prove nothing: whoever wrote the list wrote them too.
+priv fn pictures_refused(read: Vec<(u64, Vec<u8>)>) -> bool needs { DrawnTrial } {
+    let from: u64 = 0
+    while from < read.len() {
+        let pack = std.bytes.Bytes.with_capacity(65_536)
+        drawn_part(mut pack, [])
+        // One at least, however long it is.
+        loop {
+            drawn_part(mut pack, read[from].1.view_of())
+            from += 1
+            if from == read.len() || pack.len() + read[from].1.len() > DRAWN_TRIAL_BYTES { break }
+        }
+        if DrawnTrial.refuse(pack.view_of()) { return true }
+    }
+    false
+}
+
+priv fn decode_drawn_list(bytes: [u8]) -> Option<DrawnList> { (try std.json.decode_bytes<DrawnList>(bytes)).ok() }
+
+/// None as well if another process failed on it. The deck is drawn anew then, which writes the list anew.
+priv fn read_drawn_list(path: str) -> Option<DrawnList> needs { std.sys.Fs, DrawnTrial } {
     let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_DRAWN_LIST_BYTES)) else { return .None }
-    (try std.json.decode_bytes<DrawnList>(bytes.view_of())).ok()
+    let pack = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    drawn_part(mut pack, bytes.view_of())
+    if DrawnTrial.refuse(pack.view_of()) { return .None }
+    decode_drawn_list(bytes.view_of())
 }
 
 /// A list that cannot be written only costs another conversion.
@@ -76,11 +143,19 @@ priv fn deck_of_drawn(count: u64, title: str) -> DeckPages {
     DeckPages { format: .Pdf, title: title.clone(), pages }
 }
 
+/// The reason that helps, if a converter failed.
+priv fn not_drawn(fault: RenderFault, tools: RenderTools) -> PlayoutError needs { std.sys.Fs } {
+    if fault == .Failed { step: .Office } && tools.files != .Open {
+        if tools.office is .Some(program) && leads_elsewhere(program) { return .OfficeElsewhere { program: program.clone() } }
+    }
+    .Render { fault }
+}
+
 /// As [[stage_presentation]], and slides without a picture of their own are drawn by LibreOffice
 /// and a PDF tool, once per deck. `scratch` is an existing folder for temporary files, `own` as in [[find_render_tools]].
 pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, settings: PlayoutSettings,
     budget: freemix.persistence.ImportBudget, scratch: str, own: Option<str> = .None) -> StagedPresentation
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { PlayoutError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop, DrawnTrial } fails { PlayoutError } {
     if !freemix.persistence.is_bundle_root(root) || !is_folder(root) { fail PlayoutError.UnsafeBundle }
     let bytes = read_deck(grant)?
     let list_path = drawn_list_path(root, freemix.persistence.asset_digest(bytes.view_of()))
@@ -107,7 +182,9 @@ pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, s
         if deck.pages.len() > MAX_RENDER_PAGES { fail PlayoutError.Render { fault: .TooManyPages { count: deck.pages.len() } } }
         let tools = find_render_tools(own)
         if tools.wall is .SettingsOnly { remarks.push(.NetworkOpen) }
-        let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}) catch { fault => fail PlayoutError.Render { fault } }
+        if tools.files == .Open { remarks.push(.FilesOpen) }
+        if tools.files == .Unknown { remarks.push(.FilesUnknown) }
+        let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}, mut remarks) catch { fault => fail not_drawn(fault, tools) }
         if drawn.len() != deck.pages.len() {
             if grant.format != .Pdf || !assets.is_empty() {
                 fail PlayoutError.Render { fault: .PageCount { drawn: drawn.len(), wanted: deck.pages.len() } }
@@ -133,7 +210,7 @@ pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, s
     }
     remarks.push(.Drawn { pages: count, kept })
     let staged = stage_pages(root, deck, assets, settings, budget)?
-    for remark in remarks { staged.remarks.push(remark) }
+    for remark in move remarks { staged.remarks.push(move remark) }
     if !kept { if write_drawn_list(list_path, staged, deck, wanted) is .Some(made) { staged.created.push(made) } }
     staged
 }

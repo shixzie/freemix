@@ -1,0 +1,116 @@
+namespace freemix.presentations
+
+// Which fonts there are, fontconfig's settings say, and those may name any folder. Behind our filter a converter reads the
+// system's folders only, so fontconfig is asked before, and what it names is shown to the converter as well.
+
+/// For `fc-list`: the whole path of each font file on a line of its own.
+pub const FONT_FILES: [str; 2] = ["--format", "%{file}\\n"]
+priv const FONT_ASK_MS: u64 = 60_000
+priv const FONT_SAID_BYTES: u64 = 8_388_608
+/// All of it is one argument to a program, and Linux takes 128 KiB in one.
+priv const FONT_PLACES: u64 = 256
+priv const FONT_PLACES_BYTES: u64 = 32_768
+
+@derive(Eq, Show)
+pub struct FontRoom {
+    /// What lies outside the system's folders: folders, and single files where the folder may hold more than fonts.
+    pub shown: Vec<str> = []
+    /// Folders with something for which there was no room.
+    pub left: Vec<str> = []
+}
+
+/// How the environment of a converter names the settings of fontconfig.
+pub fn font_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in ["FONTCONFIG_FILE", "FONTCONFIG_PATH"] { if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") } }
+    env
+}
+
+/// The folder of `file`, a path without links. But only the file itself if that folder is a home, or lies right below `/`, or
+/// holds the home of this account.
+priv fn font_place(file: str, home: str) -> str {
+    let folder = freemix.persistence.path_parent(file)
+    let wide = folder.split("/").len() < 3 || freemix.confine.home_folder(folder) || folder == home || home.starts_with("${folder}/")
+    if wide { file.clone() } else { folder }
+}
+
+/// `files` is what `fc-list` says to `FONT_FILES`, `settings` what `fc-conflist` does: `+ PATH: words` for a file that counts.
+/// `home` is the one of this account.
+pub fn font_room(files: str, settings: str, home: str) -> FontRoom needs { std.sys.Fs } {
+    let named: Vec<str> = []
+    for line in settings.split("\n") {
+        if !line.starts_with("+ ") { continue }
+        if std.text.find(line, ": ") is .Some(end) { named.push(line[2..end].clone()) }
+    }
+    for line in files.split("\n") { named.push(line.clone()) }
+    let real = std.sys.Fs.resolve(home) catch { _ => home.clone() }
+    let room = FontRoom {}
+    let bytes: u64 = 0
+    for path in named {
+        if !path.starts_with("/") { continue }
+        // The rules are for the place itself, wherever a link to it lies.
+        let .Ok(whole) = (try std.sys.Fs.resolve(path)) else { continue }
+        if freemix.confine.converter_sees(whole) { continue }
+        let place = font_place(whole, real)
+        if room.shown.contains(place) { continue }
+        if room.shown.len() < FONT_PLACES && bytes + place.len() <= FONT_PLACES_BYTES {
+            bytes += place.len()
+            room.shown.push(place)
+            continue
+        }
+        let folder = freemix.persistence.path_parent(whole)
+        if !room.left.contains(folder) { room.left.push(folder) }
+    }
+    room
+}
+
+/// All that a small program of the system says. None if it is not there, takes too long or does not end well.
+priv fn said_by(name: str, args: Vec<str>, env: Vec<str>) -> Option<str>
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, std.sys.Env, RenderStop } {
+    let .Some(program) = find_program(.None, [name.clone()], std.sys.Env.var("PATH"), |p| is_program(p)) else { return .None }
+    let spec = freemix.process.ProcSpec { program, args: args.clone(), env: .Some(env.clone()), stdout: true, stderr_limit: 1_024 }
+    let id = freemix.process.Processes.start(spec) catch { _ => return .None }
+    let began = std.sys.Clock.now()
+    let out: Vec<u8> = []
+    let buf: [u8; 8192] = [0u8; 8192]
+    let closed = false
+    let exit: Option<freemix.process.ProcExit> = .None
+    while !RenderStop.asked() && out.len() <= FONT_SAID_BYTES && std.sys.Clock.now().saturating_sub(began) < FONT_ASK_MS * 1_000_000 {
+        if !closed {
+            match (try freemix.process.Processes.read(id, .Stdout, mut buf)) {
+                .Ok(.Moved { bytes }) => {
+                    out.push_bytes(buf[0..bytes])
+                    continue
+                }
+                .Ok(.Blocked) => (),
+                _ => { closed = true }
+            }
+        }
+        let .Ok(status) = (try freemix.process.Processes.poll_once(id)) else { break }
+        if status.phase is .Exited { exit: e } { exit = .Some(e) }
+        if closed && exit.is_some() { break }
+        let _ = try freemix.process.Processes.wait(id, false, 5)
+    }
+    if closed && exit is .Some(e) {
+        let _ = try freemix.process.Processes.release(id)
+        return if e == .Code { code: 0 } { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
+    }
+    let _ = try freemix.process.Processes.abort(id)
+    .None
+}
+
+/// What a converter is shown beside the system's files. `env` is its own: fontconfig then finds what the converter would find,
+/// and keeps the list of it in the converter's home. Without that list a converter behind the wall finds no font at all, for
+/// it cannot look into the folders above.
+priv fn ask_fonts(env: Vec<str>, mut told: Vec<PlayoutNote>) -> Vec<str>
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, std.sys.Env, RenderStop } {
+    let files = said_by("fc-list", FONT_FILES.to_vec(), env)
+    let settings = said_by("fc-conflist", [], env)
+    if files is .Some(names) && settings is .Some(rows) {
+        let room = font_room(names, rows, std.sys.Env.var("HOME") ?? "/")
+        if !room.left.is_empty() { told.push(.FontsLeft { folder: room.left[0].clone(), more: room.left.len() - 1 }) }
+        return room.shown.clone()
+    }
+    told.push(.FontsUnknown)
+    []
+}

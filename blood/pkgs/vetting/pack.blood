@@ -5,7 +5,8 @@ namespace freemix.vetting
 /// Where the child keeps the project, in memory.
 pub const VET_ROOT: str = "tried.freemix"
 
-priv fn vet_put(mut out: std.bytes.Bytes, name: str, bytes: [u8]) {
+/// One file of a pack: its name and its bytes, each with the length in front.
+pub fn vet_put(mut out: std.bytes.Bytes, name: str, bytes: [u8]) {
     out.push_u64_le(name.len())
     out.push_bytes(std.bytes.of_str(name).view_of())
     out.push_u64_le(bytes.len)
@@ -223,8 +224,8 @@ priv fn vet_is_module(path: str) -> Option<bool> needs { std.sys.Fs } {
 }
 
 /// Name and bytes of each file, each with its length in front: eight bytes, little end first.
-/// False if it was cut short, or the disk in memory refused a file.
-pub fn vet_unpack(bytes: [u8]) -> bool needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
+/// False if it was cut short, or the disk in memory refused a file. The files go into the folder `root`.
+pub fn vet_unpack(bytes: [u8], root: str = VET_ROOT) -> bool needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
     let at: u64 = 0
     while at + 8 <= bytes.len {
         let name_len = std.bytes.load_u64_le(bytes, at)
@@ -236,7 +237,7 @@ pub fn vet_unpack(bytes: [u8]) -> bool needs { std.sys.Fs } fails { freemix.pers
         let len = std.bytes.load_u64_le(bytes, at)
         at += 8
         if len > bytes.len - at { return false }
-        let path = freemix.persistence.join_path(VET_ROOT, name)
+        let path = freemix.persistence.join_path(root, name)
         freemix.persistence.ensure_dir(freemix.persistence.path_parent(path))?
         if (try std.sys.Fs.write_atomic(path, bytes[at..at + len])).is_err() { return false }
         at += len

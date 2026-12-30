@@ -96,3 +96,26 @@ test "iso timecode: a recording that moves to another disk keeps its timecode, c
         assert recorded_movie(path, []) is .Some(half) && half.pieces.len() == 1 && half.lost == movie.pieces[1].frames
     } } }
 }
+
+test "hostile: a recording's book whose frames have no sum counts for nothing and ends nobody" {
+    let id = Stamp { dev: 1, inode: 2, high: 0 }
+    let part = RecordedPart { directory: id, number: 1, frames: 90 }
+    let book = RecordBook { generation: 1, origin: .Some(id), name: "a.mp4", wav: false, fps_num: 30, fps_den: 1, parts: [part], gaps: [RecordGap { after: 8, frames: 10 }] }
+    let leaf = manifest_name("a.mp4")
+    assert valid_book(book, leaf)
+    // The parts' frames, then where the gap is and how long.
+    for (frames, after, lost) in [(std.u64.MAX, 8u64, 10u64), (90, std.u64.MAX, 10), (90, 8, std.u64.MAX), (FRAMES_MOST, 8, 1), (FRAMES_MOST, 8, 0), (1, FRAMES_MOST, 1)] {
+        let bad = book.clone()
+        bad.parts[0].frames = frames
+        bad.gaps[0] = RecordGap { after, frames: lost }
+        let taken = frames <= FRAMES_MOST && after <= FRAMES_MOST && lost < 2 && frames + lost <= FRAMES_MOST
+        assert valid_book(bad, leaf) == taken
+        // As its readers do. A sum without room ends the process.
+        if taken { assert gap_places(bad)[0].1 == lost && gaps_around(bad, 0, after + 1) == (0, lost) }
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/rec")?
+            std.sys.Fs.write_atomic("/rec/${leaf}", std.bytes.of_str(book_bytes(bad)))?
+            assert read_book("/rec", leaf).is_some() == taken
+        }
+    }
+}

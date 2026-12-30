@@ -52,13 +52,14 @@ pub enum PageTool {
     Mutool { program: str }
 }
 
-/// What keeps a converter off the network.
+/// What keeps a converter off the network. Only `Filter` keeps it from the files and the other programs of the account too.
 @derive(Eq, Show)
 pub enum NetworkWall {
     /// A Linux network namespace without any interface.
     Namespace { program: str, user: bool }
-    /// The kernel refuses every internet socket to the converter and to all that it starts. `program` is one of ours that
-    /// answers `freemix.confine.confined_command`: it takes the right away from itself and then becomes the converter.
+    /// The kernel refuses the converter, and all that it starts, every internet socket, every connection to a program of this
+    /// machine, and every file but the system's, its own and those of this one conversion. `program` is one of ours that
+    /// answers `freemix.confine.confined_command`: it takes these rights away from itself and then becomes the converter.
     Filter { program: str }
     /// The macOS sandbox, which denies every internet address.
     Seatbelt
@@ -66,11 +67,36 @@ pub enum NetworkWall {
     SettingsOnly
 }
 
+/// Whether a converter behind its wall can open the files of the account.
+@derive(Copy, Eq, Show)
+pub enum FileRule {
+    Closed
+    Open
+    /// It was not found out: the trial got no answer in time, or would have looked the same without a rule.
+    Unknown
+}
+
 @derive(Eq, Show)
 pub struct RenderTools {
     pub office: Option<str>
     pub pages: Option<PageTool>
     pub wall: NetworkWall = NetworkWall.SettingsOnly
+    /// Tried and not worked out, for `Filter` needs a kernel with Landlock to close them.
+    pub files: FileRule = FileRule.Open
+}
+
+/// Words for `/bin/sh -c`, behind a wall: status 0 if the first folder of all cannot be listed. The shell leaves a pattern as it
+/// is where it sees no names. See [[probed_files]].
+pub const FILES_CLOSED: str = "set -- /*; [ \"$$1\" = '/*' ]"
+
+/// What a shell with `FILES_CLOSED` tells. `shut` is whether it ended well, None if it was stopped before. Usually everybody may
+/// list the first folder, so only a rule about files forbids it. Where this account may not either, it proves nothing.
+pub fn probed_files(shut: Option<bool>) -> FileRule needs { std.sys.Fs } {
+    match shut {
+        .None => .Unknown
+        .Some(false) => .Open
+        .Some(true) => if (try std.sys.Fs.list("/")) is .Ok(names) && !names.is_empty() { .Closed } else { .Unknown }
+    }
 }
 
 /// `explicit` must be a program when given. Otherwise the first match on `path` counts.
@@ -145,19 +171,27 @@ priv const RENDER_SHELL: str = "umask 077; ulimit -c 0; ulimit -f 2097152 || exi
 /// name that is looked up tells its server something.
 priv const SEATBELT_RULES: str = "(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (local ip))(deny network-bind (local ip))(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))"
 
+/// The files that a converter gets beside those of the system. Whole paths, and each must exist.
+@derive(Eq, Show)
+pub struct RenderRoom {
+    /// Folders to work in.
+    pub written: Vec<str> = []
+    pub shown: Vec<str> = []
+}
+
 /// The words before the program itself.
-pub fn wall_args(wall: NetworkWall) -> Vec<str> {
+pub fn wall_args(wall: NetworkWall, room: RenderRoom = RenderRoom {}) -> Vec<str> {
     match wall {
         .Namespace { program, user } => if user { [program.clone(), "-r", "-n", "--"] } else { [program.clone(), "-n", "--"] }
-        .Filter { program } => [program.clone(), freemix.confine.CONFINE_COMMAND, freemix.confine.Confinement { profile: .Converter }.word()]
+        .Filter { program } => [program.clone(), freemix.confine.CONFINE_COMMAND, freemix.confine.Confinement { profile: .Converter, written: room.written.clone(), shown: room.shown.clone() }.word()]
         .Seatbelt => ["/usr/bin/sandbox-exec", "-p", SEATBELT_RULES]
         .SettingsOnly => []
     }
 }
 
-pub fn walled_args(wall: NetworkWall, program: str, args: Vec<str>) -> Vec<str> {
+pub fn walled_args(wall: NetworkWall, program: str, args: Vec<str>, room: RenderRoom = RenderRoom {}) -> Vec<str> {
     let out: Vec<str> = ["-c", RENDER_SHELL, "freemix-render"]
-    for word in wall_args(wall) { out.push(word.clone()) }
+    for word in wall_args(wall, room) { out.push(word.clone()) }
     out.push(program.clone())
     for word in args { out.push(word.clone()) }
     out

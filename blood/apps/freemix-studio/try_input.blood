@@ -12,7 +12,7 @@ pub fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, st
         return .Some(2)
     }
     let .Some(bytes) = freemix.vetting.vet_input(freemix.vetting.vet_is_whole(word)) else { return .Some(3) }
-    let walked = trial_read(word, bytes.view_of())
+    let walked = trial_read(word, bytes.view_of()) catch { _ => return .Some(freemix.vetting.VET_UNREADY) }
     freemix.vetting.vet_say(bytes.len(), if walked is .Some(n) { freemix.vetting.VetWork.done(unit, n) } else { freemix.vetting.VetWork.refused(unit) })
     .Some(0)
 }
@@ -25,9 +25,9 @@ priv fn trial_unit(word: str) -> str {
     }
 }
 
-/// None if the reader refuses it.
-priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> {
-    if word == "project" { return trial_project(bytes) }
+/// None if the reader refuses it. It fails if the reader was never reached through a fault of this child's own.
+priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> fails { freemix.vetting.VetUnready } {
+    if word == "project" { return trial_project(bytes)? }
     if word == "catalogue" { return freemix.vetting.vet_catalogue(bytes) }
     if word == "svg" {
         let read = tpl_svg_parts(bytes, 1920, 1080)
@@ -56,9 +56,9 @@ priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> {
 }
 
 /// What the launcher reads of a project, on a copy in memory. Counts the inputs and the records of the journal.
-priv fn trial_project(bytes: [u8]) -> Option<u64> {
+priv fn trial_project(bytes: [u8]) -> Option<u64> fails { freemix.vetting.VetUnready } {
     provide { std.sys.MemFs } {
-        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { return .None }
+        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { fail freemix.vetting.VetUnready {} }
         // `check_project` without its locks, which this disk in memory does not have.
         let .Ok(seen) = (try freemix.persistence.recover_bundle(freemix.vetting.VET_ROOT, false)) else { return .None }
         let _ = freemix.persistence.media_references(seen.realized_project())

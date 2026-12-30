@@ -493,7 +493,8 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
             let facts = TakeFacts {
                 number: head.take, reel: head.reel.clone(), start, known,
                 opening: SessionOpening { role: head.role.clone(), path: "", video: head.video.clone(), audio: head.audio.clone() },
-                counted: known - start - session_missing(gaps, start, known), gaps: gaps.clone(),
+                // Two parts of a damaged file can list the same gap.
+                counted: (known - start).saturating_sub(session_missing(gaps, start, known)), gaps: gaps.clone(),
                 reason: or_interrupted(m.files[last - 1].reason),
                 labels: move sure, labels_full: sure_to,
             }

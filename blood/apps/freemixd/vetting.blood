@@ -31,20 +31,24 @@ pub enum VetKind {
     Catalogue
     /// The messages that the social desk kept in the project.
     Social
+    /// What earlier recordings left beside their movies: see leftovers.blood.
+    Leftovers
+    /// The list of the slides that were drawn for a deck, or some of their pictures: see `freemix.presentations.try_drawn`.
+    Drawn
     /// A data feed's workbook, database file, XML, HTML or RSS, as `freemix.data.ProviderTrial` packs it.
     Feed
     /// Always traps. For the tests of the checker itself; nothing in the daemon asks for it.
     SelftestTrap
 }
 
-pub const VET_KINDS: [VetKind; 17] = [.Project, .Checkpoint, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
-    .Module, .Script, .Catalogue, .Social, .Feed, .SelftestTrap]
+pub const VET_KINDS: [VetKind; 19] = [.Project, .Checkpoint, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
+    .Module, .Script, .Catalogue, .Social, .Leftovers, .Drawn, .Feed, .SelftestTrap]
 
 priv fn vet_word(kind: VetKind) -> str {
     match kind {
         .Project => "project", .Checkpoint => "checkpoint", .Edit => "edit", .Template => "template", .Playlist => "playlist", .Lut => "lut",
         .Pdf => "pdf", .Pptx => "pptx", .Odp => "odp", .Font => "font", .Picture => "picture", .Module => "module",
-        .Script => "script", .Catalogue => "catalogue", .Social => "social", .Feed => "feed", .SelftestTrap => "selftest-trap",
+        .Script => "script", .Catalogue => "catalogue", .Social => "social", .Leftovers => "recording-note", .Drawn => "drawn-list", .Feed => "feed", .SelftestTrap => "selftest-trap",
     }
 }
 
@@ -116,6 +120,8 @@ priv fn vet_remember(mut book: VetBook, kind: VetKind, digest: str, answer: Opti
     book.running -= 1
     if answer.is_some() { book.counts.refused += 1 }
     if !(answer is .None | .Some(.Crashed)) { return }
+    // The system may have ended the child, and these files get another name. So their reader asks twice, and needs two children.
+    if kind == .Leftovers && answer.is_some() { return }
     if book.known.len() >= VET_KNOWN { let _ = book.known.try_remove(0) }
     book.known.push(VetKnown { kind, digest: digest.clone(), crashed: answer.is_some() })
 }
@@ -201,6 +207,8 @@ priv fn vet_tell(now: VetCounts, tried: std.sync.Atomic<u64>, known: std.sync.At
 
 priv fn vet_log(kind: VetKind, fault: freemix.vetting.VetFault) -> str {
     let what = vet_word(kind)
+    // Their reader asks once more, and says itself which file it takes away.
+    if kind == .Leftovers && fault is .Crashed | .TooSlow { return "a checker ended without having read all the notes of earlier recordings; they are tried again before one of them is set aside" }
     match fault {
         .Crashed => "a ${what} made its checker fail and was not read here",
         .TooSlow => "a ${what} took its checker too long and was not read here",

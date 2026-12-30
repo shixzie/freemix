@@ -46,10 +46,7 @@ pub fn collect_luts(root: str, open: freemix.model.ProjectGrading) -> u64 needs 
         if !(open.luts.any { row => row.file() == entry.name }) { unused.push(entry.name.clone()) }
     }
     if unused.is_empty() { return 0 }
-    let paths: Vec<str> = []
-    if path_exists(manifest_path(root))? { paths.push(manifest_path(root)) }
-    for saved in list_autosaves(root)? { paths.push(saved.path.clone()) }
-    for path in paths {
+    for path in saved_project_files(root)? {
         let text = read_text_bounded(path, MAX_MANIFEST_BYTES, "project")?
         unused.retain { name => !text.contains(name[0..64]) }
     }

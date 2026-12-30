@@ -1,0 +1,20 @@
+namespace freemix.live_replay
+
+test "hostile: a label is looked for only as far as replay keeps frames, whatever the session claims" {
+    // One frame a second is the slowest that there is, so its times are the longest.
+    let day: u64 = 86_400
+    let rows: Vec<(u64, u64)> = [(0, 100), (day, 100), (day + 199, 100), (day + 200, day + 100), (3 * day + 250, 3 * day + 100)]
+    for (reach, at) in rows { assert newest_label(100, 100, day, reach) == at }
+    // The time of this frame, in nanoseconds since 1970, still fits when the session began as late as it may.
+    for reach in [RECORDED_LAST, freemix.record.SESSION_FRAMES_MOST, std.u64.MAX] {
+        let at = newest_label(100, 100, day, reach)
+        assert at + 100 <= RECORDED_LAST && at + 100 + day > RECORDED_LAST
+        let r = freemix.replay.RecordingRef {
+            segment: freemix.replay.SegmentId { value: 0 }, input: 1, session: "a", reel: "A", path: "/rec/a.mp4"
+            volume: 1, file: 2, file_high: 0, codec: "h264", width: 16, height: 16
+            fps_num: 1, fps_den: 1, zero_ns: (RECORDED_START_MOST_MS * 1_000_000).to_i64()
+            zero_timecode: 0, start: 0, end: RECORDED_LAST, bytes: 1
+        }
+        assert r.time_at(at + 100) > r.zero_ns
+    }
+}

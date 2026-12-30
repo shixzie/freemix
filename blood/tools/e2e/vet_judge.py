@@ -787,6 +787,40 @@ def starting():
 
 
 
+def leftovers():
+    print("== what earlier recordings left beside their movies")
+    show, rec = WORK + "/left.freemix", WORK + "/left-rec"
+    os.makedirs(rec)
+    record = ("--record-program", rec + "/program.mp4")
+    Daemon(show, more=record).end()
+    label, last = "10:00:00:00", 2 ** 64 - 1
+    session = lambda name, **more: dict(schema=1, session=name, state="Complete", fps_num=25, fps_den=1, drop_frame=False, start_timecode=label, start_unix_ms=None,
+                                        utc_offset_s=None, files=[], switches=[], switches_known_to=0, **more)
+    # Its own check adds the frames to the missing ones, and the sum does not fit. That ended the daemon at every start; now it is a bad file.
+    large = session("20261229T100002Z")
+    large["files"] = [dict(take=1, part=1, role={"Program": {"recorder": 1}}, file="old.mp4", wav=None, reel="A", state="Complete", start_timecode=label, start=0, end=10,
+                           frames=last, video=None, audio=None, size=None, sha256=None, gaps=[dict(kind="FramesMissing", start=2, end=4)], gaps_known_to=10)]
+    texts = {"freemix-session-20261229T100000Z.json": json.dumps(session("20261229T100000Z")), "freemix-session-20261229T100001Z.json": MARK + "-trap",
+             "freemix-session-20261229T100002Z.json": json.dumps(large), "cam.mp4.sync.json": "{}", "old.mp4": MARK + "-trap",
+             ".freemix-record-old.mp4.fmr": MARK + "-trap"}
+    for name, text in texts.items():
+        with open(rec + "/" + name, "w") as f: f.write(text)
+    bad = [name for name in texts if "100001Z" in name or name.endswith(".fmr")]
+    before = tree(rec)
+    d = Daemon(show, more=record)
+    runs(d, "recording notes")
+    after = tree(rec)
+    for name in bad:
+        check(after.get(name + ".refused") == before[name] and name not in after, "recording notes: %s has another name and is unchanged: %s" % (name, sorted(after)))
+        check("recording notes: %s/%s made the checker fail" % (rec, name) in d.said(), "recording notes: the log names %s: %s" % (name, d.said()[-600:]))
+    check(all(after.get(name) == before[name] for name in texts if name not in bad), "recording notes: the others are as they were: %s" % differ(before, after))
+    print("   checked: %s" % counts(d))
+    d.end()
+    d = Daemon(show, more=record)
+    check("recording notes" not in d.said(), "recording notes: the next start is quiet: %s" % d.said()[-300:])
+    d.end()
+
+
 def decks():
     print("== a presentation")
     file, show = WORK + "/deck.pptx", WORK + "/deck.freemix"
@@ -812,6 +846,7 @@ try:
     opening()
     bare()
     starting()
+    leftovers()
     commands()
     decks()
     costs()

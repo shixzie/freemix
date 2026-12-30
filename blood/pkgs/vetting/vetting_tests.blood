@@ -19,6 +19,8 @@ test "vetting report: a child that ends well without having read everything has 
     assert vet_verdict(end, line.view_of(), 12).is_ok()
     assert vet_verdict(end, line.view_of(), 13) == .Err(.Crashed) && vet_verdict(end, [], 0) == .Err(.Crashed)
     assert vet_verdict(.Code { code: 1 }, line.view_of(), 12) == .Err(.Crashed)
+    // It could not make itself ready: no verdict on the file, but no pass either, whatever it said before.
+    assert vet_verdict(.Code { code: VET_UNREADY }, line.view_of(), 12) == .Err(.NoChecker) && VetFault.NoChecker.passes_later()
     assert vet_verdict(.Signal { number: 24 }, line.view_of(), 12) == .Err(.TooSlow) && vet_verdict(.Signal { number: 9 }, line.view_of(), 12) == .Err(.Crashed)
 }
 

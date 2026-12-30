@@ -109,6 +109,8 @@ pub enum PersistenceError {
     MissingAsset { hash: str }
     InvalidAssetHash { hash: str }
     AutosaveRetention { requested: u64, maximum: u64 }
+    /// More than are ever kept, so they are not all searched.
+    TooManyAutosaves { count: u64, maximum: u64 }
     GenerationExhausted
     AutosaveUnreadable { generation: u64, detail: str }
     ForeignAutosave { found_id: u64, expected_id: u64 }
@@ -162,6 +164,7 @@ pub fn PersistenceError.message(e: PersistenceError) -> str {
         .MissingAsset { hash } => "asset `${hash}` does not exist in the bundle"
         .InvalidAssetHash { hash } => "`${hash}` is not a lowercase 64-character SHA-256 hex digest"
         .AutosaveRetention { requested, maximum } => "autosave retention ${requested} is outside 1..=${maximum}"
+        .TooManyAutosaves { count, maximum } => "the project has ${count} autosaves, and at most ${maximum} are searched for the files that they need. The next autosave removes the oldest, and the start after it clears away"
         .GenerationExhausted => "autosave generations exhausted"
         .AutosaveUnreadable { generation, detail } => "autosave generation ${generation} is unusable: ${detail}"
         .ForeignAutosave { found_id, expected_id } => "autosave belongs to project ${found_id}, not project ${expected_id}"

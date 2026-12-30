@@ -198,8 +198,51 @@ test "vetting open: the child reads the saved script runs, both script logs and 
 
 priv fn vo_walked() -> u64 needs { std.sys.Fs } fails { freemix.vetting.VetFault } {
     let .Some(pack) = freemix.vetting.vet_pack_modules(VO_ROOT)? else { return 0 }
-    let work = try_input(.Project, pack.bytes.view_of())
+    let work = try_input(.Project, pack.bytes.view_of()) catch { _ => fail freemix.vetting.VetFault.NoChecker }
     if work.taken { work.walked } else { 0 }
+}
+
+/// Writes down every path that somebody asks for by its name.
+priv layer VoAsked(book: VoBook): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { book.add(path); std.sys.Fs.open(path, how)? }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { book.add(path); std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { book.add(path); std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { book.add(path); std.sys.Fs.read_text(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { book.add(path); std.sys.Fs.stat(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { book.add(path); std.sys.Fs.exists(path)? }
+    ..
+}
+
+priv struct VoBook { rows: std.sync.Shared<std.sync.Mutex<Vec<str>>> }
+priv fn VoBook.add(book: VoBook, path: str) { book.rows.with { mut rows => if !rows.contains(path) { rows.push(path.clone()) } } }
+priv fn VoBook.all(book: VoBook) -> Vec<str> { book.rows.with { mut rows => rows.clone() } }
+
+/// `vet_named` in freemix.vetting is kept by hand. This fails when opening a project begins to ask for another file.
+test "vetting open: a start asks for no file of a project that the child was not given" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let _ = ensure_daemon_bundle(VO_ROOT)?
+        std.sys.Fs.make_dir_all("${VO_ROOT}/journal")?
+        let given = VoBook { rows: std.sync.Shared.new(std.sync.Mutex.new([])) }
+        provide { VoAsked(given) } { assert freemix.vetting.vet_pack_modules(VO_ROOT)?.is_some() }
+        assert given.all().len() >= 7
+        let asked = VoBook { rows: std.sync.Shared.new(std.sync.Mutex.new([])) }
+        provide { VoAsked(asked) } {
+            let ready = ensure_daemon_bundle(VO_ROOT)?
+            let core = freemix.control.recover_control_core(control_config_for(daemon_options(VO_ROOT)?, ready.project.clone()), ready.root)?
+            core.open_script_files(freemix.persistence.read_script_runs(ready.root), freemix.persistence.read_script_log(ready.root))
+            let _ = freemix.persistence.collect_script_modules(ready.root, core.needed_modules().view_of())?
+        }
+        let more: Vec<str> = []
+        for path in asked.all() {
+            // Folders, the lock and files on their way to a name hold nothing that is read. Modules are in a list of their own,
+            // and an autosave is only searched for digests, never parsed.
+            let leaf = freemix.persistence.path_leaf(path)
+            let folder = (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .Dir
+            let aside = folder || leaf == ".writer.lock" || leaf.ends_with(".stage") || path.starts_with("${VO_ROOT}/assets") || path == freemix.persistence.autosave_directory(VO_ROOT)
+            if !aside && !given.all().contains(path) { more.push(path.clone()) }
+        }
+        assert std.text.join(more, " ") == ""
+    }
 }
 
 test "vetting open: the social desk reads no saved messages that its checker failed on, and keeps the file" {
@@ -210,7 +253,7 @@ test "vetting open: the social desk reads no saved messages that its checker fai
         freemix.persistence.ensure_dir(folder)?
         let text = freemix.social.SocialArchive { desk: launch.desk.clone(), pictures: [], title: .None }.to_document()
         // The child takes the same file as the daemon.
-        assert try_input(.Social, std.bytes.of_str(text).view_of()).taken && !try_input(.Social, b"freemix-social 9\n").taken
+        assert try_input(.Social, std.bytes.of_str(text).view_of())?.taken && !try_input(.Social, b"freemix-social 9\n")?.taken
         provide { Vetting.Off } {
             freemix.persistence.replace_private(desk, std.bytes.of_str(text).view_of())?
             assert load_social_store(SST_ROOT, launch.desk)? is .Some(_)
@@ -235,7 +278,7 @@ test "hostile: 3000 damaged files of saved messages are read or refused by the c
     let good = std.bytes.of_str(text).view_of().to_vec()
     let state: u64 = 88_172_645_463_325_252
     provide { std.sys.MemFs } {
-        assert try_input(.Social, good.view_of()).taken
+        assert try_input(.Social, good.view_of())?.taken
         for turn in 0..3000u64 {
             let bad = good.clone()
             // Three faults seldom leave the last rows to be read, and those are the blocked authors.
@@ -247,7 +290,7 @@ test "hostile: 3000 damaged files of saved messages are read or refused by the c
                 let at = (state >> 11) % bad.len()
                 match state % 3 { 0 => { bad[at] = ((state >> 40) & 0xff).to_u8() }, 1 => { bad[at] = '9' }, _ => { bad.truncate(at + 1) } }
             }
-            let _ = try_input(.Social, bad.view_of())
+            let _ = try try_input(.Social, bad.view_of())
         }
     }
 }

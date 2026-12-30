@@ -62,7 +62,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 } else { run_cli(args) }
                 let code = print_outcome(cli_localized(args.view_of(), outcome, tag))
                 // The answer is out: a script that calls us again need not wait for a child to read what we have written.
-                freemix.vetting.note_own_projects(|bytes| trial_project(bytes).is_some())
+                freemix.vetting.note_own_projects(|bytes| (try trial_project(bytes)) is .Ok(.Some(_)))
                 code
             }
     } }

@@ -220,6 +220,11 @@ priv fn deck_scratch() -> str needs { std.sys.Fs, std.sys.Env } {
     std.sys.Fs.resolve(if named.starts_with("/") { named } else { "/tmp" }) catch { _ => "/tmp" }
 }
 
+/// What the converters could not be given, or kept from, at this drawing.
+priv fn log_drawing(input: u64, remarks: Vec<freemix.presentations.PlayoutNote>) needs { std.sys.Stdio } {
+    for remark in remarks { if remark.about_drawing() { std.sys.Stdio.eprintln("freemixd: input ${input}: ${remark.message()}") } }
+}
+
 /// This program, which can keep a converter off the network where namespaces are forbidden: `main` answers the command for
 /// it. Only `main` and the worker ask, because the program of a test does not know that command.
 priv fn converter_wall() -> Option<str> needs { std.sys.Fs } {
@@ -268,7 +273,7 @@ priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch
             let clean = discard_decks(staged, 0)
             fail deck_fault("input ${id}: ${why}", clean, false)
         }
-        let made = provide { freemix.presentations.RenderStop.Never } {
+        let made = provide { freemix.presentations.RenderStop.Never, DeckTrial } {
             try freemix.presentations.stage_drawn_presentation(root, grants[i], decks[i].pages, settings, budget, deck_scratch(), own)
         }
         match move made {

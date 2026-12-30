@@ -31,11 +31,28 @@ priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File && (st.mode & 0o111) != 0
 }
 
-/// Whether a program starts behind the wall, in the way and with the limits that a converter does. A kernel or a policy may
-/// forbid namespaces, and `Filter` starts nothing before it was refused an internet socket itself.
-priv fn wall_works(wall: NetworkWall) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
-    let spec = freemix.process.ProcSpec { program: "/bin/sh", args: walled_args(wall, "/bin/sh", ["-c", "exit 0"]), env: .Some([]) }
-    (try run_step(spec, .Pages, 5_000, .None)).is_ok()
+/// Whether `program` only starts a LibreOffice that lies where our filter lets no converter read: its own `soffice` has
+/// `soffice.bin` beside it.
+pub fn leads_elsewhere(program: str) -> bool needs { std.sys.Fs } {
+    let .Ok(whole) = (try std.sys.Fs.resolve(program)) else { return false }
+    may_lead_elsewhere(whole) && !is_program(std.path.join(freemix.persistence.path_parent(whole), "soffice.bin"))
+}
+
+/// What the system or a store like that of Nix installs starts what lies there too, and all of it is shown: `/usr/bin/soffice` of
+/// Fedora is a script that leads into `/usr/lib64`. But whoever runs this computer writes into `/usr/local`, and `snap` starts
+/// what lies in `/snap`.
+priv fn may_lead_elsewhere(whole: str) -> bool { !freemix.confine.converter_sees(whole) || whole.starts_with("/usr/local/") || whole.ends_with("/snap") }
+
+/// Whether a shell ends well with these words behind the wall, started in the way and with the limits that a converter is. None
+/// if it was stopped before. A kernel or a policy may forbid namespaces, and `Filter` starts nothing before it was refused an
+/// internet socket itself.
+priv fn walled_shell(wall: NetworkWall, words: str) -> Option<bool> needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
+    let spec = freemix.process.ProcSpec { program: "/bin/sh", args: walled_args(wall, "/bin/sh", ["-c", words.clone()]), env: .Some([]) }
+    match (try run_step(spec, .Pages, 5_000, .None)) {
+        .Ok(_) => .Some(true)
+        .Err(.TimedOut { .. } | .Cancelled) => .None
+        .Err(_) => .Some(false)
+    }
 }
 
 /// Looks for the programs again on every call, so one installed later is found. `own` is for `NetworkWall.Filter`: a program
@@ -51,12 +68,16 @@ pub fn find_render_tools(own: Option<str> = .None) -> RenderTools needs { std.sy
     else if find_program(std.sys.Env.var(MUTOOL_ENV), ["mutool"], path.clone(), |p| is_program(p)) is .Some(program) { pages = .Some(.Mutool { program }) }
     let walls: Vec<NetworkWall> = []
     if is_program("/usr/bin/sandbox-exec") { walls.push(.Seatbelt) }
+    // Before the namespaces: those take only the network away.
+    if own is .Some(program) && std.os.linux() { walls.push(.Filter { program: program.clone() }) }
     if find_program(.None, ["unshare"], path, |p| is_program(p)) is .Some(program) {
         walls.push(.Namespace { program: program.clone(), user: true })
         walls.push(.Namespace { program, user: false })
     }
-    if own is .Some(program) && std.os.linux() { walls.push(.Filter { program: program.clone() }) }
-    for wall in walls { if wall_works(wall) { return RenderTools { office, pages, wall: wall.clone() } } }
+    for wall in walls {
+        if walled_shell(wall, "exit 0") != .Some(true) { continue }
+        return RenderTools { office, pages, wall: wall.clone(), files: probed_files(walled_shell(wall, FILES_CLOSED)) }
+    }
     RenderTools { office, pages }
 }
 
@@ -116,9 +137,36 @@ priv fn run_step(spec: freemix.process.ProcSpec, step: RenderStep, limit_ms: u64
 priv fn render_env(box: ConversionSandbox) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["LC_ALL=C.UTF-8", "HOME=${box.home}", "TMPDIR=${box.root}/tmp", "SAL_USE_VCLPLUGIN=svp"]
     env.push("PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
-    // Which fonts the host offers.
-    for name in ["FONTCONFIG_FILE", "FONTCONFIG_PATH"] { if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") } }
+    // Which fonts the host offers. Those of a home are not among them, for the converter's home is a folder of ours.
+    for row in font_env() { env.push(row.clone()) }
     env
+}
+
+/// How LibreOffice names the folder of a profile: the digest of the link to it in UTF-16, each byte in as few digits as it needs.
+priv fn office_name(profile: str) -> str {
+    let link = std.bytes.Bytes.with_capacity(256)
+    // Only plain letters, for the rest is written as `%20`.
+    for b in std.bytes.of_str(file_url(profile)).view_of() {
+        link.push(b)
+        link.push(0)
+    }
+    let digits = std.enc.hex_str(std.crypto.md5(link.view_of())[..])
+    let out = ""
+    for i in 0..digits.len() / 2 { out.push(if digits[2 * i..2 * i + 1] == "0" { digits[2 * i + 1..2 * i + 2] } else { digits[2 * i..2 * i + 2] }) }
+    out
+}
+
+/// The socket on which LibreOffice waited for a second one of itself. Behind our filter it cannot take it away, and one that
+/// was stopped never does. The name is of this one profile, so nobody else's is touched.
+priv fn remove_office_socket(profile: str) needs { std.sys.Fs } {
+    let tail = "_SingleOfficeIPC_${office_name(profile)}"
+    for folder in ["/tmp", "/var/tmp"] {
+        let .Ok(entries) = (try std.sys.Fs.list(folder)) else { continue }
+        for entry in entries {
+            // lint-ignore silent_try_discard -- an empty file of a few bytes stays, and nobody waits there any more
+            if entry.name.starts_with("OSL_PIPE_") && entry.name.ends_with(tail) { let _ = try std.sys.Fs.remove(std.path.join(folder, entry.name)) }
+        }
+    }
 }
 
 priv fn scratch_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { RenderFault } {
@@ -153,7 +201,7 @@ priv fn read_drawn(folder: str, limits: RenderLimits) -> Vec<PagePicture> needs 
     out
 }
 
-priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], tools: RenderTools, limits: RenderLimits)
+priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], tools: RenderTools, limits: RenderLimits, mut told: Vec<PlayoutNote>)
     -> Vec<PagePicture> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { RenderFault } {
     let .Some(pages) = tools.pages else { fail RenderFault.PageToolMissing }
     let drawn = "${box.root}/pages"
@@ -162,13 +210,19 @@ priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], too
     }
     scratch_file(box.source, bytes)?
     let watched: Option<(str, u64)> = .Some((box.root.clone(), limits.disk_bytes))
-    let spec = freemix.process.ProcSpec { program: "/bin/sh", cwd: .Some(box.root.clone()), env: .Some(render_env(box)), stderr_limit: MAX_DIAGNOSTIC_BYTES }
+    let env = render_env(box)
+    let room = RenderRoom { written: [box.root.clone()] }
+    // Whatever the trial of the files said: a font that is not shown would be missing without a word.
+    if tools.wall is .Filter { .. } { room.shown = ask_fonts(env, mut told) }
+    let spec = freemix.process.ProcSpec { program: "/bin/sh", cwd: .Some(box.root.clone()), env: .Some(env), stderr_limit: MAX_DIAGNOSTIC_BYTES }
     let pdf = box.source.clone()
     if format.needs_conversion() {
         let .Some(office) = tools.office else { fail RenderFault.OfficeMissing }
         scratch_file("${box.profile}/user/registrymodifications.xcu", std.bytes.of_str(office_settings()).view_of())?
-        spec.args = walled_args(tools.wall, office, office_args(box))
-        run_step(spec, .Office, limits.office_ms, watched)?
+        spec.args = walled_args(tools.wall, office, office_args(box), room)
+        let ended = try run_step(spec, .Office, limits.office_ms, watched)
+        remove_office_socket(box.profile)
+        if ended is .Err(fault) { fail fault }
         // It also ends well after refusing a file.
         let .Ok(st) = (try std.sys.Fs.lstat(box.pdf)) else { fail RenderFault.Failed { step: .Office } }
         if st.kind != .File || st.len == 0 { fail RenderFault.Failed { step: .Office } }
@@ -176,14 +230,14 @@ priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], too
         pdf = box.pdf.clone()
     }
     // One more than allowed, to tell a longer document.
-    spec.args = walled_args(tools.wall, pages.program(), page_tool_args(pages, pdf, drawn, limits.pages + 1))
+    spec.args = walled_args(tools.wall, pages.program(), page_tool_args(pages, pdf, drawn, limits.pages + 1), room)
     run_step(spec, .Pages, limits.pages_ms, watched)?
     read_drawn(drawn, limits)?
 }
 
 /// Draws every slide of a deck, hidden ones included. `scratch` is an existing folder for
-/// temporary files. Nothing stays there, whatever happens.
-pub fn draw_deck(format: DocumentFormat, bytes: [u8], scratch: str, tools: RenderTools, limits: RenderLimits) -> Vec<PagePicture>
+/// temporary files. Nothing stays there, whatever happens. `told` gets what the operator should know of the fonts.
+pub fn draw_deck(format: DocumentFormat, bytes: [u8], scratch: str, tools: RenderTools, limits: RenderLimits, mut told: Vec<PlayoutNote>) -> Vec<PagePicture>
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { RenderFault } {
     if format == .Keynote { fail RenderFault.Failed { step: .Office } }
     if format.needs_conversion() && tools.office.is_none() { fail RenderFault.OfficeMissing }
@@ -192,5 +246,5 @@ pub fn draw_deck(format: DocumentFormat, bytes: [u8], scratch: str, tools: Rende
     let root = std.path.join(scratch, "freemix-deck-${pid}-${nonce}")
     std.sys.Fs.create_dir_mode(root, 0o700) catch { _ => fail RenderFault.Storage }
     defer { let _ = try std.sys.Fs.remove_tree(root) }
-    draw_in(ConversionSandbox.new(root, format), format, bytes, tools, limits)?
+    draw_in(ConversionSandbox.new(root, format), format, bytes, tools, limits, mut told)?
 }

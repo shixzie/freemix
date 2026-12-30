@@ -62,6 +62,9 @@ priv fn valid_movie_leaf(name: str) -> bool {
     true
 }
 
+/// Whether `leaf` is the name of such a book.
+pub fn is_recording_book(leaf: str) -> bool { leaf.starts_with(RECORD_PREFIX) && leaf.ends_with(RECORD_SUFFIX) }
+
 priv fn manifest_name(name: str) -> str { "${RECORD_PREFIX}${name}${RECORD_SUFFIX}" }
 
 priv fn part_leaf(name: str, number: u64) -> str {
@@ -77,7 +80,22 @@ priv fn book_bytes(book: RecordBook) -> str {
     std.json.encode(RecordEnvelope { body: book.clone(), crc })
 }
 
+/// Frames of one recording, as many as a session may have: 37,000 years at 120 a second. Sums of a few such numbers always fit.
+priv const FRAMES_MOST: u64 = 0x7fff_ffff_ffff
+
+/// Whether all frames of the book, and those left out, are a number that a recording can have. Its readers add them up.
+priv fn sane_length(book: RecordBook) -> bool {
+    let all: u64 = 0
+    for part in book.parts { all = all.saturating_add(part.frames) }
+    for gap in book.gaps {
+        if gap.after > FRAMES_MOST { return false }
+        all = all.saturating_add(gap.frames)
+    }
+    all <= FRAMES_MOST
+}
+
 priv fn valid_book(book: RecordBook, leaf: str) -> bool {
+    if !sane_length(book) { return false }
     if book.version != 1 || book.origin is .None || book.generation == 0 || book.generation > 1_000_000_000_000 ||
         !valid_movie_leaf(book.name) || manifest_name(book.name) != leaf || book.parts.len() > PART_LIMIT ||
         book.fps_num == 0 || book.fps_num > 1_000_000 || book.fps_den == 0 || book.fps_den > book.fps_num { return false }

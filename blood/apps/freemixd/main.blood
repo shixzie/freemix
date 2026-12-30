@@ -307,7 +307,7 @@ priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Vide
             scope {
                 let first = fork { if on { omt_worker() } }
                 let second = fork { if on { omt_worker() } }
-                let code = match (try choose_project(options)) {
+                let code = match (try choose_checked(options)) {
                     .Ok(chosen) => serve_project(chosen, delivery),
                     .Err(error) => {
                         std.sys.Stdio.eprintln("freemixd: ${boot_error_message(error)}")
@@ -572,8 +572,8 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     core.open_script_files(freemix.persistence.read_script_runs(ready.root), freemix.persistence.read_script_log(ready.root))
     // The modules that the scripts name are at hand. From here on workers read and write such files.
     core.leave_modules_to_host()
-    if (try freemix.persistence.collect_script_modules(ready.root, core.needed_modules().view_of())) is .Err(_) {
-        std.sys.Stdio.eprintln("freemixd: unused script modules could not be cleared away")
+    if (try freemix.persistence.collect_script_modules(ready.root, core.needed_modules().view_of())) is .Err(error) {
+        std.sys.Stdio.eprintln("freemixd: unused script modules could not be cleared away: ${error.message()}")
     }
     // Resolve and save deck sources before any trigger, camera or network
     // grant binds to an input generation. They do not fire live triggers.
@@ -590,9 +590,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             for deck in mounted {
                 std.sys.Stdio.eprintln("freemixd: input ${deck.input}: ${deck.pages.len()} pages, ${deck.remarks.len()} notices (${std.text.show(deck.mount)})")
                 shown_decks.push(deck_playing(deck))
-                for remark in deck.remarks {
-                    if remark is .Drawn { .. } | .NetworkOpen { std.sys.Stdio.eprintln("freemixd: input ${deck.input}: ${remark.message()}") }
-                }
+                log_drawing(deck.input, deck.remarks)
             }
         }
     }
@@ -632,8 +630,8 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             return 1
         }
     }
-    if (try freemix.persistence.collect_luts(options.bundle, freemix.engine.authority_show_view(core.engine).grading)) is .Err(_) {
-        std.sys.Stdio.eprintln("freemixd: unused LUT files could not be cleared away")
+    if (try freemix.persistence.collect_luts(options.bundle, freemix.engine.authority_show_view(core.engine).grading)) is .Err(error) {
+        std.sys.Stdio.eprintln("freemixd: unused LUT files could not be cleared away: ${error.message()}")
     }
     let recording = replay_config(options, core.project_template) catch {
         error => {

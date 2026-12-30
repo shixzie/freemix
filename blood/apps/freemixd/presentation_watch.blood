@@ -86,6 +86,9 @@ pub layer DeckQueue.Live: DeckQueue {
 /// Ends a conversion when the daemon stops.
 priv layer DeckStop: freemix.presentations.RenderStop needs { DeckQueue } { fn asked() -> bool { DeckQueue.closed() } }
 
+/// What the project says of slides that were drawn before is a stranger's word, like the deck itself.
+priv layer DeckTrial: freemix.presentations.DrawnTrial needs { Vetting } { fn refuse(bytes: [u8]) -> bool { Vetting.check(.Drawn, bytes).is_some() } }
+
 // ---------------------------------------------------------------- the worker
 
 priv struct DeckLook {
@@ -110,15 +113,17 @@ priv fn deck_changed(mut look: DeckLook) -> Option<freemix.presentations.DeckGra
 
 /// Draws a version and lets the foreground judge it. False when nobody listens any more.
 priv fn offer_deck(root: str, launch: DeckLaunch, grant: freemix.presentations.DeckGrant, own: Option<str>) -> bool
-    needs { DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume, Vetting } {
+    needs { DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, freemix.live_sink.Volume, Vetting } {
     if vet_grant(grant) is .Some(why) { return DeckQueue.offer(DeckFresh { input: launch.input, staged: .Err(why) }) }
     let budget = freemix.persistence.ImportBudget { available: freemix.live_sink.Volume.available(root) ?? 0, reserve: IMPORT_RESERVE_BYTES }
     let settings = freemix.presentations.PlayoutSettings { hold_frames: launch.hold_frames, include_hidden: launch.hidden }
-    let made = provide { DeckStop } {
+    let made = provide { DeckStop, DeckTrial } {
         try freemix.presentations.stage_drawn_presentation(root, grant, launch.pages, settings, budget, deck_scratch(), own)
     }
     match move made {
         .Ok(staged) => {
+            // The first look finds what the start has told already.
+            if (staged.remarks.any { note => note is .Drawn { kept: false, .. } }) { log_drawing(launch.input, staged.remarks) }
             let kept = staged.clone()
             if !DeckQueue.offer(DeckFresh { input: launch.input, staged: .Ok(move staged) }) { let _ = kept.discard(); return false }
             if !DeckQueue.verdict() { let _ = kept.discard() }
@@ -131,7 +136,7 @@ priv fn offer_deck(root: str, launch: DeckLaunch, grant: freemix.presentations.D
 /// Until the queue closes. The first look repeats the launch's own, to catch a file that changed
 /// while the daemon started; its pictures are already there.
 priv fn deck_worker(root: str, decks: Vec<DeckLaunch>, own: Option<str>)
-    needs { Vetting, DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, freemix.live_sink.Volume } {
+    needs { Vetting, DeckQueue, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, freemix.live_sink.Volume } {
     let looks: Vec<DeckLook> = decks.map { launch => DeckLook { launch: launch.clone() } }
     while DeckQueue.rest(DECK_LOOK_MS) {
         for look in mut looks {

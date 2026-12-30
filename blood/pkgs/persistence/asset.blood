@@ -214,10 +214,7 @@ pub fn collect_script_modules(root: str, keep: [str]) -> u64 needs { std.sys.Fs 
         if bytes.len() >= 8 && bytes[0..8].to_vec() == WASM_MODULE_HEAD.to_vec() { unused.push(asset.hash.clone()) }
     }
     if unused.is_empty() { return 0 }
-    let paths: Vec<str> = []
-    if path_exists(manifest_path(root))? { paths.push(manifest_path(root)) }
-    for saved in list_autosaves(root)? { paths.push(saved.path.clone()) }
-    for path in paths {
+    for path in saved_project_files(root)? {
         let text = read_text_bounded(path, MAX_MANIFEST_BYTES, "project")?
         unused.retain { sha256 => !text.contains(sha256) }
     }

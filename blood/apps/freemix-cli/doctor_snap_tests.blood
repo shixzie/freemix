@@ -101,12 +101,16 @@ test "install: a process called freemixd and a named LibreOffice are told and ne
         std.sys.Env.TestControl.set("FREEMIX_SOFFICE", "/tmp/soffice")
         let slides: Vec<DoctorRow> = []
         doctor_slides(mut slides)
-        assert Started.started().is_empty()
+        // The system's shell tries the wall around the converters, and fontconfig says which fonts there are.
+        assert Started.started().all { program => program is "/bin/sh" | "fc-list" | "fc-conflist" }
         assert slides[0].id == "slides.office" && slides[0].word == "untried" && slides[0].text.contains("/tmp/soffice")
         // One that PATH finds as well is asked for its version as before.
         std.sys.Env.TestControl.set("PATH", "/tmp")
         let found: Vec<DoctorRow> = []
         doctor_slides(mut found)
-        assert found[0].word == "ok" && Started.started().len() == 1 && Started.started()[0] == "/tmp/soffice"
+        assert found[0].word == "ok" && Started.started().contains("/tmp/soffice")
+        // It lies alone, so it only leads to a LibreOffice, and behind the wall that one is closed to it.
+        for row in found { if row.id == "slides.starter" { assert row.text.contains("/tmp/soffice") && row.fix.contains("FREEMIX_SOFFICE") && cli_translate(row.text, "es") != row.text && cli_translate(row.fix, "es") != row.fix } }
+        assert found.any { row => row.id == "slides.starter" }
     }
 }

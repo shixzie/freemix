@@ -104,9 +104,9 @@ want = ["place", "files", "system.kernel", "media.ffmpeg", "media.ffprobe", "med
 want += ["program." + n for n in ("freemixd", "freemix-desktop", "freemix-browser", "freemix-plugin-host", "freemix-dsp-host", "freemix-capture-node", "freemix-verify", "freemix-fx-host")] + ["service.groups"]
 bad = [w for w in want if by.get(w, {}).get("state") != "ok"]
 # This small system has no desktop, browser, office or fonts, and doctor must say just that.
-# The kernel and the limits of the host decide about slides.wall, sound.priority and effects.confinement.
+# The kernel and the limits of the host decide about slides.wall, slides.files, sound.priority and effects.confinement.
 # It has no libraries for effects either; install_effects.sh installs them and draws one.
-gaps = {c["check"] + " " + c["finding"] for c in d["checks"] if c["state"] == "warning"} - {"slides.wall blocked", "sound.priority ordinary", "effects.confinement missing"}
+gaps = {c["check"] + " " + c["finding"] for c in d["checks"] if c["state"] == "warning"} - {"slides.wall blocked", "slides.files open", "slides.files unknown", "sound.priority ordinary", "effects.confinement missing"}
 # FFmpeg brings a font for Latin; how many scripts others cover differs between releases.
 fonts = {g for g in gaps if g.startswith("fonts")}
 if not {"fonts.ja lacks", "fonts.zh-cn lacks"} <= fonts or {g.split()[1] for g in fonts} != {"lacks"}: bad.append(fonts)

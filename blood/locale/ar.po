@@ -9997,6 +9997,50 @@ msgctxt "cli.7bf676339e69"
 msgid "converters run without any network"
 msgstr "تعمل برامج التحويل من دون أي شبكة"
 
+msgctxt "cli.b68ad841a6da"
+msgid "converters read only the system's files and their own installation"
+msgstr "لا تقرأ برامج التحويل إلا ملفات النظام وملفات تثبيتها"
+
+msgctxt "cli.cde0048b5b4a"
+msgid "{a} is not LibreOffice's own soffice, and FreeMix lets it read only its own folder"
+msgstr "{a} ليس ملف soffice الخاص بـ LibreOffice، ولا يسمح له FreeMix إلا بقراءة مجلده"
+
+msgctxt "cli.39eb55ab8f8f"
+msgid "Set FREEMIX_SOFFICE to the soffice in LibreOffice's folder program."
+msgstr "اضبط FREEMIX_SOFFICE على ملف soffice الموجود في المجلد program الخاص بـ LibreOffice."
+
+msgctxt "cli.01563164747b"
+msgid "this system cannot keep LibreOffice and the PDF tools from this account's files"
+msgstr "لا يستطيع هذا النظام منع LibreOffice وأدوات PDF من فتح ملفات هذا الحساب"
+
+msgctxt "cli.811a91e9de5f"
+msgid "it could not be found out whether LibreOffice and the PDF tools are kept from this account's files"
+msgstr "تعذّر معرفة ما إذا كان LibreOffice وأدوات PDF ممنوعة من فتح ملفات هذا الحساب"
+
+msgctxt "cli.4454da1b2cea"
+msgid "Run doctor again when this computer has less to do. Until then, open only presentations that you trust."
+msgstr "شغّل doctor مرة أخرى عندما يقل الحمل على هذا الجهاز. وحتى ذلك الحين، افتح العروض التقديمية التي تثق بها فقط."
+
+msgctxt "cli.a13d0a9cf94e"
+msgid "fc-list or fc-conflist does not run, so converters find only the fonts in the system's folders"
+msgstr "لا يعمل fc-list أو fc-conflist، لذلك لا تجد برامج التحويل إلا الخطوط الموجودة في مجلدات النظام"
+
+msgctxt "cli.2f8c72df8055"
+msgid "converters get every font that fontconfig names; places outside the system's folders: {a}"
+msgstr "تحصل برامج التحويل على كل خط يحدده fontconfig؛ عدد المواضع خارج مجلدات النظام: {a}"
+
+msgctxt "cli.53b15c69d75f"
+msgid "converters do not get every font that fontconfig names; left out: {a}"
+msgstr "لا تحصل برامج التحويل على كل خط يحدده fontconfig؛ ما استُبعد: {a}"
+
+msgctxt "cli.db69d1795058"
+msgid "Put those fonts into /usr/local/share/fonts."
+msgstr "ضع هذه الخطوط في /usr/local/share/fonts."
+
+msgctxt "cli.5ef31adb832c"
+msgid "Open only presentations that you trust. Linux 5.13 or newer with Landlock switched on keeps them apart."
+msgstr "افتح العروض التقديمية التي تثق بها فقط. يمنع Linux 5.13 أو أحدث ذلك عند تفعيل Landlock."
+
 msgctxt "cli.fa14e627ee54"
 msgid "this system forbids network namespaces; only the converters' own settings keep them off the network"
 msgstr "يمنع هذا النظام نطاقات أسماء الشبكة؛ لا يبعد برامج التحويل عن الشبكة إلا إعداداتها"

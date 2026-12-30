@@ -37,7 +37,7 @@ pub struct PlayoutSettings {
 
 /// Never carries a path, a URI or text from the deck. `source` counts slides from zero in file
 /// order, hidden ones included; `page` counts what plays.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum PlayoutNote {
     HiddenSkipped { source: u64 }
     HiddenShown { source: u64 }
@@ -55,7 +55,18 @@ pub enum PlayoutNote {
     Drawn { pages: u64, kept: bool }
     /// The converters ran without a network wall around them. Their settings refuse links.
     NetworkOpen
+    /// The converters ran with every file of the account open to them.
+    FilesOpen
+    /// Nobody knows whether they did.
+    FilesUnknown
+    /// Fonts, or settings about them, that the converters could not be shown, because there are too many places.
+    FontsLeft { folder: str, more: u64 }
+    /// Nobody says which fonts there are, so the converters see those of the system's folders only.
+    FontsUnknown
 }
+
+/// Whether the log says it each time that a deck is drawn.
+pub fn PlayoutNote.about_drawing(note: PlayoutNote) -> bool { note is .Drawn { .. } | .NetworkOpen | .FilesOpen | .FilesUnknown | .FontsLeft { .. } | .FontsUnknown }
 
 @derive(Eq, Show)
 pub enum PlayoutError {
@@ -86,6 +97,8 @@ pub enum PlayoutError {
     Storage
     /// The deck needs pictures and the converters did not make them.
     Render { fault: RenderFault }
+    /// LibreOffice did not convert the deck, and `program` only leads to it, out of the folder that it may read.
+    OfficeElsewhere { program: str }
 }
 
 pub fn PictureGap.message(gap: PictureGap) -> str {
@@ -114,6 +127,10 @@ pub fn PlayoutNote.message(note: PlayoutNote) -> str {
         .CaptionsShortened => "page captions were shortened"
         .Drawn { pages, kept } => if kept { "${pages} pages come from an earlier conversion" } else { "${pages} pages were drawn by the installed converters" }
         .NetworkOpen => "this system offers no network wall for converters; only their settings refuse links"
+        .FilesOpen => "this system cannot keep LibreOffice and the PDF tools from this account's files; open only presentations that you trust"
+        .FilesUnknown => "it could not be found out whether this system keeps LibreOffice and the PDF tools from this account's files; open only presentations that you trust"
+        .FontsLeft { folder, more } => "converters do not get every font that fontconfig names; left out: ${folder}${if more > 0 { " and ${more} more folders" } else { "" }}. Put those fonts into /usr/local/share/fonts"
+        .FontsUnknown => "fc-list or fc-conflist does not run, so converters find only the fonts in the system's folders. Install the system's package fontconfig"
     }
 }
 
@@ -141,6 +158,7 @@ pub fn PlayoutError.message(e: PlayoutError) -> str {
         .Collision => "a different file already has a page's name"
         .Storage => "the pages could not be written"
         .Render { fault } => fault.message()
+        .OfficeElsewhere { program } => "LibreOffice could not convert the presentation. ${program} is not LibreOffice's own soffice, and FreeMix lets it read only its own folder: set FREEMIX_SOFFICE to the soffice in LibreOffice's folder program"
     }
 }
 

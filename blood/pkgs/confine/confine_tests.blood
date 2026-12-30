@@ -17,6 +17,10 @@ priv fn verdict(filter: std.bytes.Bytes, arch: u32, number: u32, args: [u32; 6])
             held = if value == 0 { number } else if value == 4 { arch } else { args[((value - 16) / 8).to_u64()] }
             continue
         }
+        if code == BPF_KEEP_BITS {
+            held = held & value
+            continue
+        }
         let holds = if code == BPF_EQUAL { held == value } else if code == BPF_AT_LEAST { held >= value } else { held & value != 0 }
         at += if holds { yes } else { no }
     }

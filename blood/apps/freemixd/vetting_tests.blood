@@ -121,9 +121,30 @@ test "vetting: the child reads each kind to its end, whatever is in it" {
         for kind in VET_KINDS {
             if kind == .SelftestTrap { continue }
             for text in ["", "{}", "#EXTM3U\nC:\\États.mp4\n", "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", "<svg fill='#abé'/>", "\u{0}asm"] {
-                let _ = try_input(kind, std.bytes.of_str(text).view_of())
+                let _ = try try_input(kind, std.bytes.of_str(text).view_of())
             }
         }
+    }
+}
+
+test "vetting: a child that cannot lay out the files of a project has failed, and is no reader that refused them" {
+    provide { std.sys.MemFs } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        let .Some(pack) = freemix.vetting.vet_pack_modules("show.freemix")? else { assert false; return }
+        assert try_input(.Project, pack.bytes.view_of())?.taken
+        for kind in [VetKind.Project, .Checkpoint] {
+            // Cut short on the way.
+            assert (try try_input(kind, pack.bytes.view_of()[0..pack.bytes.len() - 1])).is_err()
+            // Whole, but its list of modules cannot be read: `assets` is a file.
+            let odd = std.bytes.Bytes.with_capacity(64)
+            odd.push_bytes(pack.bytes.view_of())
+            freemix.vetting.vet_put(mut odd, freemix.persistence.ASSETS_DIRECTORY, b"x")
+            assert (try try_input(kind, odd.view_of())).is_err()
+        }
+        // A manifest that its reader refuses is no fault of the child.
+        let bad = std.bytes.Bytes.with_capacity(64)
+        freemix.vetting.vet_put(mut bad, freemix.persistence.MANIFEST_FILE_NAME, b"{}")
+        assert try_input(.Project, bad.view_of())? == freemix.vetting.VetWork.refused("records")
     }
 }
 
@@ -224,8 +245,8 @@ test "vetting: discarding the journal is tried as such, for it reads what recove
         std.sys.Fs.make_dir_all("show.freemix/journal")?
         std.sys.Fs.write_atomic("show.freemix/journal/journal.log", "not a record\nnor this\n")?
         let .Some(pack) = freemix.vetting.vet_pack_modules("show.freemix")? else { assert false; return }
-        assert try_input(.Project, pack.bytes.view_of()) == freemix.vetting.VetWork.refused("records")
-        assert try_input(.Checkpoint, pack.bytes.view_of()) != freemix.vetting.VetWork.refused("records")
+        assert try_input(.Project, pack.bytes.view_of())? == freemix.vetting.VetWork.refused("records")
+        assert try_input(.Checkpoint, pack.bytes.view_of())? != freemix.vetting.VetWork.refused("records")
         let discarding = daemon_options("show.freemix")?
         discarding.recover_to_checkpoint = true
         provide { VtBad(.Checkpoint, .Crashed) } {
