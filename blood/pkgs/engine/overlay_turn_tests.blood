@@ -70,17 +70,41 @@ test "overlay turn: the title desk's take and a vMix animation bring a title bac
     assert oot_state(back) == .In && back.titles[0].runtime.playback.phase_elapsed_ms == 120 && back.switcher.overlays[1].active
 }
 
-/// Called back by the desk, by a cut, and by the title desk.
+test "overlay turn: a title that leaves and is the next of the queue goes on from the pose it has, and the one behind it waits" {
+    for (kind, frames, seen) in [(freemix.switcher.OverlayTransitionKind.Cut, 1u32, 255u8), (.Fade, 20, 217)] {
+        let show = oot_show(kind, frames)
+        for n in [4u64, 2] { assert odk_quiet(mut show, 2, .Enqueue { source: odk_source(n), at: .None }) == "ok" }
+        assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+        show = oot_ticks(show, 3)
+        assert odk_quiet(mut show, 2, .Next { input: input4() }) == "ok"
+        let played = show.titles[0].runtime.playback
+        assert (played.state, played.turned, played.phase_elapsed_ms) == (freemix.titles.RuntimeState.In, true, 120u64)
+        assert show.titles[0].on_air_channel == .Some(2) && show.switcher.overlays[1].opacity == seen && odk_queue(show, 2) == [2]
+        show = oot_ticks(show, 1)
+        assert show.titles[0].runtime.playback.phase_elapsed_ms == 80
+        // The one behind it takes the channel, and the title lets go of it.
+        assert odk_quiet(mut show, 2, .Next { input: freemix.switcher.input(2) }) == "ok"
+        assert show.titles[0].on_air_channel.is_none() && show.switcher.overlays[1].source == .Some(freemix.switcher.input(2))
+        assert odk_queue(show, 2).is_empty() && show.switcher.overlays[1].opacity == if kind == .Cut { 255u8 } else { 0u8 }
+    }
+}
+
+/// Called back by the desk, by a cut, by the title desk, and as the next of the queue.
 priv fn ott_back(show: ShowState, door: u64) -> ShowState {
     let next = show.clone()
     if door == 2 { return ok(next, .TitleTake { input: input4(), channel: 2 }).show }
+    if door == 3 {
+        assert odk_quiet(mut next, 2, .Enqueue { source: odk_source(4), at: .None }) == "ok"
+        assert odk_quiet(mut next, 2, .Next { input: input4() }) == "ok"
+        return next
+    }
     assert odk_quiet(mut next, 2, .Take { source: odk_source(4), cut: door == 1 }) == "ok"
     next
 }
 
 test "overlay turn: a title without a way out that is called back stays whole, whoever put it on the channel" {
     for owned in [true, false] {
-        for door in 0..3u64 {
+        for door in 0..4u64 {
             let show = oot_show(.Fade, 20, 0)
             // A script, a cue or a shortcut takes only the channel.
             if !owned { show.titles[0].on_air_channel = .None }
