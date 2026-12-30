@@ -30,7 +30,7 @@ test "install: a group that the service names and the system lacks is found, in 
             doctor_groups("/p", mut rows)
             assert rows.is_empty()
             std.sys.Fs.make_dir_all("/p/lib/systemd/system")?
-            std.sys.Fs.write("/p/lib/systemd/system/freemix.service", std.bytes.of_str(unit).view_of())?
+            std.sys.Fs.write("/p/lib/systemd/system/freemix.service", std.bytes.of_str(unit))?
             doctor_groups("/p", mut rows)
             assert rows.len() == 1 && rows[0].id == "service.groups"
             if lacking { assert rows[0].word == "missing" && rows[0].state == .Warning && rows[0].fix.ends_with("groupadd --system render") }
