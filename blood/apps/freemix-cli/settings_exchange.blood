@@ -95,8 +95,8 @@ priv fn settings_rows(show: freemix.engine.ShowState) -> Vec<(freemix.protocol.S
 }
 
 /// The same for an export, with the reason where a shortcut has to stay.
-priv fn settings_export_rows(show: freemix.engine.ShowState) -> Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)> {
-    freemix.control.settings_exchange_shortcuts(show).map { row => (row.row.name.clone(), row.spec.clone(), row.why.clone()) }
+priv fn settings_export_rows(show: freemix.engine.ShowState) -> Vec<(u64, str, Option<freemix.protocol.ShortcutSpec>, str)> {
+    freemix.control.settings_exchange_shortcuts(show).map { row => (row.id, row.row.name.clone(), row.spec.clone(), row.why.clone()) }
 }
 
 priv fn settings_expect(session: CliSession, expected: Option<u64>) fails { CliFailure } {

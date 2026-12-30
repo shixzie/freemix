@@ -34,6 +34,6 @@ test "settings exchange: a project import is rehearsed whole, and its shortcuts 
     let result = freemix.engine.step(show, steps[0])
     assert result.rejection.is_none()
     let rows = settings_rows(result.show)
-    assert rows.len() == 1 && rows[0].1 == .Some(spec) && settings_export_rows(result.show)[0].0 == "Go"
+    assert rows.len() == 1 && rows[0].1 == .Some(spec) && settings_export_rows(result.show)[0].0 == 1 && settings_export_rows(result.show)[0].1 == "Go"
     assert (try settings_steps(show, [add.clone(), add])) is .Err(why) && why.message.contains("nothing was changed")
 }

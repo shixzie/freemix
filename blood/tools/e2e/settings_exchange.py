@@ -191,7 +191,7 @@ def main():
     expect(sorted(made) == ["console", "kind", "name", "schema_version", "shortcuts"] and made["console"] == {} and made["kind"] == "settings", "the file has other parts: %s" % sorted(made))
     expect([row["name"] for row in made["shortcuts"]] == SHARED, "the file has %s" % [row["name"] for row in made["shortcuts"]])
     expect("Exported 9 of 14" in report and report.count("  skip ") == 5, "the report of the export: " + report)
-    for name in ("skip Score text", "skip Start stream", "skip shortcut "): expect(name in report, "the report does not say %s: %s" % (name, report))
+    for name in ("skip Score text", "skip Start stream", "skip shortcut 12:", "skip shortcut 13:", "skip shortcut 14:"): expect(name in report, "the report does not say %s: %s" % (name, report))
     expect(digests(first) == before[0], "an export changed the show")
     passed("an export has 9 of 14 shortcuts and none of the %d planted keys, passwords, texts, names and paths, in plain, hex or base64" % len(planted))
 

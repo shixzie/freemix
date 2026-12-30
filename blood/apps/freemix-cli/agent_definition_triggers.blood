@@ -38,6 +38,8 @@ priv struct AdTrigger {
     state: str
     /// Why it cannot be armed.
     issue: Option<str> = .None
+    /// Items of the input's media list in which it cannot fire.
+    @std.Json(omit_empty: true) skips: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -91,7 +93,7 @@ priv fn ad_trigger_specs(mut out: Vec<AgentSpec>) {
     let held = "The rule does nothing until an operator arms the input in Studio."
 
     out.push(agent_spec("triggers.list", "Lists the inputs with saved trigger rules and how many are armed.", .Graphics, "inspect", false))
-    out.push(agent_spec("triggers.get", "Reads an input's trigger rules with the generation, fingerprint and nextRule that edits need.",
+    out.push(agent_spec("triggers.get", "Reads an input's trigger rules with the generation, fingerprint and nextRule that edits need. A rule's skips names the items of a media list in which it cannot fire: they are too short for its time, or it counts from the end and their length is not known yet.",
         .Graphics, "inspect", false, [agent_param("input", .Id, "Input ID. It may have no rules yet.")]))
     let add: Vec<AgentParam> = [agent_param("rule", .Id, "nextRule from triggers.get.")]
     for p in ad_trigger_rule_params() { add.push(p.clone()) }
@@ -297,4 +299,68 @@ priv fn ad_trigger_data(m: freemix.protocol.TriggerEditMessage) -> std.json.Valu
         .UnknownInput { .. } => fail gx_missing("input"),
         .Refused { .. } => fail gx_mismatch(),
     }
+}
+
+// ---- What a rule skips -----------------------------------------------------
+
+priv fn ad_trigger_broken() -> AgentError { agent_error("internal", "Could not prepare this response.") }
+
+priv fn ad_trigger_timed(rule: AdTrigger) -> bool { rule.event is "playback_time" | "playback_remaining" }
+
+/// Whether the rule cannot fire in an item that plays for `played_ms`, which is `None` while nobody knows the length. Counted
+/// as the show does for a list: in its own frames, and nothing before the end fires on an item's first picture. Where the item
+/// is exactly as long as a time from its start, it depends on the file, so nothing is said.
+priv fn ad_trigger_misses(rule: AdTrigger, played_ms: Option<u64>, rate: freemix.types.FrameRate) -> bool {
+    if !ad_trigger_timed(rule) { return false }
+    let before_end = rule.event == "playback_remaining"
+    let .Some(ms) = played_ms else { return before_end }
+    let unit = rate.den.saturating_mul(1_000)
+    if unit == 0 { return false }
+    let length = ms.saturating_mul(rate.num).saturating_add(unit / 2) / unit
+    let frames = (rule.frames ?? 0).to_u64()
+    if before_end { frames >= length } else { frames > length }
+}
+
+/// The items of the media list `input` at `revision` with their playing times. An input that is no list has none.
+priv fn ad_trigger_items(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity, id: str, input: str, revision: u64, until: u64)
+    -> Vec<(str, Option<u64>)> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let out: Vec<(str, Option<u64>)> = []
+    let offset: u32 = 0
+    loop {
+        let args = std.json.Value.parse("{\"input\":\"${input}\",\"offset\":${offset},\"at\":\"${revision}\"}") catch { _ => fail ad_trigger_broken() }
+        let again = "${id[0..std.num.min(id.len(), 100u64)]}-${offset}"
+        let .Ask(request) = agent_definition_plan("medialists.get", args, again)? else { fail ad_trigger_broken() }
+        let reply = agent_read_page(fd, mut wire, server, "medialists.get", args, again, request, revision, until) catch {
+            e => {
+                if e.code == "not_found" { return [] }
+                if e.code == "stale_page" { fail AgentError { retryable: true, ..agent_error("stale_page", "The show changed while the rules were read. Read them again.") } }
+                fail e
+            }
+        }
+        let page = std.json.decode<AdListSheet>(reply.data.encode()) catch { _ => fail ad_trigger_broken() }
+        for row in page.rows {
+            let known: Option<u64> = if row.played_ms is .Some(ms) { (try std.num.parse_u64(ms)).ok() } else { .None }
+            out.push((row.item.clone(), known))
+        }
+        let .Some(next) = page.next else { return out }
+        offset = next
+    }
+}
+
+/// `first`, the answer of `triggers.get`, with the items that each rule skips.
+priv fn ad_trigger_skips(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity, id: str, first: AgentReply,
+    rate: freemix.types.FrameRate, until: u64) -> AgentReply needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    let sheet = std.json.decode<AdTriggerSheet>(first.data.encode()) catch { _ => fail ad_trigger_broken() }
+    let rules: Vec<AdTrigger> = []
+    for row in sheet.rules { rules.push(std.json.decode<AdTrigger>(row.encode()) catch { _ => fail ad_trigger_broken() }) }
+    if !(rules.any { rule => ad_trigger_timed(rule) }) { return first.clone() }
+    let items = ad_trigger_items(fd, mut wire, server, id, sheet.input, first.revision, until)?
+    let rows: Vec<std.json.Value> = []
+    for rule in rules {
+        let told = rule.clone()
+        for item in items { if ad_trigger_misses(rule, item.1, rate) { told.skips.push(item.0.clone()) } }
+        rows.push(ad_lean(agent_value(told)?))
+    }
+    sheet.rules = move rows
+    AgentReply { revision: first.revision, data: agent_value(sheet)? }
 }

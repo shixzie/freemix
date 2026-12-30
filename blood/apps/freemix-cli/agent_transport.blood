@@ -95,6 +95,9 @@ priv fn agent_reasoned(error: AgentError, w: RemoteWire, fields: Vec<freemix.pro
     if (word is "source_cycle" | "replay_feedback" || fields[0].field == "replay" || (fields[0].field == "asset" && word.starts_with("lut_"))) && fields[0].message.len() <= 200 {
         out.message = "The daemon refused: ${remote_text(w, fields[0].message)}."
     }
+    if out.code == "permission_denied" && fields[0].field == "shortcut" {
+        out.hint = .Some("A step of this shortcut needs editing rights. If shortcuts.list says needsEdit, send needsEdit: true.")
+    }
     out
 }
 
@@ -312,7 +315,13 @@ priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
 /// The daemon takes `check_zones` from no Viewer, though anybody may list the clocks.
 priv fn agent_call_role(spec: AgentSpec, args: std.json.Value) -> freemix.protocol.Role fails { AgentError } {
     if spec.path == "clocks.list" && agent_has(args, "check_zones") && agent_bool(args, "check_zones")? { return .Graphics }
+    if agent_edits_by_shortcut(spec, args)? { return .Admin }
     spec.role
+}
+
+/// A shortcut that writes into a title: only an administrator may both run and edit.
+priv fn agent_edits_by_shortcut(spec: AgentSpec, args: std.json.Value) -> bool fails { AgentError } {
+    spec.path == "shortcuts.run" && agent_has(args, "needsEdit") && agent_bool(args, "needsEdit")?
 }
 
 priv fn agent_owner() -> str needs { std.sys.Env } fails { AgentError } {
@@ -351,7 +360,13 @@ priv fn agent_on_link(access: AgentAccess, spec: AgentSpec, args: std.json.Value
         fail AgentError { retryable: true, ..agent_error(AGENT_MOVED, "The control session ended before this change was sent.") }
     }
     // The most that one call sends: what a change reads first, and the change.
-    let price: u64 = match plan { .Snapshot | .Outputs | .Levels | .Console => 0, .Ask(_) => 1, .Change(_) => 2, .Page(_) => 8 }
+    let price: u64 = match plan {
+        .Snapshot | .Outputs | .Levels | .Console => 0
+        // The rules, and the pages of a media list.
+        .Ask(_) => if spec.path == "triggers.get" { 10 } else { 1 }
+        .Change(_) => 2
+        .Page(_) => 8
+    }
     let priced = try agent_pace(mut link, price)
     let fd = std.os.from_raw(link.raw)
     let done: Result<std.json.Value, AgentError> = match priced {
@@ -381,9 +396,14 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
         .Levels => AgentReply { revision: snapshot.revision, data: agent_listen(fd, mut wire, server, args, until)? },
         .Ask(request) => {
             let first = agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?
-            if spec.path == "scripts.try" { agent_trial_wait(fd, mut wire, server, args, id, first, snapshot.revision, until)? } else { move first }
+            if spec.path == "scripts.try" { agent_trial_wait(fd, mut wire, server, args, id, first, snapshot.revision, until)? }
+                else if spec.path == "triggers.get" { ad_trigger_skips(fd, mut wire, server, id, first, snapshot.frame_rate, until)? } else { move first }
         }
         .Change(payload) => {
+            // An older revision runs nothing: it only gets the receipt of what this launch ran before.
+            if payload is .Shortcut { operation: .Invoke { shortcut, .. } } && agent_counter(args, "revision")? == snapshot.revision {
+                agent_shortcut_scripts(access, snapshot, shortcut)?
+            }
             if payload is .StopScript { .. } { agent_script_owns(fd, mut wire, server, args, id, snapshot.revision, until)? }
             if spec.path == "scripts.put" { agent_wat_send(fd, mut wire, server, args, id, snapshot.revision, until)? }
             return agent_change(fd, mut wire, server, spec.path, args, payload, snapshot.revision, until)?

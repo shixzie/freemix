@@ -41,6 +41,9 @@ priv struct DtState {
     guests: GtState = GtState {}
     /// Replay commands are refused with this word and sentence.
     replay_no: Option<(str, str)> = .None
+    /// Trigger rules of every input, and the files that were measured.
+    rules: Vec<freemix.protocol.TriggerEditRule> = []
+    lengths: Vec<freemix.control.ListEditLength> = []
 }
 
 priv struct DtIso {
@@ -67,6 +70,7 @@ priv shareable service DtDaemon {
     fn commands() -> Vec<freemix.protocol.CommandMessage>
     fn role() -> freemix.protocol.Role
     fn revision() -> u64
+    fn title_text(input: u64, field: u64) -> str
     fn counts() -> (u64, u64)
     fn hellos() -> Vec<Option<freemix.protocol.ReceiptMark>>
     fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest>
@@ -78,7 +82,7 @@ priv shareable service DtDaemon {
     fn guests() -> GtState
 }
 
-priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), DropOnce, Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet), ReplayNo(str, str) }
+priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), DropOnce, Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet), ReplayNo(str, str), Rules(Vec<freemix.protocol.TriggerEditRule>, Vec<freemix.control.ListEditLength>) }
 
 priv fn dt_line(message: freemix.protocol.ServerMessage) -> str {
     match (try freemix.protocol.encode_server_line(message)) { .Ok(line) => line, .Err(_) => "" }
@@ -117,12 +121,21 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
         s.race = false
         s.revision += 1
     }
-    let result: freemix.protocol.CommandResult = if c.payload is .Replay { .. } | .Reel { .. } && s.replay_no is .Some((word, text)) {
+    let barred = c.payload is .Shortcut { operation: .Invoke { shortcut, .. } } && !s.role.allows_edit() &&
+        freemix.control.shortcut_required_actions(s.show, shortcut).contains(.SetTitleFields)
+    let result: freemix.protocol.CommandResult = if barred {
+        .Rejected {
+            id: c.id.clone(), code: "forbidden", message: "caller role is not authorized for an action of this shortcut"
+            fields: [freemix.protocol.FieldIssue.new("shortcut", "permission_denied", "caller role is not authorized for an action of this shortcut")]
+            current_revision: s.revision, retryable: false, reason: .Some(.PermissionDenied)
+        }
+    } else if c.payload is .Replay { .. } | .Reel { .. } && s.replay_no is .Some((word, text)) {
         .Rejected {
             id: c.id.clone(), code: "conflict", message: text.clone(), fields: [freemix.protocol.FieldIssue.new("replay", word, text)]
             current_revision: s.revision, retryable: false, reason: .Some(.Conflict)
         }
-    } else if c.expected_revision != .Some(s.revision) && !(c.payload is .AudioRoute { operation } && operation.is_live()) {
+    } else if c.expected_revision != .Some(s.revision) && !(c.payload is .AudioRoute { operation } && operation.is_live()) &&
+        !(c.payload is .Playlist { .. } && c.expected_revision.is_none()) {
         dt_refused(c.id, s.revision, "revision_conflict", "stale")
     } else {
         let plan: Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> = match c.payload {
@@ -243,6 +256,24 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
                 .Ok(msg) => dt_line(.MixerDesk(msg)), .Err(_) => dt_error(req.request_id, "unavailable"),
             }
         }
+        .TriggerEditRequest(req) => {
+            let .Input { input } = req.action else { return "" }
+            dt_line(.TriggerEdit(freemix.protocol.TriggerEditMessage { request_id: req.request_id.clone(), server: s.server(), revision: s.revision,
+                reply: .Sheet { sheet: freemix.protocol.TriggerEditSheet {
+                    input, generation: 1, fingerprint: freemix.protocol.trigger_edit_fingerprint(s.rules.view_of()), locked: false, next_rule: 99,
+                    rows: s.rules.map { rule => freemix.protocol.TriggerEditRow { rule: rule.clone(), state: .Held } },
+                } } }))
+        }
+        .ListEditRequest(req) => {
+            if s.race {
+                s.race = false
+                s.revision += 1
+            }
+            let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: s.role }
+            match freemix.control.list_edit_query_reply(s.show, s.lengths.view_of(), caller, s.server(), s.revision, req) {
+                .Ok(msg) => dt_line(.ListEdit(msg)), .Err(_) => dt_error(req.request_id, "unavailable"),
+            }
+        }
         .SnapshotRequest(_) => dt_line(.Snapshot(s.snapshot())),
         .IsoDeskRequest(req) => dt_line(.IsoDesk(s.iso_status(req.request_id))),
         .IsoControlRequest(req) => s.iso_control(req),
@@ -342,12 +373,25 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
                 .RestartLose => s.plugins.lose = true,
                 .ReplayNo(word, text) => s.replay_no = .Some((word.clone(), text.clone())),
                 .Guests(edit) => gt_set(mut s.guests, edit),
+                .Rules(rules, lengths) => {
+                    s.rules = rules.clone()
+                    s.lengths = lengths.clone()
+                }
             }
         }
     }
     fn commands() -> Vec<freemix.protocol.CommandMessage> { state.with { s => s.commands.clone() } }
     fn role() -> freemix.protocol.Role { state.with { s => s.role } }
     fn revision() -> u64 { state.with { s => s.revision } }
+    fn title_text(input: u64, field: u64) -> str {
+        state.with { s =>
+            let text = ""
+            for title in s.show.titles {
+                if title.input.value == input { text = title.runtime.value_text(freemix.titles.FieldId.new(field)) ?? "" }
+            }
+            text
+        }
+    }
     fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { state.with { s => s.iso.requests.clone() } }
     fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { state.with { s => (s.iso.take, s.iso.state) } }
     fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { state.with { s => s.prod.orders.clone() } }

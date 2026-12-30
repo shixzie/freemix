@@ -14,14 +14,15 @@ priv fn agent_operate_owns(path: str) -> bool {
 
 priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     let shortcut = agent_param("shortcut", .Id, "Shortcut ID from shortcuts.list.")
-    out.push(agent_spec("shortcuts.list", "Saved shortcuts (macros): ID, name, key, the kinds of their steps, whether they need a selected input, editing or audio rights, and whether an overlay step cuts. Never the title text a step writes.", .Viewer, "inspect", false))
-    out.push(agent_spec("shortcuts.run", "Runs a saved shortcut now, as its key would. It can take inputs to air. Refused if it is off, or needs editing or audio rights that this role lacks.",
-        .Operator, "automation", true, [shortcut.clone(), agent_param("selected", .Id, "Input that the shortcut acts on, if shortcuts.list says needsSelection.", true)]))
+    out.push(agent_spec("shortcuts.list", "Saved shortcuts (macros): ID, name, key, the kinds of their steps, whether they need a selected input, editing or audio rights, whether an overlay step cuts, and the scripts they start. Never the title text a step writes.", .Viewer, "inspect", false))
+    out.push(agent_spec("shortcuts.run", "Runs a saved shortcut now, as its key would. It can take inputs to air. Refused if it is off. One that writes into a title or counts a score has needsEdit in shortcuts.list: send needsEdit true with it. Each script in its scripts needs the launch grant script:ID, as scripts.run does.",
+        .Operator, "automation", true, [shortcut.clone(), agent_param("selected", .Id, "Input that the shortcut acts on, if shortcuts.list says needsSelection.", true),
+            agent_param("needsEdit", .Flag, "True if shortcuts.list says needsEdit. It also takes the 'edit' launch grant and an administrator's access token.", true)]))
     out.push(agent_spec("shortcuts.save", "Creates a shortcut under an unused ID, or replaces the name, state and steps of a saved one; its key stays. It runs nothing.",
         .Graphics, "edit", true, [agent_param("shortcut", .Id, "Unused ID for a new shortcut, or the ID of a saved one."),
             agent_param("create", .Flag, "True for a new shortcut, false to replace a saved one."),
             agent_param("name", .Text { bytes: freemix.protocol.MAX_SHORTCUT_NAME_BYTES }, "Name on buttons."), agent_param("enabled", .Flag, "False keeps it from running."),
-            agent_param("steps", .Array { limit: freemix.protocol.MAX_SHORTCUT_ACTIONS }, "1 to 16 texts, run in order. ${freemix.routing.SHORTCUT_ACTION_USAGE}")]))
+            agent_param("steps", .Array { limit: freemix.protocol.MAX_SHORTCUT_ACTIONS }, "1 to 16 texts, run in order. A step needs the launch grant that it needs by itself: switch for cut, take, fade, preview, overlay and black, media for media, automation for cue, script:ID for script. ${freemix.routing.SHORTCUT_ACTION_USAGE}")]))
     out.push(agent_spec("shortcuts.remove", "Removes a shortcut. Refused while a trigger or drawing button uses it.", .Graphics, "edit", true, [shortcut]))
 
     let input = agent_param("input", .Id, "Input ID from inputs.list.")
@@ -109,17 +110,93 @@ priv fn agent_input_ids(args: std.json.Value) -> Vec<freemix.protocol.WireInputI
 }
 
 /// The message for a bad step never repeats it, as it may hold title text.
-priv fn agent_shortcut_save(args: std.json.Value) -> freemix.protocol.ShortcutCommand fails { AgentError } {
+priv fn agent_shortcut_action(args: std.json.Value) -> freemix.protocol.WireShortcutAction fails { AgentError } {
     let words: Vec<str> = []
     for i in 0..agent_replay_rows(args, "steps", freemix.protocol.MAX_SHORTCUT_ACTIONS)? {
         words.push(agent_replay_row(args, "steps", i)?.as_str() ?? fail agent_bad("steps"))
     }
-    let action = freemix.routing.shortcut_action(words.view_of()) catch { _ => fail agent_bad("steps") }
+    freemix.routing.shortcut_action(words.view_of()) catch { _ => fail agent_bad("steps") }
+}
+
+priv fn agent_shortcut_save(args: std.json.Value) -> freemix.protocol.ShortcutCommand fails { AgentError } {
+    let action = agent_shortcut_action(args)?
     let shortcut = agent_id(args, "shortcut")?
     let name = agent_text(args, "name")?
     let enabled = agent_bool(args, "enabled")?
     if agent_bool(args, "create")? { return .Create { shortcut, spec: freemix.protocol.ShortcutSpec { name, enabled, key: .None, osc: .None, action } } }
     .Update { shortcut, patch: freemix.protocol.ShortcutPatch { name: .Some(name), enabled: .Some(enabled), action: .Some(action) } }
+}
+
+// ---- What a shortcut may carry -------------------------------------------
+// An agent reaches nothing through a shortcut that it may not reach directly.
+// The daemon cannot check that: it does not know the grants of a launch.
+
+/// The word of one step and the grant of the method that does the same by itself.
+priv fn agent_step_grant(step: freemix.protocol.WireCueAction) -> (str, str) {
+    match step {
+        .Take { input: .None, .. } => ("cut", "switch"),
+        .Take { effect: .Cut, .. } => ("take", "switch"),
+        .Take { .. } => ("fade", "switch"),
+        .Preview { .. } => ("preview", "switch"),
+        .OverlayOn { .. } => ("overlay", "switch"),
+        .OverlayOff { .. } => ("overlay-off", "switch"),
+        .FadeToBlack { active, .. } => (if active { "to-black" } else { "from-black" }, "switch"),
+        .Media { .. } => ("media", "media"),
+        .Page { .. } => ("page", "media"),
+        .TitleText { .. } => ("title", "edit"),
+        .Visual { .. } => ("visual", "edit"),
+        .RunScript { script } => ("script:${script}", "script:${script}"),
+        // A shortcut cannot wait. The daemon says so.
+        .Wait { .. } | .Delay { .. } => ("wait", "edit"),
+    }
+}
+
+/// Somebody else may press what is saved here, with rights that this launch does not have.
+priv fn agent_shortcut_guard(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
+    if spec.path != "shortcuts.save" { return }
+    let steps: Vec<(str, str)> = match agent_shortcut_action(args)? {
+        .Actions(actions) => actions.map { step => agent_step_grant(step) },
+        .Cue { list, .. } => [("cue:${list}", "automation")],
+        .Script { script } => [("script:${script}", "script:${script}")],
+    }
+    for i in 0..steps.len() {
+        let (word, grant) = steps[i].clone()
+        if agent_holds(access, grant) { continue }
+        fail agent_error("grant_required",
+            "Step ${i + 1} (${word}) needs the launch grant ${grant}, in a shortcut as by itself. Nothing was saved. Ask the operator before changing access.")
+    }
+}
+
+/// Refuses a run of `shortcut` before its first step if it starts a script that this launch does not name.
+priv fn agent_shortcut_scripts(access: AgentAccess, snapshot: freemix.protocol.SnapshotMessage, shortcut: u64) fails { AgentError } {
+    if snapshot.shortcuts.is_empty() && snapshot.shortcut_count > 0 {
+        fail agent_error("unavailable", "This show is too large for the daemon to list its shortcuts, so nobody can tell whether this one starts a script. Nothing was run. Run its steps by themselves, or ask the operator to press it.")
+    }
+    for row in snapshot.shortcuts {
+        if row.id != shortcut { continue }
+        // The step, counted from 1, and its script.
+        let starts: Vec<(u64, Option<u64>)> = match row.run {
+            .Script { script } => [(1, .Some(script))],
+            .Cue { .. } => [],
+            .Actions { steps } => {
+                let found: Vec<(u64, Option<u64>)> = []
+                for i in 0..steps.len() {
+                    if steps[i] != .Script { continue }
+                    let at = found.len()
+                    found.push((i + 1, if at < row.scripts.len() { .Some(row.scripts[at]) } else { .None }))
+                }
+                move found
+            }
+        }
+        for (step, script) in starts {
+            let .Some(id) = script else {
+                fail agent_error("grant_required", "Step ${step} of shortcut ${shortcut} starts a script, and the daemon does not say which. Nothing was run. Ask the operator to press it.")
+            }
+            if agent_holds(access, "script:${id}") { continue }
+            fail agent_error("grant_required",
+                "Step ${step} of shortcut ${shortcut} starts script ${id}, which this launch does not name. Nothing was run. Ask the operator for the grant script:${id}.")
+        }
+    }
 }
 
 priv fn agent_new_source(args: std.json.Value) -> freemix.protocol.WireInputSource fails { AgentError } {
@@ -258,6 +335,8 @@ priv struct AgentShortcutRow {
     needsSelection: bool
     needsEdit: bool
     needsAudio: bool
+    /// The scripts it starts. Each needs its own launch grant.
+    @std.Json(omit_empty: true) scripts: Vec<str> = []
     /// An overlay step of it cuts, whatever its channel is set up with.
     cuts: bool
 }
@@ -274,7 +353,8 @@ priv fn agent_shortcuts(s: freemix.protocol.SnapshotMessage) -> AgentShortcuts {
     for row in s.shortcuts {
         items.push(AgentShortcutRow { shortcut: "${row.id}", name: agent_display_name(row.name), enabled: row.enabled,
             key: if row.key is .Some(key) { .Some(freemix.protocol.shortcut_key_text(key)) } else { .None }, osc: row.osc.clone(),
-            runs: freemix.routing.shortcut_run_text(row.run), needsSelection: row.needs_selection, needsEdit: row.needs_edit, needsAudio: row.needs_audio, cuts: row.cuts })
+            runs: freemix.routing.shortcut_run_text(row.run), needsSelection: row.needs_selection, needsEdit: row.needs_edit, needsAudio: row.needs_audio,
+            scripts: if row.run is .Script { script } { ["${script}"] } else { row.scripts.map { id => "${id}" } }, cuts: row.cuts })
     }
     AgentShortcuts { items, total: s.shortcut_count.to_u64() }
 }

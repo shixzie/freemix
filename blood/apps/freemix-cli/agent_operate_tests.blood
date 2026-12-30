@@ -9,7 +9,7 @@ priv fn aot_call(method: str, more: str, revision: u64, grant: str) -> CliOutcom
 
 test "agent operate: a shortcut is saved, listed without its text, run and removed" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        let saved = aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Opening","enabled":true,"steps":["cut"]"#, 5, "edit")?
+        let saved = aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Opening","enabled":true,"steps":["cut"]"#, 5, "edit,switch")?
         let _ = agt_ok(saved)?
         let list = agt_ok(agt_call("shortcuts.list")?)?
         let rows = list.get("items")?
@@ -26,7 +26,7 @@ test "agent operate: a shortcut is saved, listed without its text, run and remov
         let _ = agt_ok(aot_call("shortcuts.run", r#","shortcut":"7""#, 6, "automation")?)?
         assert agent_text(agt_ok(agt_call("show.get")?)?, "program")? != before
         // A second save under the same new ID is refused, and so is the wrong grant.
-        let _ = agt_err(aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Again","enabled":true,"steps":["cut"]"#, 7, "edit")?, "conflict") catch { _ => .Null }
+        let _ = agt_err(aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Again","enabled":true,"steps":["cut"]"#, 7, "edit,switch")?, "conflict") catch { _ => .Null }
         let _ = agt_err(aot_call("shortcuts.run", r#","shortcut":"7""#, 7, "edit")?, "grant_required")?
         let _ = agt_ok(aot_call("shortcuts.remove", r#","shortcut":"7""#, 7, "edit")?)?
         assert !agt_ok(agt_call("shortcuts.list")?)?.encode().contains("Opening")

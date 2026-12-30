@@ -221,7 +221,7 @@ def transport(bundle):
         elif row[2] < seen[-1][2]: seen[-1] = row
     steps = [b[1] - a[1] for a, b in zip(seen, seen[1:])]
     check("it loops through its three entries, each for 45 frames", [e for e, *_ in seen][:7] == [1, 2, 3, 1, 2, 3, 1] and all(near(x, 1.5, 0.05) for x in steps), "%s %s, half of the quickest call for each %s" % ([e for e, *_ in seen], ["%.3f" % x for x in steps], ["%.3f" % x[2] for x in seen]))
-    # In the middle of an entry: `playlist pause` is refused if the entry changes between its question and its command.
+    # In the middle of an entry, so that enough of it is left to time after `resume`.
     end = time.time() + 5
     while time.time() < end:
         s = d.state()

@@ -189,10 +189,14 @@ token can do everything in the table, the operator token also what needs the vie
 | mark, play and sort replay events | `replay` | operator |
 | build and change reels | `replay` | admin |
 | undo and redo, also of what others did | `history` | admin |
-| run one script, by its ID | `script:ID` | operator |
+| run one script, by its ID, also inside a shortcut | `script:ID` | operator |
 | answer and dial telephone calls | `calls` | operator |
 | alerts, guests and reports for support | `station` | operator |
 | list paired devices, revoke them | `pairing` | admin |
+
+A step that an agent saves into a shortcut needs the grant of the same step by itself, beside `edit`: `switch` for a cut or an overlay,
+`media` for a clip, `automation` for a cue, `script:ID` for a script. A shortcut that starts a script runs for an agent only with that
+script's grant.
 
 Never give an agent:
 

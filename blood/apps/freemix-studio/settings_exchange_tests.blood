@@ -13,8 +13,8 @@ test "settings exchange: the page previews, sends one edit at a time and then ke
     assert settings_desk_press(mut s, d, SX_PREVIEW) == .Some(.Open("/a/k.fmsettings"))
     let console = freemix.studio.StudioPreferences { crawl_speed_permille: 2_000 }
     let .Ok((text, _)) = freemix.studio.settings_export_lines("A", .Some(console), [
-        ("One", .Some(freemix.protocol.ShortcutSpec { name: "One", enabled: true, key: freemix.protocol.parse_shortcut_key("F2"), osc: .None, action: .Script { script: 3 } }), ""),
-        ("Two", .Some(freemix.protocol.ShortcutSpec { name: "Two", enabled: true, key: .None, osc: .None, action: .Script { script: 4 } }), ""),
+        (1, "One", .Some(freemix.protocol.ShortcutSpec { name: "One", enabled: true, key: freemix.protocol.parse_shortcut_key("F2"), osc: .None, action: .Script { script: 3 } }), ""),
+        (2, "Two", .Some(freemix.protocol.ShortcutSpec { name: "Two", enabled: true, key: .None, osc: .None, action: .Script { script: 4 } }), ""),
     ]) else { assert false; return }
     settings_desk_opened(mut s, d, freemix.studio.settings_parse(text))
     assert settings_desk_enabled(s, d, SX_APPLY) && settings_desk_press(mut s, d, SX_APPLY).is_none()

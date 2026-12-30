@@ -37,7 +37,7 @@ priv fn swt_ready() -> SettingsMount {
 priv fn swt_file(console: bool) -> Result<freemix.studio.SettingsSource, str> {
     let prefs: Option<freemix.studio.StudioPreferences> = if console { .Some(freemix.studio.StudioPreferences { title_safe_guides: false, crawl_speed_permille: 2_000 }) } else { .None }
     let spec = freemix.protocol.ShortcutSpec { name: "Go", enabled: true, key: freemix.protocol.parse_shortcut_key("F2"), osc: .None, action: .Script { script: 3 } }
-    let text: str = match freemix.studio.settings_export_lines("A", prefs, [("Go", .Some(spec), "")]) { .Ok(made) => made.0.clone(), .Err(why) => why.clone() }
+    let text: str = match freemix.studio.settings_export_lines("A", prefs, [(1, "Go", .Some(spec), "")]) { .Ok(made) => made.0.clone(), .Err(why) => why.clone() }
     freemix.studio.settings_parse(text)
 }
 

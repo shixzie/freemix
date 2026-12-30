@@ -1,0 +1,100 @@
+namespace freemix_cli_main
+
+// An agent reaches nothing through a shortcut that it may not reach directly.
+
+/// Whether a launch with `grants` may save a shortcut with these steps.
+priv fn asg_save(grants: Vec<str>, steps: str) -> str {
+    ags_guard(grants, "shortcuts.save",
+        "{\"project\":\"1\",\"log\":\"log-1\",\"revision\":\"5\",\"retryKey\":\"s.1\",\"shortcut\":\"7\",\"create\":true,\"name\":\"A\",\"enabled\":true,\"steps\":[${steps}]}")
+}
+
+test "agent shortcut steps: each one is saved only with the grant that it needs by itself" {
+    let rows: [(str, str); 16] = [
+        ("cut", "switch"), ("take:2", "switch"), ("fade:2:30", "switch"), ("preview:2", "switch"), ("overlay:1:2", "switch"),
+        ("overlay-off:1", "switch"), ("to-black:10", "switch"), ("from-black:10", "switch"), ("media:2:play", "media"),
+        ("media:selected:seek@9", "media"), ("cue:1:go", "automation"), ("cue:1:go@2", "automation"), ("cue:1:reset", "automation"),
+        ("script:4", "script:4"), ("title:2:1:Hello", "edit"), ("visual:1:2:tint:0:500000", "edit"),
+    ]
+    for (step, grant) in rows {
+        // Every other grant together is not enough.
+        let others: Vec<str> = ["edit", "script:5", "script:44"]
+        for name in AGENT_GRANTS { if name != grant && name != AGENT_SCRIPT_GRANT && name != "edit" { others.push(name.clone()) } }
+        std.r#test.assert_eq("${step} without ${grant}", asg_save(others, "\"${step}\""), if grant == "edit" { "ok" } else { "grant_required" })
+        std.r#test.assert_eq("${step} with ${grant}", asg_save(["edit", grant.clone()], "\"${step}\""), "ok")
+    }
+    // The last of several steps counts as much as the first.
+    assert asg_save(["edit", "switch"], r#""cut","title:2:1:Hello","script:4""#) == "grant_required"
+    assert asg_save(["edit", "switch", "script:4"], r#""cut","title:2:1:Hello","script:4""#) == "ok"
+}
+
+/// `pt_show` with four shortcuts of the operator: 10 is script 1, 11 cuts and runs it, 12 runs scripts 1 and 3 between cuts,
+/// and 13 only cuts.
+priv fn asg_show() -> freemix.engine.ShowState {
+    let show = pt_show()
+    show.shortcuts = [
+        freemix.model.Shortcut { id: 10, name: "Ten", action: .Script { script: 1 } },
+        freemix.model.Shortcut { id: 11, name: "Eleven", action: .Actions { actions: [.Cut, .Script { script: 1 }] } },
+        freemix.model.Shortcut { id: 12, name: "Twelve", action: .Actions { actions: [.Script { script: 1 }, .Cut, .Script { script: 3 }] } },
+        freemix.model.Shortcut { id: 13, name: "Thirteen", action: .Actions { actions: [.Cut] } },
+    ]
+    show
+}
+
+priv fn asg_run(shortcut: u64, revision: u64, grant: str) -> CliOutcome needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    aot_call("shortcuts.run", ",\"shortcut\":\"${shortcut}\"", revision, grant)?
+}
+
+test "agent shortcut steps: a script runs only if the launch names it, and otherwise nothing of the shortcut does" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(asg_show()) } {
+        // Which scripts these are, for whoever has to ask for a grant.
+        let rows = agt_ok(agt_call("shortcuts.list")?)?.get("items")?
+        let named: Vec<str> = []
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            named.push(if row.get_view("scripts") is .Some(ids) { ids.encode() } else { "-" })
+        }
+        std.r#test.assert_eq("scripts", std.text.join(named, " "), r#"["1"] ["1"] ["1","3"] -"#)
+
+        let refused: [(u64, str, str); 5] = [
+            (10, "automation", "Step 1 of shortcut 10 starts script 1,"), (11, "automation", "Step 2 of shortcut 11 starts script 1,"),
+            (11, "automation,edit,switch,script:3", "the grant script:1."), (12, "automation,script:1", "Step 3 of shortcut 12 starts script 3,"),
+            (12, "automation,script:3", "Step 1 of shortcut 12 starts script 1,"),
+        ]
+        for (shortcut, grant, words) in refused {
+            let no = agt_err(asg_run(shortcut, 5, grant)?, "grant_required")?
+            std.r#test.assert_eq("${shortcut} with ${grant}: ${agent_text(no, "message")?}", agent_text(no, "message")?.contains(words), true)
+            // The daemon in memory keeps the commands of the newest session only.
+            assert DtDaemon.commands().is_empty()
+        }
+        // With an administrator's session it is the same.
+        let _ = agt_err(aot_call("shortcuts.run", r#","shortcut":"11","needsEdit":true"#, 5, "automation,edit")?, "grant_required")?
+        assert DtDaemon.commands().is_empty() && DtDaemon.revision() == 5
+
+        let _ = agt_ok(asg_run(13, 5, "automation")?)?
+        assert DtDaemon.commands().len() == 1 && DtDaemon.revision() == 6
+        let _ = agt_ok(asg_run(11, 6, "automation,script:1")?)?
+        assert DtDaemon.commands().len() == 1 && DtDaemon.revision() == 7
+        // The same call again, from a launch that has lost the grant, gets the receipt and runs nothing.
+        let _ = agt_ok(asg_run(11, 6, "automation")?)?
+        assert DtDaemon.revision() == 7
+    }
+}
+
+test "agent shortcut steps: a daemon that does not name a script, or lists no shortcuts, gets no run" {
+    let server = freemix.control.ControlConfig.default_server()
+    let snapshot = freemix.control.snapshot_from_show(asg_show(), 5, server.engine_identity())
+    let access = AgentAccess { project: "1", grants: ["automation", "script:1", "script:3"] }
+    for id in 10..=13 { agent_shortcut_scripts(access, snapshot, id)? }
+    // The daemon refuses an ID that nobody has.
+    agent_shortcut_scripts(access, snapshot, 99)?
+    let silent = snapshot.clone()
+    for row in mut silent.shortcuts { row.scripts = [] }
+    let .Err(unnamed) = (try agent_shortcut_scripts(access, silent, 11)) else { assert false; return }
+    assert unnamed.code == "grant_required" && unnamed.message.contains("does not say which")
+    agent_shortcut_scripts(access, silent, 10)?
+    agent_shortcut_scripts(access, silent, 13)?
+    let crowded = snapshot.clone()
+    crowded.shortcuts = []
+    let .Err(unlisted) = (try agent_shortcut_scripts(access, crowded, 13)) else { assert false; return }
+    assert unlisted.code == "unavailable"
+}

@@ -61,3 +61,21 @@ test "shortcut control: changes keep order, reject drift whole and follow only t
     validate_shortcut_entries(none, shown)?
     assert (try validate_shortcut_entries(before, 4)).is_err() && (try validate_shortcut_entries(none, 65)).is_err()
 }
+
+test "shortcut control: a row names the script of each script step, or none at all" {
+    let row = ShortcutEntry { id: 1, name: "Open", run: .Actions { steps: [.Cut, .Script, .Script] } }
+    row.validate()?
+    assert !std.json.encode(row).contains("scripts")
+    row.scripts = [4, 9]
+    row.validate()?
+    assert std.json.encode(row).contains("\"scripts\":[4,9]") && std.json.decode<ShortcutEntry>(std.json.encode(row))? == row
+    let wrong: Vec<Vec<u64>> = [[4], [4, 0], [4, 9, 9]]
+    for ids in wrong {
+        let bad = row.clone()
+        bad.scripts = ids.clone()
+        assert (try bad.validate()).is_err()
+    }
+    // A shortcut that is a script says so in `run`.
+    let whole = ShortcutEntry { id: 1, name: "Open", run: .Script { script: 4 }, scripts: [4] }
+    assert (try whole.validate()).is_err()
+}

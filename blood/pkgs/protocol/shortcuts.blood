@@ -108,6 +108,8 @@ pub struct ShortcutEntry {
     pub needs_audio: bool = false
     /// An overlay step of it cuts, whatever its channel is set up with.
     pub cuts: bool = false
+    /// The scripts that the `Script` steps of `run` start, one for each and in their order.
+    @std.Json(omit_empty: true) pub scripts: Vec<u64> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -297,6 +299,9 @@ pub fn ShortcutEntry.validate(row: ShortcutEntry) fails { WireError } {
     if row.run is .Actions { steps } && (steps.is_empty() || steps.len() > MAX_SHORTCUT_ACTIONS) {
         fail bad_shortcut("actions")
     }
+    let started: u64 = 0
+    if row.run is .Actions { steps } { for step in steps { if step == .Script { started += 1 } } }
+    if !row.scripts.is_empty() && (row.scripts.len() != started || row.scripts.contains(0)) { fail bad_shortcut("scripts") }
 }
 
 /// `total` is the number the project holds. The snapshot leaves the rows out,

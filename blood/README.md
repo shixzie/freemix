@@ -649,7 +649,7 @@ MCP client entry (the token comes from the client's environment, never from a to
 - **Read-only by default.** Writes need `--project ID` (the ID from `show.get`) and one `--grant` per
   area: `switch`, `edit`, `media`, `audio`, `plugins`, `clocks`, `automation`, `record`, `stream`,
   `replay`, `history`, `station`, `pairing`, `calls`; `graphics-read` adds private graphics reads, and `script:ID`
-  runs and stops that one script. `--keymap /FILE` names the console key file it may read. There are no wildcards and no role
+  runs and stops that one script, also inside a shortcut. `--keymap /FILE` names the console key file it may read. There are no wildcards and no role
   overrides, and nothing an agent sends can change the endpoint, project, token or grants. A grant does not
   widen the token: each method also needs a role, and a refusal names it. The daemon's fixed tokens are viewer, operator
   (which also has the `audio` and `replay` roles) and admin (which has all). Methods with the `graphics` role, which are most

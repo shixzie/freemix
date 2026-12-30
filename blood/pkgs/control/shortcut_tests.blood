@@ -201,6 +201,8 @@ test "shortcut control: a script shortcut needs the rights of every verb in any 
         replica.install_snapshot(core.snapshot())
         assert control_submit_at(mut core, operator, sc_fire("plain", 1), 2)? is .Accepted { .. }
         assert !core.snapshot().shortcuts[0].needs_edit
+        // Which script a step starts: whoever may start only some of them has to know.
+        assert core.snapshot().shortcuts[0].scripts.is_empty() && core.snapshot().shortcuts[1].scripts == [1]
         // A running script cannot be edited.
         assert sc_issue(control_submit_at(mut core, pc_caller(.Admin), sc_script("busy", "cut\n"), 2)?) == "conflict:script:script_running"
         assert control_submit_at(mut core, operator, pc_cmd("stop", "stop", .StopScript { runs: [] }), 2)? is .Accepted { .. }

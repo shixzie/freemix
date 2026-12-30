@@ -281,11 +281,13 @@ pub fn shortcut_required_actions(show: freemix.engine.ShowState, shortcut: u64) 
     }
 }
 
-/// The row any session may see. It has no title text, stream or script data.
+/// The row any session may see. It has no title text, stream or script data, only the IDs of the scripts.
 pub fn public_shortcut(show: freemix.engine.ShowState, saved: freemix.model.Shortcut) -> freemix.protocol.ShortcutEntry {
     let shown = shortcut_shown_needs(show, saved)
     let needs = freemix.auth.PermissionSet.empty()
     for action in shown.actions { needs = needs.union(action.required_permissions()) }
+    let scripts: Vec<u64> = []
+    if saved.action is .Actions { actions } { for action in actions { if action is .Script { script } { scripts.push(script) } } }
     freemix.protocol.ShortcutEntry {
         id: saved.id, name: saved.name.clone(), enabled: saved.enabled, osc: saved.osc.clone(),
         key: if saved.key is .Some(k) { .Some(freemix.protocol.WireShortcutKey {
@@ -303,6 +305,7 @@ pub fn public_shortcut(show: freemix.engine.ShowState, saved: freemix.model.Shor
         needs_edit: needs.contains(.EditProject),
         needs_audio: needs.contains(.ControlAudio),
         cuts: saved.action is .Actions { actions } && (actions.any { action => action.cuts_overlay() }),
+        scripts,
     }
 }
 
