@@ -44,14 +44,28 @@ pub struct TakenPipe {
 @derive(Copy, Eq, Show)
 pub enum OrphanRule {
     /// SIGTERM at once, and SIGKILL for the whole group once the child is gone or `terminate_ms` have
-    /// passed. The child's pipes to its owner are broken by then, so one that logs while it finishes
-    /// must ignore SIGPIPE, as FFmpeg does.
+    /// passed, at the latest at `orphan_gone_ms`. The child's pipes to its owner are broken by then, so
+    /// one that logs while it finishes must ignore SIGPIPE, as FFmpeg does. What left the group is not
+    /// asked: it is killed at once.
     End { terminate_ms: u64 }
     /// It goes on alone. Only for a program that is meant to outlive its owner.
     Keep
 }
 
 pub const PROC_ORPHAN_MS: u64 = 2000
+
+/// After a child's own time: for looking whether it has gone, and for what left its group.
+priv const ORPHAN_SPARE_MS: u64 = 1000
+
+/// `orphan_gone_ms(PROC_ORPHAN_MS)`. Whoever takes over what children of a killed owner were writing
+/// waits this long, and a margin for a busy machine: a clock that runs out still needs a processor.
+pub const PROC_ORPHAN_GONE_MS: u64 = PROC_ORPHAN_MS + ORPHAN_SPARE_MS
+
+/// How long after its owner's end a child with an `End` rule of `terminate_ms` gets SIGKILL, with its
+/// whole group and its guard, whatever they are doing: whole seconds, which every `sleep` understands.
+pub fn orphan_gone_ms(terminate_ms: u64) -> u64 {
+    (std.num.min<u64>(terminate_ms, 86_400_000) + 999) / 1000 * 1000 + ORPHAN_SPARE_MS
+}
 
 /// The first number of `ProcSpec.share` in the child; 3 is the `extra` pipe.
 priv const SHARE_FIRST: i32 = 4
