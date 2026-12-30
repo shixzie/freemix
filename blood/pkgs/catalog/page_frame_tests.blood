@@ -1,0 +1,55 @@
+namespace freemix.catalog
+
+// A page that is written again and again has the bytes of one that is written whole.
+
+priv fn pf_rows() -> Vec<PageGuide> {
+    let rows = page_guides()
+    page_guide(mut rows, "op.go", "Goes 'now'.", "Va «ya».")
+    page_guide(mut rows, "op.stop", "Stops it", "Lo detiene")
+    page_guide(mut rows, "op.next", "Next one.", "El siguiente.")
+    page_guide(mut rows, "why.busy", "somebody else has it", "lo tiene otra persona")
+    page_guide(mut rows, "page./x", "Opens X.", "Abre X.")
+    rows
+}
+
+priv const PF_BEFORE: str = "<header><a href='/x?lang=en'>X</a>"
+priv const PF_AFTER: str = "</main><script>const t=(en,es)=>en;t('Not ready','No está listo');</script>"
+
+test "page frame: a content in a frame makes the page that was written whole, for each set of controls" {
+    let go = "<button value='go' accesskey='g'>${catalog_mark("Go", "Ir")}</button>"
+    let contents = [
+        "<p>${catalog_mark("Nothing <b>here</b>", "Nada <b>aquí</b>")}</p>",
+        go.clone(),
+        "${go}<button value='stop' data-why='busy' aria-disabled='true'>${catalog_mark("Stop", "Parar")}</button><button value='go'>${catalog_mark("Again", "Otra vez")}</button>",
+        "<button value='next'>${catalog_mark("Next", "Siguiente")}</button>${go}<input type='hidden' name='x'>",
+        "<button value='stop'>${catalog_mark("Stop", "Parar")}</button>",
+    ]
+    provide { Catalogs.BuiltIn } {
+        for tag in ["en", "es", "es-MX", "ar-XB"] {
+            let before = "${PF_BEFORE}${page_help_link()}</header><main>"
+            let frame = page_frame(before, PF_AFTER, pf_rows(), tag, "web")
+            // Twice around, so that the second time finds the ends of the first.
+            for i in 0..2 * contents.len() {
+                let content = contents[i % contents.len()].clone()
+                let whole = catalog_page_scripts(catalog_page(page_guided("${before}${content}${PF_AFTER}", pf_rows()), tag, "web"), tag, "web")
+                assert "${frame.head}${page_frame_fill(mut frame, catalog_page(content, tag, "web"))}" == whole
+            }
+            assert frame.tails.len() == contents.len()
+            assert page_frame_words(frame, "why.busy") == catalog_page(page_guide_words(pf_rows(), "why.busy"), tag, "web")
+        }
+    }
+}
+
+test "page frame: a text that is said at once is the one that a finished page has" {
+    let pairs: [(str, str); 12] = [("Start", "Iniciar"), ("en", "es"), ("ltr", "ltr"), ("Español", "Español"), ("12.5 %", "12,5 %"), ("", "x"), ("x", ""), (" Two  words ", " Dos  palabras "),
+        ("this station's line", "la línea de esta estación"), ("<b>On</b> air & more", "<b>Al</b> aire & más"), ("one", "<i>uno</i> dos"), ("a &lt; b", "a &lt; b")]
+    provide { Catalogs.BuiltIn } {
+        for (en, es) in pairs {
+            for tag in ["en", "es", "en-GB", "es-MX"] {
+                assert catalog_built_in_only(tag)
+                assert catalog_say(en, es, tag, catalog_language(tag) == "es") == catalog_page(catalog_mark(en, es), tag, "web")
+            }
+        }
+        assert !catalog_built_in_only("ar-XB") && !catalog_built_in_only("de")
+    }
+}

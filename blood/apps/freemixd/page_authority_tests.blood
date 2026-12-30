@@ -33,6 +33,8 @@ test "page authority: the same press is confirmed between ticks or remains pendi
                     assert (try freemix.ingress.submit_now(who, pdt_name("a"))) is .Ok(.Accepted { revision: 1, .. })
                     assert std.sys.Clock.now() - start == 2 * DEFAULT_TICK_MS * 1_000_000
                     assert freemix.ingress.Authority.waiting().is_none()
+                    // The pages' short look at the show comes from the daemon's own core, and says what a snapshot does.
+                    assert freemix.ingress.Authority.glance(true) == .Some(freemix.ingress.glance_of(freemix.ingress.Authority.snapshot()?, true))
                 }
                 let sent = std.sys.Clock.now()
                 provide { PageClock(false, false), PageAuthority } {

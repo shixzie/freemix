@@ -3,7 +3,8 @@ namespace freemix.gateway
 test "web guests: an echo is told in words by the shared thresholds, in both languages" {
     for (tenths, en, es) in [(412u32, "little echo", "poco eco"), (350u32, "little echo", "poco eco"), (349u32, "some echo", "algo de eco"), (200u32, "some echo", "algo de eco"),
         (199u32, "strong echo", "mucho eco"), (0u32, "strong echo", "mucho eco")] {
-        let row = guest_echo(false, tenths)
+        // With both languages in it, as for a loaded one.
+        let row = guest_echo(Tongue { es: false, tag: "de", spanish: false, finished: false }, tenths)
         assert row.contains(en) && row.contains(es) && row.contains("<bdi>${tenths / 10}.${tenths % 10} dB</bdi>")
     }
 }

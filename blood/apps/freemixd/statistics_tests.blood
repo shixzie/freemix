@@ -452,7 +452,8 @@ test "statistics: a page of 160 rows keeps the pair of each sound output and the
                     ClockObservation { ppm: -12, primed: true, fill: 720, target: 720, overruns: 0, underruns: 0 }))
             }
             facts.corrections = correction_rows(clocks)
-            let full = desk_rows(host, pace, facts)
+            let full = desk_rows(host, pace, facts, AnswerHolds {}, .Some(PageCost { page: "/guests", show_ns: 700_999, signin_ns: .Some(150_000), status_ns: .Some(250_000) }))
+            assert (full.filter { r => r.subject == "/guests" }).map { r => "${r.metric} ${r.value ?? 0}" } == ["web.page_show_us 700", "web.page_signin_us 150", "web.page_status_us 250"].to_vec()
             assert full.len() <= freemix.protocol.MAX_STATISTICS_ROWS
             assert (full.filter { r => r.metric == "sound.correction_ppm" }).len() == freemix.protocol.MAX_SOURCE_SYNC_SAMPLES
             assert (full.filter { r => r.metric == "sound.device_gaps" || r.metric == "sound.output_underruns" }).len() == 4
@@ -507,9 +508,40 @@ test "statistics: one sample keeps journal holds, a browser fault, sound availab
             assert !p.fits && p.over_us == 4_000 && p.heaviest_scene == .Some(9)
             assert page.rows.any { r => r.metric == "show.answer_hold_max" && r.value == .Some(12) }
             assert page.rows.any { r => r.metric == "show.answers_unknown" && r.value == .Some(1) }
+            // No browser asked for a page, which is not a page that cost nothing.
+            assert !(page.rows.any { r => r.metric.starts_with("web.page_") })
             assert page.rows.any { r => r.metric == "input.page_starts_again" && r.subject == "3.page_memory" && r.value == .Some(1) }
             assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "patch" && r.value == .Some(0) && r.missing.is_none() }
             assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "headphones" && r.value.is_none() && r.missing == .Some("no_reader") }
+        } }
+    }
+}
+
+test "statistics: the dearest web page since the last measurement is told with its own parts, once" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
+        provide { SentSender } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
+            // The parts belong to the dearest page: another one had the longer sign-in check.
+            StatisticsDesk.page_cost(PageCost { page: "/guests", show_ns: 900_000, signin_ns: .Some(150_000), status_ns: .Some(300_000) })
+            StatisticsDesk.page_cost(PageCost { page: "/status", show_ns: 800_000, signin_ns: .Some(700_000) })
+            StatisticsDesk.page_cost(PageCost { page: "other", show_ns: 20_000 })
+            StatisticsDesk.measure()
+            // Two clients that ask read the same measurement.
+            for _ in 0..2 {
+                let .Some(page) = StatisticsDesk.page() else { return assert false }
+                let web = page.rows.filter { r => r.metric.starts_with("web.page_") }
+                assert web.len() == 3 && !(web.any { r => r.subject != "/guests" || r.unit != "microseconds" })
+                assert (web.any { r => r.metric == "web.page_show_us" && r.value == .Some(900) }) && (web.any { r => r.metric == "web.page_signin_us" && r.value == .Some(150) })
+                assert web.any { r => r.metric == "web.page_status_us" && r.value == .Some(300) }
+            }
+            // An answer before the sign-in check has no parts, and says so by their absence.
+            StatisticsDesk.page_cost(PageCost { page: "other", show_ns: 20_000 })
+            StatisticsDesk.measure()
+            let .Some(next) = StatisticsDesk.page() else { return assert false }
+            let web = next.rows.filter { r => r.metric.starts_with("web.page_") }
+            assert web.len() == 1 && web[0].metric == "web.page_show_us" && web[0].subject == "other" && web[0].value == .Some(20)
+            StatisticsDesk.measure()
+            let .Some(last) = StatisticsDesk.page() else { return assert false }
+            assert !(last.rows.any { r => r.metric.starts_with("web.page_") })
         } }
     }
 }

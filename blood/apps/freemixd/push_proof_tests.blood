@@ -52,7 +52,7 @@ test "hostile: only a push whose signature fits reaches the show thread" {
     provide { DataFeeds.Live(launch), SocialDesk.Off, PpfDoor } {
         let doors = push_doors()
         let routes = ppf_routes()?
-        provide { PagesBehindDoor(routes, doors) } { provide { http.Exchange.FromApp } {
+        provide { PagesBehindDoor(routes, doors, []) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let body = "name,score\nAna,3\n"
             let large = "x".repeat(200_000)
@@ -91,7 +91,7 @@ test "hostile: only a Zoom message whose signature fits reaches the show thread,
     provide { std.sys.Clock.Test, std.sys.MemFs, DataFeeds.Live(feeds), SocialDesk.Live(social), PpfDoor } {
         let doors = push_doors()
         let routes = ppf_routes()?
-        provide { PagesBehindDoor(routes, doors) } { provide { http.Exchange.FromApp } {
+        provide { PagesBehindDoor(routes, doors, []) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let body = zlt_body("m1", "everyone", "hello")
             let good = zlt_sign("1700000000", body)

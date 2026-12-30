@@ -39,16 +39,43 @@ priv fn script(paired: bool) -> str { if paired { "<script>${PAIR_SCRIPT}</scrip
 
 priv fn script_hash(text: str) -> str { " 'sha256-${std.enc.base64_str(std.crypto.sha256(text), .Standard)}'" }
 
+/// The page whose own script the page at `path` has, or "".
+priv fn script_home(path: str) -> str {
+    if path == "/tally" || std.text.starts_with(path, "/tally/") { return "/tally" }
+    if path == "/titles" || path == "/titles/action" { return "/titles" }
+    if desk_page(path) { return GUESTS.clone() }
+    if path == ROOM || path == SLIDES || path == LISTEN { path.clone() } else { "" }
+}
+
 /// Allows exactly the scripts of the page at `path`, by their hashes. Only a
 /// page with a script of its own may connect, and only to this gateway.
 priv fn script_policy(paired: bool, path: str) -> str {
     let hashes = if paired { script_hash(PAIR_SCRIPT) } else { "" }
-    let own = if path == "/tally" || std.text.starts_with(path, "/tally/") { freemix.webui.tally_page_script() }
-        else if path == "/titles" || path == "/titles/action" { PREVIEW_SCRIPT.clone() } else if path == ROOM { ROOM_SCRIPT.clone() } else if path == SLIDES { SLIDES_SCRIPT.clone() } else if desk_page(path) { DESK_SCRIPT.clone() } else if path == LISTEN { LISTEN_SCRIPT.clone() } else { "" }
+    let home = script_home(path)
+    let own = if home == "/tally" { freemix.webui.tally_page_script() }
+        else if home == "/titles" { PREVIEW_SCRIPT.clone() } else if home == ROOM { ROOM_SCRIPT.clone() } else if home == SLIDES { SLIDES_SCRIPT.clone() } else if home == GUESTS { DESK_SCRIPT.clone() } else if home == LISTEN { LISTEN_SCRIPT.clone() } else { "" }
     if !own.is_empty() { hashes.push(script_hash(own)) }
     if hashes.is_empty() { return "" }
     hashes.push(script_hash(freemix.catalog.PAGE_GUIDE_SCRIPT))
     "; script-src${hashes}${if own.is_empty() { "" } else { "; connect-src 'self'" }}"
+}
+
+/// Every [[script_policy]] that was asked for. The scripts are fixed texts, so each is hashed once in a run.
+priv struct ScriptRules { rows: Vec<(str, str)> = [] }
+
+priv fn script_rules() -> std.sync.Mutex<ScriptRules> { std.sync.Mutex.new(ScriptRules {}) }
+
+priv fn script_rule(rules: std.sync.Mutex<ScriptRules>, paired: bool, path: str) -> str {
+    let name = "${paired} ${script_home(path)}"
+    let known: Option<str> = rules.with { r =>
+        let found: Option<str> = .None
+        for row in r.rows { if row.0 == name { found = .Some(row.1.clone()) } }
+        found
+    }
+    if known is .Some(rule) { return rule.clone() }
+    let rule = script_policy(paired, path)
+    rules.with { mut r => r.rows.push((name.clone(), rule.clone())) }
+    rule
 }
 
 /// A text of the page in both built-in languages. `spoken` or the localized
@@ -93,10 +120,15 @@ priv fn title(path: str, es: bool) -> str {
     }
 }
 
-priv fn document(status: u16, es: bool, heading: str, refresh: str, body: str) -> http.Response {
+/// A page up to its body.
+priv fn document_top(es: bool, heading: str, refresh: str) -> str {
     let lang = "${tr(es, "en", "es")}' dir='${tr(es, "ltr", "ltr")}"
     let reload = if refresh.is_empty() { "" } else { "<meta http-equiv='refresh' content='3;url=${esc(refresh)}'>" }
-    let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}${freemix.catalog.page_guide_style()}</style></head><body>${guided(body)}</body></html>"
+    "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}${freemix.catalog.page_guide_style()}</style></head><body>"
+}
+
+priv fn document(status: u16, es: bool, heading: str, refresh: str, body: str) -> http.Response {
+    let html = "${document_top(es, heading, refresh)}${guided(body)}</body></html>"
     http.Response.text(status, move html).with_content_type("text/html; charset=utf-8")
 }
 
@@ -159,7 +191,8 @@ priv fn signin(es: bool, csrf: str, path: str, live: bool, paired: bool, focus: 
     document(if ended { 401 } else { 200 }, es, heading, "", body)
 }
 
-priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
+/// The body of a signed-in page around its content.
+priv fn shell_body(ctx: Context, content: str) -> str {
     let es = ctx.es
     let heading = title(ctx.path, es)
     let out = "<a class='skip' data-guide='link.skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
@@ -184,7 +217,12 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
         out.push("<p class='note' role='status'>${note}</p>")
     }
     out.push("${content}</main>${script(ctx.paired)}")
-    document(status, es, heading, if ctx.live && !ctx.push && ctx.path != "/whoami" { here(ctx, es, true) } else { "" }, out)
+    out
+}
+
+priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
+    let refresh = if ctx.live && !ctx.push && ctx.path != "/whoami" { here(ctx, ctx.es, true) } else { "" }
+    document(status, ctx.es, title(ctx.path, ctx.es), refresh, shell_body(ctx, content))
 }
 
 priv fn identity(ctx: Context, who: freemix.api.ApiWhoAmI) -> http.Response {

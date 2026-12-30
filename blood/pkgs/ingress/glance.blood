@@ -1,0 +1,45 @@
+namespace freemix.ingress
+
+// The little that a page of the gateway shows of the show itself. Such a page is asked for twice a
+// second by each browser, and a whole snapshot copies everything that the show has.
+
+@derive(Eq, Show)
+pub struct GlanceInput {
+    pub id: u64
+    pub name: str
+    pub closed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlanceOverlay {
+    pub channel: u8
+    pub source: Option<u64>
+    pub active: bool
+}
+
+@derive(Eq, Show)
+pub struct ShowGlance {
+    pub desired_program: u64
+    pub realized_program: u64
+    pub locks: freemix.protocol.EditLockStatus
+    pub overlays: Vec<GlanceOverlay>
+    /// Empty unless they were asked for.
+    pub inputs: Vec<GlanceInput>
+}
+
+/// The same out of a snapshot, for an authority that has no shorter way.
+pub fn glance_of(snapshot: freemix.protocol.SnapshotMessage, inputs: bool) -> ShowGlance {
+    let out = ShowGlance { desired_program: snapshot.desired_program.value, realized_program: snapshot.realized_program.value,
+        locks: snapshot.edit_locks.clone(), overlays: [], inputs: [] }
+    for row in snapshot.overlays {
+        out.overlays.push(GlanceOverlay { channel: row.channel.number, source: if row.source is .Some(id) { .Some(id.value) } else { .None }, active: row.active })
+    }
+    if inputs { for row in snapshot.inputs { out.inputs.push(GlanceInput { id: row.input.value, name: row.name.clone(), closed: row.lifecycle.closed }) } }
+    out
+}
+
+/// The show at a glance, now.
+pub fn glance_now(inputs: bool) -> ShowGlance needs { Authority } fails { AuthorityError } {
+    if Authority.glance(inputs) is .Some(seen) { return seen }
+    glance_of(Authority.snapshot()?, inputs)
+}

@@ -33,14 +33,17 @@ priv fn redirect(target: str) -> http.Response {
 }
 
 /// `path` is empty where the page has no script of its own.
-priv fn protect(move response: http.Response, paired: bool, path: str = "") -> http.Response {
+priv fn protect(move response: http.Response, paired: bool, path: str = "") -> http.Response { protect_by(move response, script_policy(paired, path)) }
+
+/// `scripts` is what the page may run, from `script_policy`.
+priv fn protect_by(move response: http.Response, scripts: str) -> http.Response {
     response.with_header("Cache-Control", "private, no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         // Browsers may send Origin: null on form POSTs under no-referrer.
         .with_header("Referrer-Policy", "same-origin")
         .with_header("Cross-Origin-Resource-Policy", "same-origin")
-        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${script_policy(paired, path)}")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${scripts}")
 }
 
 // The sole allowlist for both registration and bearer redispatch. No part of
@@ -96,9 +99,10 @@ priv fn sign_out(move res: http.Response, paired: bool) -> http.Response {
     if paired { set_cookie(move out, DEVICE, "", 0) } else { out }
 }
 
-priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>, room: std.sync.Mutex<RoomDesk>, deck: bool) -> http.Response
+/// `tag` is the language of the reader, from `Catalogs.resolve`.
+priv fn serve(req: http.Request, path: str, tag: str, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>, room: std.sync.Mutex<RoomDesk>, copies: std.sync.Mutex<DeskCopies>, deck: bool) -> http.Response
     needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock,
-        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews } {
+        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews, freemix.catalog.Catalogs, PageHand } {
     if path == ICON_PATH { return http.Response.ok(ICON.clone()).with_content_type("image/svg+xml") }
     let paired = freemix.web_access.WebAccess.enabled()
     let query = std.bytes.to_str(req.query()) ?? ""
@@ -117,6 +121,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mute
     } else if req.method() != .Get && req.method() != .Head {
         return http.Response.wrong_method("GET, HEAD")
     }
+    let began = std.sys.Clock.now()
     let key = cookie(req, COOKIE)
     let now = seconds()
     let found = held_session(store, key, host, now)
@@ -159,6 +164,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mute
         let .Some(challenge) = nonce() else { return sign_out(problem(503, es), paired) }
         return set_cookie(sign_out(signin(es, challenge, current, live, paired, focus, true), paired), CHALLENGE, challenge, 600)
     }
+    PageHand.spent(.SignIn, std.sys.Clock.now().saturating_sub(began))
     let web = freemix.ingress.CallerContext { web: true, ..caller }
     if path == TALLY_EVENTS { return tally_events(req, session, caller, query) }
     if path == TALLY_SEEN { return tally_seen(session, form) }
@@ -168,14 +174,19 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mute
     if path == ROOM_DO { return room_do(room, session, web, form) }
     if path == ROOM_STATE || path == ROOM_PICTURE { return room_look(req, room, path, session, web, query) }
     if path == LISTEN_SOUND { return listen_sound(req, session.token, query) }
-    if path == DESK_DO { return desk_do(room, session, web, form) }
+    if path == DESK_DO {
+        let done = desk_do(room, session, web, form)
+        // One that came too fast did nothing.
+        if done.status != 429 { desk_forget(copies) }
+        return done
+    }
     if path == SLIDES_DO { return slides_do(room, session, web, form) }
     if path == SLIDES_STATE || path == SLIDES_PICTURE { return slides_look(req, path, web, query) }
     if image { return monitor(path, session.token) }
     let plain = field(query, "plain") == "1"
     let ctx = Context { path: current.clone(), es, live, csrf: session.csrf.clone(), paired, deck, focus, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1",
         push: current == "/tally" && !posting && !plain && TallyDesk.enabled(), plain: plain && TallyDesk.enabled(), preview: WebPreviews.enabled() }
-    let res = sure_or_not(if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else if ctx.path == LISTEN && !posting { listen_page(ctx, session.token) } else { answer(ctx, session, web, form, posting) }, path, form, es, deck)
+    let res = sure_or_not(if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else if ctx.path == LISTEN && !posting { listen_page(ctx, session.token) } else { answer(ctx, session, copies, web, form, posting, tag) }, path, form, es, deck)
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
         return set_cookie(move fresh, DEVICE, session.token, DEVICE_TTL)
@@ -188,27 +199,21 @@ priv fn submit_form(caller: freemix.ingress.CallerContext, payload: freemix.prot
     if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, id, revision)? } else { let _ = freemix.api.submit_api_command(caller, payload, id, .Some(revision))? }
 }
 
-/// The pages of the desks, by their path.
-priv fn desk_open(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> Option<http.Response>
-    needs { freemix.ingress.Editors, std.sys.Clock } {
-    if ctx.path == GUESTS { return .Some(guests_page(ctx, caller, state)) }
-    if ctx.path == CLOCKS { return .Some(clocks_page(ctx, caller, state)) }
-    if ctx.path == SLIDES { return .Some(slides_open(ctx, caller, state)) }
-    .None
-}
-
-priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerContext, form: str, posting: bool) -> http.Response
-    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock, freemix.server.ShowHost, TallyDesk } {
+priv fn answer(ctx: Context, session: Session, copies: std.sync.Mutex<DeskCopies>, caller: freemix.ingress.CallerContext, form: str, posting: bool, tag: str) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock, freemix.server.ShowHost, TallyDesk, freemix.catalog.Catalogs, PageHand } {
     let es = ctx.es
     let back = if posting { origin_page(form, ctx.deck) } else { "/" }
     let auth = Option<str>.Some("Bearer ${session.token}")
     try {
+        if desk_page(ctx.path) { return desk_answer(ctx, copies, caller, tag)? }
         let who = freemix.api.ControlApi.whoami(auth)?
         if ctx.path == "/whoami" { return identity(ctx, who) }
         if ctx.push { return tally_live_page(ctx, who.role == "operator" || who.role == "admin") }
         // The form names which of the two mixer pages it came from.
         if posting && ctx.path == "/mixer" { return mixer_action(ctx, caller, session.token, form)? }
+        let began = std.sys.Clock.now()
         let state = freemix.api.ControlApi.status(auth)?
+        PageHand.spent(.Status, std.sys.Clock.now().saturating_sub(began))
         if posting && ctx.path == "/titles" { return title_action(ctx, caller, auth, form)? }
         if posting {
             let .Some(id) = nonce() else { return problem(503, es) }
@@ -224,7 +229,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         }
         if ctx.path == "/titles" { return title_page(ctx, caller, state) }
         if mixer_path(ctx.path) { return mixer_page(ctx, caller, state, session.token) }
-        if desk_open(ctx, caller, state) is .Some(page) { return page }
+        if ctx.path == SLIDES { return slides_open(ctx, caller, state) }
         if ctx.path == "/replay" { return replay_page(ctx, state, caller.role) }
         let levels: Option<AudioLevels> = if ctx.path == "/operator" || ctx.path == "/status" { audio_levels(session.token) } else { .None }
         let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
@@ -274,6 +279,7 @@ pub layer Browser: http.App needs {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
     defer end_sessions(move store)
     let room: std.sync.Mutex<RoomDesk> = room_desk()
+    let copies: std.sync.Mutex<DeskCopies> = desk_copies()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -284,8 +290,8 @@ pub layer Browser: http.App needs {
         let path = std.bytes.to_str(req.path()) ?? ""
         if browser_path(path) {
             provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
-                TallyDesk.Off, WebPreviews.Off } {
-                return protect(spoken(serve(req, path, store, room, false), page_spanish(req)), false)
+                TallyDesk.Off, WebPreviews.Off, freemix.catalog.Catalogs.BuiltIn, PageHand.None } {
+                return protect(spoken(serve(req, path, page_tag(req), store, room, copies, false), page_spanish(req)), false)
             }
         }
         http.App.handle(mut req)
@@ -316,13 +322,14 @@ priv fn paired_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 pub layer PairedBrowser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
     freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random,
-    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews
+    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews, freemix.catalog.Catalogs, PageHand
 } {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
     defer end_sessions(move store)
     // bandage-ignore-next-line code-duplication -- a layer holds its own state and routes; `LocalizedBrowser` has the same ones
     let room: std.sync.Mutex<RoomDesk> = room_desk()
     let copies: std.sync.Mutex<DeskCopies> = desk_copies()
+    let rules: std.sync.Mutex<ScriptRules> = script_rules()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -332,11 +339,8 @@ pub layer PairedBrowser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if paired_path(path) {
-            let reader = desk_reader(req, path, if page_spanish(req) { "es" } else { "en" }, store)
-            if desk_copy(copies, reader) is .Some(copy) { return protect(copy.clone(), freemix.web_access.WebAccess.enabled(), path) }
-            let page = spoken(serve(req, path, store, room, true), page_spanish(req))
-            desk_keep(copies, reader, page)
-            return protect(move page, freemix.web_access.WebAccess.enabled(), path)
+            let page = spoken(serve(req, path, page_tag(req), store, room, copies, true), page_spanish(req))
+            return protect_by(move page, script_rule(rules, freemix.web_access.WebAccess.enabled(), path))
         }
         http.App.handle(mut req)
     }

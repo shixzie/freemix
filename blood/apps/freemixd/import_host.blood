@@ -65,6 +65,7 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
         DaemonMaintenance.show_snapshot()?
     }
+    fn glance(inputs: bool) -> Option<freemix.ingress.ShowGlance> { DaemonMaintenance.show_glance(inputs) }
     fn events_page(after_revision: u64, max_batches: u64)
         -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         DaemonMaintenance.show_events(after_revision, max_batches)?

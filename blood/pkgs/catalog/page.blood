@@ -119,6 +119,34 @@ priv fn mark_text(tag: str, surface: str, en: str, es: str) -> str needs { Catal
     out
 }
 
+/// Whether every text in `tag` is a built-in one, which no loaded file changes.
+pub fn catalog_built_in_only(tag: str) -> bool needs { Catalogs } {
+    let language = catalog_language(tag)
+    if tag == PSEUDO_TAG || (language != "en" && language != "es") { return false }
+    for other in Catalogs.loaded() { if catalog_language(other) == language { return false } }
+    true
+}
+
+/// Nothing in it is written in another way in HTML, and it has no marks and no tags.
+priv fn say_as_it_is(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 3 || b == '<' || b == '>' || b == '&' || b == '\'' || b == '"' { return false }
+    }
+    !text.is_empty()
+}
+
+/// What [[catalog_page]] makes of `catalog_mark(en, es)` where [[catalog_built_in_only]] holds: a page that is written
+/// with this needs no second look at all of its text. `spanish` is the language of `tag`.
+pub fn catalog_say(en: str, es: str, tag: str, spanish: bool) -> str {
+    // Numbers, codes and texts with tags go the long way, one by one.
+    if !en.is_empty() && en.byte(0) > '9' && en != "en" && en != "ltr" && !es.is_empty() {
+        if spanish && say_as_it_is(es) { return es.clone() }
+        if !spanish && say_as_it_is(en) { return en.clone() }
+    }
+    provide { Catalogs.BuiltIn } { catalog_page(catalog_mark(en, es), tag, "web") }
+}
+
 /// The page in the language `tag`, from the texts of `surface`.
 pub fn catalog_page(text: str, tag: str, surface: str) -> str needs { Catalogs } {
     if !catalog_marked(text) { return text.clone() }

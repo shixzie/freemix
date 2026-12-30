@@ -134,9 +134,9 @@ priv fn prepare_gateway(options: DaemonRuntimeOptions) -> Gateway
 }
 
 priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.sys.SignalWatcher,
-    sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors)
+    sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors, words: Vec<freemix.catalog.Catalog>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.web_access.WebAccess, freemix.discovery.Discovery,
-        std.sys.Net, std.sys.Poll, std.sys.Signals, SecureSockets, http.App, http.Ticker, std.tasks.Tasks, PageDoor, DataFeeds,
+        std.sys.Net, std.sys.Poll, std.sys.Signals, SecureSockets, http.App, http.Ticker, std.tasks.Tasks, PageDoor, DataFeeds, StatisticsDesk,
         freemix.gateway.TallyDesk, TelestratorDesk, freemix.session_io.ControlDoor, freemix.guest.MediaLinks,
         freemix.api.TokenAuthenticator, freemix.web_access.ClientAddress }
     fails { WebError, std.sys.IoError, http.RouteConflict } {
@@ -176,7 +176,7 @@ priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.
     // A worker takes a value that must be used up only from a channel.
     let bound = std.sync.Channel.new<http.BoundServer>(1)
     if bound.try_send(move server) is .Err(.Full(back) | .Closed(back)) { back.close() }
-    let served = serve_apart(options, gateway, routes, bound, watcher, sessions, doors)
+    let served = serve_apart(options, gateway, routes, bound, watcher, sessions, doors, words)
     std.sync.Channel.close_drain(move bound, |move left: http.BoundServer| left.close())
     if served is .Err(message) { fail WebError { message: message.clone() } }
 }
@@ -184,12 +184,12 @@ priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.
 /// Runs the server and the show side by side until the server has ended.
 priv fn serve_apart(options: DaemonRuntimeOptions, gateway: Gateway, routes: http.RouterBuilder,
     bound: std.sync.Channel<http.BoundServer>, watcher: std.sys.SignalWatcher,
-    sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors)
-    -> Result<(), str> needs { PageDoor, DataFeeds, std.tasks.Tasks, http.App, http.Ticker, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors, words: Vec<freemix.catalog.Catalog>)
+    -> Result<(), str> needs { PageDoor, DataFeeds, StatisticsDesk, std.tasks.Tasks, http.App, http.Ticker, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
         freemix.gateway.TallyDesk, TelestratorDesk, freemix.session_io.ControlDoor, freemix.guest.MediaLinks,
         freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
     scope {
-        let web = fork { serve_connections(options, gateway, routes, bound, sessions, doors) }
+        let web = fork { serve_connections(options, gateway, routes, bound, sessions, doors, words) }
         serve_door(watcher)
         match std.tasks.Task.join(move web) {
             .Ok(served) => served,
@@ -201,7 +201,8 @@ priv fn serve_apart(options: DaemonRuntimeOptions, gateway: Gateway, routes: htt
 /// The HTTP server, on its own worker. What looks at a request before the pages do, or keeps its
 /// connection, goes here: a new `http.Exchange` layer. It may need small desks only, see page_door.blood.
 priv fn serve_connections(options: DaemonRuntimeOptions, gateway: Gateway, routes: http.RouterBuilder,
-    bound: std.sync.Channel<http.BoundServer>, sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors) -> Result<(), str>
+    bound: std.sync.Channel<http.BoundServer>, sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors,
+    words: Vec<freemix.catalog.Catalog>) -> Result<(), str>
     needs { PageDoor, std.sys.Clock, std.sys.Net, std.sys.Poll,
         freemix.gateway.TallyDesk, TelestratorDesk, freemix.session_io.ControlDoor, freemix.guest.MediaLinks,
         freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
@@ -211,7 +212,7 @@ priv fn serve_connections(options: DaemonRuntimeOptions, gateway: Gateway, route
         return .Err("the HTTP server was not handed over")
     }
     let served: Result<(), str> = try {
-        provide { PagesBehindDoor(routes, doors), DoorTicker } {
+        provide { PagesBehindDoor(routes, doors, words), DoorTicker } {
             provide { http.Exchange.FromApp, freemix.gateway.TallyPush, TelestratorInk, freemix.telestrator_web.InkPush,
                 ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
                 GuestGate(guests, gateway.hosts, options.port, sessions, doors),

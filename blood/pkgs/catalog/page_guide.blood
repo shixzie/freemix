@@ -38,11 +38,15 @@ priv fn guide_esc(text: str) -> str { catalog_html_escape(catalog_unmark(text, f
 
 priv const GUIDED_TAGS: [str; 6] = ["a", "button", "input", "select", "textarea", "summary"]
 
+@derive(Eq)
 priv struct GuideKey { key: str, label: str }
+@derive(Eq)
 priv struct GuideAct { key: str, label: str, why: str }
 
 priv struct GuideWork {
     rows: Vec<PageGuide>
+    /// Instead of `rows`: the text of every key, finished in the language of the page.
+    said: Option<Map<str, str>> = .None
     /// Keys whose text the page needs, in the order of their first use.
     used: Vec<str> = []
     keys: Vec<GuideKey> = []
@@ -93,6 +97,7 @@ pub fn page_guide_id(key: str) -> str { "g_${key.replace("/", "_").replace("-", 
 
 /// The text of a key in both languages, fit for an attribute.
 priv fn guide_words(g: GuideWork, key: str) -> str {
+    if g.said is .Some(said) { return said.lookup(key) ?? "" }
     for row in g.rows {
         if row.key != key { continue }
         let text = catalog_mark(catalog_html_escape(row.en), catalog_html_escape(row.es))
@@ -218,6 +223,82 @@ pub fn page_guided(body: str, rows: Vec<PageGuide>, more: str = "") -> str {
     if !more.is_empty() { guide_use(mut g, more) }
     for key in g.used { out.push("<p id='${page_guide_id(key)}' hidden>${guide_words(g, key)}</p>") }
     if g.scripted { out.push("<script>${PAGE_GUIDE_SCRIPT}</script>") }
+    out
+}
+
+// ---- A page that is written again and again ------------------------------
+
+/// The end of a page for one set of controls.
+priv struct PageTail { used: Vec<str>, keys: Vec<GuideKey>, acts: Vec<GuideAct>, text: str }
+
+priv const PAGE_TAILS: u64 = 8
+
+/// All of a page but one part that changes, explained and in the language of its reader. Together with a content it is
+/// what `page_guided` and then `catalog_page` and `catalog_page_scripts` make of the whole page.
+pub struct PageFrame {
+    /// The finished page up to the content.
+    pub head: str
+    priv foot: str
+    priv last: str
+    priv tag: str
+    priv surface: str
+    priv help: bool
+    priv work: GuideWork
+    /// How many keys, shortcuts and controls of `work` are the head's own.
+    priv own: (u64, u64, u64)
+    priv tails: Vec<PageTail>
+}
+
+/// `before` and `after` are the body around the content, with marks. No script comes before the content.
+pub fn page_frame(before: str, after: str, rows: Vec<PageGuide>, tag: str, surface: str) -> PageFrame needs { Catalogs } {
+    let marked = GuideWork { rows: rows.clone(), scripted: false }
+    let said: Map<str, str> = Map.new()
+    for row in rows { if !said.contains(row.key) { said.insert(row.key.clone(), catalog_page(guide_words(marked, row.key), tag, surface)) } }
+    let scripted = after.contains("<script>")
+    let work = GuideWork { rows: [], said: .Some(move said), scripted }
+    let head = guide_walk(mut work, catalog_page(before, tag, surface))
+    let last = if scripted { "<script>${PAGE_GUIDE_SCRIPT}</script>" } else { "" }
+    // The table of a loaded language has the texts of all scripts and stands before the first one.
+    let scripts = catalog_page_scripts("${guide_walk(mut work, catalog_page(after, tag, surface))}${last}", tag, surface)
+    let foot = scripts[0..scripts.len() - last.len()].to_owned()
+    let help = head.contains(" id='help-link'")
+    let own = (work.used.len(), work.keys.len(), work.acts.len())
+    PageFrame { head, foot, last, tag: tag.clone(), surface: surface.clone(), help, work, own, tails: [] }
+}
+
+/// The text of a key, finished.
+pub fn page_frame_words(frame: PageFrame, key: str) -> str { guide_words(frame.work, key) }
+
+/// The help and the explanations of what is on the page now.
+priv fn page_tail(mut frame: PageFrame) -> str needs { Catalogs } {
+    let tail = PageTail { used: frame.work.used.clone(), keys: frame.work.keys.clone(), acts: frame.work.acts.clone(), text: "" }
+    if frame.help {
+        let help = catalog_page(guide_help(frame.work), frame.tag, frame.surface)
+        tail.text.push(guide_walk(mut frame.work, help))
+    }
+    for key in frame.work.used { tail.text.push("<p id='${page_guide_id(key)}' hidden>${guide_words(frame.work, key)}</p>") }
+    tail.text.push(frame.last)
+    let text = tail.text.clone()
+    if frame.tails.len() >= PAGE_TAILS { let _ = frame.tails.try_remove(0) }
+    frame.tails.push(move tail)
+    text
+}
+
+/// The finished page from `content` on, which is in the language of the page already.
+pub fn page_frame_fill(mut frame: PageFrame, content: str) -> str needs { Catalogs } {
+    let out = guide_walk(mut frame.work, content)
+    out.push(frame.foot)
+    let known = false
+    for t in frame.tails {
+        if !known && t.used == frame.work.used && t.keys == frame.work.keys && t.acts == frame.work.acts {
+            out.push(t.text)
+            known = true
+        }
+    }
+    if !known { out.push(page_tail(mut frame)) }
+    frame.work.used.truncate(frame.own.0)
+    frame.work.keys.truncate(frame.own.1)
+    frame.work.acts.truncate(frame.own.2)
     out
 }
 

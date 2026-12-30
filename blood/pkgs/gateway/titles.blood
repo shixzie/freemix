@@ -73,12 +73,17 @@ priv fn title_on_program(state: freemix.api.ApiStatusView, input: u64) -> bool {
 }
 
 priv fn title_badges(es: bool, state: freemix.api.ApiStatusView, input: u64) -> str {
+    air_badges(Tongue { es, tag: "", spanish: es, finished: false }, title_on_program(state, input), title_channels(state, input).view_of())
+}
+
+/// Where a title is on air.
+priv fn air_badges(t: Tongue, program: bool, channels: [u8]) -> str {
     let out: str = ""
-    if title_on_program(state, input) { out.push("<span class='hot'>${tr(es, "Program", "Programa")}</span>") }
-    for channel in title_channels(state, input) {
-        out.push("<span class='hot'>${tr(es, "On air, overlay", "Al aire, superposición")} ${channel}</span>")
+    if program { out.push("<span class='hot'>${say(t, "Program", "Programa")}</span>") }
+    for channel in channels {
+        out.push("<span class='hot'>${say(t, "On air, overlay", "Al aire, superposición")} ${channel}</span>")
     }
-    if out.is_empty() { "<span class='badge'>${tr(es, "Off air", "Fuera del aire")}</span>" } else { out }
+    if out.is_empty() { "<span class='badge'>${say(t, "Off air", "Fuera del aire")}</span>" } else { out }
 }
 
 priv fn title_notice(ctx: Context, status: u16, message: str) -> http.Response {

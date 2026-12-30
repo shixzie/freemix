@@ -1,0 +1,248 @@
+namespace freemix.gateway
+
+// What a desk page shows, as values. The show thread checks the sign-in and copies this for the role that asks: what the
+// role may not see is not in it, rather than left out later. Readers of one role share it, see `desk_share.blood`.
+// `desk_write.blood` makes the text, on another thread if somebody takes the copy.
+
+/// All that the page depends on beside its content and the reader's form key.
+@derive(Eq)
+priv struct DeskPlace {
+    path: str
+    /// From `Catalogs.resolve`, and whether the address asks for Spanish.
+    tag: str
+    es: bool
+    paired: bool
+    /// The title of the Clocks page, or 0.
+    focus: u64
+    /// Changes nothing on these pages. With it `web_clocks_cost.py` asks for pages that share no text.
+    offset: u64
+    done: bool
+    plain: bool
+}
+
+@derive(Eq)
+priv enum DeskContent {
+    /// This role gets nothing of the guests.
+    GuestsDenied
+    GuestsOff
+    Guests(GuestsLook)
+    Clocks(ClocksLook)
+}
+
+@derive(Eq)
+priv struct DeskPage { place: DeskPlace, content: DeskContent }
+
+/// One desk page for one reader. Holds the key of a session: no Show or JSON derives.
+pub struct DeskLook {
+    priv key: str
+    priv page: DeskPage
+}
+
+// ---------------------------------- guests ----------------------------------
+
+@derive(Eq)
+priv struct GuestsLook {
+    lobby: Option<u64>
+    links: u32 = 0
+    people: Vec<freemix.protocol.GuestPerson> = []
+    chat: Vec<freemix.protocol.GuestChatRow> = []
+    /// Only while somebody is admitted, who can be sent one.
+    inputs: Vec<freemix.ingress.GlanceInput> = []
+}
+
+/// A guest without the figures that the page leaves out. They change with every report, and no two copies would be the same.
+priv fn guest_shown(p: freemix.protocol.GuestPerson) -> freemix.protocol.GuestPerson {
+    let out = p.clone()
+    out.report_age_ms = .None
+    out.talkback = false
+    if p.report is .Some(r) {
+        let report = r.clone()
+        report.round_trip_ms = .None
+        out.report = .Some(move report)
+    }
+    out
+}
+
+priv fn guests_look(caller: freemix.ingress.CallerContext) -> DeskContent
+    needs { freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } fails { freemix.api.ApiError } {
+    if !guests_allowed(caller) { return .GuestsDenied }
+    let .Some(.Status { status }) = guests_ask(caller, .Status { after: freemix.protocol.GUEST_CHAT_NEWEST }, std.sys.Clock.now() / 1_000_000) else { return .GuestsOff }
+    let out = GuestsLook { lobby: status.lobby }
+    if status.lobby is .None { return .Guests(move out) }
+    out.links = status.open_invites
+    for p in status.people { out.people.push(guest_shown(p)) }
+    for row in status.chat.rows {
+        let said = row.clone()
+        said.sent_at_ms = 0
+        out.chat.push(move said)
+    }
+    if status.people.any({ p => p.slot.is_some() }) {
+        let seen = freemix.api.authority_glance(true)?
+        out.inputs = move seen.inputs
+    }
+    .Guests(move out)
+}
+
+// ---------------------------------- clocks ----------------------------------
+
+@derive(Eq)
+priv struct ClocksLook {
+    /// This role may run the clocks.
+    runs: bool
+    /// None: they cannot be read now.
+    clocks: Option<Vec<ClockLook>>
+    board: BoardLook
+}
+
+/// `start`, `pause`, `reset` and `adjust` say why the button does nothing, as the end of a `why.` key, or "".
+@derive(Eq)
+priv struct ClockLook {
+    clock: u64
+    print: u32
+    name: str
+    text: str
+    state: freemix.protocol.ProductionClockState
+    expired: bool
+    /// It has buttons. A time of day has none.
+    timer: bool
+    start: str
+    pause: str
+    reset: str
+    adjust: str
+}
+
+@derive(Eq)
+priv enum BoardLook {
+    /// This role gets no title at all.
+    Denied
+    Unread
+    /// Number and name of each title to choose from.
+    Choose(Vec<(u64, str)>)
+    Missing
+    NotReady
+    Down
+    Card(BoardCard)
+}
+
+@derive(Eq)
+priv struct BoardCard {
+    input: u64
+    /// For the seals of the buttons, see `board_seal`.
+    server: str
+    name: str
+    program: bool
+    channels: Vec<u8>
+    /// Without the numbers of a scoreboard the page only says so, and the rest is empty.
+    numbers: Option<BoardNumbers>
+}
+
+@derive(Eq)
+priv struct BoardNumbers {
+    /// Why nothing can be changed, or "".
+    off: str
+    home: str
+    away: str
+    home_score: str
+    away_score: str
+    period: Option<str>
+    /// Only for a role that may change the score.
+    sport: Option<freemix.titles.ScoreboardPreset>
+}
+
+priv fn clock_look(caller: freemix.ingress.CallerContext, row: freemix.protocol.ClockDeskRow) -> ClockLook {
+    ClockLook { clock: row.definition.clock, print: row.fingerprint, name: row.definition.name.clone(), text: row.text.clone(), state: row.state, expired: row.expired,
+        timer: freemix.ui.scoreboard_clock_fits(row), start: clock_off(caller, row, .Start), pause: clock_off(caller, row, .Pause),
+        reset: clock_off(caller, row, .Reset), adjust: clock_off(caller, row, .Adjust { delta_ms: 1_000 }) }
+}
+
+priv fn board_card_look(caller: freemix.ingress.CallerContext, desk: TitleDesk, seen: freemix.ingress.ShowGlance) -> BoardCard {
+    let input = desk.state.input.value
+    let out = BoardCard { input, server: desk.server.clone(), name: desk.state.name.clone(), program: glance_program(seen, input), channels: glance_channels(seen, input), numbers: .None }
+    let .Some(board) = freemix.ui.scoreboard_desk_fields(desk.state) else { return out }
+    if !freemix.titles.is_scoreboard_title(board) { return out }
+    let off = board_off(caller, seen, input)
+    let sport: Option<freemix.titles.ScoreboardPreset> = if off.is_empty() { .Some(freemix.titles.scoreboard_desk_preset(board)) } else { .None }
+    out.numbers = .Some(BoardNumbers { off, sport,
+        home: freemix.titles.scoreboard_desk_text(board, .HomeName) ?? "", away: freemix.titles.scoreboard_desk_text(board, .AwayName) ?? "",
+        home_score: freemix.titles.scoreboard_desk_text(board, .HomeScore) ?? "", away_score: freemix.titles.scoreboard_desk_text(board, .AwayScore) ?? "",
+        period: freemix.titles.scoreboard_desk_text(board, .Period) })
+    out
+}
+
+priv fn board_look(caller: freemix.ingress.CallerContext, focus: u64) -> BoardLook
+    needs { freemix.ingress.Authority, freemix.ingress.Editors } fails { freemix.api.ApiError } {
+    if !caller.role.allows_edit() && !caller.role.allows_transition() { return .Denied }
+    let input = focus
+    if input == 0 {
+        let .Some(titles) = board_titles(caller) else { return .Unread }
+        // The only title needs no choice.
+        if titles.len() != 1 {
+            let rows: Vec<(u64, str)> = []
+            for row in titles { rows.push((row.input.value, row.name.clone())) }
+            return .Choose(move rows)
+        }
+        input = titles[0].input.value
+    }
+    match title_load(caller, input) {
+        .Ready(desk) => .Card(board_card_look(caller, desk, freemix.api.authority_glance(false)?)),
+        .Missing => .Missing,
+        .NotReady => .NotReady,
+        .Down => .Down,
+    }
+}
+
+/// Every clock of the show for this role, or None if they cannot be read now.
+priv fn clocks_look(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<Vec<ClockLook>> needs { freemix.ingress.Editors } {
+    let .Some(rows) = clock_rows(caller, now_ms) else { return .None }
+    let out: Vec<ClockLook> = []
+    for row in rows { out.push(clock_look(caller, row)) }
+    .Some(out)
+}
+
+// --------------------------------- hand-over ---------------------------------
+
+/// The parts of an answer that whoever serves the pages can tell apart.
+@derive(Copy, Eq, Show)
+pub enum PagePart {
+    /// Whose session it is, and whether that device or token still counts.
+    SignIn
+    /// What the page shows, out of the show and its desks.
+    Status
+}
+
+/// What a page gives to whoever serves it, beside its answer. All of it belongs to the answer that comes next.
+pub shareable service PageHand default PageHand.None {
+    /// False: nobody writes the text elsewhere, and it is written here and now.
+    fn take(look: DeskLook) -> bool
+    fn spent(part: PagePart, ns: u64)
+}
+
+pub layer PageHand.None: PageHand {
+    fn take(look: DeskLook) -> bool { false }
+    fn spent(part: PagePart, ns: u64) {}
+}
+
+/// Answers a desk page for a session that was checked.
+priv fn desk_answer(ctx: Context, copies: std.sync.Mutex<DeskCopies>, caller: freemix.ingress.CallerContext, tag: str) -> http.Response
+    needs { freemix.ingress.Authority, freemix.ingress.Editors, freemix.catalog.Catalogs, PageHand, std.sys.Clock } fails { freemix.api.ApiError } {
+    let began = std.sys.Clock.now()
+    let content = desk_shown(copies, ctx.path, ctx.focus, caller, began / 1_000_000)?
+    let place = DeskPlace { path: ctx.path.clone(), tag: tag.clone(), es: ctx.es, paired: ctx.paired, focus: ctx.focus, offset: ctx.offset, done: ctx.done, plain: ctx.plain }
+    let look = DeskLook { key: ctx.csrf.clone(), page: DeskPage { place, content } }
+    PageHand.spent(.Status, std.sys.Clock.now().saturating_sub(began))
+    let text = ""
+    if !PageHand.take(look) {
+        let writer = desk_writer()
+        text = desk_written(mut writer, look)
+    }
+    http.Response.text(200, move text).with_content_type("text/html; charset=utf-8")
+}
+
+/// The answer that came with a look, with its text in place.
+pub fn desk_filled(answer: http.Response, text: str) -> http.Response { with_text(answer, text) }
+
+/// The name of the page that answers `path`, for statistics: never an address that a browser made up.
+pub fn page_name(path: str) -> str {
+    let name = page_for(path, true)
+    if page(name, true) { name } else { "other" }
+}

@@ -1,9 +1,10 @@
 namespace freemix.gateway
 
-// What the desk pages share. Such a page is written whole by the server. Its
-// script asks for the same page again and puts only what changed in place, so
-// focus, typed text and open parts stay. `/desk/do` takes one press; what the
-// show holds is read again there, and the press is judged against that.
+// What the desk pages share. `desk_look.blood` copies what such a page shows and
+// `desk_write.blood` writes it, whole. Its script asks for the same page again
+// and puts only what changed in place, so focus, typed text and open parts stay.
+// `/desk/do` takes one press; what the show holds is read again there, and the
+// press is judged against that.
 
 priv const DESK_DO: str = "/desk/do"
 /// The longest message to a guest, each byte written as three.
@@ -13,7 +14,7 @@ priv fn desk_page(path: str) -> bool { path == GUESTS || path == CLOCKS }
 
 /// Answers `/desk/do`, whose session and form key were checked.
 priv fn desk_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
-    needs { freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
+    needs { freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
     let now = std.sys.Clock.now() / 1_000_000
     if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
         return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
@@ -24,7 +25,7 @@ priv fn desk_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
             let status: u16 = if reply.why == GUEST_SAY_WAITS { 202 } else { 200 }
             room_json(status, reply)
         }
-        _ if field(form, "page") == CLOCKS => room_json(200, clocks_do(session.token, caller, form, now)),
+        _ if field(form, "page") == CLOCKS => room_json(200, clocks_do(caller, form, now)),
         _ => room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")),
     }
 }
@@ -40,12 +41,13 @@ priv fn desk_switch(op: str, label: str, on: bool) -> str {
     desk_button(op, label, "aria-pressed='${on}' data-on='${if on { "0" } else { "1" }}'")
 }
 
-priv fn desk_shell(ctx: Context, content: str) -> http.Response {
+/// What stands between the frame of every page and the content of a desk page.
+priv fn desk_body(ctx: Context, content: str) -> str {
     let es = ctx.es
     let out = "<style>${DESK_STYLE}</style><p class='row'><span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p>"
     out.push("<noscript><p class='note'>${tr(es, "This page needs scripts.", "Esta página necesita scripts.")}</p></noscript><p id='say' role='status'></p>")
     out.push("<div id='desk' data-page='${ctx.path}' data-key='${ctx.csrf}'${if ctx.path == CLOCKS { " data-every='500'" } else { "" }}>${content}</div><script>${DESK_SCRIPT}</script>")
-    shell(ctx, out)
+    out
 }
 
 priv const DESK_STYLE: str = "#desk section{margin:.85rem 0}#desk h2,#desk h3{margin-top:0;overflow-wrap:anywhere}#desk button[aria-pressed=true]::before{content:'\\2713\\00a0'}#desk details{margin:.4rem 0}#desk select{max-width:100%}#say:empty{display:none}#desk .big{font-size:2.6rem;line-height:1.1;font-variant-numeric:tabular-nums}#desk .counts{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))}#desk .row button{min-width:3.4rem}"

@@ -52,7 +52,10 @@ priv fn order_off(state: freemix.api.ApiStatusView, position: u64) -> (str, str)
     (up, down)
 }
 
-priv fn rename_off(state: freemix.api.ApiStatusView, input: u64) -> str {
-    if state.edit_locks.project { return "project" }
-    if state.edit_locks.is_input_locked(freemix.protocol.WireInputId { value: input }) { "input" } else { "" }
+priv fn rename_off(state: freemix.api.ApiStatusView, input: u64) -> str { locked_off(state.edit_locks, input) }
+
+/// The padlock that holds an input, as the end of a `why.` key, or "".
+priv fn locked_off(locks: freemix.protocol.EditLockStatus, input: u64) -> str {
+    if locks.project { return "project" }
+    if locks.is_input_locked(freemix.protocol.WireInputId { value: input }) { "input" } else { "" }
 }

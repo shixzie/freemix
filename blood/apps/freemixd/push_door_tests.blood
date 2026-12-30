@@ -75,7 +75,7 @@ test "hostile: another method or path at a push door never reaches the show thre
     provide { std.sys.Clock.Test, DataFeeds.Live(feeds), SocialDesk.Live(social), PpfDoor } {
         let doors = push_doors()
         let routes = ppf_routes()?
-        provide { PagesBehindDoor(routes, doors) } { provide { http.Exchange.FromApp } {
+        provide { PagesBehindDoor(routes, doors, []) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             for path in ["/v1/data/live", "/v1/social/zoom/hook"] {
                 let other = server.call(http.TestReq.put(path).header("Host", "localhost").body_text("x"))
@@ -98,7 +98,7 @@ test "hostile: a push refused by its headers is counted for its source, and only
         std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
         let doors = push_doors()
         let routes = ppf_routes()?
-        provide { PagesBehindDoor(routes, doors) } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, doors) } {
+        provide { PagesBehindDoor(routes, doors, []) } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, doors) } {
             let server = http.TestServer.new()?
             let wall = zoom_clock().1
             let text = "x".repeat(70_000)

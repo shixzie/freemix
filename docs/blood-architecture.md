@@ -225,6 +225,14 @@ supported library versions, process fallback and crash implications.
 ### 3.4 Operators and agents
 
 - **Web pages** are HTML and JavaScript that `freemixd` serves (`freemix.gateway`).
+  `/clocks` (clocks and a scoreboard) and `/guests` (the lobby) are written by the
+  server and do not tick in the browser. `/clocks` asks again twice a second and
+  `/guests` once. Browsers of one role share what was read for up to 250 ms, so
+  `/clocks` can be up to 0.75 s behind the show and `/guests` up to 1.25 s, plus the
+  network. Nobody should count an air time off them. A press on one of these two pages
+  ends the sharing, so its effect is on the next answer once the show has confirmed it. A change from the API, the
+  control room, the mixer page or Studio does not. That is safe: each press is checked
+  against the show as it is then, and one from an old page is refused.
 - **Studio** keeps its state in packages without a toolkit: `freemix.ui` for gates and
   drafts, `freemix.studio_admin` for the control session, `freemix.studio` for starting and
   watching a daemon. `freemix.desktop` holds the windows.

@@ -47,6 +47,41 @@ test "production clock: every kind goes to the engine and reads back" {
     assert clock_zone_text(-210) == "UTC-03:30" && clock_zone_text(840) == "UTC+14:00"
 }
 
+test "production clock: a page of 256 clocks has its own rows and the number of all, whatever stands between them" {
+    let show = freemix.engine.ShowState.demo()
+    let saved: Vec<freemix.model.ProductionClock> = []
+    let setups: Vec<freemix.model.ProductionClockSetup> = []
+    for i in 0..256u64 {
+        saved.push(freemix.model.ProductionClock { id: i + 1, name: "Clock ${i + 1}", kind: .ShowElapsed })
+        setups.push(freemix.model.ProductionClockSetup { clock: i + 1, direction: .Down, preset_ms: (i + 1).to_i64() * 1_000 })
+    }
+    // Four that an operation made up, before clocks 1, 71, 141 and 211. They are on no page, and no offset counts them.
+    let restored = freemix.engine.restore_production_clocks(saved, setups)
+    let clocks: Vec<freemix.engine.ShowClock> = []
+    for i in 0..restored.len() {
+        if i % 70 == 0 { clocks.push(freemix.engine.ShowClock { name: "Made up ${i}" }) }
+        clocks.push(restored[i].clone())
+    }
+    show.clocks = move clocks
+    let all = clock_desk_rows(show, .Some(0))
+    assert show.clocks.len() == 260 && all.len() == 256
+    let .Ok(second) = clock_desk_response(pj_request(64), show, 7, .Some(0)) else { assert false; return }
+    assert second.total == 256 && second.clocks.len() == 64 && second.next_offset() == .Some(128)
+    assert second.clocks[0].definition.clock == 65 && second.clocks[63].definition.clock == 128 && second.clocks[0].value_ms == .Some(65_000)
+    // With a clip grid beside them a page has 32.
+    for most in [64u64, 32] {
+        if most == 32 { assert pj_run(mut show, .Grid { edit: .Output { output: 4 } }) == "ok" }
+        for offset in [0u64, 31, 63, 64, 69, 70, 71, 192, 224, 255, 256] {
+            let .Ok(page) = clock_desk_response(pj_request(offset), show, 7, .Some(0)) else { assert false; return }
+            page.validate()?
+            let own: Vec<freemix.protocol.ClockDeskRow> = []
+            for i in offset..std.num.min(offset + most, 256) { own.push(all[i].clone()) }
+            assert page.total == 256 && page.offset == offset && page.clocks == own
+        }
+    }
+    assert clock_desk_response(pj_request(257), show, 7, .Some(0)).is_err()
+}
+
 test "production clock: stale, unknown and repeated commands are refused" {
     let show = freemix.engine.ShowState.demo()
     let old = pj_def(1, "Show", .CountDown { preset_ms: 60_000 })

@@ -1,0 +1,356 @@
+namespace freemix.gateway
+
+// The desk pages as they were written until the show thread gave that work away: the whole page with both languages in
+// it, then explained, then gone over again for its language. `desk_write_tests.blood` holds the new writer to these
+// bytes. Changed on purpose, a page is changed here as well.
+
+priv fn was_document(status: u16, es: bool, heading: str, refresh: str, body: str) -> http.Response {
+    let lang = "${tr(es, "en", "es")}' dir='${tr(es, "ltr", "ltr")}"
+    let reload = if refresh.is_empty() { "" } else { "<meta http-equiv='refresh' content='3;url=${esc(refresh)}'>" }
+    let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}${freemix.catalog.page_guide_style()}</style></head><body>${guided(body)}</body></html>"
+    http.Response.text(status, move html).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn was_shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
+    let es = ctx.es
+    let heading = title(ctx.path, es)
+    let out = "<a class='skip' data-guide='link.skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
+    for path in ["/room", "/operator", "/replay", "/titles", CLOCKS, SLIDES, GUESTS, "/mixer", "/inputs", "/tally", "/listen", "/status", "/whoami"] {
+        if (path == "/replay" || path == "/titles" || path == "/mixer" || path == ROOM || path == SLIDES || path == LISTEN || desk_page(path)) && !ctx.deck { continue }
+        // The page of buses is part of the mixer, not the linked page itself.
+        let active = if path == ctx.path { "aria-current='page'" } else if path == "/mixer" && mixer_path(ctx.path) { "aria-current='true'" } else { "" }
+        out.push("<a ${active} href='${esc(url(path, es, path == "/tally"))}'>${title(path, es)}</a>")
+    }
+    out.push("</nav><a lang='${tr(es, "es", "en")}' href='${esc(here(ctx, !es, ctx.live))}'>${tr(es, "Español", "English")}</a>${help_link(es, if ctx.live && !ctx.push { here(ctx, es, false) } else { "" })}<form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button data-guide='session.out'>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
+    out.push("<main id='main'><div class='row'><h1>${heading}</h1>")
+    // The title page has its own links, which do not discard a draft.
+    if ctx.path != "/whoami" && ctx.path != "/titles" && ctx.path != ROOM && ctx.path != SLIDES && ctx.path != LISTEN && !desk_page(ctx.path) && !ctx.push {
+        let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
+        out.push("<a data-guide='link.${if ctx.live { "pause" } else { "live" }}' href='${esc(here(ctx, es, !ctx.live))}'>${label}</a><a data-guide='link.refresh' href='${esc(here(ctx, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
+    }
+    out.push("</div>")
+    if ctx.done {
+        let note = if ctx.path == "/replay" {
+            tr(es, "Command sent. Refresh to see its result.", "Orden enviada. Actualiza para ver el resultado.")
+        } else { tr(es, "Done.", "Listo.") }
+        out.push("<p class='note' role='status'>${note}</p>")
+    }
+    out.push("${content}</main>${script(ctx.paired)}")
+    was_document(status, es, heading, if ctx.live && !ctx.push && ctx.path != "/whoami" { here(ctx, es, true) } else { "" }, out)
+}
+
+priv fn was_desk_shell(ctx: Context, content: str) -> http.Response {
+    let es = ctx.es
+    let out = "<style>${DESK_STYLE}</style><p class='row'><span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p>"
+    out.push("<noscript><p class='note'>${tr(es, "This page needs scripts.", "Esta página necesita scripts.")}</p></noscript><p id='say' role='status'></p>")
+    out.push("<div id='desk' data-page='${ctx.path}' data-key='${ctx.csrf}'${if ctx.path == CLOCKS { " data-every='500'" } else { "" }}>${content}</div><script>${DESK_SCRIPT}</script>")
+    was_shell(ctx, out)
+}
+
+priv fn was_guest_chat(es: bool, people: [freemix.protocol.GuestPerson], rows: [freemix.protocol.GuestChatRow]) -> str {
+    let out = "<section data-row='chat' aria-labelledby='chat-head'><h2 id='chat-head'>${tr(es, "Messages", "Mensajes")}</h2><div class='row'>"
+    out.push("<label>${tr(es, "To", "Para")} <select name='to' data-guide='desk.guest-to'><option value=''>${tr(es, "Choose", "Elegir")}</option>")
+    if people.any({ p => p.slot.is_some() }) { out.push("<option value='everyone'>${tr(es, "Everyone admitted", "Todos los admitidos")}</option>") }
+    for p in people { out.push("<option dir='auto' value='guest-${p.guest}'>${esc(p.name)}</option>") }
+    out.push("</select></label><label>${tr(es, "Message", "Mensaje")} <input name='body' data-guide='desk.guest-body' maxlength='${freemix.protocol.MAX_GUEST_CHAT_BYTES}' dir='auto' autocomplete='off'></label>")
+    out.push("${desk_button("guest-say", tr(es, "Send", "Enviar"))}</div><div id='chat' role='log' aria-labelledby='chat-head'>")
+    if rows.is_empty() { out.push("<p>${tr(es, "No messages yet", "Aún no hay mensajes")}</p>") }
+    for row in rows {
+        let name = tr(es, "a guest who left", "un invitado que se fue")
+        if row.to is .Guest { guest } { for p in people { if p.guest == guest { name = "<bdi>${esc(p.name)}</bdi>" } } }
+        let from = if row.sender == freemix.protocol.GUEST_PRODUCER_ID { tr(es, "Production", "Producción") } else { "<bdi>${esc(row.sender_name)}</bdi>" }
+        let to = match row.to {
+            .Group { group } => if group == freemix.protocol.GUEST_EVERYONE_ID { tr(es, "everyone", "todos") } else { tr(es, "a group", "un grupo") },
+            .Guest { guest } => if guest == freemix.protocol.GUEST_PRODUCER_ID { tr(es, "production", "producción") } else { name },
+        }
+        let body = if row.body is .Some(text) { "<span dir='auto'>${esc(text)}</span>" } else { "<em>${tr(es, "withdrawn", "retirado")}</em>" }
+        out.push("<p data-row='say-${row.id}'><strong>${from}</strong> <span>${tr(es, "to", "para")} ${to}:</span> ${body}</p>")
+    }
+    out.push("</div></section>")
+    out
+}
+
+/// The channels with this guest's voice. Speaking on one is the intercom's.
+priv fn was_guest_channel_line(es: bool, p: freemix.protocol.GuestPerson) -> str {
+    if p.channels.is_empty() { return "<p>${tr(es, "On no intercom channel", "En ningún canal de intercomunicación")}</p>" }
+    let out = "<p>${tr(es, "Intercom channels", "Canales de intercomunicación")}:"
+    for c in p.channels {
+        out.push(" <span class='channel'><bdi>${c.number} · ${esc(c.name)}</bdi>${if c.muted { " (${tr(es, "muted", "silenciado")})" } else { "" }}</span>")
+    }
+    out.push("</p>")
+    out
+}
+
+priv fn was_guest_device(es: bool, name: str, device: freemix.protocol.GuestDevice) -> str {
+    let state = match device {
+        .Unknown => tr(es, "not known", "sin datos"),
+        .Ready => tr(es, "ready", "listo"),
+        .Disabled => tr(es, "switched off", "apagado"),
+        .PermissionDenied => tr(es, "not allowed by the browser", "sin permiso del navegador"),
+        .Unavailable => tr(es, "missing", "no disponible"),
+    }
+    "<li>${name}: ${state}</li>"
+}
+
+/// How much of the guest's return is gone from their microphone, and what that means.
+priv fn was_guest_echo(es: bool, tenths: u32) -> str {
+    let means = match freemix.types.echo_grade_db10(tenths) {
+        .Little => tr(es, "little echo", "poco eco"),
+        .Audible => tr(es, "some echo", "algo de eco"),
+        .Strong => tr(es, "strong echo, headphones would help", "mucho eco, ayudarían unos auriculares"),
+    }
+    // Not in the summary: the help of the page repeats that, and would keep one guest's old figure.
+    let out = "<li>${tr(es, "Echo", "Eco")}: ${means} (<bdi>${tenths / 10}.${tenths % 10} dB</bdi>)<details><summary data-guide='desk.guest-echo'>${tr(es, "What this figure means", "Qué significa esta cifra")}</summary><p>"
+    out.push(tr(es, "The more dB, the less comes back of what this guest hears. The guest's browser measures it.", "Cuantos más dB, menos vuelve de lo que oye este invitado. Lo mide el navegador del invitado."))
+    out.push("</p></details></li>")
+    out
+}
+
+/// What the server measured, then what the guest's browser reports.
+priv fn was_guest_health(es: bool, p: freemix.protocol.GuestPerson) -> str {
+    let out = "<ul class='health'><li>${if p.connected { tr(es, "Connected", "Conectado") } else { tr(es, "Not connected", "Sin conexión") }}</li>"
+    if p.slot is .Some(_) { out.push("<li>${if p.media { tr(es, "Picture and sound arrive", "Llegan imagen y sonido") } else { tr(es, "No picture or sound arrives", "No llega imagen ni sonido") }}</li>") }
+    if p.lag_ms is .Some(n) { out.push("<li>${tr(es, "Delay", "Retardo")}: <bdi>${n} ms</bdi></li>") }
+    if p.report is .Some(r) {
+        out.push(was_guest_device(es, tr(es, "Camera", "Cámara"), r.camera))
+        out.push(was_guest_device(es, tr(es, "Microphone", "Micrófono"), r.microphone))
+        out.push(was_guest_device(es, tr(es, "Speaker", "Altavoz"), r.speaker))
+        if !r.audio_on { out.push("<li>${tr(es, "The guest muted the microphone", "El invitado silenció su micrófono")}</li>") }
+        if !r.video_on { out.push("<li>${tr(es, "The guest switched the camera off", "El invitado apagó su cámara")}</li>") }
+        if r.loss_permille is .Some(n) { out.push("<li>${tr(es, "Lost packets", "Paquetes perdidos")}: <bdi>${n / 10}.${n % 10} %</bdi></li>") }
+        if r.echo_loss_db10 is .Some(n) { out.push(was_guest_echo(es, n)) }
+        if r.jitter_ms is .Some(n) { out.push("<li>${tr(es, "Jitter", "Fluctuación")}: <bdi>${n} ms</bdi></li>") }
+        if r.send_kbps is .Some(n) { out.push("<li>${tr(es, "Sends", "Envía")}: <bdi>${n} kbit/s</bdi></li>") }
+        if r.receive_kbps is .Some(n) { out.push("<li>${tr(es, "Receives", "Recibe")}: <bdi>${n} kbit/s</bdi></li>") }
+    } else { out.push("<li>${tr(es, "No report from the guest's browser yet", "El navegador del invitado aún no informa")}</li>") }
+    out.push("</ul>")
+    out
+}
+
+priv fn was_guest_option(value: str, label: str, now: str) -> str {
+    "<option dir='auto' value='${value}'${if value == now { " selected" } else { "" }}>${label}</option>"
+}
+
+priv fn was_guest_returns(es: bool, p: freemix.protocol.GuestPerson, inputs: [freemix.api.ApiInputView]) -> str {
+    let picture = guest_picture_word(p.video)
+    let sound = guest_sound_word(p.audio)
+    let out = "<details><summary data-guide='desk.guest-returns'>${tr(es, "What the guest sees and hears", "Lo que ve y oye el invitado")}</summary>"
+    out.push("<label>${tr(es, "Picture", "Imagen")} <select name='picture' data-guide='desk.guest-picture'>")
+    out.push(was_guest_option("none", tr(es, "No picture", "Sin imagen"), picture))
+    out.push(was_guest_option("program", tr(es, "Program", "Programa"), picture))
+    out.push(was_guest_option("preview", tr(es, "Preview", "Vista previa"), picture))
+    for item in inputs { if !item.closed || picture == "input-${item.id}" { out.push(was_guest_option("input-${item.id}", "#${item.id} · ${esc(item.name)}", picture)) } }
+    out.push("</select></label><label>${tr(es, "Sound", "Sonido")} <select name='sound' data-guide='desk.guest-sound'>")
+    out.push(was_guest_option("master", tr(es, "Master without the guest's own voice", "Master sin la voz del propio invitado"), sound))
+    out.push(was_guest_option("headphones", tr(es, "Headphones", "Auriculares"), sound))
+    for n in 1..5 { out.push(was_guest_option("output-${n}", "${tr(es, "Output", "Salida")} ${n}", sound)) }
+    for n in 1..8 { out.push(was_guest_option("aux-${n}", "${tr(es, "Bus", "Bus")} ${["A", "B", "C", "D", "E", "F", "G"][n - 1]}", sound)) }
+    out.push("</select></label>${desk_button("guest-return", tr(es, "Use this return", "Usar este retorno"))}</details>")
+    out
+}
+
+priv fn was_guest_card(es: bool, p: freemix.protocol.GuestPerson, inputs: [freemix.api.ApiInputView]) -> str {
+    let id = "guest-${p.guest}"
+    let out = "<section data-row='${id}' data-guest='${p.guest}' role='group' aria-labelledby='${id}'><h3 id='${id}' dir='auto'>${esc(p.name)}</h3>"
+    if p.slot is .Some(slot) {
+        out.push("<p>${tr(es, "Place", "Lugar")} ${slot} · ${if p.grant.audio || p.grant.video { tr(es, "May be on air", "Puede salir al aire") } else { tr(es, "On hold", "En espera") }}</p><div class='row'>")
+        out.push(desk_switch("guest-mic", tr(es, "Microphone", "Micrófono"), p.grant.audio))
+        out.push(desk_switch("guest-camera", tr(es, "Camera", "Cámara"), p.grant.video))
+        out.push(desk_switch("guest-chat", tr(es, "Chat", "Chat"), p.grant.chat))
+        let held = !p.grant.audio && !p.grant.video && p.grant.screen is .None
+        out.push("${desk_button("guest-hold", tr(es, "Hold", "Poner en espera"), "", if held { "held" } else { "" })}</div>")
+        out.push(was_guest_returns(es, p, inputs))
+        out.push(was_guest_channel_line(es, p))
+    } else {
+        out.push("<p>${tr(es, "Waits to be admitted", "Espera ser admitido")}</p><div class='row'>")
+        out.push(desk_button("guest-admit", tr(es, "Admit", "Admitir"), "class='main'"))
+        out.push("${desk_button("guest-admit-hold", tr(es, "Admit on hold", "Admitir en espera"))}</div>")
+    }
+    out.push("<details><summary data-guide='desk.guest-names'>${tr(es, "Rename", "Cambiar nombre")}</summary><label>${tr(es, "Name", "Nombre")} ")
+    out.push("<input name='name' data-guide='desk.guest-name' maxlength='128' dir='auto' autocomplete='off' value='${esc(p.name)}'></label>${desk_button("guest-rename", tr(es, "Save name", "Guardar nombre"))}</details>")
+    out.push("<details><summary data-guide='desk.guest-removal'>${tr(es, "Remove", "Quitar")}</summary>${desk_button("guest-remove", tr(es, "Remove this guest now", "Quitar a este invitado ahora"))}</details>")
+    out.push("${was_guest_health(es, p)}</section>")
+    out
+}
+
+priv fn was_guests_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response needs { freemix.ingress.Editors, std.sys.Clock } {
+    let es = ctx.es
+    if !guests_allowed(caller) { return was_desk_shell(ctx, "<p class='note'>${tr(es, "Guests need an operator.", "Los invitados requieren un operador.")}</p>") }
+    let .Some(.Status { status }) = guests_ask(caller, .Status { after: freemix.protocol.GUEST_CHAT_NEWEST }, std.sys.Clock.now() / 1_000_000) else {
+        return was_desk_shell(ctx, "<p class='note'>${tr(es, "Guests are off, or the server has no TLS.", "Los invitados están desactivados o falta TLS.")}</p>")
+    }
+    let made = "<p>${tr(es, "An administrator opens the lobby and makes invitation links in Studio, on the Guests page, or on this station's command line. Links are never shown here.", "Un administrador abre la sala y crea los enlaces de invitación en Studio, en la página Invitados, o en la línea de comandos de esta estación. Los enlaces nunca se muestran aquí.")}</p>"
+    let .Some(lobby) = status.lobby else { return was_desk_shell(ctx, "<section data-row='lobby'><h2>${tr(es, "The lobby is closed", "La sala está cerrada")}</h2>${made}</section>") }
+    let out = "<section data-row='lobby'><h2>${tr(es, "The lobby is open", "La sala está abierta")}</h2><p>${tr(es, "Links that still work", "Enlaces que aún funcionan")}: <bdi id='links'>${status.open_invites}</bdi></p>${made}</section>"
+    let talk = "<p>${tr(es, "Speaking to a guest goes through the intercom in Studio.", "Para hablar con un invitado se usa la intercomunicación en Studio.")} <a data-guide='desk.listen' href='${esc(url(LISTEN, es, false))}'>${tr(es, "Listen to the intercom", "Escuchar la intercomunicación")}</a></p>"
+    out.push("<div data-row='people' data-lobby='${lobby}'>${was_guest_chat(es, status.people, guest_messages(status.chat.rows))}${talk}")
+    for waiting in [true, false] {
+        let rows: Vec<freemix.protocol.GuestPerson> = []
+        for p in status.people { if p.slot.is_none() == waiting { rows.push(p.clone()) } }
+        let (kind, head) = if waiting { ("waiting", tr(es, "In the lobby", "En la sala")) } else { ("admitted", tr(es, "Admitted", "Admitidos")) }
+        out.push("<div data-row='${kind}'><h2>${head}</h2>")
+        if rows.is_empty() { out.push("<p>${tr(es, "Nobody", "Nadie")}</p>") }
+        for p in rows { out.push(was_guest_card(es, p, state.inputs)) }
+        out.push("</div>")
+    }
+    out.push("</div>")
+    was_desk_shell(ctx, out)
+}
+
+priv fn was_clock_state_words(es: bool, row: freemix.protocol.ClockDeskRow) -> str {
+    if row.state is .Unavailable { return tr(es, "Not available", "No disponible") }
+    if !freemix.ui.scoreboard_clock_fits(row) { return tr(es, "Only shows a time", "Solo muestra una hora") }
+    if row.expired && row.state is .Running { return tr(es, "Running past its end", "En marcha tras su final") }
+    match row.state {
+        .Idle => tr(es, "At its start", "Al inicio"),
+        .Running => tr(es, "Running", "En marcha"),
+        .Expired => tr(es, "Has run out", "Terminado"),
+        _ => tr(es, "Paused", "En pausa"),
+    }
+}
+
+priv fn was_clock_card(es: bool, caller: freemix.ingress.CallerContext, row: freemix.protocol.ClockDeskRow) -> str {
+    let id = "clock-${row.definition.clock}"
+    let out = "<section data-row='${id}' data-clock='${row.definition.clock}' data-print='${row.fingerprint}' role='group' aria-labelledby='${id}'><h2 id='${id}' dir='auto'>${esc(row.definition.name)}</h2>"
+    out.push("<p><b class='big' role='timer' dir='ltr'>${esc(row.text)}</b> <span class='state'>${was_clock_state_words(es, row)}</span></p>")
+    if freemix.ui.scoreboard_clock_fits(row) {
+        out.push("<div class='row'>${desk_button("clock-start", tr(es, "Start", "Iniciar"), "class='main'", clock_off(caller, row, .Start))}")
+        out.push(desk_button("clock-pause", tr(es, "Pause", "Pausar"), "", clock_off(caller, row, .Pause)))
+        out.push("${desk_button("clock-reset", tr(es, "Reset", "Reiniciar"), "", clock_off(caller, row, .Reset))}</div><div class='row'>")
+        for step in CLOCK_STEPS { out.push(desk_button("clock-adjust", step.2, "data-on='${step.0}' dir='ltr'", clock_off(caller, row, .Adjust { delta_ms: step.1 }))) }
+        out.push("</div>")
+        if caller.role.allows_transition() {
+            out.push("<details><summary data-guide='desk.clock-times'>${tr(es, "Set the time", "Poner una hora")}</summary><label>${tr(es, "Time", "Tiempo")} ")
+            out.push("<input name='time' data-guide='desk.clock-time' maxlength='16' dir='ltr' autocomplete='off' spellcheck='false' placeholder='12:30'></label>${desk_button("clock-set", tr(es, "Set", "Fijar"))}</details>")
+        }
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn was_clocks_part(es: bool, caller: freemix.ingress.CallerContext) -> str needs { freemix.ingress.Editors, std.sys.Clock } {
+    let .Some(rows) = clock_rows(caller, std.sys.Clock.now() / 1_000_000) else {
+        return "<p class='note'>${tr(es, "The clocks cannot be read now.", "No se pueden leer los relojes ahora.")}</p>"
+    }
+    if rows.is_empty() { return "<p class='note'>${tr(es, "This show has no clocks. They are made in Studio, on the Clocks page.", "Esta producción no tiene relojes. Se crean en Studio, en la página Relojes.")}</p>" }
+    let out = if caller.role.allows_transition() { "" } else { off_note("clock-role") }
+    out.push("<div class='grid'>")
+    for row in rows { out.push(was_clock_card(es, caller, row)) }
+    // The one sentence that the page did not have.
+    out.push("</div><p>${tr(es, "The clocks and the scoreboard are read twice a second and can be up to 0.75 s behind the show, and more on a slow network. Do not count an air time off them.",
+        "Los relojes y el marcador se leen dos veces por segundo y pueden ir hasta 0,75 s por detrás de la producción, y más en una red lenta. No cuentes con ellos un tiempo en emisión.")}</p>")
+    out
+}
+
+priv fn was_board_air(state: freemix.api.ApiStatusView, input: u64) -> freemix.ui.ScoreboardAir {
+    freemix.ui.ScoreboardAir { program: title_on_program(state, input), channels: title_channels(state, input).len() }
+}
+
+/// Why the scores cannot be changed now, as the end of a `why.` key, or "".
+priv fn was_board_off(caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, input: u64) -> str {
+    if !caller.role.allows_edit() { return "score-role" }
+    let held = rename_off(state, input)
+    if !held.is_empty() { return held }
+    let air = was_board_air(state, input)
+    if freemix.ui.scoreboard_air_refusal(air) is .None { return "" }
+    if air.program { "program" } else { "score-channels" }
+}
+
+priv fn was_board_sport_name(es: bool, preset: freemix.titles.ScoreboardPreset) -> str {
+    match preset {
+        .Basketball => tr(es, "Basketball", "Baloncesto"),
+        .AmericanFootball => tr(es, "American football", "Fútbol americano"),
+        .IceHockey => tr(es, "Ice hockey", "Hockey sobre hielo"),
+        .Soccer => tr(es, "Soccer", "Fútbol"),
+    }
+}
+
+/// One number of the board with its buttons. `which` also names the typed value.
+priv fn was_board_count(es: bool, desk: TitleDesk, fields: freemix.titles.TitleFieldSet, which: str, name: str, value: str, off: str) -> str {
+    let period = which == "period"
+    let op = if period { "period-step" } else { "score-${which}" }
+    let set = if period { "period-set" } else { "score-${which}-set" }
+    let seen = "data-seen='${board_seen(desk, fields, op)}'"
+    let out = "<div class='count' role='group' aria-labelledby='board-${which}'><h3 id='board-${which}' dir='auto'>${name}</h3><p><b class='big' id='now-${which}' dir='auto'>${esc(value)}</b></p><div class='row'>"
+    if period {
+        out.push(desk_button(op, tr(es, "Previous", "Anterior"), "data-on='-1' ${seen}", off))
+        out.push(desk_button(op, tr(es, "Next", "Siguiente"), "data-on='1' ${seen}", off))
+    } else {
+        for step in SCORE_STEPS { out.push(desk_button(op, step.2, "data-on='${step.0}' dir='ltr' ${seen}", off)) }
+    }
+    out.push("</div>")
+    if off.is_empty() {
+        out.push("<details><summary data-guide='desk.score-types'>${tr(es, "Type a number", "Escribir un número")}</summary><label>${tr(es, "Number", "Número")} ")
+        out.push("<input name='${which}' data-guide='desk.score-number' inputmode='numeric' maxlength='4' autocomplete='off'></label>${desk_button(set, tr(es, "Set", "Fijar"), seen)}</details>")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn was_board_card(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, desk: TitleDesk) -> str {
+    let es = ctx.es
+    let input = desk.state.input.value
+    let out = "<section data-row='board' data-title='${input}' role='group' aria-labelledby='board-head'><h2 id='board-head'>${tr(es, "Scoreboard", "Marcador")}: ${named(desk.state.name)}</h2><p>${title_badges(es, state, input)}</p>"
+    let board = freemix.ui.scoreboard_desk_fields(desk.state) ?? freemix.titles.TitleFieldSet { definitions: [], values: [], field_revisions: [], revision: 0 }
+    if !freemix.titles.is_scoreboard_title(board) {
+        out.push("<p class='note'>${tr(es, "This title is not a scoreboard. Its template needs one field \"Home score\" and one \"Away score\", and browsers must be allowed to see both.",
+            "Este título no es un marcador. Su plantilla necesita un campo \"Puntos local\" y uno \"Puntos visitante\", y el navegador debe poder ver ambos.")}</p></section>")
+        return out
+    }
+    let off = was_board_off(caller, state, input)
+    if !off.is_empty() { out.push(off_note(off)) }
+    let home = freemix.titles.scoreboard_desk_text(board, .HomeName) ?? ""
+    let away = freemix.titles.scoreboard_desk_text(board, .AwayName) ?? ""
+    out.push("<div class='counts'>")
+    out.push(was_board_count(es, desk, board, "home", if home.is_empty() { tr(es, "Home", "Local") } else { esc(home) }, freemix.titles.scoreboard_desk_text(board, .HomeScore) ?? "", off))
+    out.push(was_board_count(es, desk, board, "away", if away.is_empty() { tr(es, "Away", "Visitante") } else { esc(away) }, freemix.titles.scoreboard_desk_text(board, .AwayScore) ?? "", off))
+    if freemix.titles.scoreboard_desk_text(board, .Period) is .Some(period) { out.push(was_board_count(es, desk, board, "period", tr(es, "Period", "Periodo"), period, off)) }
+    out.push("</div>")
+    if off.is_empty() {
+        let sport = freemix.titles.scoreboard_desk_preset(board)
+        out.push("<label>${tr(es, "Sport", "Deporte")} <select name='sport' data-guide='desk.score-sport'>")
+        for preset in freemix.titles.SCOREBOARD_PRESETS {
+            out.push("<option value='${board_sport_word(preset)}'${if preset == sport { " selected" } else { "" }}>${was_board_sport_name(es, preset)}</option>")
+        }
+        out.push("</select></label><details><summary data-guide='desk.score-new'>${tr(es, "New game", "Partido nuevo")}</summary>")
+        out.push("${desk_button("score-zero", tr(es, "Set both scores to 0", "Poner ambos marcadores a 0"), "data-seen='${board_seen(desk, board, "score-zero")}'")}</details>")
+    }
+    out.push("<p><a data-guide='title.open' href='${esc(title_link(es, input))}'>${tr(es, "Names and other fields", "Nombres y otros campos")}</a></p></section>")
+    out
+}
+
+priv fn was_board_part(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> str needs { freemix.ingress.Editors } {
+    let es = ctx.es
+    if !caller.role.allows_edit() && !caller.role.allows_transition() {
+        return "<p class='note'>${tr(es, "Your role cannot see scoreboards here.", "Tu rol no puede ver aquí los marcadores.")}</p>"
+    }
+    let input = ctx.focus
+    if input == 0 {
+        let .Some(titles) = board_titles(caller) else { return "<p class='note'>${tr(es, "The titles cannot be read now.", "No se pueden leer los títulos ahora.")}</p>" }
+        // The only title needs no choice.
+        if titles.len() != 1 {
+            let out = "<section data-row='boards'><h2>${tr(es, "Scoreboard", "Marcador")}</h2>"
+            if titles.is_empty() { out.push("<p>${tr(es, "This show has no titles.", "Esta producción no tiene títulos.")}</p>") } else {
+                out.push("<p>${tr(es, "Choose the title that shows the score.", "Elige el título que muestra el marcador.")}</p><div class='row'>")
+                for row in titles { out.push("<a data-guide='desk.score-title' href='${esc(board_link(es, row.input.value))}'>#${row.input.value} · ${named(row.name)}</a>") }
+                out.push("</div>")
+            }
+            out.push("</section>")
+            return out
+        }
+        input = titles[0].input.value
+    }
+    let out = match title_load(caller, input) {
+        .Ready(desk) => was_board_card(ctx, caller, state, desk),
+        .Missing => "<p class='note'>${tr(es, "This input is no longer a title.", "Esta entrada ya no es un título.")}</p>",
+        .NotReady => "<p class='note'>${tr(es, "This title’s template is not loaded.", "La plantilla de este título no está cargada.")}</p>",
+        .Down => "<p class='note'>${tr(es, "The titles cannot be read now.", "No se pueden leer los títulos ahora.")}</p>",
+    }
+    if ctx.focus != 0 { out.push("<p><a data-guide='desk.score-titles' href='${esc(url(CLOCKS, es, false))}'>${tr(es, "Choose another title", "Elegir otro título")}</a></p>") }
+    out
+}
+
+priv fn was_clocks_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response
+    needs { freemix.ingress.Editors, std.sys.Clock } {
+    was_desk_shell(ctx, "<div data-row='score'>${was_board_part(ctx, caller, state)}</div><div data-row='clocks'>${was_clocks_part(ctx.es, caller)}</div>")
+}
