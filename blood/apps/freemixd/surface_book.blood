@@ -42,6 +42,7 @@ priv struct SurfaceBookState {
     asked_ms: Option<u64> = .None
     ports: Option<Vec<str>> = .None
     connected: Vec<bool> = []
+    waiting: Vec<freemix.protocol.SurfaceDeskWait> = []
     running: bool = true
     closed: bool = false
     refresh: bool = false
@@ -62,6 +63,8 @@ pub shareable service SurfaceBook default SurfaceBook.Off {
     /// Whether somebody looks at the page.
     fn asked(now_ms: u64) -> bool
     fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool)
+    /// What has no way out now. Told at once, whether somebody looks or not: the first look after a pause must be right.
+    fn waits(waiting: Vec<freemix.protocol.SurfaceDeskWait>)
 
     // For the worker.
     /// Writes what is due; `false` when nothing was.
@@ -86,6 +89,7 @@ pub layer SurfaceBook.Off: SurfaceBook {
     fn heard(bytes: [u8], now_ms: u64) {}
     fn asked(now_ms: u64) -> bool { false }
     fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {}
+    fn waits(waiting: Vec<freemix.protocol.SurfaceDeskWait>) {}
     fn store() -> bool { false }
     fn close() {}
     fn closed() -> bool { true }
@@ -178,7 +182,7 @@ priv fn surface_book_page(s: SurfaceBookState, from: u32) -> freemix.protocol.Su
     let out = freemix.protocol.SurfaceDeskMessage {
         server: freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }, request_id: "",
         version: s.version.clone(), file: match s.file { .Saved => "saved", .Writing => "writing", .Failed => "failed", .Conflict => "conflict" },
-        running: s.running, from, ports: s.ports.clone(), learning: s.learning.clone(),
+        running: s.running, from, ports: s.ports.clone(), learning: s.learning.clone(), waiting: s.waiting.clone(),
     }
     let devices = s.document.devices()
     for i in 0..devices.len() {
@@ -258,6 +262,7 @@ pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } 
             s.running = running
         }
     }
+    fn waits(waiting: Vec<freemix.protocol.SurfaceDeskWait>) { state.with { mut s => s.waiting = waiting.clone() } }
 
     fn store() -> bool {
         let work: Option<(str, str)> = state.with { s => if s.file == .Writing { .Some((s.document.text(), s.stored.clone())) } else { .None } }

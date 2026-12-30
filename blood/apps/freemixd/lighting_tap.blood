@@ -733,6 +733,7 @@ priv layer LightingSurface(run: u64, effects: Vec<freemix.types.VisualParameter>
     needs { ControlSurface, LightingQueue, DaemonMaintenance, SurfaceShow, freemix.ingress.Authority } {
     fn open() -> u64 fails { SurfaceOpenError } { ControlSurface.open()? }
     fn report() -> SurfaceReport { ControlSurface.report() }
+    fn news() -> Vec<str> { ControlSurface.news() }
     fn close() { ControlSurface.close() }
     fn poll_once(now_ms: u64) {
         ControlSurface.poll_once(now_ms)

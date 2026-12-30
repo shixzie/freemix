@@ -149,6 +149,9 @@ pub fn surface_page_text(page: freemix.protocol.SurfaceDeskMessage) -> str {
     for d in page.devices {
         out.push("device ${remote_clean(d.id)} ${d.role}${if d.midi.is_empty() { "" } else { " midi=\"${remote_clean(d.midi)}\"" }}${if d.connected { " connected" } else { " absent" }}\n")
     }
+    for wait in page.waiting {
+        out.push("waiting for address ${remote_clean(wait.from)}: tally and OSC for ${remote_clean(std.text.join(wait.to, ", "))} do not leave until the daemon's computer has it\n")
+    }
     for r in page.rows {
         out.push("  ${remote_clean(r.device)} ${r.kind} ${remote_clean(r.control)} -> ${remote_clean(r.target)}")
         if !r.touch.is_empty() { out.push(" touch=${remote_clean(r.touch)}") }
@@ -228,7 +231,7 @@ priv fn agent_surface_specs(mut out: Vec<AgentSpec>) {
     let midi = agent_param("midi", .Text { bytes: freemix.protocol.MAX_SURFACE_DESK_NAME }, "MIDI name from ports of surfaces.list.")
     let kind = agent_param("kind", .Choice(["fader", "button", "lamp", "encoder", "wheel", "pad", "screen"]), "Kind of binding.")
     let control = agent_param("control", .Text { bytes: 64 }, "Such as bend.1, cc.1.16, cc14.1.1 or note.1.94, as surfaces.learn heard it. A lamp's output, or a screen's kind.")
-    out.push(agent_spec("surfaces.list", "Control surfaces of the station: devices, bindings, plugged-in MIDI names, ready-made profiles, and while learning the controls that were moved, newest first.",
+    out.push(agent_spec("surfaces.list", "Control surfaces of the station: devices, bindings, plugged-in MIDI names, ready-made profiles, and while learning the controls that were moved, newest first. waiting names an address that the station's computer does not have now: tally and OSC for its groups do not leave until it is back.",
         .Operator, "inspect", false, [agent_param("from", .Int { low: 0, high: 1_000 }, "First binding to return. Default 0.", true)]))
     out.push(agent_spec("surfaces.learn", "Listen to one device while the operator moves a control; read the result with surfaces.list. That device moves nothing until surfaces.learn with stop, or 30 seconds without a question.",
         .Operator, "media", true, [midi.clone(), agent_param("stop", .Flag, "True ends learning.", true)]))
@@ -278,7 +281,7 @@ priv fn agent_surface_plan(path: str, args: std.json.Value, id: str) -> AgentPla
 priv fn agent_surface_data(page: freemix.protocol.SurfaceDeskMessage) -> std.json.Value fails { AgentError } {
     let whole = agent_value(page)?
     let out = std.json.object()
-    for name in ["version", "file", "running", "devices", "rows", "from", "total", "ports", "profiles", "learning", "heard"] {
+    for name in ["version", "file", "running", "devices", "rows", "from", "total", "ports", "profiles", "learning", "heard", "waiting"] {
         if whole.get_view(name) is .Some(value) { out.push(name, value.clone()) }
     }
     out.finish()

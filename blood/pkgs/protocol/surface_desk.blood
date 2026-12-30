@@ -10,6 +10,9 @@ pub const MAX_SURFACE_DESK_ROWS: u64 = 96
 pub const MAX_SURFACE_DESK_PORTS: u64 = 32
 pub const MAX_SURFACE_DESK_DEVICES: u64 = 8
 pub const MAX_SURFACE_DESK_HEARD: u64 = 16
+/// Eight devices and the tally rows may each name an address; the rest is not shown.
+pub const MAX_SURFACE_DESK_WAITS: u64 = 8
+pub const MAX_SURFACE_DESK_GROUPS: u64 = 8
 pub const MAX_SURFACE_DESK_TEXT: u64 = 256
 pub const MAX_SURFACE_DESK_NAME: u64 = 128
 
@@ -70,6 +73,14 @@ pub struct SurfaceDeskDevice {
     pub connected: bool
 }
 
+/// Tally and OSC for the groups `to` do not leave, because the computer does not have the address `from` that the file
+/// names for them. It is looked for once a second.
+@derive(Eq, Show, std.Json)
+pub struct SurfaceDeskWait {
+    pub from: str
+    pub to: Vec<str>
+}
+
 /// What a control that was moved seems to be.
 @derive(Eq, Show, std.Json)
 pub struct SurfaceDeskHeard {
@@ -104,6 +115,7 @@ pub struct SurfaceDeskMessage {
     pub learning: Option<str> = .None
     /// The control that moved last comes first.
     pub heard: Vec<SurfaceDeskHeard> = []
+    @std.Json(omit_empty: true) pub waiting: Vec<SurfaceDeskWait> = []
 }
 
 priv fn bad_surfaces(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid control surface" } }
@@ -187,6 +199,12 @@ pub fn SurfaceDeskMessage.validate(m: SurfaceDeskMessage) fails { WireError } {
         surface_word(d.role, "role", 16)?
     }
     for row in m.rows { row.validate()? }
+    if m.waiting.len() > MAX_SURFACE_DESK_WAITS { fail bad_surfaces("waiting") }
+    for wait in m.waiting {
+        surface_word(wait.from, "waiting", 16)?
+        if wait.to.len() > MAX_SURFACE_DESK_GROUPS { fail bad_surfaces("waiting") }
+        for at in wait.to { surface_word(at, "waiting", 24)? }
+    }
     if m.ports is .Some(ports) {
         if ports.len() > MAX_SURFACE_DESK_PORTS { fail bad_surfaces("ports") }
         for name in ports { surface_word(name, "ports", MAX_SURFACE_DESK_NAME)? }

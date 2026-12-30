@@ -145,6 +145,7 @@ priv layer SucBook: SucEdit, SurfaceBook {
     fn heard(bytes: [u8], now_ms: u64) {}
     fn asked(now_ms: u64) -> bool { false }
     fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {}
+    fn waits(waiting: Vec<freemix.protocol.SurfaceDeskWait>) {}
     fn store() -> bool { false }
     fn close() {}
     fn closed() -> bool { true }

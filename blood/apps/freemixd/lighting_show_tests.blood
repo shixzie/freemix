@@ -7,6 +7,7 @@ priv layer LightingAlone: ControlSurface {
     fn open() -> u64 { 0 }
     fn poll_once(_now_ms: u64) {}
     fn report() -> SurfaceReport { SurfaceReport {} }
+    fn news() -> Vec<str> { [] }
     fn close() {}
 }
 

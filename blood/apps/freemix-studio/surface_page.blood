@@ -363,6 +363,14 @@ priv fn surface_page_line(s: SurfacePageState, data: SurfacePageData) -> freemix
     if status.file == "conflict" { return freemix.ui.guide_text("The file was changed outside. New edits work until the server ends and are not saved.", "El archivo se cambió por fuera. Los cambios nuevos valen hasta cerrar el servidor y no se guardan.") }
     if status.file == "failed" { return freemix.ui.guide_text("The bindings work but could not be saved.", "Las asignaciones funcionan, pero no se pudieron guardar.") }
     if !status.running { return freemix.ui.guide_text("The controllers could not be opened.", "No se pudieron abrir los controladores.") }
+    let line = surface_page_device_line(s, data, status)
+    if status.waiting.is_empty() { return line }
+    // About the station and not about this controller, so it is said beside it.
+    let from = status.waiting[0].from
+    freemix.ui.guide_text("${line.en} Waiting for address ${from}: no tally or OSC for its group.", "${line.es} Esperando la dirección ${from}: su grupo no recibe tally ni OSC.")
+}
+
+priv fn surface_page_device_line(s: SurfacePageState, data: SurfacePageData, status: freemix.protocol.SurfaceDeskMessage) -> freemix.ui.GuideText {
     if status.ports.is_none() { return freemix.ui.guide_text("Looking for controllers.", "Buscando controladores.") }
     if s.midi.is_empty() { return freemix.ui.guide_text("No MIDI controller is plugged in.", "No hay ningún controlador MIDI conectado.") }
     let .Some(d) = surface_page_device(s, data) else { return freemix.ui.guide_text("Not set up yet.", "Sin configurar.") }

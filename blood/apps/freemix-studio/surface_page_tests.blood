@@ -236,3 +236,16 @@ test "surface profiles: Studio binds a fader as a T-bar only with operator acces
     // A knob turns without an end, so it is no T-bar.
     assert !surface_page_uses(SurfacePick { heard: true, kind: "encoder", control: "x" }, none).any({ u => u.target.starts_with("tbar.") })
 }
+
+test "surface profiles: Studio says beside the controller which address the tally waits for" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Operator)?
+        r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: "audio", connected: true }]
+        r.status.waiting = [freemix.protocol.SurfaceDeskWait { from: "192.0.2.5", to: ["239.1.2.3:8900"] }]
+        r.status.version = "v2"
+        let _ = spt_serve(mut r)?
+        let line = surface_page_line(r.page.state, r.page.data)
+        assert line.en == "Connected. Waiting for address 192.0.2.5: no tally or OSC for its group."
+        assert line.es.starts_with("Conectado. Esperando la dirección 192.0.2.5")
+    }
+}

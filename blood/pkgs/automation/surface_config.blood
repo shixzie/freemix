@@ -57,8 +57,8 @@ pub enum SurfaceLink {
     /// Feedback only, to this port on 127.0.0.1.
     Osc { port: u16 }
     /// Feedback only, to exactly these addresses. `group` is set when the file
-    /// allows broadcast and multicast addresses for it.
-    OscTo { to: Vec<std.sys.SocketAddr>, group: bool }
+    /// allows broadcast and multicast addresses for it, and those leave by `from`.
+    OscTo { to: Vec<std.sys.SocketAddr>, group: bool, from: Option<std.sys.Ipv4Addr> }
 }
 
 pub fn SurfaceLink.is_midi(link: SurfaceLink) -> bool { link is .Midi { .. } }
@@ -139,7 +139,7 @@ pub fn SurfaceLayout.visual_press(layout: SurfaceLayout, device: u64, button: u6
 }
 
 @derive(Copy, Eq, Show)
-pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission, Brightness, Refresh, Bar }
+pub enum SurfaceProblem { Id, Link, From, Role, Device, Control, Taken, Target, Range, Output, Permission, Brightness, Refresh, Bar }
 
 /// Rows are numbered from 1. No message repeats anything from the file.
 @derive(Copy, Eq, Show)
@@ -159,6 +159,7 @@ pub fn SurfaceProblem.message(p: SurfaceProblem) -> str {
     match p {
         .Id => "the id is not valid or is repeated"
         .Link => "give one of a midi name, osc as 127.0.0.1:PORT, or send_to with numeric IPv4 addresses and ports, each used once; broadcast and multicast need group"
+        .From => "from needs a numeric IPv4 address of this computer, and a broadcast or multicast address in send_to"
         .Role => "the role must be audio, replay, operator or graphics, and the deck a, b or selected"
         .Device => "the device is not in this file or cannot do this"
         .Control => "the control is not valid"
@@ -200,6 +201,8 @@ priv struct SurfaceFileDevice {
     /// The only addresses this device's feedback may go to.
     send_to: Vec<str> = []
     group: bool = false
+    /// The address of this computer that packets for a group leave by.
+    @std.Json(omit_empty: true) from: Option<str> = .None
     role: str = "audio"
     deck: Option<str> = .None
     launchpad: bool = false
@@ -424,6 +427,7 @@ priv fn surface_one_link(row: SurfaceFileDevice) -> bool {
 
 priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceProblem> {
     if !surface_name(row.id, SURFACE_MAX_ADDRESS_BYTES) { return .Err(.Id) }
+    if row.from.is_some() && row.send_to.is_empty() { return .Err(.From) }
     let graphics = row.role == "graphics"
     if !graphics && row.role != "audio" && row.role != "replay" && row.role != "operator" { return .Err(.Role) }
     if graphics && row.midi.is_none() { return .Err(.Permission) }
@@ -455,10 +459,10 @@ priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceP
             .None => .Err(.Link)
         }
     }
-    match surface_addresses(row.send_to, row.group) {
-        .Some(to) => .Ok(SurfaceDevice { link: .OscTo { to, group: row.group }, operator, replay, deck })
-        .None => .Err(.Link)
-    }
+    let .Some(to) = surface_addresses(row.send_to, row.group) else { return .Err(.Link) }
+    let from: Option<std.sys.Ipv4Addr> = if row.from is .Some(text) { surface_from(text, to) } else { .None }
+    if row.from.is_some() && from.is_none() { return .Err(.From) }
+    .Ok(SurfaceDevice { link: .OscTo { to, group: row.group, from }, operator, replay, deck })
 }
 
 priv fn surface_same_link(a: SurfaceLink, b: SurfaceLink) -> bool {

@@ -43,18 +43,21 @@ pub struct SurfaceTallyRow {
     pub kind: SurfaceTallyKind
     pub to: Vec<std.sys.SocketAddr>
     pub group: bool
+    /// What packets for a group leave by. None lets the system choose.
+    pub from: Option<std.sys.Ipv4Addr>
     pub brightness: u8
     pub refresh_ms: u64
     pub displays: Vec<SurfaceDisplayRow>
 }
 
 @derive(Copy, Eq, Show)
-pub enum SurfaceTallyProblem { Protocol, Address, Settings, Displays }
+pub enum SurfaceTallyProblem { Protocol, Address, From, Settings, Displays }
 
 pub fn SurfaceTallyProblem.message(p: SurfaceTallyProblem) -> str {
     match p {
         .Protocol => "the protocol must be tsl-3.1 or tsl-5.0"
         .Address => "send_to needs 1 to 8 numeric IPv4 addresses with ports, each used once; broadcast and multicast need group"
+        .From => "from needs a numeric IPv4 address of this computer, and a broadcast or multicast address in send_to"
         .Settings => "a setting is out of range or does not belong to this protocol"
         .Displays => "the displays need 1 to 128 different addresses, inputs and printable labels"
     }
@@ -72,6 +75,7 @@ priv struct SurfaceFileTally {
     protocol: str
     send_to: Vec<str>
     group: bool = false
+    @std.Json(omit_empty: true) from: Option<str> = .None
     brightness: u64 = 3
     refresh_ms: u64 = 2_000
     /// Only for 3.1.
@@ -105,6 +109,8 @@ priv fn surface_tally_row(saved: SurfaceFileTally, plan: SurfacePlan) -> Surface
     let old = saved.protocol == "tsl-3.1"
     if !old && saved.protocol != "tsl-5.0" { fail SurfaceTallyProblem.Protocol }
     let .Some(to) = surface_addresses(saved.send_to, saved.group) else { fail SurfaceTallyProblem.Address }
+    let from: Option<std.sys.Ipv4Addr> = if saved.from is .Some(text) { surface_from(text, to) } else { .None }
+    if saved.from.is_some() && from.is_none() { fail SurfaceTallyProblem.From }
     for device in plan.layout.devices { if surface_addresses_meet(to, device.link.addresses()) { fail SurfaceTallyProblem.Address } }
     for other in plan.tally { if surface_addresses_meet(to, other.to) { fail SurfaceTallyProblem.Address } }
     if saved.brightness > 3 || !surface_in(saved.refresh_ms, 1_000, 60_000) { fail SurfaceTallyProblem.Settings }
@@ -124,7 +130,7 @@ priv fn surface_tally_row(saved: SurfaceFileTally, plan: SurfacePlan) -> Surface
     }
     SurfaceTallyRow {
         kind: if old { .Tsl31 { lamps } } else { .Tsl50 { screen: screen.to_u16(), unicode: !(saved.ascii ?? false) } }
-        to, group: saved.group, brightness: saved.brightness.to_u8(), refresh_ms: saved.refresh_ms, displays
+        to, group: saved.group, from, brightness: saved.brightness.to_u8(), refresh_ms: saved.refresh_ms, displays
     }
 }
 

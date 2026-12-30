@@ -83,6 +83,7 @@ wasm_spec.sh	-	wabt,peer:wasm-spec	30	RC-011	scripts	survey	-
 wasm_compilers.sh	-	clang,lld,wabt,nodejs,peer:assemblyscript	30	RC-011	scripts	survey	-
 surface_kernel.sh	-	-	30	RC-005	surfaces	survey	kernel,changes:module
 surface_raw_midi.sh	freemix-surface-probe	-	40	RC-005	surfaces	check	kernel
+gpio_daemon.sh	freemixd,freemix-desktop	-	900	RC-006	surfaces	check	quiet,kernel,root
 lighting.sh	freemixd,freemix-cli	-	60	VJ-008	surfaces	check	-
 lighting_desks.sh	freemixd,freemix-cli	-	80	VJ-008	surfaces	check	quiet
 streamdeck_daemon.sh	freemixd,freemix-cli,freemix-surface-streamdeck	-	120	RC-005	surfaces	check	kernel,changes:module

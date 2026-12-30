@@ -10,7 +10,7 @@ namespace freemixd_main
 pub const SURFACE_PRINCIPAL_ID: u64 = 7
 
 @derive(Copy, Eq, Show)
-pub enum SurfaceOpenError { Run, Layout, Midi, Socket }
+pub enum SurfaceOpenError { Run, Layout, Midi, Socket, Absent }
 
 pub fn SurfaceOpenError.message(e: SurfaceOpenError) -> str {
     match e {
@@ -18,6 +18,7 @@ pub fn SurfaceOpenError.message(e: SurfaceOpenError) -> str {
         .Layout => "the control surface layout could not be used"
         .Midi => "this daemon has no MIDI support for the control surface file"
         .Socket => "could not open a UDP socket for control surface feedback"
+        .Absent => "this computer does not have an address that control surface feedback leaves by"
     }
 }
 
@@ -117,6 +118,10 @@ priv struct SurfaceState {
     parts: Option<SurfaceParts> = .None
     targets: Vec<freemix.automation.SurfaceFader> = []
     sockets: SurfaceSockets = SurfaceSockets {}
+    /// When the addresses that the file names were looked for last, those that were missing then, and what is to be logged.
+    looked_ms: Option<u64> = .None
+    absent: Vec<std.sys.Ipv4Addr> = []
+    news: Vec<str> = []
     links: Vec<SurfaceDeckLink> = []
     report: SurfaceReport = SurfaceReport {}
     frame: Option<u64> = .None
@@ -147,7 +152,38 @@ pub service ControlSurface {
     fn open() -> u64 fails { SurfaceOpenError }
     fn poll_once(now_ms: u64)
     fn report() -> SurfaceReport
+    /// Lines for the log, each given once.
+    fn news() -> Vec<str>
     fn close()
+}
+
+/// A line for each address that came or went since the last look, and the state for the page.
+priv fn surface_tell_ways(mut s: SurfaceState) needs { SurfaceBook } {
+    let absent: Vec<std.sys.Ipv4Addr> = []
+    let lines: Vec<str> = []
+    for way in s.sockets.named {
+        let away = way.socket.is_none()
+        if away { absent.push(way.from) }
+        if away == s.absent.contains(way.from) { continue }
+        let groups = std.text.join(surface_groups_text(way), ", ")
+        lines.push(if away {
+            "freemixd: control surface: waiting for address ${way.from.text()}. Tally and OSC for ${groups} do not leave until this computer has it"
+        } else { "freemixd: control surface: address ${way.from.text()} is there. Tally and OSC for ${groups} leave now" })
+    }
+    s.absent = absent
+    SurfaceBook.waits(surface_waits(s.sockets))
+    for line in lines { s.news.push(line.clone()) }
+}
+
+/// Looks once a second. What waited for an address is told everything again: devices by their new connection.
+priv fn surface_look(mut s: SurfaceState, mut parts: SurfaceParts, now_ms: u64) needs { std.sys.Net, std.os.Libc, SurfaceBook } {
+    if s.sockets.named.is_empty() || (s.looked_ms is .Some(last) && now_ms.saturating_sub(last) < SURFACE_LOOK_MS) { return }
+    s.looked_ms = .Some(now_ms)
+    let back = surface_look_ways(mut s.sockets)
+    for i in 0..parts.tallies.rows.len() {
+        if parts.tallies.rows[i].from is .Some(ip) && back.contains(ip) { parts.tallies.unsent(i) }
+    }
+    surface_tell_ways(mut s)
 }
 
 priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
@@ -161,13 +197,13 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
     if !ports.is_empty() && !SurfaceMidi.open(ports) { fail SurfaceOpenError.Midi }
     // Without a device yet, to tell the operator which ones could be set up.
     if ports.is_empty() && SurfaceBook.enabled() { let _ = SurfaceMidi.watch() }
-    match (try surface_sockets(plan)) {
-        .Ok(sockets) => s.sockets = sockets
-        .Err(why) => {
+    s.sockets = surface_sockets(plan) catch {
+        why => {
             SurfaceMidi.close()
             fail why
         }
     }
+    surface_tell_ways(mut s)
     let knobs = freemix.automation.SurfaceKnobs.new(plan)
     let targets = desk.targets()
     knobs.add_targets(mut targets)
@@ -269,7 +305,7 @@ priv fn surface_send(sockets: SurfaceSockets, device: freemix.automation.Surface
     }
     let link = device.link.clone()
     if link.is_midi() { return SurfaceMidi.send(message.device, message.generation, message.bytes.view_of()) }
-    surface_datagram(sockets, link.addresses().view_of(), message.bytes.view_of())
+    surface_datagram(sockets, link.addresses().view_of(), link.leaves_from(), message.bytes.view_of())
 }
 
 /// The connection of a MIDI device and what it sent. A HUI counts as connected
@@ -358,7 +394,7 @@ priv fn surface_send_turns(mut s: SurfaceState, mut parts: SurfaceParts, view: f
 }
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
-    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
     let stood = s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS
     if stood { s.late = true }
     parts.cameras.pace(stood)
@@ -370,11 +406,12 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     if !parts.desk.keys_wait() { s.pressed = s.looked }
     let waiting = false
     let connected: u64 = 0
+    surface_look(mut s, mut parts, now_ms)
     let learning = SurfaceBook.learning()
     let there: Vec<bool> = []
     for i in 0..parts.desk.layout.devices.len() {
         let midi = parts.desk.layout.devices[i].link.is_midi()
-        let (generation, bytes) = if midi { surface_heard(mut parts, i, now_ms) } else { (Option<u64>.Some(1), Vec<u8>.new()) }
+        let (generation, bytes) = if midi { surface_heard(mut parts, i, now_ms) } else { (surface_link_turn(s.sockets, parts.desk.layout.devices[i].link), Vec<u8>.new()) }
         parts.desk.connection(i, generation, now_ms)
         parts.knobs.connection(i, generation)
         parts.wheels.connection(i, generation)
@@ -558,7 +595,10 @@ priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan
     s.earlier.pulls += s.report.input.dropped_pulls
     s.report.input = freemix.automation.SurfaceStats {}
     s.told_ms = .None
-    if (try surface_open(mut s, plan)).is_err() { SurfaceBook.tell(.None, [], false) }
+    if (try surface_open(mut s, plan)).is_err() {
+        SurfaceBook.tell(.None, [], false)
+        SurfaceBook.waits([])
+    }
 }
 
 /// One try for each lamp, and none after a device has failed.
@@ -608,6 +648,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     }
 
     fn report() -> SurfaceReport { state.with { s => s.report } }
+    fn news() -> Vec<str> { state.with { mut s => std.mem.replace<Vec<str>>(mut s.news, []) } }
 
     fn close() {
         state.with { mut s =>
@@ -625,7 +666,7 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
 }
 
 /// Serves surfaces from the reactor, and only while the server is not stopping. It writes the log line of a T-bar that
-/// cannot be ended, once for each time.
+/// cannot be ended, once for each time, and those of an address that is missing or back.
 priv layer SurfaceTicker: http.Ticker needs { http.Ticker, ControlSurface, std.sys.Clock, std.sys.Stdio } {
     let told: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
 
@@ -635,6 +676,7 @@ priv layer SurfaceTicker: http.Ticker needs { http.Ticker, ControlSurface, std.s
             // `now_ms` is from the start of the turn, before the requests, the
             // journal and the frame. What waits here is as old as they took.
             ControlSurface.poll_once(std.sys.Clock.now() / 1_000_000)
+            for line in ControlSurface.news() { std.sys.Stdio.eprintln(line) }
             let stuck = ControlSurface.report().stuck
             let before = told.with { mut mixes => std.mem.replace<u64>(mut mixes, stuck) }
             if stuck != before {

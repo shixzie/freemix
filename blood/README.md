@@ -426,6 +426,42 @@ everything off and releases the bank. If a device is gone, the final
 level cannot be guaranteed. On reconnect, only fresh values apply.
 The daemon never waits on the device.
 
+## Tally displays on the network
+
+The rows of `tally` in the same file send names and lamps to displays that
+understand TSL UMD 3.1 or 5.0:
+
+```json
+{"protocol":"tsl-5.0","group":true,"send_to":["239.10.0.5:8900"],
+ "from":"192.168.10.4","displays":[{"address":1,"input":1}]}
+```
+
+`send_to` takes 1 to 8 numeric IPv4 addresses with ports. Broadcast and
+multicast addresses need `"group":true`. A computer with several network
+connections sends those by the one the system prefers, which may be the
+wrong one. `from` chooses: write this computer's own address on the network
+where the displays are. It works in the same way for a device with `send_to`,
+which gets OSC. It does not change the way to a single display, nor to the
+broadcast address of one network such as `192.168.10.255`: that goes where
+the system's routes send it. Only one interface of the computer may have the
+address in `from`. If two have it the system takes one and says nothing.
+
+If the computer does not have that address, at the start or later, only this
+group goes without tally and OSC: the show and every other display go on. The
+daemon's log says so once. Studio's page of control surfaces and
+`freemix-cli remote 127.0.0.1:PORT surface list` say "waiting for address"
+for as long as it lasts. The daemon looks once a second. When the address is
+back it sends everything again, without a restart, and the log says that too.
+A cable that is pulled while the computer keeps the address is not noticed:
+then nothing arrives and nothing is said. Nor is an address that is lost later
+on a computer with `net.ipv4.ip_nonlocal_bind=1`, as some failover setups have
+it. On a Mac none of this has been run.
+
+The broadcast address of a network, such as `192.168.10.255`, is no address of
+a computer and does not work in `from`. The daemon does not start with it and
+names the row. If that network is not there at the start, the daemon cannot
+tell, starts, and waits for an address that never comes.
+
 ## vMix controllers: where `SetFader` differs from vMix
 
 The vMix function `SetFader` moves the T-bar of the main mix. If somebody

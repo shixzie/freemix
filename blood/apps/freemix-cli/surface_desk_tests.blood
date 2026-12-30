@@ -172,3 +172,15 @@ test "visual cue: only visual binding changes request the admin role" {
     }
     assert remote_role(remote_parsed("127.0.0.1:9 surface bind desk button note.1.60 shortcut.1")?.action) == .Operator
 }
+
+test "surface profiles: the list names the address that tally waits for" {
+    let page = freemix.protocol.SurfaceDeskMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, request_id: "a", version: "v", file: "saved", running: true,
+        devices: [freemix.protocol.SurfaceDeskDevice { id: "wall", role: "audio", connected: false }],
+        waiting: [freemix.protocol.SurfaceDeskWait { from: "192.0.2.5", to: ["239.1.2.3:9000", "239.1.2.3:8900"] }],
+    }
+    assert agent_text(agent_surface_data(page)?.get("waiting")?.at(0)?, "from")? == "192.0.2.5"
+    let text = surface_page_text(page)
+    assert text.contains("device wall audio absent\n")
+    assert text.contains("waiting for address 192.0.2.5: tally and OSC for 239.1.2.3:9000, 239.1.2.3:8900 do not leave until the daemon's computer has it\n")
+}
