@@ -37,7 +37,7 @@ test "feed formats: without a rule a column of dates goes on air as the file has
         let got = dct_shown(.Csv(CsvOptions.default()), cells, row, TitleFieldRule {})?
         std.test.assert_eq("row ${row}: ${got}", got, want)
     }
-    // Numbers keep their type, so seconds since 1970 are read as before.
+    // Seconds since 1970 are read as before.
     let since = dct_shown(.Csv(CsvOptions.default()), ["1798488900"], 0, ff_date("%H:%M", .UnixSeconds, 0, 0)?)?
     std.test.assert_eq("seconds: ${since}", since, "20:15")
 }

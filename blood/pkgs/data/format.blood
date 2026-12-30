@@ -883,7 +883,7 @@ pub fn DateTimeFormat.instant(f: DateTimeFormat, value: DataValue) -> DataTimest
             timestamp_from_unix(decimal)?
         }
         (.UnixSeconds, .String(text)) => {
-            let decimal = numeric_value(.String(text.clone()))?
+            let decimal = rule_decimal(.String(text.clone())) catch { _ => fail FormatError.NotANumber(text.clone()) }
             timestamp_from_unix(decimal)?
         }
         (_, other) => fail FormatError.UnsupportedValue { actual: other.value_type() }

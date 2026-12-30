@@ -224,10 +224,13 @@ pub fn FeedDeskState.token(s: FeedDeskState) -> str {
 
 pub fn FeedDeskState.held(s: FeedDeskState) -> bool { s is .Conflict | .Refused | .Held }
 
+/// The `status` of a problem of the whole mapping: more than one row has its key, so none is chosen.
+pub const FEED_KEY_REPEATED: str = "repeated_key"
+
 /// `status` is a fixed token such as `missing` or `coercion`.
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskProblem {
-    /// 0 when `element` is there.
+    /// 0 when `element` is there, and for `repeated_key`.
     pub field: u64
     pub status: str
     /// A mapped element that the title does not have now: `missing`. The row is written without it.

@@ -729,19 +729,22 @@ fn map_cell_error(error: CellCoercionError, row: u64, column: str, text: str) ->
     }
 }
 
-/// Converts parsed raw text rows into a typed `DataTable` using `schema`
-/// (or inferred column types when `schema` is `None`). A column that only looks
-/// like dates stays text: a [[DataTimestamp]] no longer says whether the cell
-/// had a time or an offset, and a title would show its seconds.
+/// Converts parsed raw text rows into a `DataTable`, typed by `schema`. Without
+/// one every cell keeps the text of the file: `08`, `1.50`, `1E3`, `TRUE` and
+/// dates are shown as they were written, and rules read them as numbers or
+/// dates. In a column that looks like one of those, a blank cell is a missing
+/// value and the spaces around a cell do not count.
 pub fn table_from_raw(raw: RawCsv, schema: Option<TableSchema>) -> DataTable fails { TableSchemaError } {
     if schema is .Some(given) { return table_from_raw_with_schema(raw, given)? }
-    let found = infer_table_schema(raw.headers.clone(), raw.rows.clone())
-    let table = table_from_raw_with_schema(raw, found)?
-    for column in 0..found.columns.len() {
-        if found.columns[column].column_type != .Timestamp { continue }
+    let guess = infer_table_schema(raw.headers.clone(), raw.rows.clone())
+    let plain = guess.clone()
+    for column in 0..plain.columns.len() { plain.columns[column].column_type = .String }
+    let table = table_from_raw_with_schema(raw, plain)?
+    for column in 0..guess.columns.len() {
+        if guess.columns[column].column_type == .String { continue }
         for row in 0..table.rows.len() {
-            // A blank cell is still a missing value.
-            if !table.rows[row][column].is_null() { table.rows[row][column] = .String(raw.rows[row][column].clone()) }
+            let text = std.text.trim(raw.rows[row][column])
+            table.rows[row][column] = if text.is_empty() { DataValue.Null } else { DataValue.String(text) }
         }
     }
     table

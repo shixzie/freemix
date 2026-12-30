@@ -75,7 +75,7 @@ test "feed transforms: the ends of the number range neither wrap nor trap" {
     assert fr_scaled("-9223372036854775808", TitleNumberScale { offset: -1 }) == .Err(.OutOfRange)
     assert fr_scaled("-9223372036854775808", TitleNumberScale { multiply: -1 }) == .Err(.OutOfRange)
     assert fr_scaled("9223372036854775808", same) == .Err(.NotNumber)
-    for text in ["", "+", "+-1", "1e3", "0x1", "1,000", "NaN"] { assert fr_scaled(text, same) == .Err(.NotNumber) }
+    for text in ["", "+", "+-1", ".", "-.", "1.2.", ".5.", "1e", "0x1", "1,000", "NaN"] { assert fr_scaled(text, same) == .Err(.NotNumber) }
 }
 
 test "feed transforms: scaling agrees with plain arithmetic" (seed: u64, mut t: std.Tape) {
