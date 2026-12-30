@@ -1,0 +1,96 @@
+namespace freemix.live_source
+
+// While the queue of a live input gives delay back its sound stays within 20 ms of its picture at every rate, and nobody hears
+// where a piece of it went.
+
+@derive(Copy, Eq, Show)
+priv enum AnchorSound {
+    /// Any piece may go.
+    Silence
+    Tone
+    Chord
+    /// A period is 1,165 samples, so only few pieces fit.
+    Bass
+    Speech
+    /// Never alike.
+    Noise
+}
+
+/// Sample `i` of a sine of `hz`.
+priv fn anchor_wave(i: u64, hz: f64) -> f64 { std.f64.sin(i.to_f64() * hz * 6.283_185_307_179_586 / 48000.0) }
+
+priv fn anchor_sample(kind: AnchorSound, speech: [f32], i: u64) -> f32 {
+    match kind {
+        .Silence => 0.0,
+        .Tone => (0.4 * anchor_wave(i, 1000.0)).to_f32(),
+        .Chord => (0.1 * (anchor_wave(i, 220.0) + anchor_wave(i, 277.18) + anchor_wave(i, 329.63) + anchor_wave(i, 440.0))).to_f32(),
+        .Bass => (0.2 * (anchor_wave(i, 41.2) + anchor_wave(i, 82.4))).to_f32(),
+        .Speech => speech[i % speech.len()],
+        .Noise => ((i * 7_919 + i * i % 6_007 * 104_729) % 65_536).to_f32() / 131_072.0 - 0.25,
+    }
+}
+
+/// Samples that were furthest from their picture, how much larger than in the original a step of the sound became in
+/// thousandths, the pictures that went, and the ticks it took.
+priv struct AnchorSeen { most: i64 = 0, step: u64 = 0, lost: u64 = 0, ticks: u64 = 0 }
+
+/// A queue of twelve ticks gives three back. The wait between two of them is shortened to ten ticks.
+priv fn anchor_run(rate: freemix.types.FrameRate, kind: AnchorSound, speech: [f32]) -> AnchorSeen fails { SourceError } {
+    let s = Source { id: 1, spec: SourceSpec { input: .Url("srt://h:1"), video: .Some(Canvas { width: 16, height: 16, rate }), audio: true },
+        repeat: false, paused: false, probes: Map.new() }
+    s.stage = .Running
+    s.burst.begun = true
+    let width = bus_width(s.spec)
+    let seen = AnchorSeen {}
+    let (plain, heard) = (0.0f32, 0.0f32)
+    let (was, last): (Option<f32>, Option<f32>) = (.None, .None)
+    for t in 0..290u64 {
+        s.frames.push(Vec.zeroed_u8(frame_bytes(s.spec)))
+        for i in tick_at(s.spec, t)..tick_at(s.spec, t + 1) {
+            let v = anchor_sample(kind, speech, i)
+            if was is .Some(old) { plain = std.num.max<f32>(plain, std.f32.abs(v - old)) }
+            was = .Some(v)
+            let bits = std.f32.to_bits(v)
+            for _ in 0..width { for b in 0..4u64 { s.sound.push(((bits >> (b * 8).to_u32()) & 255).to_u8()) } }
+        }
+        if t < 12 { continue }
+        if t == 12 { s.burst.give.debt = 3 }
+        if s.burst.give.debt == 0 { break }
+        s.burst.give.since = std.num.max<u64>(s.burst.give.since, 90)
+        s.burst.seen = 0
+        let block = read_tick(mut s, tick_at(s.spec, t + 1) - tick_at(s.spec, t))?
+        seen.ticks += 1
+        seen.most = std.num.max<i64>(seen.most, std.i64.abs(ahead(s)))
+        let out = block.audio ?? []
+        for i in 0..out.len() / width {
+            if last is .Some(old) { heard = std.num.max<f32>(heard, std.f32.abs(out[i * width] - old)) }
+            last = .Some(out[i * width])
+        }
+    }
+    seen.lost = s.burst.lost
+    seen.step = (heard * 1000.0 / std.num.max<f32>(plain, 0.000001)).to_u64()
+    seen
+}
+
+priv fn anchor_rates() -> Vec<freemix.types.FrameRate> {
+    [freemix.types.FrameRate { num: 10, den: 1 }, freemix.types.FrameRate { num: 15, den: 1 }, freemix.types.FrameRate { num: 24, den: 1 },
+        freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_30, freemix.types.FPS_50, freemix.types.FPS_60]
+}
+
+test "splice: at every rate from 10 to 60 no tick is more than 20 ms from its picture while delay goes back, and nothing clicks" {
+    let speech = splice_speech(30)
+    let (told, want) = ("".clone(), "".clone())
+    for rate in anchor_rates() {
+        for kind in [AnchorSound.Silence, .Tone, .Chord, .Bass, .Speech, .Noise] {
+            let seen = anchor_run(rate, kind, speech)?
+            let name = "${rate.num}/${rate.den} ${std.text.show(kind)}"
+            told.push("${name}:${if seen.most <= 960 { "" } else { " ${seen.most} samples apart" }}")
+            // Noise has no smooth place, and its loudness has a test of its own.
+            if kind != .Noise && seen.step > 1_020 { told.push(" a step of ${seen.step} thousandths") }
+            if seen.lost != 3 { told.push(" ${seen.lost} pictures went in ${seen.ticks} ticks") }
+            told.push("; ")
+            want.push("${name}:; ")
+        }
+    }
+    assert told == want
+}

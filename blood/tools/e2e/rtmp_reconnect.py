@@ -36,7 +36,7 @@ publishers, radios = [], []
 class Publisher(threading.Thread):
     """FFmpeg as an encoder. Its pictures carry the wall clock's frame number; `wait` keeps it from connecting until `go`."""
 
-    def __init__(self, url, mark, size=None, wait=False, form="flv", gop=60, stop=None):
+    def __init__(self, url, mark, size=None, wait=False, form="flv", gop=60, stop=None, more=()):
         super().__init__(daemon=True)
         self.stop = stop  # Seconds after which the pictures end and the sound goes on.
         self.mark, self.size, self.first, self.last, self.gate = mark, size or (rx.W, rx.H), None, None, threading.Event()
@@ -48,7 +48,7 @@ class Publisher(threading.Thread):
         self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "%dx%d" % (rx.W, rx.H), "-r", str(rx.FPS), "-i", "pipe:0",
                                    "-re", "-f", "lavfi", "-i", "aevalsrc='%s|%s':s=48000" % (tone, tone), *(["-vf", "scale=%d:%d:flags=neighbor" % size] if size else []),
                                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "16", "-g", str(gop), "-keyint_min", str(gop), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-                                   *(HURRY if stop else []), "-f", form, url], stdin=subprocess.PIPE, stderr=open(self.log, "w"))
+                                   *(HURRY if stop else []), *more, "-f", form, url], stdin=subprocess.PIPE, stderr=open(self.log, "w"))
         publishers.append(self)
         if not wait: self.gate.set()
         self.start()

@@ -106,19 +106,19 @@ priv fn pace_lose(mut p: ListenerPace, n: u64 = 1) {
 }
 
 /// The queue ran dry: whatever waits is needed.
-priv fn pace_dry(mut p: ListenerPace, owed: u64) {
+priv fn pace_dry(mut p: ListenerPace) {
     p.least = 0
     if p.begun { p.unsure = 2 }
-    p.give.debt = owed
+    p.give.debt = 0
 }
 
 /// After each tick: what the queue never needed, beyond `margin`, is delay to give back.
-priv fn pace_note(mut p: ListenerPace, waiting: u64, margin: u64, rate: freemix.types.FrameRate, owed: u64) {
+priv fn pace_note(mut p: ListenerPace, waiting: u64, margin: u64, rate: freemix.types.FrameRate) {
     p.step = 0
     p.least = std.num.min<u64>(p.least, waiting)
     p.ticks += 1
     if p.ticks * rate.den < PACE_WINDOW_S * rate.num { return }
-    p.give.debt = std.num.max<u64>(p.least.saturating_sub(margin), owed)
+    p.give.debt = p.least.saturating_sub(margin)
     p.ticks = 0
     p.least = std.u64.MAX
     p.unsure = p.unsure.saturating_sub(1)

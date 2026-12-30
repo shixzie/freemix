@@ -21,7 +21,8 @@ priv fn splice_run(sound: [f32], width: u64, discrete: bool) -> (Vec<f32>, u64) 
         if at <= 30 * tick { continue }
         let block = read_tick(mut s, 1920)?
         if block.take_sound() is .Some(got) { for v in got.samples { out.push(v) } }
-        assert ahead(s) >= -960 && ahead(s) <= 2160
+        // 20 ms.
+        assert std.i64.abs(ahead(s)) <= 960
     }
     (move out, s.burst.lost)
 }
@@ -114,7 +115,8 @@ test "splice: speech has no click, and every channel of a stream is cut at the s
 test "splice: noise, which never repeats, is cut as loud as it is, and silence at once" {
     let noise: Vec<f32> = []
     let seed: u64 = 11
-    for _ in 0..32u64 * 48000 * 2 {
+    // Each picture waits for its piece here, so three of them take longer than with other sound.
+    for _ in 0..44u64 * 48000 * 2 {
         seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
         noise.push((seed.to_f64() / 2_147_483_648.0 - 0.5).to_f32())
     }

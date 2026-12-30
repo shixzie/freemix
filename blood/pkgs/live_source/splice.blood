@@ -2,19 +2,24 @@ namespace freemix.live_source
 
 // Shortens the sound of a stream without changing its pitch. A piece is cut out where the wave after it goes on like the
 // wave before it, a whole number of periods of a tone or a pause of speech, and the two ends are blended over 10 ms. The
-// length is chosen once for all channels, from all of them together, so they stay in step to the sample.
+// length is chosen once for all channels, from all of them together, so they stay in step to the sample. The picture that a piece
+// belongs to goes in the same tick, so that the two stay within 20 ms of each other. See `GiveBack.next`.
 
 /// The two ends are blended over this many samples: 10 ms.
 priv const BLEND: u64 = 480
 /// The shortest and the longest piece that goes at once: 5 and 30 ms, more than a period of the lowest string of a bass.
 priv const CUT_LEAST: u64 = 240
 priv const CUT_MOST: u64 = 1440
-/// How far beyond a whole tick the sound may get ahead: 5 ms.
-priv const CUT_OVER: i64 = 240
-/// Ticks between two pieces, and between two searches for one.
+/// The most samples between a sound and its picture. 20 ms are promised, and this leaves a little of them to others.
+priv const APART_MOST: i64 = 880
+/// Pieces that one tick may lose, enough for five pictures a second, and the least sound between the beginnings of two.
+priv const PIECES: u64 = 12
+priv const PIECE_APART: u64 = 800
+/// Ticks between two that lose a piece, and between two searches for one.
 priv const CUT_APART: u64 = 8
 priv const CUT_EVERY: u64 = 4
-/// How alike the ends must be at first, and ticks until any will do. Sound that never repeats, like noise, waits for these.
+/// How alike the ends must be once a picture is due, and ticks until any will do. Sound that never repeats, like noise, waits
+/// for most of these, so its delay goes back one picture in about 160 ticks.
 priv const ALIKE: f32 = 0.98
 priv const ALIKE_TICKS: f32 = 60.0
 /// Below this mean square, -60 dB, one silence is as good as another.
@@ -24,9 +29,18 @@ priv const COARSE: u64 = 4
 
 /// `length` samples to leave out, and how alike the sound is on both sides: 1 for a wave that repeats itself.
 @derive(Copy)
+priv struct Piece {
+    length: u64 = 0
+    alike: f32 = 0.0
+}
+
+/// What one tick loses, `length` samples in all: a piece at its beginning and, when pictures are long, more of them `step` apart.
+@derive(Copy)
 pub struct Cut {
-    pub length: u64
-    alike: f32
+    pub length: u64 = 0
+    count: u64 = 0
+    step: u64 = 0
+    pieces: [Piece; 12] = [Piece {}; 12]
 }
 
 /// How alike `count` frames of `x` are to those `lag` frames later, over all channels.
@@ -44,16 +58,16 @@ priv fn likeness(x: [f32], width: u64, lag: u64, count: u64) -> f32 {
     both / std.f32.sqrt(first * second + 0.000000000001)
 }
 
-/// The first `count` frames of a queue.
-priv fn front(sound: [u8], width: u64, count: u64) -> Vec<f32> {
+/// `count` frames of a queue from frame `from` on.
+priv fn front(sound: [u8], width: u64, from: u64, count: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(count * width)
-    for i in 0..count * width { out.push(queued_sample(sound, i)) }
+    for i in from * width..(from + count) * width { out.push(queued_sample(sound, i)) }
     out
 }
 
-/// The best length from `CUT_LEAST` to `most` frames; `x` holds `most + blend` of them. Of two alike the longer, which
-/// makes for fewer cuts.
-priv fn best_cut(x: [f32], width: u64, most: u64, blend: u64) -> Cut {
+/// The best length from `CUT_LEAST` to `most` frames; `x` holds `most + blend` of them. Of two alike the one nearer to
+/// `wanted`, which brings the sound closest to its picture.
+priv fn best_cut(x: [f32], width: u64, most: u64, blend: u64, wanted: i64) -> Piece {
     let rough: Vec<f32> = Vec.with_capacity(x.len() / COARSE)
     for i in 0..x.len() / width / COARSE {
         for c in 0..width {
@@ -64,13 +78,13 @@ priv fn best_cut(x: [f32], width: u64, most: u64, blend: u64) -> Cut {
     }
     let (near, score) = (CUT_LEAST, -9.0f32)
     for lag in CUT_LEAST / COARSE..most / COARSE + 1 {
-        let now = likeness(rough, width, lag, blend / COARSE) + 0.02 * lag.to_f32() / (CUT_MOST / COARSE).to_f32()
+        let now = likeness(rough, width, lag, blend / COARSE) - 0.02 * std.i64.abs((lag * COARSE).to_i64() - wanted).to_f32() / CUT_MOST.to_f32()
         if now > score { near = lag * COARSE; score = now }
     }
-    let best = Cut { length: near, alike: -9.0 }
+    let best = Piece { length: near, alike: -9.0 }
     for lag in std.num.max<u64>(near - COARSE, CUT_LEAST)..std.num.min<u64>(near + COARSE, most) + 1 {
         let now = likeness(x, width, lag, blend)
-        if now > best.alike { best = Cut { length: lag, alike: now } }
+        if now > best.alike { best = Piece { length: lag, alike: now } }
     }
     best
 }
@@ -87,10 +101,11 @@ pub struct GiveBack {
 @derive(Copy)
 pub enum GiveStep {
     Wait
-    /// Leave this piece out of the sound with `take_cut`.
+    /// Leave this out of the sound with `take_cut`; the picture stays.
     Cut(Cut)
-    /// Drop one picture, or count one tick for a source without pictures.
-    Tick
+    /// Drop one picture, or count one tick for a source without pictures, and leave this out of the sound of the same tick. Its
+    /// `length` is 0 when no sound goes.
+    Tick(Cut)
 }
 
 /// The queue before a tick. Without sound `width` is 0.
@@ -107,50 +122,90 @@ pub struct GiveView {
     pub spare: bool
 }
 
-/// Sound that is half a tick ahead waits for its picture to go, whatever else happens.
-pub fn give_owed(ahead: i64, tick: u64) -> u64 { if ahead * 2 >= tick.to_i64() { 1 } else { 0 } }
-
-/// What to do before this tick. Half a tick of sound goes ahead at the most before its picture follows, and one picture
-/// goes in `GIVE_BACK` ticks.
+/// What to do before this tick. One picture goes in `GIVE_BACK` ticks, and its sound with it: as much as one piece can take, so that
+/// they end within `APART_MOST` of each other. What is too much or too little stays for the next one. When the only good piece is
+/// too short the sound goes ahead with it, by no more than that, and the picture follows. A picture that is shown for longer
+/// than 40 ms is more than one piece can make up for, so its tick loses several.
 pub fn GiveBack.next(mut g: GiveBack, v: GiveView) -> GiveStep {
     if g.debt == 0 { return .Wait }
     g.since += 1
     g.still += 1
-    if v.width > 0 && give_owed(v.ahead, v.tick) == 0 {
-        return if find_cut(mut g, v) is .Some(cut) { .Cut(cut) } else { .Wait }
-    }
     if g.since < GIVE_BACK || !v.spare { return .Wait }
-    g.since = 0
-    g.debt -= 1
-    .Tick
+    if v.width == 0 { return give_tick(mut g, Cut {}) }
+    if g.still < CUT_APART || g.since % CUT_EVERY != 0 { return .Wait }
+    let first = next_piece(g, v, Cut {})
+    let short = v.tick.to_i64() - APART_MOST - v.ahead
+    if first is .Some(piece) {
+        let cut = with_piece(Cut {}, v, piece)
+        if cut.length.to_i64() >= short { return give_tick(mut g, cut) }
+        if v.ahead + cut.length.to_i64() <= APART_MOST {
+            g.still = 0
+            return .Cut(cut)
+        }
+        while cut.length.to_i64() < short {
+            let .Some(more) = next_piece(g, v, cut) else { return .Wait }
+            cut = with_piece(cut, v, more)
+        }
+        return give_tick(mut g, cut)
+    }
+    // The sound is so far ahead that its picture may go alone.
+    if short <= 0 { give_tick(mut g, Cut {}) } else { .Wait }
 }
 
-/// A piece to cut out of the tick, if there is a good one or it has waited long enough.
-priv fn find_cut(mut g: GiveBack, v: GiveView) -> Option<Cut> {
-    if g.still < CUT_APART || g.still % CUT_EVERY != 0 { return .None }
+priv fn give_tick(mut g: GiveBack, cut: Cut) -> GiveStep {
+    g.since = 0
+    if cut.length > 0 { g.still = 0 }
+    g.debt -= 1
+    .Tick(cut)
+}
+
+priv fn with_piece(cut: Cut, v: GiveView, piece: Piece) -> Cut {
+    let out = cut
+    out.step = v.samples / pieces_most(v.samples)
+    out.pieces[out.count] = piece
+    out.count += 1
+    out.length += piece.length
+    out
+}
+
+/// A tick is long enough for so many pieces.
+priv fn pieces_most(samples: u64) -> u64 { std.num.clamp<u64>(samples / PIECE_APART, 1, PIECES) }
+
+/// One piece more to cut out of the tick, if there is a good one or it has waited long enough.
+priv fn next_piece(g: GiveBack, v: GiveView, cut: Cut) -> Option<Piece> {
+    if cut.count == pieces_most(v.samples) { return .None }
     let blend = std.num.min<u64>(BLEND, v.samples)
-    let spare = std.num.max<i64>(v.tick.to_i64() + CUT_OVER - v.ahead, 0).to_u64()
+    let wanted = v.tick.to_i64() - v.ahead - cut.length.to_i64()
     let held = v.sound.len() / (v.width * 4)
-    let most = std.num.min<u64>(std.num.min<u64>(CUT_MOST, spare), held.saturating_sub(std.num.max<u64>(v.samples, blend)))
+    let most = std.num.min<u64>(std.num.min<u64>(CUT_MOST, std.num.max<i64>(wanted + APART_MOST, 0).to_u64()), held.saturating_sub(std.num.max<u64>(v.samples, blend) + cut.length))
     if most < CUT_LEAST || blend < COARSE { return .None }
-    let best = best_cut(front(v.sound, v.width, most + blend), v.width, most, blend)
-    if best.alike < ALIKE - (g.still - CUT_APART).to_f32() / ALIKE_TICKS { return .None }
-    g.still = 0
+    let from = cut.count * cut.step + cut.length
+    let best = best_cut(front(v.sound, v.width, from, most + blend), v.width, most, blend, wanted)
+    // Counted from when the picture was due. If each piece began the wait again, the delay of steady noise would hardly go.
+    if best.alike < ALIKE - (g.since - GIVE_BACK).to_f32() / ALIKE_TICKS { return .None }
     .Some(best)
 }
 
-/// Takes `n` samples off the queue and leaves out the piece. The blend keeps the loudness, also of ends that are not alike.
+/// Takes `n` samples off the queue and leaves out the pieces. The blend keeps the loudness, also of ends that are not alike.
 pub fn take_cut(mut sound: Vec<u8>, width: u64, n: u64, cut: Cut) -> Vec<f32> {
-    let blend = std.num.min<u64>(BLEND, n)
-    let apart = 1.0 - std.num.clamp<f32>(cut.alike, 0.0, 1.0)
     let out: Vec<f32> = Vec.with_capacity(n * width)
-    for i in 0..n {
-        let to = if i < blend { (i.to_f32() + 0.5) / blend.to_f32() } else { 1.0 }
-        let gain = 1.0 / std.f32.sqrt(1.0 - 2.0 * to * (1.0 - to) * apart)
-        for c in 0..width {
-            let next = queued_sample(sound, (i + cut.length) * width + c)
-            out.push(if i < blend { (queued_sample(sound, i * width + c) * (1.0 - to) + next * to) * gain } else { next })
+    let gone: u64 = 0
+    for k in 0..cut.count {
+        let piece = cut.pieces[k]
+        let from = k * cut.step
+        let end = if k + 1 == cut.count { n } else { from + cut.step }
+        let blend = std.num.min<u64>(BLEND, n - from)
+        let apart = 1.0 - std.num.clamp<f32>(piece.alike, 0.0, 1.0)
+        for i in 0..end - from {
+            let to = if i < blend { (i.to_f32() + 0.5) / blend.to_f32() } else { 1.0 }
+            let gain = 1.0 / std.f32.sqrt(1.0 - 2.0 * to * (1.0 - to) * apart)
+            for c in 0..width {
+                let at = (from + i + gone) * width + c
+                let next = queued_sample(sound, at + piece.length * width)
+                out.push(if i < blend { (queued_sample(sound, at) * (1.0 - to) + next * to) * gain } else { next })
+            }
         }
+        gone += piece.length
     }
     sound.consume((n + cut.length) * width * 4)
     out
