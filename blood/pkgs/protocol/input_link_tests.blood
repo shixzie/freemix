@@ -1,0 +1,76 @@
+namespace freemix.protocol
+
+test "input link: a sample tells the delay of a live input and the other version of an absent one, and old lines stay as they were" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    let old = encode_server_line(.InputAvailability(sample.clone()))?
+    assert !old.contains("links") && !old.contains("other_version")
+    let link = InputLink { delay_ms: 84, round_trip_ms: 13 }
+    sample.links = [InputLinkStatus { input: id1(), link }]
+    sample.issues = [InputIssue { input: id2(), reason: .Some(.DeviceUnavailable) }]
+    sample.other_version = [id2()]
+    let line = encode_server_line(.InputAvailability(sample.clone()))?
+    assert decode_server_line(line)? == .InputAvailability(sample.clone())
+    assert sample.matches(9, 99, [id1(), id2()]) && !sample.matches(9, 99, [id2()])
+
+    let state = InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    let far = state.clone()
+    sample.apply_row(id1(), mut state)
+    sample.apply_row(id2(), mut far)
+    assert state.link == .Some(link) && state.other_version.is_none()
+    assert far.link.is_none() && far.other_version == .Some(true) && far.offline == .Some("device_unavailable")
+    // The next sample without them takes both back, and a closed input has neither.
+    let empty = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 101, issues: [] }
+    empty.apply_row(id1(), mut state)
+    empty.apply_row(id2(), mut far)
+    assert state.link.is_none() && far.other_version.is_none() && far.offline.is_none()
+    state.closed = true
+    sample.apply_row(id1(), mut state)
+    assert state.link.is_none()
+}
+
+test "input link: a delay beside a fault, a version without one, a double and an impossible number are refused" {
+    let row = InputLinkStatus { input: id1(), link: InputLink { delay_ms: 5, round_trip_ms: 1 } }
+    let good = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [], links: [row] }
+    good.validate()?
+    let fault = InputIssue { input: id1(), reason: .Some(.DeviceUnavailable) }
+    for bad in [
+        InputAvailabilityMessage { issues: [fault], ..good.clone() },
+        InputAvailabilityMessage { links: [row, row], ..good.clone() },
+        InputAvailabilityMessage { links: [InputLinkStatus { input: WireInputId { value: 0 }, link: row.link }], ..good.clone() },
+        InputAvailabilityMessage { links: [InputLinkStatus { input: id1(), link: InputLink { delay_ms: MAX_INPUT_LINK_MS + 1, round_trip_ms: 1 } }], ..good.clone() },
+        InputAvailabilityMessage { other_version: [id2()], ..good.clone() },
+        InputAvailabilityMessage { links: [], issues: [fault], other_version: [id1(), id1()], ..good.clone() },
+        InputAvailabilityMessage { links: [], issues: [InputIssue { input: id1(), reason: .None }], other_version: [id1()], ..good.clone() },
+    ] { assert (try bad.validate()).is_err() }
+
+    let live = catalogue_row(3)
+    live.row.lifecycle.link = .Some(row.link)
+    validate_catalogue([live.row.clone()], [])?
+    // Only the media side says so, never an edit.
+    assert (try InputChange.Added { rows: [live.clone()], refused: [] }.validate()).is_err()
+    live.row.lifecycle.offline = .Some("device_unavailable")
+    assert (try validate_catalogue([live.row.clone()], [])).is_err()
+    live.row.lifecycle.link = .None
+    live.row.lifecycle.other_version = .Some(true)
+    validate_catalogue([live.row.clone()], [])?
+    live.row.lifecycle.offline = .None
+    assert (try validate_catalogue([live.row], [])).is_err()
+}
+
+test "input link: an edit keeps both words, a new source loses the delay, and milliseconds are rounded up and bounded" {
+    let rows = [catalogue_row(3).row, catalogue_row(4).row].to_vec()
+    let groups: Vec<InputCategoryStatus> = []
+    rows[0].lifecycle.link = .Some(InputLink { delay_ms: 9, round_trip_ms: 2 })
+    rows[1].lifecycle.offline = .Some("device_unavailable")
+    rows[1].lifecycle.other_version = .Some(true)
+    let before = rows.clone()
+    for n in 3..=4u64 { InputChange.Updated { row: catalogue_row(n), replaced: false }.apply(mut rows, mut groups)? }
+    assert rows == before
+    InputChange.Updated { row: catalogue_row(3), replaced: true }.apply(mut rows, mut groups)?
+    assert rows[0].lifecycle.link.is_none()
+
+    assert InputLink.from_us(84_000, 12_001) == InputLink { delay_ms: 84, round_trip_ms: 13 }
+    assert InputLink.from_us(0, 300) == InputLink { delay_ms: 0, round_trip_ms: 1 }
+    assert InputLink.from_us(std.u64.MAX, std.u64.MAX) == InputLink { delay_ms: MAX_INPUT_LINK_MS, round_trip_ms: MAX_INPUT_LINK_MS }
+    for (trip, off) in [(0u32, 0u32), (1, 1), (12, 6), (13, 7)] { assert InputLink { delay_ms: 1, round_trip_ms: trip }.error_ms() == off }
+}

@@ -38976,3 +38976,19 @@ msgstr "هناك مشروع آخر مفتوح الآن، لذلك لم تُحف�
 msgctxt "web.54ca5460e942"
 msgid "Nothing was changed."
 msgstr "لم يتغير شيء."
+
+msgctxt "web.29f75653fc7c"
+msgid "{delay} ms from its node to the studio, ±{off} ms (round trip {trip} ms)"
+msgstr "{delay} ms من عقدته إلى الاستوديو، ±{off} ms (ذهابًا وإيابًا {trip} ms)"
+
+msgctxt "web.e94ee11518b1"
+msgid "Its node runs another version of FreeMix. Both must be the same."
+msgstr "تعمل عقدته بإصدار آخر من FreeMix. يجب أن يكون الإصداران متطابقين."
+
+msgctxt "studio.29f75653fc7c"
+msgid "{delay} ms from its node to the studio, ±{off} ms (round trip {trip} ms)"
+msgstr "{delay} ms من عقدته إلى الاستوديو، ±{off} ms (ذهابًا وإيابًا {trip} ms)"
+
+msgctxt "studio.e94ee11518b1"
+msgid "Its node runs another version of FreeMix. Both must be the same."
+msgstr "تعمل عقدته بإصدار آخر من FreeMix. يجب أن يكون الإصداران متطابقين."

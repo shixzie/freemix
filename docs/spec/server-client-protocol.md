@@ -6177,6 +6177,26 @@ implementation). Each part adds its sentence here when it lands.
   capture settings, absent when nothing was chosen, and `scan`. An admission
   or a project without them asks the camera for what it always asked.
 
+- A live input whose source is on a capture node carries `link` in its
+  `lifecycle`: `{ delay_ms, round_trip_ms }`, whole milliseconds, rounded up, at
+  most 600000. `delay_ms` runs from when the node's program has the whole picture
+  until the studio has received it, and decoded it if it came compressed (of a
+  source without pictures: its sound). It is not the delay from the camera to
+  Program: the time of the camera and its driver comes before it, the wait for
+  lip sync and the input's own delay come after it. `round_trip_ms` is for a
+  question to the node and its answer, the least of about the last 30, one a
+  second. The clocks of both machines are compared by that question, so
+  `delay_ms` may be off by up to half of `round_trip_ms`, either way, and by the
+  drift of the clocks since then, about 1.5 ms at most. `link` is absent until the first picture was
+  measured, after every new start of the stream again, and while the input is
+  offline, preparing, paused or closed. `InputAvailability.links` lists these
+  inputs, each once, as `{ input, link }`.
+- An offline input whose capture node was turned away, because node and studio
+  run different versions of FreeMix, carries `other_version: true` in its
+  `lifecycle` beside `offline: "device_unavailable"`. `InputAvailability.other_version`
+  lists these inputs. Both fields are left out where there is nothing to say,
+  come from the media side alone, and are refused in a change of an input.
+
 Protocol 2.202 adds one word:
 
 - A row of `recorded` in `replay_status` may have `stopped` `clock_jumped`

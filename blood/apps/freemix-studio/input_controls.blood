@@ -149,6 +149,8 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     let late = input_delay_of(view, row.input.value)
     if late > 0 { parts.push(freemix.ui.guide_text("${late} frames late", "${late} fotogramas de retardo").pick(lang)) }
     if view.locked_inputs.contains(row.input.value) { parts.push(freemix.ui.guide_text("Locked", "Bloqueada").pick(lang)) }
+    // Last: it is long, and what is cut off must not be a warning.
+    if input_link_text(s) is .Some(words) { parts.push(words.pick(lang)) }
     if parts.is_empty() { freemix.ui.guide_text("Ready", "Lista").pick(lang) } else { std.text.join(parts, ", ") }
 }
 

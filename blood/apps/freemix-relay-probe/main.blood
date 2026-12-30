@@ -8,7 +8,7 @@ priv const USAGE: str = "usage: freemix-relay-probe code DIR
        freemix-relay-probe waiting DIR
        freemix-relay-probe approve DIR NODE CODE [KIND]
        freemix-relay-probe revoke DIR NODE
-       freemix-relay-probe bench
+       freemix-relay-probe bench [raw]
        freemix-relay-probe listen DIR IP PORT NODE KEY WIDTH HEIGHT SECONDS [exact|scene|FILE.ppm]"
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of()) }
@@ -209,6 +209,7 @@ priv fn store(args: Vec<str>) -> Option<str>
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = []
     for a in std.os.args() { args.push(a.clone()) }
+    if args.len() == 2 && args[0] == "bench" && args[1] == "raw" { return bench_raw() }
     if args.len() == 1 && args[0] == "bench" { return provide { std.tasks.Tasks = std.tasks.PoolTasks } { bench() } }
     if (args.len() == 9 || args.len() == 10) && args[0] == "listen" {
         let port = number(args[3], 65_535)

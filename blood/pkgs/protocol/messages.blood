@@ -612,6 +612,10 @@ pub struct InputLifecycleStatus {
     pub silent: bool = false,
     /// True or absent: the operator wants PQ and HLG of this input shown as they are.
     @std.Json(omit_empty: true) pub hdr_unconverted: Option<bool> = .None,
+    /// How late it comes from its capture node. Only while it is live, and not before it was measured.
+    @std.Json(omit_empty: true) pub link: Option<InputLink> = .None,
+    /// It is offline because its capture node runs another version of FreeMix.
+    @std.Json(omit_empty: true) pub other_version: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)

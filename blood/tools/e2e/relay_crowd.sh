@@ -1,6 +1,6 @@
 #!/bin/sh
 # Somebody at another address keeps asking the real daemon for handshakes, with a copy of a real node's first
-# words, while a paired node connects and reconnects. If $FM_BIN also holds freemixd-before, that daemon goes
+# words, while a paired node connects and reconnects, and then stays on air for FM_CROWD_SECONDS (180) of it. If $FM_BIN also holds freemixd-before, that daemon goes
 # first, for comparison. Needs freemixd, freemix-cli and freemix-capture-node; Linux, for its 127.0.0.2.
 . tools/e2e/lib.sh
 need python3 ffmpeg taskset
