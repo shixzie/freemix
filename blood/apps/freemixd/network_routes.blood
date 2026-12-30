@@ -88,7 +88,7 @@ priv fn srt_statuses(desk: SrtDesk, mut inputs: Vec<FeedStatus>) {
             state: match h.state {
                 "connected" => if h.waits { "buffering" } else { "playing" }, "reconnecting" => "recovering", "failed" => "failed", _ => "buffering",
             },
-            buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.retries,
+            buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.retries, later: h.later,
             sound_channels: if h.samples > 0 { feed.channels } else { 0 },
             sound_fault: if h.silent { .Some(NO_SOUND_FAULT.clone()) } else { .None },
         }

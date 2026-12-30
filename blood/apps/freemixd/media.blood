@@ -93,6 +93,7 @@ pub struct MediaState {
     refused_inputs: Vec<str> = []
     /// What the installed FFmpeg lacks to save clips of the live delays. The delays themselves need none of it.
     clips_lack: Option<str> = .None
+    waits: Vec<WaitSeen> = []
     roster: InputRoster = InputRoster {}
     images: TimedImages = TimedImages {}
     pages: PageDesk = PageDesk {}

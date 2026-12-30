@@ -143,6 +143,27 @@ priv fn offline_reason(es: bool, reason: str) -> str {
     }
 }
 
+/// Of an input that plays later than at its start.
+priv fn later_note(es: bool, later: freemix.protocol.InputLater) -> str {
+    let ms = later.ms
+    let n = later.spells
+    if later.least == .Some(true) {
+        return if n == 1 { tr(es, "Plays at least ${ms} ms later than at its start, after one dry spell", "Se reproduce al menos ${ms} ms más tarde que al principio, tras una interrupción") }
+            else { tr(es, "Plays at least ${ms} ms later than at its start, after ${n} dry spells", "Se reproduce al menos ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
+    }
+    if n == 1 { tr(es, "Plays about ${ms} ms later than at its start, after one dry spell", "Se reproduce unos ${ms} ms más tarde que al principio, tras una interrupción") }
+    else { tr(es, "Plays about ${ms} ms later than at its start, after ${n} dry spells", "Se reproduce unos ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
+}
+
+/// Of an input that gets pictures and does not play.
+priv fn wait_note(es: bool, wait: freemix.protocol.InputWait) -> str {
+    match wait {
+        .Sound => tr(es, "Pictures arrive, but it waits for their sound.", "Llegan imágenes, pero espera su sonido."),
+        .Pictures { need, have } => tr(es, "Pictures arrive, but it waits for ${need} and has ${have}.", "Llegan imágenes, pero espera ${need} y tiene ${have}."),
+        .Unknown => tr(es, "Pictures arrive, but it does not play.", "Llegan imágenes, pero no se reproduce."),
+    }
+}
+
 /// What becomes of an input's HDR pictures, where that is something to know.
 priv fn hdr_note(es: bool, reason: Option<str>) -> str {
     let .Some(why) = reason else { return tr(es, "HDR, converted for this show", "HDR, convertido para este programa") }
@@ -163,8 +184,10 @@ priv fn input_notes(es: bool, item: freemix.api.ApiInputView) -> str {
     if item.closed { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
     if item.paused { out.push("<p>${tr(es, "Paused", "En pausa")}</p>") }
     if item.preparing { out.push("<p>${tr(es, "Preparing", "Preparando")}</p>") }
+    if item.waits_for is .Some(wait) { out.push("<p class='hot'>${wait_note(es, wait)}</p>") }
     if item.silent { out.push("<p>${tr(es, "No sound in the stream", "La señal no tiene sonido")}</p>") }
     if item.without_sound == .Some(true) { out.push("<p class='hot'>${tr(es, "Live without its sound", "En vivo sin su sonido")}</p>") }
+    if item.later is .Some(later) { out.push("<p>${later_note(es, later)}</p>") }
     if item.offline is .Some(reason) {
         out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>")
         let why = offline_reason(es, reason)

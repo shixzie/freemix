@@ -102,6 +102,10 @@ pub struct ApiInputView {
     pub preparing: bool = false
     /// Live, but the sound that it is set to have is not there.
     @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None
+    /// It gets pictures and has not played for some seconds. Only beside `preparing`.
+    @std.Json(omit_empty: true) pub waits_for: Option<freemix.protocol.InputWait> = .None
+    /// It plays, and later than at its start.
+    @std.Json(omit_empty: true) pub later: Option<freemix.protocol.InputLater> = .None
     /// `hdr_mapped` or `hdr_unmapped`, for an input that brings HDR into an 8-bit show, and why it is the second.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None
@@ -289,6 +293,8 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         without_sound: status.lifecycle.without_sound,
         link: status.lifecycle.link,
         other_version: status.lifecycle.other_version,
+        waits_for: status.lifecycle.waits_for,
+        later: status.lifecycle.later,
         look: status.look.clone(),
         shows: if status.shows is .Some(input) { .Some(input.value) } else { .None },
     }

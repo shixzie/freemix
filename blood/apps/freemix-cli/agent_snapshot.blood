@@ -64,9 +64,14 @@ priv struct AgentInputView {
     offline: bool
     offlineReason: Option<str>
     preparing: bool
+    /// It gets pictures and does not play: sound, pictures_8_of_10 or unknown.
+    waitsFor: Option<str>
+    /// It plays a network stream that has no sound.
     silent: bool
     /// Its picture is live, and the sound that it is set to have is not there.
     withoutSound: bool
+    /// It plays later than at its start: 133ms_after_2, or at_least_133ms_after_2 for some seconds after its pictures ran out, and how often its pictures ran out.
+    later: Option<str>
     /// Only of a live input from a capture node, once measured: from the node's program to the studio, without the
     /// camera's own time. The first may be off by half of the second.
     nodeDelayMs: Option<u32>
@@ -99,8 +104,9 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
         color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
         paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(), offlineReason,
-        preparing: row.lifecycle.preparing, silent: row.lifecycle.silent,
-        withoutSound: row.lifecycle.without_sound == .Some(true), frozen,
+        preparing: row.lifecycle.preparing, waitsFor: if row.lifecycle.waits_for is .Some(wait) { .Some(wait.token()) } else { .None },
+        silent: row.lifecycle.silent, withoutSound: row.lifecycle.without_sound == .Some(true),
+        later: if row.lifecycle.later is .Some(l) { .Some(l.token()) } else { .None }, frozen,
         nodeDelayMs: if link is .Some(l) { .Some(l.delay_ms) } else { .None }, roundTripMs: if link is .Some(l) { .Some(l.round_trip_ms) } else { .None },
         otherVersion: row.lifecycle.other_version == .Some(true),
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,

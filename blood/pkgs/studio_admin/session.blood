@@ -683,6 +683,8 @@ priv fn catalogue_differs(a: freemix.ui.StudioModel, b: freemix.ui.StudioModel) 
         old.without_sound = b.inputs[i].lifecycle.without_sound
         old.link = b.inputs[i].lifecycle.link
         old.other_version = b.inputs[i].lifecycle.other_version
+        old.waits_for = b.inputs[i].lifecycle.waits_for
+        old.later = b.inputs[i].lifecycle.later
         old.set_hdr(b.inputs[i].lifecycle.hdr_view())
         old.silent = b.inputs[i].lifecycle.silent
         if a.inputs[i].input != b.inputs[i].input || a.inputs[i].name != b.inputs[i].name ||

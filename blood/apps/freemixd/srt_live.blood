@@ -10,7 +10,7 @@ priv const SRT_BUFFER_FRAMES: u64 = 8
 priv const SRT_BURST_FRAMES: u64 = 16
 priv const SRT_ROOM_BYTES: u64 = 268_435_456
 /// Whole pictures held before a connection starts to play. Each time an input runs dry it holds
-/// this many more before it plays on, up to five eighths of its room.
+/// `RESERVE_STEP` more before it plays on, up to five eighths of its room, and fewer again after a long time without.
 priv const SRT_PRIME_FRAMES: u64 = 2
 priv const SRT_RATE: u64 = 48_000
 /// A full queue is not read for this long before ticks are dropped. What comes meanwhile waits in the child, most
@@ -54,6 +54,10 @@ pub struct SrtInputHealth {
     pub blind: bool = false
     /// It plays a stream that has no sound.
     pub silent: bool = false
+    /// Of one that waits and should have pictures: what for.
+    pub wait: Option<freemix.protocol.InputWait> = .None
+    /// Of one whose pictures play.
+    pub later: Option<freemix.protocol.InputLater> = .None
 }
 
 @derive(Eq, Show)
@@ -195,7 +199,7 @@ priv fn srt_flush(mut r: SrtReader) {
     r.skip_frames = 0
     r.blind = false
     r.primed = false
-    pace_renew(mut r.pace)
+    r.reserve = pace_renew(mut r.pace, r.reserve)
     r.frames_out = 0
     r.samples_out = 0
 }
@@ -309,8 +313,10 @@ priv fn srt_open(mut r: SrtReader) -> bool {
         r.pace.begun = true
         return true
     }
-    if srt_waiting(r) > SRT_BUFFER_FRAMES {
-        while srt_waiting(r) > SRT_BUFFER_FRAMES { srt_drop_tick(mut r) }
+    // Never fewer than it then waits for, or it would wait for ever.
+    let most = std.num.max<u64>(SRT_BUFFER_FRAMES, r.reserve)
+    if srt_waiting(r) > most {
+        while srt_waiting(r) > most { srt_drop_tick(mut r) }
         r.pace.opening.ran_over()
     }
     if r.pace.opening.passes(pace_fifth(r.plan.canvas.rate)) {
@@ -513,12 +519,13 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
         pace_dry(mut r.pace, srt_owed(r))
         if video && r.primed {
             r.primed = false
-            r.reserve = std.num.min<u64>(r.reserve + SRT_PRIME_FRAMES, r.room * 5 / 8)
+            r.reserve = pace_raise(mut r.pace, r.reserve, r.room * 5 / 8)
         }
         return .None
     }
     if video && !r.pace.begun && !srt_open(mut r) { return .None }
     r.primed = true
+    if video { pace_back(mut r.pace) }
     let tick = SrtTick {}
     let cut: Option<freemix.live_source.Cut> = if video { srt_give(mut r, samples) } else { .None }
     if srt_hears(r) { tick.sound = .Some(srt_take_sound(mut r, samples, cut)) }
@@ -542,6 +549,7 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
             duration_ns: (c.rate.pts_ns(r.frames_out) - pts).to_u64()
         })
         pace_note(mut r.pace, srt_waiting(r), r.reserve, c.rate, srt_owed(r))
+        r.reserve = pace_ease(mut r.pace, r.reserve, SRT_PRIME_FRAMES, c.rate)
     }
     .Some(tick)
 }
@@ -553,14 +561,19 @@ priv fn srt_fault_word(r: SrtReader) -> Option<str> {
 }
 
 priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
+    let waits = r.life.is_connected() && !r.primed
+    // Without the sound it was promised it plays from a full queue, whatever its reserve.
+    let deaf = r.plan.grant.audio && srt_waiting(r) == 0 && r.frames.len() + 1 >= r.room
     SrtInputHealth {
         state: r.life.state(), fault: srt_fault_word(r),
         generation: r.life.connections, retries: r.life.retries, connected_ms: r.life.connected_ms(now_ms),
         pictures: r.pictures, samples: r.sound_bytes / srt_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.frames.len(),
         pace: pace_view(r.pace),
         media_bytes: r.stats.media_bytes, bitrate_kbps: r.stats.bitrate_kbps, damaged: r.stats.damaged, latency_ms: r.plan.link.latency_ms,
-        waits: r.life.is_connected() && !r.primed, blind: r.blind,
+        waits, blind: r.blind,
         silent: r.life.is_connected() && r.primed && r.silent,
+        wait: if waits && r.plan.grant.video && !r.blind { .Some(queue_wait(r.frames.len(), srt_waiting(r), r.reserve)) } else { .None },
+        later: if r.life.is_connected() && r.primed && r.plan.grant.video && !r.blind && !deaf { pace_later(r.pace, r.reserve, SRT_PRIME_FRAMES, r.plan.canvas.rate) } else { .None },
     }
 }
 

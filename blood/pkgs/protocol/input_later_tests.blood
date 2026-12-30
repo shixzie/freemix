@@ -1,0 +1,30 @@
+namespace freemix.protocol
+
+test "input availability: an input that plays later than at its start says by how much, and only while it plays" {
+    let later = InputLater { ms: 133, spells: 2 }
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    assert !encode_server_line(.InputAvailability(sample.clone()))?.contains("later")
+    sample.later = [InputLaterStatus { input: id1(), later }]
+    assert decode_server_line(encode_server_line(.InputAvailability(sample.clone()))?)? == .InputAvailability(sample.clone())
+    let state = InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    sample.apply_row(id1(), mut state)
+    assert state.later == .Some(later) && later.token() == "133ms_after_2"
+    assert !std.json.encode(later).contains("least")
+    let least = InputLater { least: .Some(true), ..later }
+    assert std.json.decode<InputLater>(std.json.encode(least))? == least && least.token() == "at_least_133ms_after_2"
+    InputAvailabilityMessage { later: [], ..sample.clone() }.apply_row(id1(), mut state)
+    assert state.later is .None
+    let twice = InputAvailabilityMessage { later: [sample.later[0], sample.later[0]], ..sample.clone() }
+    assert (try twice.validate()).is_err()
+    let none = InputAvailabilityMessage { later: [InputLaterStatus { input: id1(), later: InputLater { ms: 0, spells: 2 } }], ..sample.clone() }
+    assert (try none.validate()).is_err()
+    let away = InputAvailabilityMessage { issues: [InputIssue { input: id1(), reason: .None }], ..sample.clone() }
+    assert (try away.validate()).is_err()
+    let row = catalogue_row(3)
+    row.row.lifecycle.later = .Some(later)
+    validate_catalogue([row.row.clone()], [])?
+    // Only the media side says so, never an edit.
+    assert (try InputChange.Added { rows: [row], refused: [] }.validate()).is_err()
+    row.row.lifecycle.preparing = true
+    assert (try validate_catalogue([row.row.clone()], [])).is_err()
+}

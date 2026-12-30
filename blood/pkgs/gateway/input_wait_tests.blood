@@ -1,0 +1,43 @@
+namespace freemix.gateway
+
+test "input wait: the web page of inputs says in both languages why an input with pictures does not play" {
+    let lifecycle = freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None, preparing: true }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 1 }, name: "Stage", lifecycle }
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    for (wait, en, spanish) in [(freemix.protocol.InputWait.Sound, "waits for their sound", "espera su sonido"),
+        (.Pictures { need: 10, have: 8 }, "waits for 10 and has 8", "espera 10 y tiene 8"), (.Unknown, "does not play", "no se reproduce")] {
+        for es in [false, true] {
+            let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+            let words = if es { spanish } else { en }
+            row.lifecycle.waits_for = .None
+            state.inputs = [freemix.api.api_input_view(row)]
+            assert !inputs(ctx, state, "", false, false, []).contains(words) && !std.json.encode(state).contains("waits_for")
+            row.lifecycle.waits_for = .Some(wait)
+            state.inputs = [freemix.api.api_input_view(row)]
+            assert inputs(ctx, state, "", false, false, []).contains(words)
+        }
+    }
+}
+
+test "input wait: the web page of inputs says in both languages how much later an input plays than at its start" {
+    let lifecycle = freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 1 }, name: "Stage", lifecycle }
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    for (spells, en, spanish) in [(1u32, "Plays about 133 ms later than at its start, after one dry spell", "Se reproduce unos 133 ms más tarde que al principio, tras una interrupción"),
+        (3, "Plays about 133 ms later than at its start, after 3 dry spells", "Se reproduce unos 133 ms más tarde que al principio, tras 3 interrupciones")] {
+        for es in [false, true] {
+            let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+            row.lifecycle.later = .None
+            state.inputs = [freemix.api.api_input_view(row)]
+            assert !inputs(ctx, state, "", false, false, []).contains("133 ms") && !std.json.encode(state).contains("later")
+            row.lifecycle.later = .Some(freemix.protocol.InputLater { ms: 133, spells })
+            state.inputs = [freemix.api.api_input_view(row)]
+            assert inputs(ctx, state, "", false, false, []).contains(if es { spanish } else { en })
+            row.lifecycle.later = .Some(freemix.protocol.InputLater { ms: 133, spells, least: .Some(true) })
+            state.inputs = [freemix.api.api_input_view(row)]
+            assert inputs(ctx, state, "", false, false, []).contains(if es { spanish.replace("unos", "al menos") } else { en.replace("about", "at least") })
+        }
+    }
+}

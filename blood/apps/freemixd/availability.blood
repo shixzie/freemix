@@ -32,6 +32,7 @@ priv fn network_reason(error: freemix.live_source.SourceError) -> freemix.protoc
 /// either wins over buffering, with only one record per catalogue row.
 priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputIssue> {
     let pending = false
+    let wait: Option<freemix.protocol.InputWait> = .None
     let input = freemix.protocol.WireInputId { value: id }
     for feed in feeds {
         if feed.input != id || feed.state == "closed" { continue }
@@ -40,8 +41,9 @@ priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.Inp
             return .Some(freemix.protocol.InputIssue { input, reason: .Some(reason) })
         }
         if feed.state == "buffering" || feed.state == "preparing" { pending = true }
+        if feed.waits_for.is_some() { wait = feed.waits_for }
     }
-    if pending { return .Some(freemix.protocol.InputIssue { input, reason: .None }) }
+    if pending { return .Some(freemix.protocol.InputIssue { input, reason: .None, waits_for: wait }) }
     .None
 }
 
@@ -68,6 +70,12 @@ priv fn input_link(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.Inpu
     .None
 }
 
+/// Of one that plays: a second source of the same row, such as its sound, has no delay of its own to tell.
+priv fn input_later(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputLater> {
+    for f in feeds { if f.input == id && f.state == "playing" && f.later.is_some() { return f.later } }
+    .None
+}
+
 priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
@@ -81,6 +89,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let soundless: Vec<freemix.protocol.WireInputId> = []
     let links: Vec<freemix.protocol.InputLinkStatus> = []
     let other_version: Vec<freemix.protocol.WireInputId> = []
+    let later: Vec<freemix.protocol.InputLaterStatus> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         let input = freemix.protocol.WireInputId { value: row.id.value }
@@ -91,6 +100,10 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
             if input_silent(status.inputs, row.id.value) { silent.push(input) }
             else if input_without_sound(status.inputs, row.id.value) { soundless.push(input) }
             if input_link(status.inputs, row.id.value) is .Some(link) { links.push(freemix.protocol.InputLinkStatus { input, link }) }
+            if input_later(status.inputs, row.id.value) is .Some(more) {
+                later.push(freemix.protocol.InputLaterStatus { input, later: more })
+            }
+        }
         }
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
@@ -101,6 +114,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         silent: move silent,
         without_sound: move soundless,
         links: move links, other_version: move other_version,
+        later: move later,
     }))
 }
 
@@ -128,9 +142,8 @@ priv fn follow_source(mut status: FeedStatus, feeds: [FeedStatus], source: u64) 
         if feed.input != source { continue }
         if !found { status.state = feed.state.clone() }
         if feed.without_sound == .Some(true) { status.without_sound = .Some(true) }
+        if feed.later.is_some() { status.later = feed.later }
         if status.hdr.is_none() { status.hdr = feed.hdr }
-        if status.link.is_none() { status.link = feed.link }
-        if feed.other_version == .Some(true) { status.other_version = .Some(true) }
         if status.link.is_none() { status.link = feed.link }
         if feed.other_version == .Some(true) { status.other_version = .Some(true) }
         found = true
@@ -139,6 +152,7 @@ priv fn follow_source(mut status: FeedStatus, feeds: [FeedStatus], source: u64) 
     if input_issue(feeds, source) is .Some(issue) {
         status.offline = issue.reason
         status.state = if issue.reason.is_some() { "failed" } else { "buffering" }
+        status.waits_for = issue.waits_for
     } else if input_silent(feeds, source) { status.sound_fault = .Some(NO_SOUND_FAULT.clone()) }
     true
 }

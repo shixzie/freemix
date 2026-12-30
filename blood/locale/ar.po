@@ -3633,6 +3633,34 @@ msgctxt "web.d2ec8436d445"
 msgid "No sound in the stream"
 msgstr "لا يوجد صوت في البث"
 
+msgctxt "web.2ea399b84ec1"
+msgid "Pictures arrive, but it waits for their sound."
+msgstr "تصل الصور، لكن المدخل ينتظر صوتها."
+
+msgctxt "web.5f3da2199bbc"
+msgid "Pictures arrive, but it waits for {need} and has {have}."
+msgstr "تصل الصور، لكن المدخل ينتظر {need} ولديه {have}."
+
+msgctxt "web.ff3f7cd731aa"
+msgid "Pictures arrive, but it does not play."
+msgstr "تصل الصور، لكن المدخل لا يعمل."
+
+msgctxt "web.f3659470c7ec"
+msgid "Plays at least {ms} ms later than at its start, after one dry spell"
+msgstr "يعمل متأخرًا {ms} مللي ثانية على الأقل عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "web.5dfc455358ab"
+msgid "Plays at least {ms} ms later than at its start, after {n} dry spells"
+msgstr "يعمل متأخرًا {ms} مللي ثانية على الأقل عمّا كان عند بدايته، وعدد الانقطاعات {n}"
+
+msgctxt "web.fea60029f95c"
+msgid "Plays about {ms} ms later than at its start, after one dry spell"
+msgstr "يعمل متأخرًا نحو {ms} مللي ثانية عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "web.24a9cc352e61"
+msgid "Plays about {ms} ms later than at its start, after {n} dry spells"
+msgstr "يعمل متأخرًا نحو {ms} مللي ثانية عمّا كان عند بدايته، وعدد الانقطاعات {n}"
+
 msgctxt "web.5fdf30ead9ce"
 msgid "Live without its sound"
 msgstr "مباشر بلا صوته"
@@ -26452,6 +26480,34 @@ msgstr "مغلق"
 msgctxt "studio.cf1aa6cc5951"
 msgid "Preparing"
 msgstr "جارٍ التحضير"
+
+msgctxt "studio.e921b42bcdda"
+msgid "pictures arrive, but it waits for their sound"
+msgstr "تصل الصور، لكن المدخل ينتظر صوتها"
+
+msgctxt "studio.5bdf29397ebc"
+msgid "pictures arrive, but it waits for {need} and has {have}"
+msgstr "تصل الصور، لكن المدخل ينتظر {need} ولديه {have}"
+
+msgctxt "studio.a9e764290a2d"
+msgid "pictures arrive, but it does not play"
+msgstr "تصل الصور، لكن المدخل لا يعمل"
+
+msgctxt "studio.026ba76fc23d"
+msgid "at least {ms} ms later than at its start, after one dry spell"
+msgstr "متأخر {ms} مللي ثانية على الأقل عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "studio.5eec57d91327"
+msgid "at least {ms} ms later than at its start, after {n} dry spells"
+msgstr "متأخر {ms} مللي ثانية على الأقل عمّا كان عند بدايته، وعدد الانقطاعات {n}"
+
+msgctxt "studio.988ff51ddf54"
+msgid "about {ms} ms later than at its start, after one dry spell"
+msgstr "متأخر نحو {ms} مللي ثانية عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "studio.181f30e1abc9"
+msgid "about {ms} ms later than at its start, after {n} dry spells"
+msgstr "متأخر نحو {ms} مللي ثانية عمّا كان عند بدايته، وعدد الانقطاعات {n}"
 
 msgctxt "studio.6336f7882e6d"
 msgid "LIVE WITHOUT ITS SOUND"

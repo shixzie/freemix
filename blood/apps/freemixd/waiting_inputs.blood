@@ -1,0 +1,121 @@
+namespace freemixd_main
+
+// An input that is connected, gets pictures and does not play. For a moment every start looks like that; when it lasts, something
+// that the input waits for does not come, and nobody can see that from "buffering". So its row and the log then say it, once for
+// each connection, with what it waits for as far as its reader knows. For SRT, the RTMP listener and every network address.
+
+/// Longer than any start that ends well: sound and pictures wait up to five seconds for one another.
+priv const WAIT_TOLD_MS: u64 = 8_000
+/// Without a picture for so long none arrive any more, and "buffering" is true.
+priv const WAIT_QUIET_MS: u64 = 2_000
+
+/// One input that has not played this tick.
+@derive(Copy)
+priv struct WaitLook {
+    input: u64
+    /// A new connection or decoder is another wait.
+    run: (u64, u64)
+    held: u64
+    /// Pictures that wait or were dropped, which only rises while none is shown.
+    came: u64
+    wait: freemix.protocol.InputWait
+}
+
+@derive(Copy)
+priv struct WaitSeen {
+    look: WaitLook
+    since_ms: u64
+    first: u64
+    moved_ms: u64
+    /// The log has it.
+    told: bool = false
+    /// What the row says, while pictures come.
+    says: Option<freemix.protocol.InputWait> = .None
+}
+
+/// What a queue of pictures waits for: `held` came, `waiting` of them have their sound, and it starts with `need`.
+priv fn queue_wait(held: u64, waiting: u64, need: u64) -> freemix.protocol.InputWait {
+    if waiting < held && (waiting == 0 || held >= need) { return .Sound }
+    if waiting < need { return .Pictures { need: need.to_u32(), have: waiting.to_u32() } }
+    .Unknown
+}
+
+priv fn srt_wait_look(input: u64, h: SrtInputHealth) -> Option<WaitLook> {
+    let .Some(wait) = h.wait else { return .None }
+    .Some(WaitLook { input, run: (h.generation, 0), held: h.buffered, came: h.buffered + h.dropped, wait })
+}
+
+priv fn waiting_inputs(live: MediaState) -> Vec<WaitLook> {
+    let out: Vec<WaitLook> = []
+    for feed in live.feeds {
+        let s = feed.status
+        if feed.closed || !feed.video || s.kind != "network" || s.state != "buffering" { continue }
+        out.push(WaitLook { input: feed.id.value, run: (s.generation, s.reconnects), held: s.buffered, came: s.buffered + s.dropped,
+            wait: if feed.lacks_sound { .Sound } else { .Unknown } })
+    }
+    for feed in live.srt.feeds {
+        if srt_wait_look(feed.id.value, feed.health) is .Some(look) { out.push(look) }
+    }
+    for feed in live.publishers.feeds {
+        let h = feed.health
+        if h.wait is .Some(wait) {
+            out.push(WaitLook { input: feed.plan.grant.input, run: (h.generation, h.decoders), held: h.buffered, came: h.buffered + h.dropped, wait })
+        }
+    }
+    out
+}
+
+/// Once per show frame. Answers the inputs of which it is said now for the first time.
+priv fn follow_waits(mut seen: Vec<WaitSeen>, now: [WaitLook], now_ms: u64) -> Vec<(u64, freemix.protocol.InputWait)> {
+    let next: Vec<WaitSeen> = []
+    let said: Vec<(u64, freemix.protocol.InputWait)> = []
+    for look in now {
+        let row = WaitSeen { look, since_ms: now_ms, first: look.came, moved_ms: now_ms }
+        for old in seen {
+            if old.look.input != look.input || old.look.run != look.run { continue }
+            row = old
+            if look.came != old.look.came {
+                // After a silence the wait begins again: a sender that comes back needs a moment, however long it was away.
+                if now_ms.saturating_sub(old.moved_ms) >= WAIT_QUIET_MS {
+                    row.since_ms = now_ms
+                    row.first = old.look.came
+                }
+                row.moved_ms = now_ms
+            }
+            row.look = look
+        }
+        let lasts = now_ms.saturating_sub(row.since_ms) >= WAIT_TOLD_MS && now_ms.saturating_sub(row.moved_ms) < WAIT_QUIET_MS
+        if !lasts || look.came <= row.first { row.says = .None }
+        else if row.says is .None && look.held > 0 {
+            row.says = .Some(look.wait)
+            if !row.told { said.push((look.input, look.wait)) }
+            row.told = true
+        }
+        next.push(row)
+    }
+    seen = move next
+    said
+}
+
+priv fn wait_line(input: u64, wait: freemix.protocol.InputWait) -> str {
+    let what = match wait {
+        .Sound => "it waits for their sound",
+        .Pictures { need, have } => "it waits for ${need} pictures and has ${have}",
+        .Unknown => "what it waits for is not known",
+    }
+    "freemixd: input ${input} gets pictures but has not played for ${WAIT_TOLD_MS / 1_000} seconds: ${what}"
+}
+
+priv fn watch_waits(mut live: MediaState, now_ms: u64) needs { std.sys.Stdio } {
+    let now = waiting_inputs(live)
+    if now.is_empty() && live.waits.is_empty() { return }
+    for (input, wait) in follow_waits(mut live.waits, now, now_ms) { std.sys.Stdio.eprintln(wait_line(input, wait)) }
+}
+
+/// Before the aliases follow their sources.
+priv fn tell_waits(waits: [WaitSeen], mut inputs: Vec<FeedStatus>) {
+    for seen in waits {
+        if seen.says is .None { continue }
+        for row in mut inputs { if row.input == seen.look.input && row.state == "buffering" { row.waits_for = seen.says } }
+    }
+}

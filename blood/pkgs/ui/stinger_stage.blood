@@ -18,6 +18,27 @@ pub fn input_offline_text(reason: str) -> GuideText {
     }
 }
 
+/// Of an input that gets pictures and does not play.
+pub fn input_wait_text(wait: freemix.protocol.InputWait) -> GuideText {
+    match wait {
+        .Sound => guide_text("pictures arrive, but it waits for their sound", "llegan imágenes, pero espera su sonido"),
+        .Pictures { need, have } => guide_text("pictures arrive, but it waits for ${need} and has ${have}", "llegan imágenes, pero espera ${need} y tiene ${have}"),
+        .Unknown => guide_text("pictures arrive, but it does not play", "llegan imágenes, pero no se reproduce"),
+    }
+}
+
+/// Of an input that plays later than at its start.
+pub fn input_later_text(later: freemix.protocol.InputLater) -> GuideText {
+    let ms = later.ms
+    let n = later.spells
+    if later.least == .Some(true) {
+        return if n == 1 { guide_text("at least ${ms} ms later than at its start, after one dry spell", "al menos ${ms} ms más tarde que al principio, tras una interrupción") }
+            else { guide_text("at least ${ms} ms later than at its start, after ${n} dry spells", "al menos ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
+    }
+    if n == 1 { guide_text("about ${ms} ms later than at its start, after one dry spell", "unos ${ms} ms más tarde que al principio, tras una interrupción") }
+    else { guide_text("about ${ms} ms later than at its start, after ${n} dry spells", "unos ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
+}
+
 /// The state of a slot as a list shows it.
 pub fn stinger_stage_text(row: freemix.protocol.StingerStatus) -> GuideText {
     match row.stage() {

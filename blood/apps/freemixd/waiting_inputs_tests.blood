@@ -1,0 +1,131 @@
+namespace freemixd_main
+
+priv fn wait_look(came: u64, run: (u64, u64) = (1, 0)) -> WaitLook { WaitLook { input: 3, run, held: 8, came, wait: .Pictures { need: 10, have: 8 } } }
+
+/// `seconds` seconds of 30 ticks from `from` on, with `pictures` pictures in each: how often it was said.
+priv fn wait_said(mut seen: Vec<WaitSeen>, from: u64, seconds: u64, pictures: u64, run: (u64, u64) = (1, 0)) -> u64 {
+    let said = 0u64
+    for t in from * 30..(from + seconds) * 30 { said += follow_waits(mut seen, [wait_look(8 + t * pictures / 30, run)], t * 1_000 / 30).len() }
+    said
+}
+
+test "waiting inputs: one that gets pictures and does not play is told once for each connection, after eight seconds" {
+    let seen: Vec<WaitSeen> = []
+    assert wait_said(mut seen, 0, 7, 30) == 0 && wait_said(mut seen, 7, 60, 30) == 1
+    assert seen.len() == 1 && seen[0].told && seen[0].says == .Some(.Pictures { need: 10, have: 8 })
+    // It played, and then waits again: that is another wait.
+    assert follow_waits(mut seen, [], 70_000).is_empty() && seen.is_empty()
+    assert wait_said(mut seen, 71, 60, 30) == 1
+    // So is a new connection or decoder, which gets its own eight seconds.
+    assert wait_said(mut seen, 131, 7, 30, (1, 1)) == 0 && !seen[0].told && wait_said(mut seen, 138, 10, 30, (1, 1)) == 1
+    // One picture a second is a stream too. Without pictures "buffering" is the truth.
+    let slow: Vec<WaitSeen> = []
+    assert wait_said(mut slow, 0, 20, 1) == 1
+    let still: Vec<WaitSeen> = []
+    assert wait_said(mut still, 0, 60, 0) == 0
+    let gone: Vec<WaitSeen> = []
+    assert wait_said(mut gone, 0, 3, 30) == 0
+    for t in 90..600u64 { assert follow_waits(mut gone, [wait_look(98)], t * 1_000 / 30).is_empty() }
+}
+
+test "waiting inputs: a sender that comes back after a silence is not told for the time it was away" {
+    let seen: Vec<WaitSeen> = []
+    // Three seconds of pictures, and nine of nothing.
+    for t in 0..90u64 { assert follow_waits(mut seen, [wait_look(8 + t)], t * 1_000 / 30).is_empty() }
+    for t in 90..360u64 { assert follow_waits(mut seen, [wait_look(97)], t * 1_000 / 30).is_empty() }
+    // It plays within that, as a rule. If it does not, it is told after eight seconds of its own.
+    for t in 360..600u64 { assert follow_waits(mut seen, [wait_look(97 + t - 359)], t * 1_000 / 30).is_empty() }
+    assert follow_waits(mut seen, [wait_look(338)], 20_000).len() == 1 && seen[0].says.is_some()
+    // The row says it only while pictures come, and again when they came again for so long; the log once.
+    for t in 601..700u64 { assert follow_waits(mut seen, [wait_look(338)], t * 1_000 / 30).is_empty() }
+    assert seen[0].says is .None
+    for t in 700..941u64 { assert follow_waits(mut seen, [wait_look(338 + t - 699)], t * 1_000 / 30).is_empty() }
+    assert seen[0].says.is_some() && seen[0].told
+}
+
+test "waiting inputs: the words name what is missing" {
+    assert queue_wait(8, 8, 10) == .Pictures { need: 10, have: 8 } && queue_wait(8, 0, 2) == .Sound && queue_wait(12, 3, 10) == .Sound
+    assert queue_wait(4, 3, 10) == .Pictures { need: 10, have: 3 } && queue_wait(8, 8, 8) == .Unknown
+    assert wait_line(3, .Pictures { need: 10, have: 8 }) == "freemixd: input 3 gets pictures but has not played for 8 seconds: it waits for 10 pictures and has 8"
+    assert wait_line(3, .Sound).ends_with("it waits for their sound") && wait_line(3, .Unknown).ends_with("is not known")
+}
+
+test "waiting inputs: SRT, RTMP and other network inputs say it in the media status, the snapshot and their aliases" {
+    let live = new_media()
+    live.native = true
+    live.feeds = [dgd_feed(1, true, 0), dgd_feed(2, true, 0)].to_vec()
+    live.feeds[0].lacks_sound = true
+    live.srt.feeds.push(SrtFeed { id: freemix.types.InputId { value: 3 }, owner: 1, channels: 2,
+        health: SrtInputHealth { state: "connected", generation: 4, waits: true, buffered: 8, wait: .Some(.Pictures { need: 10, have: 8 }) } })
+    live.publishers.feeds.push(RtmpPublishFeed { plan: reserve_rtmp(true)?.plan.clone(),
+        health: RtmpPublishHealth { state: "starting", generation: 1, decoders: 1, buffered: 9, wait: .Some(.Sound) } })
+    let rtmp = live.publishers.feeds[0].plan.grant.input
+    live.srt.feeds[0].id = freemix.types.InputId { value: 40 }
+    live.roster.aliases = [AliasBinding { input: freemix.types.InputId { value: 50 }, source: .Some(freemix.types.InputId { value: 40 }) }].to_vec()
+    provide { std.sys.Stdio.Capture } {
+        for t in 0..300u64 {
+            // Input 2 has no pictures either way.
+            live.feeds[0].status.dropped += 1
+            live.srt.feeds[0].health.dropped += 1
+            live.publishers.feeds[0].health.dropped += 1
+            watch_waits(mut live, t * 1_000 / 30)
+        }
+        // Three lines, and the alias is not a fourth.
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.split("\n").len() == 4 && text.contains("freemixd: input 40 gets pictures but has not played for 8 seconds: it waits for 10 pictures and has 8\n")
+        assert text.contains("input 1 gets pictures") && text.contains("input ${rtmp} gets pictures") && !text.contains("input 2 ")
+    }
+    let status = describe_media(live)
+    let want: Vec<(u64, Option<freemix.protocol.InputWait>)> = [(1, .Some(.Sound)), (2, .None), (40, .Some(.Pictures { need: 10, have: 8 })), (rtmp, .Some(.Sound)), (50, .Some(.Pictures { need: 10, have: 8 }))]
+    for (id, wait) in want {
+        let .Some(i) = (status.inputs.find_index { r => r.input == id }) else { assert false; return }
+        std.test.assert_msg(status.inputs[i].waits_for == wait && status.inputs[i].state == "buffering", "input ${id}")
+        assert input_issue(status.inputs, id) == .Some(freemix.protocol.InputIssue { input: freemix.protocol.WireInputId { value: id }, reason: .None, waits_for: wait })
+        assert std.json.encode(status.inputs[i]).contains("waits_for") == wait.is_some()
+    }
+    // Once it plays nothing is left of it.
+    live.srt.feeds[0].health.wait = .None
+    live.srt.feeds[0].health.waits = false
+    provide { std.sys.Stdio.Capture } { watch_waits(mut live, 10_100) }
+    assert describe_media(live).inputs.all { r => r.input != 40 || (r.state == "playing" && r.waits_for is .None) }
+}
+
+test "waiting inputs: an SRT queue names its sound while that is missing, and then the pictures that it still needs" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard } {
+        let r = reserve_srt(SRT_BURST_FRAMES, true)?
+        let dead: Vec<u64> = []
+        r.reserve = 10
+        srt_pump(mut r, mut dead, 1, 0)
+        assert srt_health(r, 0).wait is .None
+        for _ in 0..4 { SrtStage.give(1, srt_pixels(1), []) }
+        srt_pump(mut r, mut dead, 1, 33)
+        assert srt_health(r, 33).wait == .Some(.Sound)
+        SrtStage.give(1, [], srt_tone(6_400, 0.5))
+        srt_pump(mut r, mut dead, 1, 66)
+        assert srt_health(r, 66).wait == .Some(.Pictures { need: 10, have: 4 })
+        assert reserve_srt_play(mut r, mut dead, 3, 60, true) >= 30 && srt_health(r, 2_100).wait is .None
+    } }
+}
+
+test "waiting inputs: an SRT stream whose pictures stay as far behind its sound as sound can wait is told, though it does not start" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard } {
+        let r = reserve_srt(SRT_BURST_FRAMES, true)?
+        let dead: Vec<u64> = []
+        r.reserve = 10
+        let seen: Vec<WaitSeen> = []
+        let said: Vec<(u64, freemix.protocol.InputWait)> = []
+        let shown = 0u64
+        for t in 0..600u64 {
+            // 160 ticks behind. Sound for 166 may wait, so six pictures do, and never ten.
+            if r.child is .Some(id) { SrtStage.give(id, if t >= 161 { srt_pixels(1) } else { [] }, srt_tone(1_600, 0.5)) }
+            srt_pump(mut r, mut dead, 1, t * RESERVE_TICK_MS)
+            if srt_take(mut r, 1_600) is .Some(_) { shown += 1 }
+            let looks: Vec<WaitLook> = []
+            if srt_wait_look(3, srt_health(r, t * RESERVE_TICK_MS)) is .Some(look) { looks.push(look) }
+            for one in follow_waits(mut seen, looks, t * RESERVE_TICK_MS) { said.push(one) }
+        }
+        assert shown == 0 && !r.blind && said.len() == 1
+        let .Pictures { need, have } = said[0].1 else { assert false; return }
+        assert need == 10 && have > 0 && have < 10
+    } }
+}

@@ -339,6 +339,8 @@ pub fn studio_apply_api_status(
                 without_sound: view.without_sound,
                 link: view.link,
                 other_version: view.other_version,
+                waits_for: view.waits_for,
+                later: view.later,
             },
         })
     }

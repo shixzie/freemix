@@ -11,6 +11,11 @@ priv const PACE_WINDOW_S: u64 = 5
 /// takes its pictures with it when they come.
 priv const LISTENER_SOUND_S: u64 = 5
 
+/// Pictures more that a start waits for after a dry spell, and time shown without one after which it is as many fewer again.
+/// Shorter, and a network that stalls every few minutes repeats pictures each time; longer, and one bad minute delays a show.
+priv const RESERVE_STEP: u64 = 2
+priv const RESERVE_EASE_S: u64 = 600
+
 /// The fault of an input that plays its sound although the pictures it was promised do not come.
 priv const NO_PICTURES: str = "no_pictures"
 
@@ -35,10 +40,60 @@ priv struct ListenerPace {
     step: u64 = 0
     lost: u64 = 0
     most: u64 = 0
+    /// Pictures shown since the last dry spell, in all connections.
+    calm: u64 = 0
+    /// Dry spells since the reserve was last at rest.
+    spells: u64 = 0
+    /// Looks at the queue until it is known again what it holds too much. The first after a dry spell still sees the empty queue.
+    unsure: u64 = 0
+    /// The queue ran dry and has not played since: the reserve before that.
+    before: Option<u64> = .None
 }
 
-/// A new connection. What was counted stays.
-priv fn pace_renew(mut p: ListenerPace) { p = ListenerPace { lost: p.lost, most: p.most } }
+/// A new connection. What was counted and learned stays, and answers the reserve. A queue that ran dry because the last one ended
+/// has learned nothing.
+priv fn pace_renew(mut p: ListenerPace, reserve: u64) -> u64 {
+    let kept = p.before ?? reserve
+    p = ListenerPace { lost: p.lost, most: p.most, calm: p.calm, spells: p.spells }
+    kept
+}
+
+/// The reserve after a dry spell. It counts once the queue plays again (`pace_back`).
+priv fn pace_raise(mut p: ListenerPace, reserve: u64, top: u64) -> u64 {
+    p.before = .Some(reserve)
+    std.num.min<u64>(reserve + RESERVE_STEP, top)
+}
+
+/// Pictures are shown.
+priv fn pace_back(mut p: ListenerPace) {
+    if p.before.take() is .None { return }
+    p.calm = 0
+    p.spells += 1
+}
+
+/// About how much later a queue that plays is than at its first start: what it waits for, and what came at once after a stall and
+/// is still to give back. Somebody may mix a sound against it, so for the five to ten seconds until that is known only the least is
+/// said: it did wait for the whole reserve.
+priv fn pace_later(p: ListenerPace, reserve: u64, first: u64, rate: freemix.types.FrameRate) -> Option<freemix.protocol.InputLater> {
+    if reserve <= first || rate.num == 0 { return .None }
+    let known = p.unsure == 0
+    let more = reserve - first + if known { p.give.debt } else { 0 }
+    .Some(freemix.protocol.InputLater {
+        ms: (more * 1_000 * rate.den / rate.num).to_u32(), spells: std.num.clamp<u64>(p.spells, 1, 1_000_000).to_u32()
+        least: if known { .None } else { .Some(true) }
+    })
+}
+
+/// The reserve after each picture shown, never under `first`. `pace_note` then finds what the queue holds beyond it, and gives
+/// that back.
+priv fn pace_ease(mut p: ListenerPace, reserve: u64, first: u64, rate: freemix.types.FrameRate) -> u64 {
+    p.calm += 1
+    if p.calm * rate.den < RESERVE_EASE_S * rate.num { return reserve }
+    p.calm = 0
+    if reserve > first + RESERVE_STEP { return reserve - RESERVE_STEP }
+    p.spells = 0
+    first
+}
 
 priv fn pace_view(p: ListenerPace) -> PaceView { PaceView { lost: p.lost, most: p.most, giving: p.give.debt } }
 
@@ -53,6 +108,7 @@ priv fn pace_lose(mut p: ListenerPace, n: u64 = 1) {
 /// The queue ran dry: whatever waits is needed.
 priv fn pace_dry(mut p: ListenerPace, owed: u64) {
     p.least = 0
+    if p.begun { p.unsure = 2 }
     p.give.debt = owed
 }
 
@@ -65,6 +121,7 @@ priv fn pace_note(mut p: ListenerPace, waiting: u64, margin: u64, rate: freemix.
     p.give.debt = std.num.max<u64>(p.least.saturating_sub(margin), owed)
     p.ticks = 0
     p.least = std.u64.MAX
+    p.unsure = p.unsure.saturating_sub(1)
 }
 
 /// Decoder threads. Decoding by pictures side by side holds back one for each thread but the first, and FFmpeg takes a thread

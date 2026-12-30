@@ -244,3 +244,19 @@ test "url transports: a playlist waits for its reader, so nothing of it is lost"
         freemix.process.Processes.abort(server)?
     } } }
 }
+
+test "url transports: a stream whose pictures wait for sound that never comes says so" {
+    let s = burst_source(true)
+    s.burst.begun = false
+    s.burst.spare = 0
+    assert !status_of(s).lacks_sound
+    for n in 0..20u64 {
+        s.frames.push(Vec.zeroed_u8(frame_bytes(s.spec)))
+        while s.frames.len() > run_places(s) && !widen(mut s) { drop_tick(mut s) }
+        assert status_of(s).lacks_sound && (n < 10 || status_of(s).dropped > 0)
+    }
+    s.sound = Vec.zeroed_u8(48_000 * 8)
+    assert !status_of(s).lacks_sound
+    s.spec.audio = false
+    assert !status_of(s).lacks_sound
+}

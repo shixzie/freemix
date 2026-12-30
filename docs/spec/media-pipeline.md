@@ -321,6 +321,24 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   input is `failed` about 33 seconds after the loss instead of about 9. An RTP stream without sound
   whose key frames are more than ten seconds apart may be given up before its first picture; give it
   a longer `timeout_ms`.
+- **A network input that gets pictures and does not play says what it waits for.** After eight
+  seconds of `buffering` during which pictures kept arriving, its row, `waits_for` in
+  `/api/media/status` and one line in the log for each connection name it: the sound, or how many
+  pictures it needs at once and how many it had then. A URL input can name only the sound. An
+  input without pictures says nothing more than `buffering`.
+- **What an SRT or RTMP input learns from a stall.** Each time its queue runs dry and plays
+  again it waits for two pictures more, up to ten for SRT and half a second for RTMP. After ten
+  minutes of pictures without another it asks for two fewer, down to what it began with, and the
+  delay is given back a picture at a time with the pitch of the sound kept. A new connection keeps
+  what was learned; the end of a connection teaches nothing. While it holds more than at its
+  start its row says "about N ms later than at its start, after M dry spells", as does `later` in
+  `/api/media/status`. N is what it now waits for and what came at once after the stall and is
+  still to give back, which takes three seconds and more for each picture. Until the queue was
+  judged again, five to ten seconds after the stall, the row says "at least N ms", N being what it
+  waits for alone, and `later` has `least`. "About N" is too small by up to
+  the group less one picture if pictures arrive several at a time, and by two pictures for up to
+  five seconds after the input asks for fewer. An SRT input that is to have sound and gets none
+  always plays from a full queue: it is not later, and says nothing.
 - **What the `media_bytes` of an SRT input count.** The compressed picture, or the sound if
   only that is taken, as it came out of the connection. Of a damaged stream they are what
   arrived: damaged packets count, without the part they lost. FFmpeg counts them by a copy

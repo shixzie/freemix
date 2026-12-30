@@ -9,6 +9,8 @@ WORK, INPUT = os.environ["FM_WORK"], 101
 RETURNS, HOLD = int(os.environ.get("RTMP_RETURNS", "5")), float(os.environ.get("RTMP_HOLD_S", "7"))
 KEY, WRONG = secrets.token_hex(20), secrets.token_hex(20)
 BACK, LOST = 10.0, 3.0  # Seconds until a publisher is on Program again, and until its last picture has left it.
+PAUSES, PAUSE = 3, 0.7  # Each empties the daemon's queue once, which then asks for two pictures more.
+SLOWER = 0.1  # Seconds beyond those pictures that the next connection may be later on Program. A guess until a run has shown the spread.
 APART = 1 / rx.FPS + 0.01  # Seconds between a picture and its sound: one picture, and the step in which the tone is read.
 HURRY = ["-max_interleave_delta", "500000"]  # Else FFmpeg keeps the sound of a stream without pictures back for 10 s.
 SILENT = 0.03  # The share of a connection that may be without a tone, once it is on Program.
@@ -82,7 +84,7 @@ class Show:
         with open(os.open(grant, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
             json.dump({"version": 1, "port": self.port, "publishers": [{"input": INPUT, "app": "live", "key_sha256": hashlib.sha256(KEY.encode()).hexdigest(), "channels": 2}]}, f)
         self.d = data_daemon.Daemon(p, bundle, "--rtmp-publishers", grant, "--rtmp-record", "%d=%s" % (INPUT, COPY), "--record-program", FILM, "--record-on-start", wait=90)
-        self.clock, self.said, self.shown, self.alone = [], "", [], []
+        self.clock, self.said, self.shown, self.alone, self.paused = [], "", [], [], None
         self.until("a recording", lambda s: s["recorder"]["accepted"]); self.steps = []
 
     def url(self, key): return "rtmp://127.0.0.1:%d/live/%s" % (self.port, key)
@@ -136,11 +138,20 @@ class Show:
         return at
 
 
+def pauses(show, publisher):
+    for _ in range(PAUSES):
+        s = show.look(); publisher.p.send_signal(signal.SIGSTOP); time.sleep(PAUSE); publisher.p.send_signal(signal.SIGCONT)
+        show.until("a dry spell", lambda now: now["underruns"] > s["underruns"])
+        show.until("on air after a pause", lambda now: now["state"] == "playing" and now["pictures"] > s["pictures"] + PAUSE * rx.FPS + 15); show.hold(1)
+
+
 def story(show):
     first = Publisher(show.url(KEY), MARKS[0]); show.accept(first, 1); show.d.cut(INPUT); show.hold(HOLD)
     lost, back = [], []
     for i in range(RETURNS):
-        old = show.shown[-1]; before = show.look(); old.kill()
+        old = show.shown[-1]
+        if i + 1 == RETURNS: pauses(show, old); show.paused = i
+        before = show.look(); old.kill()
         s = show.until("lost", lambda s: s["state"] == "recovering" and s["door"] == "waiting", 10); lost.append(time.time() - old.ended)
         if str(s["offline"]).replace("_", "").lower() != "networkunavailable" or s["generation"] != before["generation"]: fail("lost, but %r" % s)
         show.turned_away(Publisher(show.url(WRONG), STRANGER), "Stream key rejected", "key", s)
@@ -240,9 +251,12 @@ def film(show):
           + "; ".join("%d: %.2f + %.2f + %.2f s (%d)" % (k + 1, *x) for k, x in enumerate(show.steps)), flush=True)
     late = [statistics.median(show.wall(i) - rx.START - seen[i][1] / rx.FPS for i in at[len(at) // 2:]) for at in places.values()]
     print("info a picture is on Program this long after it was made: %s s" % " ".join("%.2f" % x for x in late), flush=True)
+    if show.paused is not None and len(late) > show.paused + 1:
+        more = late[show.paused + 1] - late[0]
+        check("a publisher that comes after %d pauses is later on Program than the first by no more than %d pictures" % (PAUSES, 2 * PAUSES), more <= SLOWER + 2 * PAUSES / rx.FPS, "%+.2f s" % more)
     rows = [measured(k + 1, sound, seen, at, show.shown[k].first) for k, at in places.items()]
     check("on Program the sound of every connection is within one picture of its pictures", in_step(rows), "ahead by " + told(rows))
-    check("and the sound does not stop while a connection is on Program", unbroken(rows), " ".join("%.1f%%" % (100 * r[4]) for r in rows) + " silent")
+    check("and the sound does not stop while a connection is on Program", unbroken([r for r in rows if r[0] - 1 != show.paused]), " ".join("%.1f%%" % (100 * r[4]) for r in rows) + " silent; number %d was paused" % ((show.paused or 0) + 1))
     lone_heard(show, sound)
     return seen, places
 

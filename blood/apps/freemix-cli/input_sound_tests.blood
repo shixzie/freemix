@@ -21,3 +21,20 @@ test "input sound: the list of capture nodes says which one has another version"
     page.nodes[0].other_version = .Some(true)
     assert relay_page_text(page).contains("camera offline other_version=true\n")
 }
+
+test "input wait: the listing and the agents tell an input that gets pictures and does not play" {
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, freemix.control.ControlConfig.default_server().engine_identity())
+    s.inputs[1].lifecycle.preparing = true
+    s.inputs[1].lifecycle.waits_for = .Some(.Pictures { need: 10, have: 8 })
+    assert (input_list(s, false).split("\n").filter { l => l.contains(" preparing=true waits_for=pictures_8_of_10") }).len() == 1
+    let items = agent_snapshot_data("inputs.list", asw_json("{}")?, s, freemix.protocol.PlaylistStatus {})?.get("items")?
+    assert std.json.encode(items.at(1)?).contains("\"waitsFor\":\"pictures_8_of_10\"")
+}
+
+test "input wait: the listing and the agents tell an input that plays later than at its start" {
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, freemix.control.ControlConfig.default_server().engine_identity())
+    s.inputs[1].lifecycle.later = .Some(freemix.protocol.InputLater { ms: 133, spells: 2 })
+    assert (input_list(s, false).split("\n").filter { l => l.contains(" later=133ms_after_2") }).len() == 1
+    let items = agent_snapshot_data("inputs.list", asw_json("{}")?, s, freemix.protocol.PlaylistStatus {})?.get("items")?
+    assert std.json.encode(items.at(1)?).contains("\"later\":\"133ms_after_2\"")
+}

@@ -222,6 +222,8 @@ pub struct SourceStatus {
     pub hdr: Option<HdrView> = .None
     /// A complete picture and its sound can be taken as soon as resumed.
     pub ready: bool = false
+    /// Pictures of a stream wait for their sound, which is not there yet.
+    pub lacks_sound: bool = false
     pub buffered_frames: u64
     /// Memory held for pictures, waiting or free for the next one.
     pub picture_bytes: u64 = 0

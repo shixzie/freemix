@@ -166,8 +166,10 @@ priv fn media_words(s: freemix.protocol.InputLifecycleStatus) -> str {
     let out = ""
     if s.offline is .Some(reason) { out.push(" offline=${reason}") }
     if s.preparing { out.push(" preparing=true") }
+    if s.waits_for is .Some(wait) { out.push(" waits_for=${wait.token()}") }
     if s.keeps_hdr() { out.push(" hdr_unconverted=true") }
     if s.without_sound == .Some(true) { out.push(" without_sound=true") }
+    if s.later is .Some(later) { out.push(" later=${later.token()}") }
     if s.hdr is .Some(word) { out.push(" hdr=${word}") }
     if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
     if s.silent { out.push(" silent=true") }
