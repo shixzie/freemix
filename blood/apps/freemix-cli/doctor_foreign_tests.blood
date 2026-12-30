@@ -71,6 +71,8 @@ test "install: a person's own old freemixd is to be restarted as that person, an
     let me: u64 = 70_001
     if std.os.current_euid() is .Some(user) && user.to_u64() != 0 { me = user.to_u64() }
     provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.write_atomic("/proc/self/status", std.bytes.of_str("Uid:\t${me}\t${me}\t${me}\t${me}\n"))?
         std.sys.Env.TestControl.set("SUDO_UID", "70001")
         called_freemixd("41", "${me}\t${me}\t${me}\t${me}", "/usr/bin/freemixd (deleted)")?
         let rows = doctor_seen()

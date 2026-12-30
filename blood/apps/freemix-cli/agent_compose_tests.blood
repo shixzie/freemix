@@ -100,7 +100,7 @@ test "agent compose: what a mix or an output shows, when the playlist starts and
     acm_needs("edit", "mixer.reset_patch", r#""input":"2""#, "audio")
     acm_needs("edit", "dsp.setGate", r#""bus":"master","generation":"1","fingerprint":"1","enabled":true,"thresholdMillidb":0,"rangeMillidb":80000,"attackUs":1000,"holdUs":0,"releaseUs":100000"#, "audio")
     acm_needs("edit", "dsp.reset", r#""input":"2","generation":"1","fingerprint":"1""#, "audio")
-    acm_needs("edit", "audioRoutes.putChannel", r#""channel":2,"name":"Cameras","feed":"silent","feedGainMillidb":0,"talkGainMillidb":0,"dim":false,"members":[],"output":"2""#, "audio")
+    acm_needs("edit", "audioRoutes.putChannel", r#""channel":2,"name":"Cameras","feed":"silent","feedGainMillidb":0,"talkGainMillidb":0,"dim":false,"members":[],"output":"2","page":false"#, "audio")
     acm_needs("edit", "audioRoutes.clearPatch", "", "audio")
     acm_needs("edit", "mic.assign", r#""fingerprint":"0","input":"5","group":2,"weight_milli":1500,"priority":2,"enabled":true"#, "audio")
     // Every other change of these four, and none of their reads.

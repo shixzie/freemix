@@ -511,7 +511,11 @@ priv fn doctor_users(status: str) -> Vec<u64> {
     users
 }
 
-priv fn doctor_caller() -> Option<u64> { if std.os.current_euid() is .Some(user) { .Some(user.to_u64()) } else { .None } }
+priv fn doctor_caller() -> Option<u64> needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => return .None }
+    let users = doctor_users(status)
+    if users.len() >= 2 { .Some(users[1]) } else { .None }
+}
 
 /// Whose freemixd may be this installation's: root's and the service's, and that of whoever asks. Root may have been asked by
 /// `sudo`, which names the person in SUDO_UID. Nobody else's word for it counts, for anybody can set it.

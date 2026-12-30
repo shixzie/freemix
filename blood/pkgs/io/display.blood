@@ -1093,7 +1093,8 @@ priv fn find_display(
             let by_id = find_by_id(inventory.clone(), binding.id)
             match by_id {
                 .Found { position } => .Found { position },
-                _ => find_by_name(inventory, binding.name, reserved),
+                // An EDID names the monitor itself: another one at the same socket, even with the same model, is not it.
+                _ => if std.text.starts_with(binding.id.value, "edid:") { .Absent } else { find_by_name(inventory, binding.name, reserved) },
             }
         }
         .None => {
