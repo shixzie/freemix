@@ -31,8 +31,8 @@ priv fn guide_output_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "lan.enable", .Edit, "Let browsers on this network watch", "Permitir ver desde esta red", "Serves the chosen picture to browsers. Apply saves it.", "Sirve la imagen elegida a navegadores. Aplicar lo guarda.")
     guide_field(mut o, "lan.source", .Edit, "LiveLAN source", "Fuente de LiveLAN", "The picture that viewers get.", "La imagen que reciben los espectadores.")
     guide_field(mut o, "lan.viewers", .Edit, "LiveLAN viewer limit", "Límite de espectadores", "How many browsers can watch together, 1 to 32.", "Cuántos navegadores pueden ver a la vez, de 1 a 32.")
-    guide_field(mut o, "lan.pin", .Edit, "New LiveLAN PIN", "PIN nuevo de LiveLAN", "4 to 12 digits. Leave it empty to keep the current PIN.", "De 4 a 12 cifras. Déjalo vacío para conservar el PIN actual.")
-    guide_field(mut o, "lan.clear", .Edit, "Remove the current PIN", "Quitar el PIN actual", "Lets anyone on this network watch once applied.", "Al aplicar, cualquiera en esta red podrá ver.")
+    guide_field(mut o, "lan.pin", .Edit, "New LiveLAN PIN", "PIN nuevo de LiveLAN", "4 to 12 digits, better 6 or more. Leave it empty to keep the current PIN.", "De 4 a 12 cifras, mejor 6 o más. Déjalo vacío para conservar el PIN actual.")
+    guide_field(mut o, "lan.clear", .Edit, "Remove the current PIN", "Quitar el PIN actual", "Lets anyone on this network watch once applied. To change the PIN, only type the new one.", "Al aplicar, cualquiera en esta red podrá ver. Para cambiar el PIN, escribe solo el nuevo.")
     guide_field(mut o, "still.source", .Open, "Still source", "Fuente de la captura",
         "Choose Program or a specific input, even one off air. The show keeps running.",
         "Elige Programa o una entrada, incluso si está fuera del aire. El programa sigue en marcha.")

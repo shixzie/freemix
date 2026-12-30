@@ -420,6 +420,8 @@ priv struct AgentLanLoad {
     plannedSeatKbps: u32
     plannedFullKbps: u32
     turnedAway: u32
+    /// Of the last minute, from all addresses together.
+    wrongPins: u32
     viewers: Vec<AgentLanViewer>
 }
 
@@ -434,7 +436,7 @@ priv fn agent_lan(s: freemix.protocol.LiveLanEntry, report: Option<freemix.proto
         if now.load is .Some(load) {
             r.load = .Some(AgentLanLoad {
                 windowMs: load.window_ms, sentKbps: load.sent_kbps, plannedSeatKbps: load.planned_seat_kbps,
-                plannedFullKbps: load.planned_full_kbps, turnedAway: load.turned_away,
+                plannedFullKbps: load.planned_full_kbps, turnedAway: load.turned_away, wrongPins: load.wrong_pins ?? 0,
                 viewers: load.viewers.map { row => AgentLanViewer {
                     number: row.number, sentKbps: row.sent_kbps, skipped: row.skipped, quietMs: row.quiet_ms,
                 } },

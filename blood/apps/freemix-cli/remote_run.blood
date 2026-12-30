@@ -155,12 +155,13 @@ priv fn remote_token() -> str needs { std.sys.Env } fails { CliFailure } {
     token
 }
 
-priv fn remote_pin(action: RemoteAction) -> Option<str> needs { std.sys.Env } fails { CliFailure } {
+priv fn remote_pin(action: RemoteAction) -> Option<str> needs { std.sys.Env, std.sys.Stdio } fails { CliFailure } {
     if action is .LiveLanSet { edit } && edit.pin_from_env {
         let pin = std.sys.Env.var(REMOTE_PIN_ENV) ?? ""
         if !freemix.protocol.live_lan_pin_is_valid(pin) {
             fail CliFailure { code: 2, message: "${REMOTE_PIN_ENV} must be 4 to 12 digits" }
         }
+        if freemix.protocol.live_lan_pin_is_short(pin) { std.sys.Stdio.eprintln("freemix-cli: warning: ${REMOTE_PIN_ENV} has fewer than ${freemix.protocol.SAFE_LIVE_LAN_PIN_DIGITS} digits and can be guessed during a show") }
         return .Some(pin)
     }
     .None
@@ -372,6 +373,7 @@ priv fn remote_live_lan_text(s: freemix.protocol.LiveLanStatus) -> str {
     if !s.url.is_empty() { out.push(" url=${remote_clean(s.url)}") }
     if s.load is .Some(load) {
         out.push(" sent_kbps=${load.sent_kbps} window_ms=${load.window_ms} planned_seat_kbps=${load.planned_seat_kbps} planned_full_kbps=${load.planned_full_kbps} turned_away=${load.turned_away}")
+        if load.wrong_pins is .Some(n) { out.push(" wrong_pins=${n}") }
     }
     out
 }
@@ -395,7 +397,7 @@ pub fn remote_status_text(status: RemoteStatus) -> str {
             .Some(report) => remote_live_lan_text(report),
             .None => if s.enabled { "state=unreported" } else { "state=off" },
         }
-        out.push("live-lan saved=${remote_flag(s.enabled)} source=${s.source.token()} max_viewers=${s.max_viewers} pin=${if s.has_pin { "set" } else { "none" }} ${runtime}\n")
+        out.push("live-lan saved=${remote_flag(s.enabled)} source=${s.source.token()} max_viewers=${s.max_viewers} pin=${if s.has_pin { "set" } else { "none" }}${if s.short_pin == .Some(true) { " short_pin=true" } else { "" }} ${runtime}\n")
         if lan.runtime is .Some(report) { out.push(remote_viewer_text(report)) }
     }
     for row in status.recorders {

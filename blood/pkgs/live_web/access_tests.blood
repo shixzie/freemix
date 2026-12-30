@@ -26,10 +26,8 @@ test "wrong pins lock one address out, longer each time" {
 test "a full failure table refuses addresses it cannot count" {
     let v = viewers_new()
     let _ = viewers_set_access(mut v, on("4321", 2))
-    for i in 0..1024 {
-        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(1000 + i.to_u32()))
-        assert viewers_join(mut v, ip, "0000", .None, "t", 5) == .Err(.Unauthorized)
-    }
+    // The limit for all addresses together stops guesses long before the table is full. It is the second wall.
+    for i in 0..1024u64 { viewers_failed(mut v, .None, from(i), 5) }
     assert viewers_join(mut v, v4(9), "4321", .None, "t", 6) == .Err(.RateLimited { seconds: 60 })
     assert viewers_join(mut v, v4(9), "4321", .None, "t", 70_000) == .Ok("t")
 }

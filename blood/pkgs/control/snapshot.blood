@@ -3,6 +3,7 @@ namespace freemix.control
 priv fn public_live_lan(config: freemix.model.LiveLanConfig) -> freemix.protocol.LiveLanEntry {
     freemix.protocol.LiveLanEntry {
         enabled: config.enabled, max_viewers: config.max_viewers.to_u8(), has_pin: config.pin is .Some(_),
+        short_pin: if config.pin is .Some(pin) { if freemix.protocol.live_lan_pin_is_short(pin.digits) { .Some(true) } else { .None } } else { .None },
         source: match config.source {
             .Some(id) => .Output(freemix.protocol.WireOutputId { value: id.value }),
             .None => .Program,

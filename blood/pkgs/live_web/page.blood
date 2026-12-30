@@ -9,7 +9,7 @@ priv const PAGE_SCRIPT: str = r##"
   const say=x=>document.getElementById('m').textContent=x;
   const native=!!v.canPlayType('application/vnd.apple.mpegurl');
   const need=document.body.dataset.pin==='1';
-  let pin='', timer, active, url;
+  let pin='', typed=false, timer, active, url;
   function stop(){
     clearTimeout(timer);
     if(active) active.abort();
@@ -109,14 +109,17 @@ priv const PAGE_SCRIPT: str = r##"
       if(signal.aborted) return;
       if(r.status===401){
         if(!need) return location.reload();
-        return ask(t('That PIN is not right.','Ese PIN no es correcto.'));
+        // Sent again by this page and not by the viewer: it was right before.
+        return ask(typed?t('That PIN is not right.','Ese PIN no es correcto.'):t('The PIN has changed. Enter the new one.','El PIN ha cambiado. Escribe el nuevo.'));
       }
       if(r.status===429) return ask(t('Too many wrong PINs. Seconds to wait: {n}','Demasiados PIN incorrectos. Segundos de espera: {n}').replace('{n}',r.headers.get('Retry-After')||60));
       if(r.status!==204){
         const full=(await r.text())==='full';
+        if(full) typed=false;
         if(!signal.aborted) retry(full?t('All viewer places are taken. Trying again…','Todos los puestos de espectador están ocupados. Reintentando…'):t('The stream is off. Trying again…','La transmisión está apagada. Reintentando…'),5);
         return;
       }
+      typed=false;
       f.hidden=true;
       v.hidden=false;
       say(t('Waiting for the stream…','Esperando la transmisión…'));
@@ -130,7 +133,7 @@ priv const PAGE_SCRIPT: str = r##"
     }
   }
   v.onplaying=()=>say('');
-  f.onsubmit=e=>{e.preventDefault();pin=f.pin.value;f.pin.value='';join();};
+  f.onsubmit=e=>{e.preventDefault();pin=f.pin.value;typed=true;f.pin.value='';join();};
   if(!native && !window.MediaSource) say(t('This browser cannot play the stream. Try Safari or a browser with Media Source Extensions.','Este navegador no puede reproducir la transmisión. Prueba Safari o un navegador con Media Source Extensions.'));
   else if(need) ask(t('Enter the PIN to watch.','Escribe el PIN para ver.'));
   else join();

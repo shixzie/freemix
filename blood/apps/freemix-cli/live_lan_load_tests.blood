@@ -50,3 +50,31 @@ test "livelan load: agents are offered no more viewers than the daemon takes" {
     }
     assert found == 1
 }
+
+test "livelan strangers: status and agents tell the wrong PINs of the last minute" {
+    let report = lan_report()
+    assert !remote_live_lan_text(report).contains("wrong_pins")
+    let .Some(load) = report.load.take() else { assert false; return }
+    load.wrong_pins = .Some(60)
+    report.load = .Some(move load)
+    assert remote_live_lan_text(report).ends_with(" turned_away=14 wrong_pins=60")
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    s.live_lan = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true }
+    for (given, told) in [(lan_report(), 0u64), (report, 60)] {
+        let data = agent_output_data(s, RemoteReports { live_lan: .Some(given.clone()), recorders: [], streams: [], seen: true })?
+        assert data.get("liveLan")?.get("load")?.get("wrongPins")?.as_u64() == .Some(told)
+        assert agt_shown("outputs.get", data) == data.encode()
+    }
+}
+
+test "livelan strangers: agents read that the PIN is short" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    for short in [false, true] {
+        s.live_lan = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true, short_pin: if short { .Some(true) } else { .None } }
+        assert std.json.encode(s).contains("short_pin") == short
+        let lan = agent_value(agent_routes(s))?.get("liveLan")?
+        assert agent_bool(lan, "pin")? && agent_bool(lan, "shortPin")? == short
+    }
+}

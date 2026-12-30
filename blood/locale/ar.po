@@ -22529,17 +22529,17 @@ msgctxt "studio.802af75bb0f5"
 msgid "New LiveLAN PIN"
 msgstr "رمز PIN جديد لـ LiveLAN"
 
-msgctxt "studio.570299448a37"
-msgid "4 to 12 digits. Leave it empty to keep the current PIN."
-msgstr "من 4 إلى 12 رقمًا. اتركه فارغًا للاحتفاظ برمز PIN الحالي."
+msgctxt "studio.97c8c008a29c"
+msgid "4 to 12 digits, better 6 or more. Leave it empty to keep the current PIN."
+msgstr "من 4 إلى 12 رقمًا، ومن الأفضل 6 أو أكثر. اتركه فارغًا للاحتفاظ برمز PIN الحالي."
 
 msgctxt "studio.7fd78e0773d1"
 msgid "Remove the current PIN"
 msgstr "إزالة رمز PIN الحالي"
 
-msgctxt "studio.70c14c786e79"
-msgid "Lets anyone on this network watch once applied."
-msgstr "يسمح بعد التطبيق لكل من على هذه الشبكة بالمشاهدة."
+msgctxt "studio.47c1c3767683"
+msgid "Lets anyone on this network watch once applied. To change the PIN, only type the new one."
+msgstr "يسمح بعد التطبيق لكل من على هذه الشبكة بالمشاهدة. لتغيير رمز PIN، اكتب الرمز الجديد فقط."
 
 msgctxt "studio.622b308ca0e0"
 msgid "Choose Program or a specific input, even one off air. The show keeps running."
@@ -39112,3 +39112,29 @@ msgstr "{delay} ms من عقدته إلى الاستوديو، ±{off} ms (ذه�
 msgctxt "studio.e94ee11518b1"
 msgid "Its node runs another version of FreeMix. Both must be the same."
 msgstr "تعمل عقدته بإصدار آخر من FreeMix. يجب أن يكون الإصداران متطابقين."
+
+msgctxt "studio.3c8db4ec2a2c"
+msgid "{n} wrong PIN in a minute"
+msgid_plural "{n} wrong PINs in a minute"
+msgstr[0] "لا رمز PIN خاطئًا في دقيقة ({n})"
+msgstr[1] "رمز PIN خاطئ واحد في دقيقة ({n})"
+msgstr[2] "رمزا PIN خاطئان في دقيقة ({n})"
+msgstr[3] "{n} رموز PIN خاطئة في دقيقة"
+msgstr[4] "{n} رمز PIN خاطئًا في دقيقة"
+msgstr[5] "{n} رمز PIN خاطئ في دقيقة"
+
+msgctxt "studio.ea11332a13ef"
+msgid "Somebody is guessing the PIN: new viewers are held out"
+msgstr "يحاول أحدهم تخمين رمز PIN: لا يدخل مشاهدون جدد"
+
+msgctxt "studio.9ab2435923ba"
+msgid "Those watching go on. Changing the PIN now would put everybody out."
+msgstr "من يشاهد الآن يستمر. تغيير رمز PIN الآن يُخرج الجميع."
+
+msgctxt "studio.33edb1656056"
+msgid "A PIN with fewer than 6 digits can be guessed during a show."
+msgstr "يمكن تخمين رمز PIN أقل من 6 أرقام أثناء العرض."
+
+msgctxt "web.b22f285d4123"
+msgid "The PIN has changed. Enter the new one."
+msgstr "تغيّر رمز PIN. أدخل الرمز الجديد."

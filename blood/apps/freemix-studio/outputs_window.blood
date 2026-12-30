@@ -493,14 +493,7 @@ priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now:
     for control in [b.enable, b.source, b.viewers, b.pin] { OutputKit.enable(control, editable) }
     OutputKit.enable(b.clear, editable && b.base.has_pin)
     let problem = draft_problem(draft)
-    let hint = if view.online && b.base != view.live_lan && !b.applied {
-        "Another operator changed these settings. Revert to load them."
-    } else if problem.len() > 0 { problem }
-    else if draft.enabled && draft.pin.len() == 0 && (draft.clear || !b.base.has_pin) {
-        "No PIN: anyone on this network can watch. Video is not encrypted."
-    } else if b.base.has_pin { "A PIN is set. Leave this empty to keep it. Video is not encrypted." }
-    else { "Viewers connect without encryption." }
-    put(mut b.hint, hint)
+    put(mut b.hint, lan_hint_text(view, b.base, b.applied, draft, b.lang))
     OutputKit.enable(b.apply, editable && changed && problem.len() == 0)
     OutputKit.enable(b.revert, changed || b.base != view.live_lan)
     if b.armed != 0 && now >= b.armed_until { b.armed = 0 }

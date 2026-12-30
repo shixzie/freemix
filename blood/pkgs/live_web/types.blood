@@ -97,6 +97,8 @@ pub struct LiveWebLoad {
     /// Addresses that found every seat taken since LiveLAN was switched on.
     pub turned_away: u64 = 0
     pub viewers: Vec<LiveWebViewer> = []
+    /// Tried in the last minute by all addresses together. At `WEB_MAX_WRONG_PINS` nobody new gets in.
+    pub wrong_pins: u64 = 0
 }
 
 @derive(Eq, Show)

@@ -1,0 +1,80 @@
+namespace freemix.live_web
+
+// What many addresses together could do that one alone cannot: guess the PIN, and hold every connection. Against both
+// the PIN has to stay a defence, for without one nothing tells a crowd of viewers from one machine with many addresses.
+
+/// Wrong PINs that all addresses together may try in a minute. After that only those who have shown the right one before
+/// are asked. Whoever goes on for a show of three hours finds four digits for certain (all are tried after 167 minutes),
+/// five with 11 % and six with 1 %. A lower or a growing limit would not save four digits and would let fewer addresses
+/// keep new viewers out: fifteen can do that now for as long as they like, with four tries a minute each.
+pub const WEB_MAX_WRONG_PINS: u64 = 60
+/// Addresses remembered for the right PIN: a full hall. Phones that wait for a place ask every five seconds, and must not
+/// push out those that watch. Only whoever knows the PIN can fill this. Some 20 KB, and as much again for a minute after
+/// a change of the PIN.
+priv const MAX_KNOWN: u64 = 1024
+
+priv fn viewers_wrong(v: Viewers, now: u64) -> u64 {
+    let n: u64 = 0
+    for at in v.wrong { if now.saturating_sub(at) < FAILURE_WINDOW_MS { n += 1 } }
+    n
+}
+
+/// Seconds until this address may try a PIN, if it has to wait for the wrong ones of others.
+priv fn viewers_besieged(mut v: Viewers, address: std.sys.IpAddr, now: u64) -> Option<u64> {
+    v.wrong.retain { at => now.saturating_sub(at) < FAILURE_WINDOW_MS }
+    if v.wrong.len() < WEB_MAX_WRONG_PINS { return .None }
+    for known in v.known { if known == address { return .None } }
+    .Some((FAILURE_WINDOW_MS - now.saturating_sub(v.wrong[0]) + 999) / 1000)
+}
+
+/// Ends the minute in which the PIN before that of now is no guess. It begins when the first one asks after the change.
+priv fn viewers_forget(mut v: Viewers, now: u64) {
+    let until = v.former_until ?? (now + FAILURE_WINDOW_MS)
+    v.former_until = .Some(until)
+    if now >= until {
+        v.former = .None
+        v.held.clear()
+    }
+}
+
+/// Whether a wrong PIN is what an open page sends by itself after the PIN was set or changed. It is refused like any
+/// other and not counted. To be asked only of who may try a PIN at all: before the limits it would let anybody look for
+/// the old PIN without one, and that is often a part of the new. For the same reason who never showed the old PIN is
+/// counted for it as for any other.
+priv fn viewers_outdated(v: Viewers, address: std.sys.IpAddr, pin: str) -> bool {
+    if pin.is_empty() { return true }
+    let held = v.held.any { one => one == address }
+    if !held { return false }
+    match v.former { .Some(old) => std.crypto.ct_eq(pin, old.text), .None => false }
+}
+
+priv fn viewers_guessed(mut v: Viewers, now: u64) {
+    if v.wrong.len() < WEB_MAX_WRONG_PINS { v.wrong.push(now) }
+}
+
+priv fn viewers_know(mut v: Viewers, address: std.sys.IpAddr) {
+    for known in v.known { if known == address { return } }
+    if v.known.len() >= MAX_KNOWN { let _ = v.known.try_remove(0) }
+    v.known.push(address)
+}
+
+/// Whether nothing whole was asked on it yet, or all is said.
+priv fn conn_silent(c: Conn) -> bool { c.phase == .Reading || c.phase == .Lingering }
+
+/// When LiveLAN has no connection left: ends one so that a newcomer can ask. First the oldest that is silent, and only if
+/// there is none the oldest that is being answered. One on which a viewer has asked for the stream is never ended, and
+/// one that came in this very turn is left to be read first.
+priv fn make_room(mut conns: Vec<Conn>, now: u64) -> bool {
+    let chosen: Option<u64> = .None
+    for i in 0..conns.len() {
+        if !conns[i].lan || conns[i].phase == .Gone || conns[i].viewer != 0 || conns[i].came >= now { continue }
+        let better = match chosen {
+            .Some(j) => if conn_silent(conns[i]) == conn_silent(conns[j]) { conns[i].came < conns[j].came } else { conn_silent(conns[i]) },
+            .None => true,
+        }
+        if better { chosen = .Some(i) }
+    }
+    let .Some(i) = chosen else { return false }
+    conns[i].phase = .Gone
+    true
+}

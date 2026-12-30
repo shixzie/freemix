@@ -85,6 +85,14 @@ priv fn announce_delivery(delivery: Delivery) needs { std.sys.Stdio } {
     }
 }
 
+/// At the start, where whoever runs the daemon reads it. The PIN itself is never told.
+priv fn warn_short_pin(delivery: Delivery, config: freemix.model.LiveLanConfig) needs { std.sys.Stdio } {
+    if delivery.bound.live_lan is .None || !config.enabled { return }
+    if config.pin is .Some(pin) && freemix.protocol.live_lan_pin_is_short(pin.digits) {
+        std.sys.Stdio.eprintln("freemixd: warning: the LiveLAN PIN has fewer than ${freemix.protocol.SAFE_LIVE_LAN_PIN_DIGITS} digits and can be guessed during a show")
+    }
+}
+
 priv fn original_root(root: ViewerRoot) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.lstat(root.path)) is .Ok(st) && st.kind == .Dir && st.file_id() == .Some(root.identity)
 }
@@ -300,5 +308,6 @@ priv fn viewer_load(load: freemix.live_web.LiveWebLoad, seat_kbps: u64, seats: u
         window_ms: viewer_number(load.window_ms), sent_kbps: viewer_number(load.sent_kbps),
         planned_seat_kbps: viewer_number(seat_kbps), planned_full_kbps: viewer_number(seat_kbps * seats),
         turned_away: viewer_number(load.turned_away), viewers,
+        wrong_pins: if load.wrong_pins > 0 { .Some(viewer_number(load.wrong_pins)) } else { .None },
     }
 }
