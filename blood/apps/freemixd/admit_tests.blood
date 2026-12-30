@@ -9,7 +9,10 @@ priv bundle AdmitRig = {
 
 priv fn at_launch() -> AdmissionLaunch { AdmissionLaunch { file: .Some(AT_FILE), folders: ["/media"] } }
 
-priv fn at_place(folders: Vec<str> = ["/media"]) -> AdmissionPlace { AdmissionPlace { folders: folders.clone(), bundle: AT_SHOW, mac: false } }
+/// An FFmpeg 8 with OpenSSL: it knows a server by its name and not by its number.
+priv const AT_CHECKS: freemix.types.TlsChecks = freemix.types.TlsChecks { names: true, rtsps: true }
+
+priv fn at_place(folders: Vec<str> = ["/media"]) -> AdmissionPlace { AdmissionPlace { folders: folders.clone(), bundle: AT_SHOW, mac: false, tls: AT_CHECKS } }
 
 priv fn at_disk() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/etc/fm")?
@@ -298,6 +301,25 @@ test "admission: only the admitted input gets a reader, and a revocation ends on
     }
 }
 
+priv fn at_key_login(address: str, allow: bool) -> NetworkSecret {
+    NetworkSecret { name: "cam-1", address: address.clone(), access: freemix.live_source.Access { checks: freemix.types.TlsChecks {}, key: .Some("PLANTED"), allow_unchecked: allow } }
+}
+
+test "tls login: an admitted input whose login would go to a server that FFmpeg cannot check is refused with the way out" {
+    provide { AdmitRig } {
+        at_disk()?
+        for (address, allow, checks, state) in [
+            ("rtmps://10.0.0.5", false, AT_CHECKS, "failed"), ("rtmps://10.0.0.5", true, AT_CHECKS, "ready"), ("rtmps://cam.test", false, AT_CHECKS, "ready")
+            ("rtmps://cam.test", false, freemix.types.TlsChecks {}, "failed"), ("rtmps://10.0.0.5", false, freemix.types.TlsChecks { names: true, addresses: true }, "ready")
+        ] {
+            let source = freemix.protocol.AdmissionSource.Network { endpoint: "${address}/app", login: "cam-1", listener: false, retries: 0 }
+            let found = try resolve_admission("Cam", source, [], [at_key_login(address, allow)], AT_SHOW, false, checks)
+            std.test.assert_eq("${address} ${allow} ${checks}", if found is .Err(e) { assert e == .Unchecked; "failed" } else { "ready" }, state)
+        }
+        assert admission_fault_text(.Unchecked).contains("allow it in a login's file")
+    }
+}
+
 // On a real disk: the one in memory keeps no permissions.
 test "admission: the station's file is the owner's only, from its first byte and after every change" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
@@ -307,7 +329,7 @@ test "admission: the station's file is the owner's only, from its first byte and
         let bundle = std.path.join(root, "show.freemix")
         std.sys.Fs.make_dir_all(bundle)?
         let file = std.path.join(root, "admissions.json")
-        let place = AdmissionPlace { folders: [], bundle: bundle.clone(), mac: false }
+        let place = AdmissionPlace { folders: [], bundle: bundle.clone(), mac: false, tls: AT_CHECKS }
         provide { Admissions.Live(AdmissionLaunch { file: .Some(file.clone()) }, [], bundle) } {
             begin_admissions("42", place)?
             assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
@@ -324,7 +346,7 @@ test "admission: the station's file is the owner's only, from its first byte and
 }
 
 test "admission: every reason of the daemon has Spanish words for the apps" {
-    let faults: [AdmissionFault; 17] = [.Address, .Login, .Omt, .NoDirectory, .NotListed, .Several, .Taken, .Camera, .Sound, .Screen, .MacScreen, .NoFolder, .Outside, .Missing, .NoMedia, .TooMany, .Store]
+    let faults: [AdmissionFault; 18] = [.Address, .Login, .Unchecked, .Omt, .NoDirectory, .NotListed, .Several, .Taken, .Camera, .Sound, .Screen, .MacScreen, .NoFolder, .Outside, .Missing, .NoMedia, .TooMany, .Store]
     for f in faults { assert freemix.protocol.admission_spanish(admission_fault_text(f)) is .Some(es) && es != admission_fault_text(f) }
     assert freemix.protocol.admission_spanish(admissions_absent().message).is_some() && freemix.protocol.admission_spanish("the show is on fire").is_none()
     provide { AdmitRig } {

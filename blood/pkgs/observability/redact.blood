@@ -354,114 +354,13 @@ priv fn push_websocket_bearer_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
     }
 }
 
-priv fn push_userinfo_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
-    let bytes: [u8] = value
-    let n = bytes.len
+/// The secrets of every address in the text.
+priv fn push_address_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
     let cursor: u64 = 0
-    while cursor + 3 <= n {
-        match find_bytes(bytes, "://", cursor) {
-            Option.Some(pos) => {
-                let authority_start = pos + 3
-                let authority_end = authority_start
-                while authority_end < n {
-                    let b = bytes[authority_end]
-                    if b == '/' || b == '?' || b == '#' || is_ws(b) { break }
-                    authority_end += 1
-                }
-                let at_pos: Option<u64> = Option.None
-                let j: u64 = authority_start
-                while j < authority_end {
-                    if bytes[j] == '@' { at_pos = Option.Some(j) }
-                    j += 1
-                }
-                match at_pos {
-                    Option.Some(at) => push_range(mut ranges, authority_start, at),
-                    Option.None => (),
-                }
-                cursor = authority_end
-                if cursor == pos + 3 { cursor += 1 }
-            },
-            Option.None => cursor = n,
-        }
-    }
-}
-
-priv fn scheme_is_rtmp(bytes: [u8], scheme_start: u64, scheme_end: u64) -> bool {
-    let len = scheme_end - scheme_start
-    if len != 4 && len != 5 && len != 6 { return false }
-    let lower = ascii_lower_str("")
-    let out = std.bytes.Bytes.with_capacity(len)
-    let i: u64 = 0
-    while i < len {
-        out.push_byte(ascii_lower_byte(bytes[scheme_start + i]))
-        i += 1
-    }
-    let s = std.text.from_utf8_lossy(out.view_of())
-    s == "rtmp" || s == "rtmps" || s == "rtmpt" || s == "rtmpe" || s == "rtmpte" || s == "rtmpts"
-}
-
-priv fn push_rtmp_stream_key_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
-    let bytes: [u8] = value
-    let n = bytes.len
-    let cursor: u64 = 0
-    while cursor + 3 <= n {
-        match find_bytes(bytes, "://", cursor) {
-            Option.Some(separator) => {
-                let scheme_end = separator
-                let scheme_start = separator
-                while scheme_start > 0 {
-                    let b = bytes[scheme_start - 1]
-                    let ok = is_alnum(b) || b == '+' || b == '-' || b == '.'
-                    if !ok { break }
-                    scheme_start -= 1
-                }
-                if scheme_is_rtmp(bytes, scheme_start, scheme_end) {
-                    let authority_start = separator + 3
-                    let url_end = authority_start
-                    while url_end < n {
-                        let b = bytes[url_end]
-                        if is_ws(b) || b == '?' || b == '#' || b == '"' || b == '\'' || b == '<' || b == '>' { break }
-                        url_end += 1
-                    }
-                    match find_bytes(bytes[authority_start..url_end], "/", 0) {
-                        Option.Some(offset) => {
-                            let path_start = authority_start + offset
-                            let path_end = url_end
-                            while path_end > path_start && bytes[path_end - 1] == '/' { path_end -= 1 }
-                            // count non-empty segments
-                            let segments: u64 = 0
-                            let in_seg = false
-                            let j: u64 = path_start
-                            let last_slash: Option<u64> = Option.None
-                            while j < path_end {
-                                let b = bytes[j]
-                                if b == '/' {
-                                    if in_seg { segments += 1; in_seg = false }
-                                    last_slash = Option.Some(j)
-                                } else {
-                                    in_seg = true
-                                }
-                                j += 1
-                            }
-                            if in_seg { segments += 1 }
-                            match last_slash {
-                                Option.Some(slash) => {
-                                    if segments >= 2 && slash + 1 < path_end {
-                                        push_range(mut ranges, slash + 1, path_end)
-                                    }
-                                },
-                                Option.None => (),
-                            }
-                        },
-                        Option.None => (),
-                    }
-                    cursor = url_end
-                } else {
-                    cursor = separator + 3
-                }
-            },
-            Option.None => cursor = n,
-        }
+    while find_bytes(value, "://", cursor) is .Some(at) {
+        if freemix.types.address_login(value, at) is .Some(r) { push_range(mut ranges, r.0, r.1) }
+        if freemix.types.address_key(value, at) is .Some(r) { push_range(mut ranges, r.0, r.1) }
+        cursor = at + 3
     }
 }
 
@@ -472,8 +371,7 @@ priv fn redact_secrets(value: str) -> str {
     push_assignment_ranges(value, mut ranges)
     push_bearer_ranges(value, mut ranges)
     push_websocket_bearer_ranges(value, mut ranges)
-    push_userinfo_ranges(value, mut ranges)
-    push_rtmp_stream_key_ranges(value, mut ranges)
+    push_address_ranges(value, mut ranges)
     replace_ranges(value, mut ranges, SECRET_MARKER)
 }
 

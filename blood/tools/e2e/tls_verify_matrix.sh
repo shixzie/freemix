@@ -1,6 +1,6 @@
 #!/bin/sh
 # Which FFmpegs really check a TLS server's certificate, against one real server (MediaMTX) with a good certificate,
-# one for another name, a self-signed one and one that ran out. The rule tested here is the one in pkgs/live_sink/tls_checks.blood:
+# one for another name, a self-signed one and one that ran out. The rule tested here is the one in pkgs/types/tls_checks.blood:
 # where it trusts an FFmpeg, all bad certificates must be refused. Downloads are pinned by checksum. Linux x86-64 or arm64.
 # Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN. HTTPS comes from Python's server: a file, and a
 # playlist whose own server is good while its segments lie on the one under test. Set FM_TLS_INSTALLED_ONLY=1 to skip those two.
@@ -77,10 +77,18 @@ push() {
     timeout 15 "$1" -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25:duration=1 -c:v libx264 -pix_fmt yuv420p \
         -tls_verify 1 -ca_file "$S/ca.pem" -f flv "$2" > pull.log 2>&1 && echo opened || echo refused
 }
-trusts() { # ffmpeg way host: the rule of tls_checks.blood
-    major=$("$1" -hide_banner -version | sed -n 's/^libavformat *\([0-9]*\).*/\1/p')
-    if "$1" -hide_banner -version | grep -q -e --enable-openssl && [ "$major" -lt 62 ]; then echo no; return; fi
-    if "$1" -hide_banner -version | grep -q -e --enable-openssl && [ "$3" = 127.0.0.1 ]; then echo no; return; fi
+trusts() { # ffmpeg way host: the rule of pkgs/types/tls_checks.blood; what a login needs beyond it is not tested here
+    says=$("$1" -hide_banner -version)
+    number=$(echo "$says" | sed -n 's/^libavformat *\([0-9]*\)\. *\([0-9]*\).*/\1 \2/p')
+    major=${number% *}; minor=${number#* }
+    if echo "$says" | grep -q -e --enable-openssl && [ "$major" -lt 62 ]; then echo no; return; fi
+    if [ "$3" = 127.0.0.1 ]; then
+        if echo "$says" | grep -q -e --enable-openssl; then
+            # 9.1 is 63.16. Development builds and 9.0 may compare too and are not believed: not judged. Nor is another library.
+            if [ "$major" -lt 63 ]; then echo no; return; fi
+            if [ "$major" -eq 63 ] && [ "$minor" -lt 16 ]; then echo unknown; return; fi
+        elif ! echo "$says" | grep -q -e --enable-gnutls; then echo unknown; return; fi
+    fi
     if [ "$2" = https-list ]; then echo no; return; fi
     if [ "$2" = rtsps-pull ]; then "$1" -hide_banner -h demuxer=rtsp | grep -q '^ *-tls_verify ' || { echo no; return; }; fi
     echo yes

@@ -11,7 +11,7 @@ test "net inputs: RTP and TCP take a host and a port, and nothing of the address
         for a in args { for part in ["media.example", "9000", "://"] { assert !a.contains(part) } }
         assert script.starts_with("ffconcat version 1.0\nfile '${url}'\n") && script.contains("\noption protocol_whitelist '${allowed}'\n")
         // Neither has a login, and only an SRT input listens.
-        assert !access_fits(url, Access { user: .Some("a"), password: .Some("b") }) && !access_fits(url, Access { query: .Some("listen=1") })
+        assert !access_fits(url, Access { checks: CHECKS_ALL, user: .Some("a"), password: .Some("b") }) && !access_fits(url, Access { checks: CHECKS_ALL, query: .Some("listen=1") })
         assert (try check_spec(SourceSpec { input: .Url(url.clone()), audio: true, srt_listener: true })) is .Err(.InvalidSpec)
     }
 }

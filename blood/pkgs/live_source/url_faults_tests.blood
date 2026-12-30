@@ -91,7 +91,7 @@ test "url faults: no words of a server end the tries, they only make them rare" 
         }
         // A login over checked TLS is not handed to a playlist's unchecked connections. Its certificate was good, so nothing is said of it.
         let spec = url_spec("https://h/live")
-        spec.access = .Some(Access { bearer: .Some("x") })
+        spec.access = .Some(Access { checks: CHECKS_ALL, bearer: .Some("x") })
         let id = Sources.open(spec)?
         wide_later(1)
         assert told(id, last_words("", "Invalid data found when processing input"), 183)? == .Recovering { attempt: 1, error: .UnsupportedMedia }
@@ -217,7 +217,7 @@ test "url faults: a change of the sound leaves the wait after a fault alone, and
     provide { Told } { provide { Sources.Ffmpeg } {
         let spec = url_spec("rtsp://h/a", 4)
         spec.audio = true
-        spec.access = .Some(Access { user: .Some("a"), password: .Some("b") })
+        spec.access = .Some(Access { checks: CHECKS_ALL, user: .Some("a"), password: .Some("b") })
         let id = Sources.open(spec)?
         wide_later(1)
         ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
@@ -242,7 +242,7 @@ test "url faults: a change of the sound leaves the wait after a fault alone, and
         wide_later(119_000)
         assert ScreenScript.live() == 0
         // Another login is tried at once, and has yet to prove itself.
-        spec.access = .Some(Access { user: .Some("a"), password: .Some("c") })
+        spec.access = .Some(Access { checks: CHECKS_ALL, user: .Some("a"), password: .Some("c") })
         Sources.reconfigure(id, spec, 0, 0)?
         wide_later(1)
         assert ScreenScript.live() == 1

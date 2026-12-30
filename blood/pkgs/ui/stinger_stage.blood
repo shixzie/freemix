@@ -11,7 +11,7 @@ pub fn input_offline_text(reason: str) -> GuideText {
         "device_unavailable" => guide_text("device unavailable", "dispositivo no disponible"),
         "network_unavailable" => guide_text("network unavailable", "red no disponible"),
         "login_refused" => guide_text("the server refuses the login", "el servidor rechaza las credenciales"),
-        "certificate_untrusted" => guide_text("the server's certificate is not trusted", "el certificado del servidor no es de confianza"),
+        "certificate_untrusted" => guide_text("the server is not trusted, or FFmpeg cannot check it", "el servidor no es de confianza, o FFmpeg no puede comprobarlo"),
         "needs_native_media" => guide_text("title file not read; start the server with --native-media",
             "archivo de rótulo sin leer; inicie el servidor con --native-media"),
         _ => guide_text("source unavailable", "fuente no disponible"),

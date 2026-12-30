@@ -243,7 +243,7 @@ pub struct SourceStatus {
     pub device_latency: Option<u64> = .None
     /// realtime, realtime_kit, high or normal: how the thread that serves the device runs, where that is known.
     pub device_priority: Option<SoundPriority> = .None
-    /// See `tls_unchecked`. The operator should know.
+    /// See `tls_unchecked`. The operator should know. True over TLS too when `access` does not say what FFmpeg checks.
     pub tls_unchecked: bool = false
     /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
     pub parked: bool = false

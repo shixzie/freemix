@@ -60,31 +60,29 @@ loose = {"allow_unchecked_tls": True}
 srt = {"stream_id": f"#!::m=request,r=live,u={USER},s={WORD}", "passphrase": SRT}
 R, RS, M, MS = "rtsp://127.0.0.1:8554/live", "rtsps://127.0.0.1:8322/live", "rtmp://127.0.0.1:1935/live", "rtmps://127.0.0.1:1936/live"
 H, S = "http://127.0.0.1:8888/live/index.m3u8", "srt://127.0.0.1:8890"
-# What the installed FFmpeg checks: the certificate of an rtsps server from 8.0 on; whether it is that of the server when the
-# address is a number, but not with OpenSSL before 9.1 (libavformat 63.16).
+# What the installed FFmpeg checks, as pkgs/types/tls_checks.blood has it: the certificate of an rtsps server from 8.0 on;
+# whether it is that of the server when the address is a number, with GnuTLS, and with OpenSSL from 9.1 on (libavformat 63.16).
 says = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout
 number = [int(n) for n in re.search(r"^libavformat\s+(\d+)\.\s*(\d+)", says, re.M).groups()]
 checks_rtsps = "-tls_verify" in subprocess.run(["ffmpeg", "-hide_banner", "-h", "demuxer=rtsp"], capture_output=True, text=True).stdout
-blind_to_numbers = "--enable-openssl" in says and number < [63, 16]
+compares_numbers = number >= [63, 16] if "--enable-openssl" in says else "--enable-gnutls" in says
 # (name, address, login, probe options, what must happen: a picture, or this reason; what is known to be wrong with that, if
 # anything; whether the computer knows our authority)
 RTSP = [("login", R, login, ["--tcp"], None), ("no login", R, {}, ["--tcp"], "Denied"), ("wrong login", R, {**login, "password": "PLANTEDwrong"}, ["--tcp"], "Denied"),
     ("rtsps login, authority known to the computer", RS, {**login, **loose}, ["--tcp"], None, None, True),
     ("rtsps login, unknown authority", RS, {**login, **loose}, ["--tcp"], "Untrusted" if checks_rtsps else None,
         None if checks_rtsps else "this FFmpeg checks no rtsps certificate, so the login goes to any server; that is what allow_unchecked_tls permits"),
-    ("rtsps login, authority in its file", RS, {**login, **ca, **loose}, ["--tcp"], "InvalidSpec",
-        "a login file for rtsps takes no ca_file, so the authority of a camera must be in the computer's own list"),
-    ("rtsps login without consent", RS, login, ["--tcp"], "InvalidSpec")]
-# Here the rtmps server shows a certificate for another host.
-OTHER = [("rtmps token, certificate of another host", MS, {**query, **ca}, [], None if blind_to_numbers else "Untrusted",
-    "the token goes to a server that is not the one asked for: this FFmpeg does not compare an IP address with the certificate, and nothing refuses the login or says so"
-    if blind_to_numbers else None)]
+    ("rtsps login, authority in its file", RS, {**login, **ca, **loose}, ["--tcp"], None),
+    # A camera can redirect to a number, so a login needs both.
+    ("rtsps login without consent", RS, {**login, **ca}, ["--tcp"], None if checks_rtsps and compares_numbers else "InvalidSpec")]
+# Here the rtmps server shows a certificate for another host. It never gets the token: either FFmpeg sees it, or nothing is opened.
+OTHER = [("rtmps token, certificate of another host", MS, {**query, **ca}, [], "Untrusted" if compares_numbers else "InvalidSpec")]
 REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"),
     # A server is not asked twice with a login that it refused, although it may be asked again for anything else.
     ("rtmp wrong token, with retries", M, {"query": "user=PLANTEDuser&pass=PLANTEDwrong"}, ["--retries", "5"], "Denied"),
     # This server hangs up without a word when there is no such stream. That is no refused login.
-    ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
-    ("rtmps token, unknown authority", MS, query, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
+    ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca, **loose}, [], None),
+    ("rtmps token, unknown authority", MS, {**query, **loose}, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
     # This server has one answer for a wrong passphrase, a wrong login and a stream that nobody sends. It holds the one for
     # a login back for a random time, to slow guessing down, and SRT stops waiting after 3 s: then nothing was heard.
     ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "NotFound"),

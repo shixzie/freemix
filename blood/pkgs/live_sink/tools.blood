@@ -219,7 +219,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         x265_ten: listed(encoders.text, "libx265") && encodes_format(config.ffmpeg, "libx265", "yuv420p10le")
         hevc_videotoolbox_ten: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: true })
         hardware
-        tls: .Some(tls_checks_of(version.text, rtsp))
+        tls: .Some(freemix.types.tls_checks_of(version.text, rtsp))
     }
 }
 
@@ -258,7 +258,7 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceler
         .Rtmp { url, .. } => if url.starts_with("rtmps://") {
             require(caps.rtmps, "RTMPS output")?
             // The stream key is sent to whoever holds the certificate.
-            if caps.tls is .Some(tls) { require(tls.allows(url), tls_refusal(url))? }
+            if caps.tls is .Some(tls) { require(tls.allows(url), "a check of this server's certificate. It needs ${freemix.types.tls_refusal(url, tls)}")? }
         } else {
             require(caps.rtmp, "RTMP output")?
         }

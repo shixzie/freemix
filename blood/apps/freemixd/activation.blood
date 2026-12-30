@@ -20,6 +20,8 @@ priv struct InputRoster {
     aliases: Vec<AliasBinding> = []
     /// Read once at launch.
     secrets: Vec<NetworkSecret> = []
+    /// What the installed FFmpeg checks of a TLS server, asked once at launch. Nothing until it has been asked.
+    tls: freemix.types.TlsChecks = freemix.types.TlsChecks {}
     gate: StreamGate = StreamGate {}
     admitted: AdmissionMount = AdmissionMount {}
 }
@@ -103,6 +105,12 @@ priv fn grant_index(roster: InputRoster, row: freemix.model.Input) -> Option<u64
 priv fn offline_status(id: freemix.types.InputId, kind: str, reason: freemix.protocol.InputOfflineReason) -> FeedStatus {
     FeedStatus { input: id.value, kind: kind.clone(), state: "failed", offline: .Some(reason),
         fault: .Some(if reason == .SourceMissing { "NotFound" } else { reason.token() }) }
+}
+
+/// A source that cannot start keeps its reason and is not tried again until it has a new generation.
+priv fn leave_offline(mut live: MediaState, ticket: InputTicket, error: MediaError) {
+    if !live.roster.owners.contains(ticket) { live.roster.owners.push(ticket) }
+    live.inactive_inputs.push(offline_status(ticket.input, "source", preparation_reason(error)))
 }
 
 /// Admit only the exact launch-time configuration for a device or socket.

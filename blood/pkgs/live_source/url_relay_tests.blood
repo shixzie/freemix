@@ -3,7 +3,7 @@ namespace freemix.live_source
 test "url relay: an rtsp input is opened at the relay, with its login, path and query, and media over that connection first" {
     let door = "rtsp://127.0.0.1:4000/k3y"
     let spec = SourceSpec { input: .Url("rtsp://cam.example:8554/live/a"), video: .Some(SMALL), audio: true, web_proxy: .Some(door.clone()),
-        access: .Some(Access { user: .Some("joe"), password: .Some("w:rd"), query: .Some("x=1") }) }
+        access: .Some(Access { checks: CHECKS_ALL, user: .Some("joe"), password: .Some("w:rd"), query: .Some("x=1") }) }
     check_spec(spec)?
     let script = url_script(spec) ?? ""
     assert script.contains("\nfile 'rtsp://joe:w%3Ard@127.0.0.1:4000/k3y/live/a?x=1'\n") && !script.contains("cam.example") && !script.contains("http_proxy")

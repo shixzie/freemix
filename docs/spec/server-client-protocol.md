@@ -1032,7 +1032,13 @@ import, besides the existing add, remove, rename, and reorder):
   sends no stream but a page or a playlist: FFmpeg does not check the
   certificates of a playlist's further connections, so the login goes no
   further. The address of the stream itself helps, or for a playlist a name that
-  ends in `.m3u8` and `allow_unchecked_tls` in the login's file. How often a network source is tried again is its
+  ends in `.m3u8` and `allow_unchecked_tls` in the login's file.
+  `certificate_untrusted` is also said when a login would go over TLS to a server
+  that the installed FFmpeg cannot check: the input is refused before it connects,
+  unless the login's file has `allow_unchecked_tls`. The last word of an `rtmps`
+  address after its application may be a key and counts as one. A key written into
+  an `https` or `rtsps` address is not protected; it belongs into the login's file.
+  How often a network source is tried again is its
   `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
   network URL retries=N` in `freemix-cli`): then every one of these reasons
   stays until the input is closed and opened. Offline
@@ -5977,8 +5983,10 @@ implementation). Each part adds its sentence here when it lands.
   again (IN-013). An operator's own starts do not count.
 - An input's offline reason may be `LoginRefused` (`login_refused` in a
   catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
-  of a network source refuses the login, or shows a certificate that nobody this
-  station trusts vouches for (IN-015).
+  of a network source refuses the login; or it is not trusted, because nobody
+  this station trusts vouches for its certificate, or because the installed
+  FFmpeg cannot check that it is the right server and the input has a login or a
+  key to send (IN-015).
 - `FadeToBlackSettings { operation }` sets what Fade to Black does, and
   `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
   and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`

@@ -335,7 +335,7 @@ pub struct SinkCaps {
     pub x265_ten: bool = false
     pub hevc_videotoolbox_ten: bool = false
     /// `.None` if nobody asked, which only a scripted encoder leaves so.
-    pub tls: Option<TlsChecks> = .None
+    pub tls: Option<freemix.types.TlsChecks> = .None
 }
 
 /// `ffmpeg` is a `PATH` name or an absolute path. Secrets wait in `secret_dir` (the user's

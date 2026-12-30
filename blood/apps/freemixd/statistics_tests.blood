@@ -294,7 +294,7 @@ test "support bundle: a daemon's bundle holds its facts and none of the project'
             let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
             defer { let _ = std.sync.Mutex.into_inner(move health) }
             // What the daemon printed goes along, without a login of its launch files or a key nobody registered.
-            let login = freemix.live_source.Access { user: .Some("cam"), password: .Some("cam-pass-77"), passphrase: .Some("long-srt-phrase") }
+            let login = freemix.live_source.Access { checks: freemix.types.TlsChecks {}, user: .Some("cam"), password: .Some("cam-pass-77"), passphrase: .Some("long-srt-phrase") }
             media.with { mut live => live.roster.secrets = [NetworkSecret { name: "cam", address: "rtsp://cam:554", access: login.clone() }].to_vec() }
             provide { StderrKept } {
                 for line in ["freemixd: ready", "cam said cam-pass-77 and long-srt-phrase", "peer 5f4dcc3b5aa765d61d8327deb882cf99 left", "stream cdn.live.example:443 refused"] { std.sys.Stdio.eprintln(line) }
