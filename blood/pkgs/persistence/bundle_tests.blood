@@ -152,3 +152,13 @@ test "project file: a replay camera that shows the replay is refused by field, i
         assert std.sys.Fs.list("show.freemix")?.len() == 1
     }
 }
+
+test "project file: a network input with a time limit below the least that a reader takes keeps nobody from opening it" {
+    provide { std.sys.MemFs } {
+        let project = t_project(1, "Remote show")
+        let config = freemix.model.NetworkStreamConfig { url: "rtp://192.0.2.1:5004", timeout_ms: 50 }
+        project.add_input(freemix.model.Input { id: freemix.types.InputId { value: 7 }, name: "Remote", kind: .NetworkStream { config }, required_capabilities: [] })?
+        save_project_bundle("show.freemix", project.clone())?
+        assert load_project_bundle("show.freemix")? == project
+    }
+}
