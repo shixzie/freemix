@@ -11,6 +11,8 @@ priv struct DtState {
     max_role: freemix.protocol.Role = .Admin
     revision: u64 = 5
     role: freemix.protocol.Role = .Viewer
+    /// The credential was an agent key.
+    agent: bool = false
     rx: freemix.transport.TcpLineSplitter
     out: std.bytes.Bytes
     lines: u64 = 0
@@ -235,11 +237,13 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         .Handshake(hello) => {
             s.role = freemix.server.clamp_role(hello.desired_role, s.max_role)
             s.hellos.push(hello.repeats_from.clone())
+            let known = if s.agent { freemix.protocol.agent_outdated(freemix.protocol.agent_principal(1), hello.grants_level) } else { .None }
             let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
                 protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
                 capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
-                server: freemix.control.ControlConfig.default_server(), current_revision: s.revision, outcome: .Snapshot { reason: .NoCursor },
+                server: freemix.control.ControlConfig.default_server(), current_revision: s.revision, outcome: if known is .Some(error) { .Rejected { error: error.clone() } } else { .Snapshot { reason: .NoCursor } },
             }))
+            if known.is_some() { return hi }
             let state = s.snapshot()
             "${hi}${dt_line(.Snapshot(state))}"
         }
@@ -337,7 +341,10 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
             for line in lines {
                 s.lines += 1
                 // The first line is the credential.
-                if s.lines == 1 { continue }
+                if s.lines == 1 {
+                    s.agent = line.starts_with("Bearer ") && freemix.protocol.is_agent_key(line[7..].trim())
+                    continue
+                }
                 let reply = s.answer(line)
                 s.out.push_str(reply)
             }

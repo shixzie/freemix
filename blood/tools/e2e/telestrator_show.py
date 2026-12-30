@@ -45,8 +45,8 @@ def run(browser, held):
     # Green, so that no ink looks like the show.
     d.ask("cut 3")
     for slot in (1, 2):
-        d.agent("outputs.setRoute", {"slot": slot, "output": str(slot), "source": "program", "overlays": "routed", "audio": "master"}, "edit")
-        d.agent("telestrator.setRoute", {"channel": CHANNEL, "output": str(slot), "included": slot == 1}, "edit")
+        d.agent("outputs.setRoute", {"slot": slot, "output": str(slot), "source": "program", "overlays": "routed", "audio": "master"}, "edit,switch")
+        d.agent("telestrator.setRoute", {"channel": CHANNEL, "output": str(slot), "included": slot == 1}, "edit,switch")
     routes = d.agent("outputs.routes", {})["routes"]
     check("both outputs follow masks of their own", [r["overlays"] for r in routes] == ["routed", "routed"], routes)
     d.agent("telestrator.onAir", dict(input=str(BOARD), channel=CHANNEL, on=True), "switch")

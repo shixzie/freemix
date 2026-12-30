@@ -164,6 +164,8 @@ pub struct HandshakeRequest {
     pub resume_cursor: Option<ResumeCursor>,
     /// This session sends changes again that were first sent after this mark.
     @std.Json(omit_empty: true) pub repeats_from: Option<ReceiptMark> = .None,
+    /// Only from an agent's program: the rules about launch grants that it applies, as `AGENT_GRANTS_LEVEL`.
+    @std.Json(omit_empty: true) pub grants_level: Option<u64> = .None,
 }
 
 /// How many receipts the daemon had given when it wrote this down, and for which session. A client keeps the mark before
@@ -721,6 +723,24 @@ pub fn validate_edit_history(
     }
 }
 
+/// More words than this say no more than that no launch covers the step.
+pub const MAX_HISTORY_GRANTS: u64 = 24
+
+/// The launch grants, such as `stream` or `script:7`, that an agent needs beside `history` to take the next step, because it
+/// would need them to save by itself what the step brings back. `none` is covered by no grant. For people it says nothing.
+@derive(Eq, Show, std.Json)
+pub struct HistoryNeeds {
+    @std.Json(omit_empty: true) pub undo: Vec<str> = [],
+    @std.Json(omit_empty: true) pub redo: Vec<str> = [],
+}
+
+pub fn HistoryNeeds.validate(needs: HistoryNeeds) -> () fails { WireError } {
+    for words in [needs.undo.clone(), needs.redo.clone()] {
+        if words.len() > MAX_HISTORY_GRANTS { fail WireError.TooManyItems { field: "history_needs", count: words.len(), maximum: MAX_HISTORY_GRANTS } }
+        for word in words { if word.is_empty() || word.len() > 32 { fail WireError.InvalidField { field: "history_needs", value: "invalid grant" } } }
+    }
+}
+
 /// Complete snapshot state at one durable revision.
 @derive(Eq, Show, std.Json)
 pub struct SnapshotMessage {
@@ -771,6 +791,9 @@ pub struct SnapshotMessage {
     pub shortcuts: Vec<ShortcutEntry> = [],
     /// More than the rows above when they did not fit in this record.
     pub shortcut_count: u16 = 0,
+    /// Absent without history, and if it did not fit in this record: an agent then takes no step. Events do not carry it, so it
+    /// is true at `revision` only, and a replica's copy grows old.
+    @std.Json(omit_empty: true) pub history_needs: Option<HistoryNeeds> = .None,
     pub receipts: ReceiptMark = ReceiptMark {},
     pub fade_to_black_settings: FadeToBlackSettings = FadeToBlackSettings {},
     pub project_guides: ProjectGuides = ProjectGuides {},
@@ -778,6 +801,7 @@ pub struct SnapshotMessage {
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
     validate_shortcut_entries(msg.shortcuts, msg.shortcut_count)?
+    if msg.history_needs is .Some(needs) { needs.validate()? }
     validate_catalogue(msg.inputs, msg.input_categories)?
     validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
     validate_multiview_slots(msg.multiviews)?

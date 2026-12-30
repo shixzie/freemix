@@ -106,7 +106,7 @@ def main():
     passed("a module turned the pages and read that its try was accepted")
 
     steps = [{"kind": "page", "input": str(DECK), "page": 4}, {"kind": "wait", "frames": 200}, {"kind": "page", "input": str(DECK), "page": 1}]
-    show.agent("cuesheets.create", {"list": "1", "name": "Talk", "cues": [{"cue": "1", "name": "A", "autoFollow": False, "steps": steps}]}, "edit")
+    show.agent("cuesheets.create", {"list": "1", "name": "Talk", "cues": [{"cue": "1", "name": "A", "autoFollow": False, "steps": steps}]}, "edit,media")
     read = json.loads(show.cli("agent", "call", "cuesheets.get", '{"list": "1"}', "--control", "127.0.0.1:%d" % show.control, "--grant", "graphics-read"))
     expect('"page": 4' in json.dumps(read), "the saved cue: %s" % read)
     show.script("cue", "go", "1", "1")

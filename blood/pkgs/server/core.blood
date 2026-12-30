@@ -761,6 +761,10 @@ pub fn prepare_handshake(
             state: new_state,
         }
     }
+    if freemix.protocol.agent_outdated(principal_id, request.grants_level) is .Some(error) {
+        let new_state = reject_handshake_at(mut core, index, desired, error, now_ms)
+        return HandshakePrep.Rejected { code: error.code.clone(), state: new_state }
+    }
     let clamped_request = freemix.protocol.HandshakeRequest {
         protocol: request.protocol,
         build: request.build.clone(),
@@ -768,6 +772,7 @@ pub fn prepare_handshake(
         desired_role: desired,
         resume_cursor: request.resume_cursor.clone(),
         repeats_from: request.repeats_from.clone(),
+        grants_level: request.grants_level,
     }
     if request.repeats_from is .Some(mark) {
         // One token can be on several browsers, and none of them may end another's session.

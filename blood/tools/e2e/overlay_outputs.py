@@ -176,11 +176,11 @@ class Show:
         self.note("Program cuts to input 5")
         self.settle(2 * FPS)
         # The outputs of a channel are changed while it is on air.
-        d.order("overlayDesk.setOutput", channel=3, output="2", included=True)
+        d.order("overlayDesk.setOutput", "edit,switch", channel=3, output="2", included=True)
         self.routed.add(3)
         self.note("output 2 gets channel 3")
         self.settle(4)
-        d.order("overlayDesk.setOutput", channel=5, output="2", included=False)
+        d.order("overlayDesk.setOutput", "edit,switch", channel=5, output="2", included=False)
         self.routed.remove(5)
         self.note("output 2 loses channel 5")
         self.settle(4)
@@ -551,7 +551,7 @@ def main():
     d.order("titles.setFields", title="12", titleRevision=d.agent("titles.get", title="12")["titleRevision"], fields=[{"field": "3", "color": dict.fromkeys(("red", "green", "blue"), SECOND) | {"alpha": 255}}])
     titles = Titles(d)
     titles.change(live=False)
-    d.order("mixes.configure", mix=2, name="Two", program="3")
+    d.order("mixes.configure", "edit,switch", mix=2, name="Two", program="3")
     d.remote("route", "set", "1", "1", "program", "--audio", "master", "--overlays", "all")
     d.remote("route", "set", "2", "2", "input:2", "--audio", "follow", "--overlays", "routed")
     d.remote("route", "set", "3", "3", "mix:2", "--audio", "follow", "--overlays", "channels:1,3")
@@ -561,7 +561,7 @@ def main():
     for n in CHANNELS:
         d.order("overlayDesk.setTransition", channel=n, transition=EFFECT[n], frames=max(1, show.takes(n)))
         for output in ("2",) if n in show.routed else ():
-            d.order("overlayDesk.setOutput", channel=n, output=output, included=True)
+            d.order("overlayDesk.setOutput", "edit,switch", channel=n, output=output, included=True)
         d.order("overlayDesk.enqueue", "switch", channel=n, input=str(QUEUED[n]), generation=show.generation[str(QUEUED[n])])
     d.order("overlayDesk.setAppearance", channel=8, position="bottom_right", border="thick_white")
     for n in (1, 2):

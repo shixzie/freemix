@@ -148,13 +148,14 @@ priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<free
 }
 
 /// Sends the token and handshake, checks the granted role, and returns the
-/// project state.
+/// project state. `level` is for the program that checks an agent's grants, and for no other.
 priv fn remote_hello(
     fd: std.os.Fd, mut w: RemoteWire, token: str, role: freemix.protocol.Role, until: u64, repeats: Option<freemix.protocol.ReceiptMark> = .None,
+    level: Option<u64> = .None,
 ) -> freemix.protocol.SnapshotMessage needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
     let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
-        client_type: .Cli, desired_role: role, resume_cursor: .None, repeats_from: repeats.clone(),
+        client_type: .Cli, desired_role: role, resume_cursor: .None, repeats_from: repeats.clone(), grants_level: level,
     })) catch { _ => fail CliFailure.domain("invalid handshake") }
     std.sys.Net.set_nonblocking(fd, true) catch { _ => fail remote_fault(w, "could not set up the control connection") }
     remote_write(fd, w, "Bearer ${token}\n${hello}", until)?
@@ -167,6 +168,10 @@ priv fn remote_hello(
                         let theirs = remote_text(w, response.protocol.text())
                         fail CliFailure { code: 1, other_protocol: .Some(theirs.clone()),
                             message: "this freemix-cli speaks protocol ${freemix.protocol.CURRENT_PROTOCOL_VERSION.text()} and the daemon ${theirs}; nothing was changed, install both from the same release" }
+                    }
+                    if error.code == "agent_outdated" {
+                        fail CliFailure { code: 1, agent_outdated: true,
+                            message: "an agent key opens a session only for freemix-cli agent, code and mcp of the daemon's release, which check the agent's grants; nothing was changed" }
                     }
                     fail CliFailure.domain("the daemon rejected this CLI version or is not ready")
                 }
@@ -307,7 +312,7 @@ priv const REMOTE_PATIENCE_MS: u64 = 30_000
 /// back together. The caller owns the socket and gives its commands their time
 /// from here on. `each_ms` is the time of one attempt.
 priv fn remote_open(addr: std.sys.SocketAddr, each_ms: u64, token: str, role: freemix.protocol.Role, secrets: Vec<str>,
-    repeats: Option<freemix.protocol.ReceiptMark> = .None)
+    repeats: Option<freemix.protocol.ReceiptMark> = .None, level: Option<u64> = .None)
     -> (i32, RemoteWire, freemix.protocol.SnapshotMessage)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let patience = remote_now() + REMOTE_PATIENCE_MS
@@ -320,7 +325,7 @@ priv fn remote_open(addr: std.sys.SocketAddr, each_ms: u64, token: str, role: fr
         let wire = RemoteWire {
             rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: secrets.clone(),
         }
-        let hello = try remote_hello(fd, mut wire, token, role, remote_now() + each_ms, repeats)
+        let hello = try remote_hello(fd, mut wire, token, role, remote_now() + each_ms, repeats, level)
         let failure = match hello {
             .Ok(snapshot) => return (std.os.into_raw(move fd), move wire, snapshot.clone()),
             .Err(error) => error.clone(),

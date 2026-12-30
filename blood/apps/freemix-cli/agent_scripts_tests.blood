@@ -47,10 +47,9 @@ test "script grants: without the grant of that very script a run or a stop is re
         // The bare name is no grant, however it got here.
         assert ags_guard(["script"], path, json) == "grant_required"
     }
-    // Whoever may run a script may not put another module in its place.
-    let save = r##"{"project":"1","log":"log-1","revision":"5","retryKey":"m.1","script":"4","name":"A","manifest":"# freemix-wasm 1"}"##
-    assert ags_guard(["edit"], "scripts.module", save) == "ok" && ags_guard(["edit", "script:5"], "scripts.module", save) == "ok"
-    assert ags_guard(["edit", "script:4"], "scripts.module", save) == "grant_required"
+    // Removed and saved again, a script is replaced, so only the launch that names it may do that.
+    assert ags_guard(["edit"], "scripts.remove", AGS_RUN) == "grant_required" && ags_guard(["edit", "script:5"], "scripts.remove", AGS_RUN) == "grant_required"
+    assert ags_guard(["edit", "script:4"], "scripts.remove", AGS_RUN) == "ok" && ags_guard(["script:4"], "scripts.remove", AGS_RUN) == "grant_required"
 }
 
 priv fn ags_change(key: str, script: u64, more: str = "") -> str {

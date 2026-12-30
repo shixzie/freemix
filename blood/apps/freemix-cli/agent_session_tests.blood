@@ -384,6 +384,29 @@ test "agent session: a daemon of another protocol is refused with both numbers, 
     } }
 }
 
+test "agent session: the program says which grant rules it applies, and an older one is told to update" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let _ = agt_ok(agt_call("show.get")?)?
+        provide { VsSteps(AGT_POLL_NS), DtNet, std.sys.Random.Fixed } {
+            // Who checks no grants opens no session with an agent's key, but one with a person's.
+            let key = freemix.protocol.agent_key(OPERATOR)
+            let failed = try remote_open(std.sys.SocketAddr.localhost(9), 500, key, .Viewer, [key.clone()])
+            assert failed is .Err(f) && f.agent_outdated && f.message.contains("nothing was changed") && !f.message.contains(key)
+            assert (try remote_open(std.sys.SocketAddr.localhost(9), 500, OPERATOR, .Viewer, [OPERATOR])).is_ok()
+        }
+    }
+    let .Some(error) = freemix.protocol.agent_outdated(freemix.protocol.agent_principal(1), .None) else { assert false; return }
+    let line = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: .Viewer, permissions: [],
+        capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+        server: freemix.control.ControlConfig.default_server(), current_revision: 0, outcome: .Rejected { error },
+    }))
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { DtSays(line) } {
+        let e = agt_err(agt_call("show.get")?, "agent_outdated")?
+        assert agent_text(e, "message")?.contains("must update it") && !agent_bool(e, "retryable")? && DtDaemon.counts() == (1, 1)
+    } }
+}
+
 test "agent session: a record that cannot be read is refused with the name of its field" {
     let line = dt_line(.Error(freemix.protocol.ErrorMessage { request_id: .None, current_revision: .Some(5), error: freemix.protocol.StructuredError.new("x", "y", false) }))
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { DtSays(line.replace("\"current_revision\":5", "\"current_revision\":\"${OPERATOR}\"")) } {

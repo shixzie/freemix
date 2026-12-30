@@ -168,6 +168,7 @@ priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value)
     agent_validate_values(agent_parameters(spec), args) catch { e => fail agent_taught(e, [spec.clone()]) }
     agent_script_guard(access, spec, args)?
     agent_shortcut_guard(access, spec, args)?
+    agent_compose_guard(access, spec, args)?
     if agent_edits_by_shortcut(spec, args)? && !agent_holds(access, "edit") {
         fail agent_error("grant_required", "A shortcut that needs editing rights needs the 'edit' launch grant as well. Ask the operator before changing access.")
     }
@@ -224,7 +225,10 @@ priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): A
         let spec = catalogue[at]
         agent_guards(access, spec, args)?
         if agent_doctor_owns(path) { return agent_doctor()? }
-        if agent_keys_local(path) { return agent_keys_file(access.keymap, path, args)? }
+        if agent_keys_local(path) {
+            agent_key_scripts(access, path, args)?
+            return agent_keys_file(access.keymap, path, args)?
+        }
         let id = remote_id() catch { _ => fail agent_error("unavailable", "No request ID available.") }
         let plan = agent_planned(spec, args, id)?
         if spec.write != (plan is .Change(_) | .Page(_)) {

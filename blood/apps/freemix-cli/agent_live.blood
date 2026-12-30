@@ -18,7 +18,7 @@ priv const AGENT_SOURCE_TEXT: str = "an input ID such as \"3\", or \"mix:2\""
 
 priv fn agent_live_specs(mut out: Vec<AgentSpec>) {
     let mix = agent_param("mix", .Int { low: 2, high: 16 }, "Secondary mix, 2 to 16. Mix 1 is the main one and always exists.")
-    out.push(agent_spec("mixes.configure", "Adds a secondary mix or replaces its setup. Its picture changes at once wherever it is shown.", .Graphics, "edit", true, [
+    out.push(agent_spec("mixes.configure", "Adds a secondary mix or replaces its setup. Its picture changes at once wherever it is shown. Needs the launch grant switch as well.", .Graphics, "edit", true, [
         mix.clone(), agent_param("name", .Text { bytes: 128 }, "Name of the mix."),
         agent_param("program", .Text { bytes: 24 }, "What it shows: ${AGENT_SOURCE_TEXT}."),
         agent_param("preview", .Text { bytes: 24 }, "Its preview, another source. Without it the mix has no preview and only shows program.", true)]))

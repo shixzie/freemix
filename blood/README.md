@@ -691,14 +691,19 @@ MCP client entry (the token comes from the client's environment, never from a to
 - **Read-only by default.** Writes need `--project ID` (the ID from `show.get`) and one `--grant` per
   area: `switch`, `edit`, `media`, `audio`, `plugins`, `clocks`, `automation`, `record`, `stream`,
   `replay`, `history`, `station`, `pairing`, `calls`; `graphics-read` adds private graphics reads, and `script:ID`
-  runs and stops that one script, also inside a shortcut. `--keymap /FILE` names the console key file it may read. There are no wildcards and no role
+  runs, stops, replaces and removes the script with that number, whatever stands there, also inside a shortcut. `automation` may
+  press every shortcut and fire every cue of the show, whatever they contain (a stream start too), except scripts: a script step
+  runs only if the launch names it with `script:ID`. What an agent changes needs the grant of each action that the show then does,
+  and `history` brings back nothing that the launch could not save by itself.
+  `--keymap /FILE` names the console key file it may read. There are no wildcards and no role
   overrides, and nothing an agent sends can change the endpoint, project, token or grants. A grant does not
   widen the token: each method also needs a role, and a refusal names it. The daemon's fixed tokens are viewer, operator
   (which also has the `audio` and `replay` roles) and admin (which has all). Methods with the `graphics` role, which are most
   project edits, undo and most of `graphics-read`, therefore need the admin token. A paired device's token does not
   work here. The table in `tools/package/INSTALL.md` has the token for each grant.
 - **Give an agent its own key.** `freemix-cli agent key` prints the agent key of an access token. It has the
-  same rights, but the show records what it does as done by an agent.
+  same rights, but the show records what it does as done by an agent. The daemon opens a session with it only for a program that
+  says it applies the present rules about grants; `freemix-cli remote` and an older `freemix-cli` get none.
 - **Writes are guarded and repeatable.** A mutation names the revision it was planned against and a
   `retryKey`. The same key with the same arguments returns the first receipt; with other arguments it
   is a `conflict`. An error says whether it is `retryable` and whether the outcome is `unknown`.

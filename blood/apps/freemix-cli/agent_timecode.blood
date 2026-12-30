@@ -3,7 +3,7 @@ namespace freemix_cli_main
 // Agent methods for the show's timecode source. `clocks.list` reads it.
 
 priv fn agent_timecode_specs(mut out: Vec<AgentSpec>) {
-    out.push(agent_spec("clocks.setTimecode", "Let timed playlist starts, wall clocks and the timecode of new recordings go by SMPTE linear timecode (LTC) in an input's sound, or send the show's own timecode as sound on one side of an aux bus, or both. It replaces every setting. While the source is lost the time goes on by the server's clock from where it was, and timecode.alarm in clocks.list is true. A start that is due by the new time happens at once.",
+    out.push(agent_spec("clocks.setTimecode", "Let timed playlist starts, wall clocks and the timecode of new recordings go by SMPTE linear timecode (LTC) in an input's sound, or send the show's own timecode as sound on one side of an aux bus, or both. It replaces every setting. While the source is lost the time goes on by the server's clock from where it was, and timecode.alarm in clocks.list is true. A start that is due by the new time happens at once. Needs the launch grant automation as well.",
         .Graphics, "edit", true, [
         agent_param("input", .Id, "The input whose sound carries the timecode. It must be playing; mute its strip. Without it, only the output is used.", true),
         agent_param("channel", .Int { low: 1, high: 16 }, "Channel of that input, from 1. Default 1.", true),
@@ -18,7 +18,7 @@ priv fn agent_timecode_specs(mut out: Vec<AgentSpec>) {
         agent_param("midi", .Choice(["in", "out", "both"]), "MIDI timecode of the device that the daemon was started with (--timecode-midi): in is the source instead of input, out sends the show's timecode there.", true),
         agent_param("output_level_db", .Int { low: -60, high: 0 }, "Peak level in dBFS. Default -18.", true),
     ]))
-    out.push(agent_spec("clocks.clearTimecode", "Go by the server's clock again and send no timecode. The time of day can jump back to it at once.", .Graphics, "edit", true, []))
+    out.push(agent_spec("clocks.clearTimecode", "Go by the server's clock again and send no timecode. The time of day can jump back to it at once. Needs the launch grant automation as well.", .Graphics, "edit", true, []))
 }
 
 priv fn agent_timecode_source(args: std.json.Value) -> freemix.protocol.ClockDeskTimecode fails { AgentError } {

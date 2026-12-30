@@ -110,13 +110,15 @@ class Show(Daemon):
 
 class Session:
     """A control session by hand, which can write what no client of ours would."""
-    def __init__(self, show, token, role="Operator"):
+    def __init__(self, show, token, role="Operator", level=1):
         self.link = socket.create_connection(("127.0.0.1", show.control), 10)
         self.link.settimeout(10)
         self.text = self.link.makefile("rw", encoding="utf-8", newline="\n")
         self.batches, self.results = [], []
         self.text.write("Bearer " + token + "\n")
-        self.say("Handshake", {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None})
+        hello = {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None}
+        # An agent's program says which grant rules it applies. A person's never does.
+        self.say("Handshake", dict(hello, grants_level=level) if level and token.startswith("fmagent1_") else hello)
         self.read(lambda: self.snapshot)
 
     snapshot = False
@@ -131,6 +133,7 @@ class Session:
             line = self.text.readline()
             expect(line and time.monotonic() < end, "a session ended: %s" % line[:300])
             if line.startswith('{"kind":"command_result"'): self.results.append(json.loads(line)["result"])
+            if "HandshakeResponse" in line[:60]: expect('"Rejected"' not in line, "a session was refused: " + line[:900])
             if "DurableEventBatch" in line[:60]: self.batches.append(json.loads(line))
             if "Snapshot" in line[:60]: self.snapshot = True
             expect(not line.startswith('{"Server":{"0":{"Error"'), "the daemon refused a line: " + line[:400])
@@ -180,6 +183,9 @@ def actors(show):
         for client in (session, watch): expect(client.named(at) == [truth], "the event of %s names %s" % (truth, client.batches[-1:]))
         expect(session.cut(name) == at, "a retry was applied again")
         expect(journal_names(show, name) == [{"person": "peer", "agent": "agent"}[truth]], "the journal of %s: %s" % (truth, journal_names(show, name)))
+    # A program that does not apply the grant rules of this daemon is told so, and gets no session.
+    try: Session(show, key, level=0); raise AssertionError
+    except Failed as why: expect("agent_outdated" in str(why) and "update it" in str(why), "an old agent program: %s" % why)
     # The same key of a client is another command for another principal.
     first = agent.cut("shared")
     second = person.cut("shared")
@@ -448,6 +454,30 @@ def main():
     show.until("the shortcut's script waits", lambda: show.run_state(CUTTER) == "waiting")
     show.script("script", "stop", str(CUTTER))
     agent_shortcut("shortcuts.remove", "sc-6", "edit")
+
+    # What an agent leaves for others needs the grant of each action in it, and only a script that its launch names is replaced.
+    def agent_save(method, key, grants, refused="", **more):
+        now = show.agent("show.get", {})
+        args = {"project": now["project"], "log": now["log"], "revision": now["revision"], "retryKey": key, **more}
+        at = show.status()["revision"]
+        try: show.cli("agent", "call", method, json.dumps(args), "--control", "127.0.0.1:%d" % show.control, "--project", now["project"], "--grant", grants)
+        except Failed as why:
+            expect(refused and "grant_required" in str(why) and refused in str(why), "%s with %s: %s" % (method, grants, why))
+            return expect(show.status()["revision"] == at, "a refused %s changed the show" % method)
+        expect(not refused, "%s was accepted with %s" % (method, grants))
+    cue = {"list": "62", "name": "Later", "cues": [{"cue": "1", "name": "A", "autoFollow": False, "steps": [{"kind": "wait", "frames": 5}, {"kind": "stream", "target": "1", "on": True}]}]}
+    agent_save("cuesheets.create", "co-1", "edit,automation,switch,media,audio", "Step 2 (stream) of cue 1 needs the launch grant stream", **cue)
+    again = {"script": "14", "name": "Other", "manifest": sent["manifest"]}
+    agent_save("scripts.module", "co-2", "edit", "Script 14 exists", **again)
+    agent_save("scripts.remove", "co-3", "edit", "does not name script 14", script="14")
+    agent_save("scripts.module", "co-4", "edit,script:14", **again)
+    expect(show.row(14)["name"] == "Other", "the named script was not replaced: %s" % show.row(14))
+    # Undo would swap the text behind the number just as well.
+    step = show.agent("show.get", {})["nextUndo"]
+    agent_save("history.undo", "co-5", "history,edit,switch,automation", "needs the launch grant script:14", edit=step)
+    agent_save("history.undo", "co-6", "history,script:14", edit=step)
+    expect(show.row(14)["name"] != "Other", "the undo did not bring the script back: %s" % show.row(14))
+    passed("an agent saves no stream start without the grant stream, and replaces, removes and undoes only the script that its launch names")
     passed("a shortcut starts a script for an agent, and takes one from it, only with that script's grant")
 
     actors(show)

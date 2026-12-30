@@ -41,9 +41,9 @@ priv fn agent_draw_specs(mut out: Vec<AgentSpec>) {
     let slot = agent_param("slot", .Int { low: 1, high: 10 }, "Button on the drawing page, 1 to 10.")
     out.push(agent_spec("telestrator.onAir", "Puts the drawing over the show on an overlay channel, or takes that channel off. For a layer inside a scene use scenes.",
         .Operator, "switch", true, [input.clone(), channel.clone(), agent_param("on", .Flag, "True puts it on air.")]))
-    out.push(agent_spec("telestrator.setRoute", "Chooses whether one output shows the overlay channel that carries the drawing, such as the stream but not the venue screen. The output must follow a mask of its own.",
+    out.push(agent_spec("telestrator.setRoute", "Chooses whether one output shows the overlay channel that carries the drawing, such as the stream but not the venue screen. The output must follow a mask of its own. Needs the launch grant switch as well.",
         .Graphics, "edit", true, [channel, agent_param("output", .Id, "Output ID from overlayDesk.outputs."), agent_param("included", .Flag, "True shows it there.")]))
-    out.push(agent_spec("telestrator.setButton", "Sets one button of the drawing page. A shortcut runs with the rights of whoever presses it.", .Graphics, "edit", true, [input.clone(), slot.clone(),
+    out.push(agent_spec("telestrator.setButton", "Sets one button of the drawing page. A shortcut runs with the rights of whoever presses it, and needs the launch grant automation as well; clear and toggle need media.", .Graphics, "edit", true, [input.clone(), slot.clone(),
         agent_param("action", .Choice(["shortcut", "clear", "toggle"]), "clear removes everybody's marks and toggle shows or hides them."),
         agent_param("shortcut", .Id, "Shortcut ID, for action shortcut.", true), agent_param("label", .Text { bytes: 32 }, "Without it the shortcut's name is shown.", true)]))
     out.push(agent_spec("telestrator.removeButton", "Empties one button of the drawing page.", .Graphics, "edit", true, [input.clone(), slot]))

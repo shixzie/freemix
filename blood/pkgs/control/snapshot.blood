@@ -483,5 +483,6 @@ pub fn snapshot_from_show(
         stingers: stinger_statuses(show)
     }
     include_shortcuts(mut snapshot, show)
+    include_history_needs(mut snapshot, show)
     snapshot
 }

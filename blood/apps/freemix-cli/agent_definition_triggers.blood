@@ -90,7 +90,7 @@ priv fn ad_trigger_rule_params() -> Vec<AgentParam> {
 priv fn ad_trigger_specs(mut out: Vec<AgentSpec>) {
     let rule = agent_param("rule", .Id, "Rule ID from triggers.get.")
     let most = freemix.protocol.MAX_TRIGGER_EDIT_RULES.to_i64()
-    let held = "The rule does nothing until an operator arms the input in Studio."
+    let held = "The rule does nothing until an operator arms the input in Studio. Its shortcut needs the launch grant automation as well."
 
     out.push(agent_spec("triggers.list", "Lists the inputs with saved trigger rules and how many are armed.", .Graphics, "inspect", false))
     out.push(agent_spec("triggers.get", "Reads an input's trigger rules with the generation, fingerprint and nextRule that edits need. A rule's skips names the items of a media list in which it cannot fire: they are too short for its time, or it counts from the end and their length is not known yet.",
@@ -102,7 +102,7 @@ priv fn ad_trigger_specs(mut out: Vec<AgentSpec>) {
     let replace: Vec<AgentParam> = [rule.clone()]
     for p in ad_trigger_rule_params() { replace.push(p.clone()) }
     out.push(ad_trigger_write("triggers.replace", "Replaces a rule whole, where it stands, and disarms it if it changed. ${held}", replace))
-    out.push(ad_trigger_write("triggers.move", "Moves a rule, which changes the order in which rules run.", [rule.clone(),
+    out.push(ad_trigger_write("triggers.move", "Moves a rule, which changes the order in which rules run. Needs the launch grant automation as well.", [rule.clone(),
         agent_param("index", .Int { low: 0, high: most - 1 }, "Place afterwards, from 0.")]))
     out.push(ad_trigger_write("triggers.remove", "Removes a rule. If it was armed, it stops acting.", [rule]))
 }
