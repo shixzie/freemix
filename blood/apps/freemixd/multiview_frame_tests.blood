@@ -65,6 +65,42 @@ test "multiview: a wall asked for between a cut and the next tick is that of the
     }
 }
 
+/// The middle of Program in the sheet of the web room: whether it is red.
+priv fn red_sheet(sheet: RoomSheet) -> bool {
+    let at = (90 * freemix.gateway.ROOM_SHEET_WIDTH + freemix.gateway.ROOM_SHEET_WIDTH * 3 / 4) * 4
+    sheet.picture.pixels[at] == 200 && sheet.picture.pixels[at + 1] == 40 && sheet.picture.pixels[at + 2] == 40
+}
+
+test "web pictures: one drawn between a cut and the next tick has the number of the frame that shows the cut" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "pages.freemix"
+        let ready = ensure_daemon_bundle(root)?
+        let config = control_config_for(daemon_options(root)?, ready.project)
+        let core = freemix.control.recover_control_core(config, root)?
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            let _ = DaemonMaintenance.tick(1, 33)
+            for n in 2..=7 {
+                let before = DaemonMaintenance.monitor(.Program)?
+                let sheet = DaemonMaintenance.room_sheet(n * 33)
+                assert before.frame == n - 1 && sheet.frame == n - 1 && red_sheet(sheet) == red_middle(before.png)
+                assert freemix.ingress.Authority.submit(bun_operator(), bun_command("cut-${n}", "cut-${n}", .Cut))? is .Accepted { .. }
+                // Twice: the second one is the picture that was kept.
+                for _ in 0..2 {
+                    let cut = DaemonMaintenance.monitor(.Program)?
+                    assert cut.frame == n && red_middle(cut.png) != red_middle(before.png)
+                }
+                let room = DaemonMaintenance.room_sheet(n * 33 + 5)
+                assert room.frame == n && red_sheet(room) != red_middle(before.png)
+                assert DaemonMaintenance.monitor(.Preview)?.frame == n
+                let _ = DaemonMaintenance.tick(n, n * 33)
+                // The frame of that number shows the same.
+                let after = DaemonMaintenance.monitor(.Program)?
+                assert after.frame == n && red_middle(after.png) != red_middle(before.png)
+            }
+        }
+    }
+}
+
 test "multiview: one tick answers everybody who waits, each session's newest request and nobody twice" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "asks.freemix"

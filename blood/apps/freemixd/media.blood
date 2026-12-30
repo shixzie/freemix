@@ -192,13 +192,23 @@ priv fn update_inputs(media: std.sync.Mutex<MediaState>, mut core: freemix.contr
     }
 }
 
+/// The number of a picture that is drawn now, between two ticks: that of the last frame while nothing has changed since,
+/// and after a change that of the next one, the first that can show it. A picture never waits for that frame: the
+/// sessions, Studio's walls among them, would wait with it.
+priv fn frame_shown(live: MediaState, show: freemix.engine.ShowState, revision: u64) -> u64 {
+    if live.wall_revision == revision { show.current_frame } else { show.current_frame + 1 }
+}
+
 priv fn read_monitor(
     media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, bus: freemix.live_video.Bus,
 ) -> MonitorFrame fails { freemix.live_video.VideoError } {
     let show = freemix.engine.authority_show_view(core.engine)
     if bus is .Input(id) && show.input_index(id).is_none() { fail freemix.live_video.VideoError.MissingInput(id.value) }
     media.with { mut live =>
-        media_image(mut live, show, core.project_template, core.revision(), bus)?
+        let image = media_image(mut live, show, core.project_template, core.revision(), bus)?
+        // A Preview that a late show has kept has the number of its own frame.
+        if image.frame == show.current_frame { image.frame = frame_shown(live, show, core.revision()) }
+        move image
     }
 }
 

@@ -206,7 +206,12 @@ priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project:
 }
 
 priv fn read_room(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, now_ms: u64) -> RoomSheet {
-    media.with { mut live => room_draw(mut live, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms) }
+    let show = freemix.engine.authority_show_view(core.engine)
+    media.with { mut live =>
+        let sheet = room_draw(mut live, show, core.project_template, now_ms)
+        sheet.frame = frame_shown(live, show, core.revision())
+        move sheet
+    }
 }
 
 /// Encodes one picture. False once the queue is closed.

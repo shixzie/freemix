@@ -5164,7 +5164,8 @@ One frame draws at most two walls for clients, each size once, and fewer while
 the show is short of time. The rest wait their turn, oldest first; until then a
 client keeps the last picture it got, whose number says how old it is. A
 session that asks for the same wall again while it waits is answered for its
-newest request only.
+newest request only. A session may ask for 12 walls in a second and for three
+at once; one more is refused with `resource_exhausted`.
 
 Protocol 2.185 adds multiview click/touch-to-Preview dispatch and explicit
 multiview request authorization (SW-011): `multiview_request` gains
@@ -5871,7 +5872,9 @@ implementation). Each part adds its sentence here when it lands.
 - HTTP Program and Preview PNGs carry `X-FreeMix-Input`, the realized
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
-  transition can swap inputs without advancing the revision.
+  transition can swap inputs without advancing the revision. A picture drawn
+  after a change that no frame has shown yet names the next frame, the first
+  that can show it; a moving source in it is then still that of the frame before.
 - A highlight reel holds up to 256 clips (64 before); the longest fits one
   line. `ReelClip.sound` is `false` when the clip's own sound is off, and
   absent in a status otherwise. In `Edit` and in the clip change `Replace`,

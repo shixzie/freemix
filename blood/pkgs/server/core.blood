@@ -283,7 +283,9 @@ pub fn admit_session(
         overflowed_durable: false,
         outbound: OutboundQueue.new(),
         command_limiter: limiter,
-        picture_limiter: ratelimit.Limiter.new(RateLimit.new(12, 2).to_limiter_config()),
+        // Three at once: a client that uses two has one to spare when a long frame makes its requests arrive together. A
+        // third costs no frame more, as a tick draws two walls at most, whoever asks.
+        picture_limiter: ratelimit.Limiter.new(RateLimit.new(12, 3).to_limiter_config()),
         // 20 ms blocks, and what a client may have in flight after a pause.
         talk_limiter: ratelimit.Limiter.new(RateLimit.new(60, 24).to_limiter_config()),
     }

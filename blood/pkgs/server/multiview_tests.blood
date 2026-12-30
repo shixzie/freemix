@@ -69,11 +69,14 @@ test "multiview: coalesce complete frames per view, preserve wire order and thro
         assert dispatch_managed_line(mut core, id, line, 1).queued_messages == 3
         let other = wall_frame("other", 1, .Confidence)?
         assert dispatch_managed_line(mut core, id, other, 1).queued_messages == 6
+        // A third at once takes the place of the first, and a fourth is refused.
+        let third = wall_frame("third", 1, .Multiview)?
+        assert dispatch_managed_line(mut core, id, third, 1).queued_messages == 6
         assert dispatch_managed_line(mut core, id, line, 1).outcome is .RateLimited { .. }
         let latest = wall_frame("new", 1, .Multiview)?
         assert dispatch_managed_line(mut core, id, latest, 105).queued_messages == 7
         assert core.sessions[0].outbound.bytes_match()
-        assert core.metrics.telemetry_coalesced_total == 1
+        assert core.metrics.telemetry_coalesced_total == 2
         let lines = take_outbound(mut core, id).lines
         let reader = freemix.protocol.MultiviewAssembler.new()
         for n in 0..6 {

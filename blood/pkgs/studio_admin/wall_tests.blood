@@ -98,3 +98,139 @@ test "wall: one picture is outstanding, parts are strict and failures back off" 
         assert s.picture() is .None && s.view().picture_problem.contains("invalid") && t_sent()? is .None
     }
 }
+
+/// The pictures that are asked for at `now`.
+priv fn t_views(mut s: OutputSession, now: u64) -> Vec<freemix.protocol.MultiviewFrameRequest> needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError } {
+    s.step(target()?, now)
+    let out: Vec<freemix.protocol.MultiviewFrameRequest> = []
+    while t_sent()? is .Some(message) { if message is .MultiviewFrameRequest(request) { out.push(request) } }
+    out
+}
+
+/// The daemon draws what was asked for.
+priv fn t_drawn(request: freemix.protocol.MultiviewFrameRequest) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    inject(.MultiviewFrame(freemix.protocol.MultiviewFrameMessage {
+        server: identity(), request_id: request.request_id.clone(), slot: request.slot, view: request.view, frame: 9,
+        width: request.width, height: request.height, part: 0, parts: 1, data: freemix.protocol.MonitorBytes { raw: [1u8, 2] },
+    }))?
+}
+
+/// Live, with the wall and the view of its inputs on screen, and nothing asked for yet.
+priv fn t_both() -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = start(.Viewer)?
+    let grid = t_grid()
+    grid.sources = [.Input(freemix.protocol.WireInputId { value: 1 }), .Input(freemix.protocol.WireInputId { value: 2 })]
+    grid.confidence = .InputsOnly
+    s.watch([WallTarget { slot: 1, view: .Multiview }, WallTarget { slot: 1, view: .Confidence }].to_vec())
+    inject(batch(6, .MultiviewChanged { slots: [freemix.protocol.WireMultiviewSlot { slot: 1, definition: grid }] }))?
+    move s
+}
+
+test "wall: a change asks for the wall at once, also while another picture is on its way, and both are shown" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = t_both()?
+        let first = t_views(mut s, 10)?
+        assert first.len() == 1 && first[0].view == .Multiview
+        t_drawn(first[0])?
+        assert t_views(mut s, 60)?.is_empty() && s.picture() is .Some(_)
+        // It would be the turn of the other view, 40 ms from now.
+        inject(batch(7, ks_switch(2, 1)))?
+        let cut = t_views(mut s, 70)?
+        assert cut.len() == 1 && cut[0].view == .Multiview
+        // Two were used within 87 ms: the next change waits for a third of them, but not for the picture that is on its way.
+        inject(batch(8, ks_switch(1, 2)))?
+        assert t_views(mut s, 80)?.is_empty() && t_views(mut s, 96)?.is_empty()
+        let next = t_views(mut s, 97)?
+        assert next.len() == 1 && next[0].view == .Multiview && next[0].request_id != cut[0].request_id
+        t_drawn(cut[0])?
+        assert t_views(mut s, 120)?.is_empty() && s.picture() is .Some(early) && early.target.view == .Multiview
+        t_drawn(next[0])?
+        // The usual request leaves one for a change.
+        assert t_views(mut s, 270)?.is_empty() && s.picture() is .Some(_)
+        let other = t_views(mut s, 271)?
+        assert other.len() == 1 && other[0].view == .Confidence
+        // The view of the inputs is on its way when somebody cuts. Its picture comes first, and the wall is shown first.
+        inject(batch(9, ks_switch(2, 1)))?
+        let wall = t_views(mut s, 280)?
+        assert wall.len() == 1 && wall[0].view == .Multiview
+        t_drawn(other[0])?
+        t_drawn(wall[0])?
+        assert t_views(mut s, 300)?.is_empty()
+        assert s.picture() is .Some(one) && one.target.view == .Multiview
+        assert s.picture() is .Some(two) && two.target.view == .Confidence && s.picture() is .None
+    }
+}
+
+test "wall: Preview is chosen and then cut, 90 to 550 ms later, and both ask for the wall at once" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = t_both()?
+        let (now, revision) = (10u64, 7u64)
+        for gap in [90u64, 105, 150, 300, 550] {
+            for after in [1u64, 5, 40, 99] {
+                // A usual request was just made, and the change comes so long after it.
+                let quiet = 0u64
+                while quiet < 700 || !t_flow(mut s, now)?.0 { now += 1; quiet += 1 }
+                for _ in 0..after { now += 1; let _ = t_flow(mut s, now)? }
+                for step in 0..2u64 {
+                    inject(batch(revision, if step == 0 { ks_switch(1 + revision / 2 % 2, 3) } else { ks_switch(3, 1 + revision / 2 % 2) }))?
+                    revision += 1
+                    now += 1
+                    assert t_flow(mut s, now)?.1
+                    if step == 0 { for _ in 1..gap { now += 1; let _ = t_flow(mut s, now)? } }
+                }
+            }
+        }
+    }
+}
+
+/// One millisecond of a daemon that draws at once: whether something was asked for, and whether it was the wall.
+priv fn t_flow(mut s: OutputSession, now: u64) -> (bool, bool) needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let asked = t_views(mut s, now)?
+    let wall = false
+    for request in asked {
+        if request.view == .Multiview { wall = true }
+        t_drawn(request)?
+    }
+    (!asked.is_empty(), wall)
+}
+
+test "wall: whoever cuts all the time stays below the daemon's rate, and the view of the inputs is not forgotten" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = t_both()?
+        let asked: Vec<u64> = []
+        let others: Vec<u64> = []
+        for i in 0..6_000u64 {
+            if i % 20 == 0 { inject(batch(7 + i / 20, ks_switch(1 + i / 20 % 2, 2 - i / 20 % 2)))? }
+            for request in t_views(mut s, 10 + i)? {
+                asked.push(i)
+                if request.view == .Confidence { others.push(i) }
+                t_drawn(request)?
+            }
+        }
+        // 12 in a second at most, and two at once.
+        assert asked.len() >= 66 && asked.len() <= 72
+        for i in 0..asked.len() {
+            for k in i + 1..asked.len() { assert (k - i + 1 - 2) * 1_000 <= 12 * (asked[k] - asked[i]) }
+        }
+        assert others.len() >= 2 && others.len() <= 4 && others[0] <= 2_200
+    }
+}
+
+test "wall: after a refusal a cut does not ask early" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Viewer)?
+        s.watch([WallTarget { slot: 1, view: .Multiview }].to_vec())
+        t_saved(mut s, 6, 3)?
+        let .Some(.MultiviewFrameRequest(first)) = t_sent()? else { assert false; return }
+        inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(first.request_id.clone()), current_revision: .None,
+            error: freemix.protocol.StructuredError.new("resource_exhausted", "picture rate exceeded", true) }))?
+        assert t_views(mut s, 20)?.is_empty() && !s.view().picture_problem.is_empty()
+        inject(batch(7, ks_switch(2, 1)))?
+        assert t_views(mut s, 30)?.is_empty() && t_views(mut s, 1_019)?.is_empty()
+        assert t_views(mut s, 1_020)?.len() == 1
+    }
+}

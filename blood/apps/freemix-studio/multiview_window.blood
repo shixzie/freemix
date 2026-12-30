@@ -943,7 +943,8 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
         let input = BoardInput {}
-        let wait = 0.03
+        // A picture that has come waits for this turn: it is a part of the time from a cut to its tally.
+        let wait = 0.01
         for _ in 0..32 {
             let until = OutputKit.until(OutputKit.date_class(), wait)
             let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
