@@ -70,6 +70,7 @@ priv fn recover_movies(options: DaemonRuntimeOptions)
         seen.push(dir)
         if r.locked > 0 { std.sys.Stdio.eprintln("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=locked\tcount=${r.locked}") }
         if r.failed > 0 { std.sys.Stdio.eprintln("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=failed\tcount=${r.failed}") }
+        if r.elsewhere > 0 { std.sys.Stdio.eprintln("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=elsewhere\tcount=${r.elsewhere}") }
         if r.recovered > 0 {
             let line = "FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=recovered\tcount=${r.recovered}"
             line.push("\tindexed=${r.indexed}\tindexed_bytes=${r.indexed_bytes}\ttruncated_bytes=${r.truncated_bytes}\twav=${r.sidecars}")
