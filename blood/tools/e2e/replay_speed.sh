@@ -8,6 +8,8 @@
 # SPEED_SHOW=640x360@30 runs it at this size and rate, for a disk that does not take the 222 MB/s of two raw cameras of
 # 1280x720 at 30; SPEED_READ_US=2000 makes each read of the store so much longer (needs cc). Every check and the last line
 # say what was used.
+# The daemon counts the show's ticks that find nothing of a playing deck. On a machine that keeps up there are none;
+# where the recorder repeated pictures as well, the number is printed and not judged.
 # Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl

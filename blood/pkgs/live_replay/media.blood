@@ -9,6 +9,7 @@ priv struct ReplayMedia {
     b: MonitorDeck = MonitorDeck {}
     unavailable: u64 = 0
     dropped_samples: u64 = 0
+    empty_ticks: u64 = 0
     state: DeckState = DeckState {}
     air: Option<OnAir> = .None
 }
@@ -41,7 +42,10 @@ pub struct ReplayDiagnostics {
     pub stored_frames: u64
     pub dropped_frames: u64
     pub unavailable_frames: u64
+    /// Sample frames of decks that came too late and were thrown away.
     pub lost_audio_frames: u64
+    /// Show ticks for which a playing deck had nothing: its last picture was repeated, and its sound had a hole.
+    pub empty_deck_ticks: u64
     pub skipped_ticks: u64
     pub media_bytes: u64
     pub protected_bytes: u64
@@ -68,7 +72,7 @@ pub fn ReplaySession.diagnostics(s: ReplaySession) -> ReplayDiagnostics needs { 
         phase: state, recording: h.view.recording.map { camera => camera.value },
         recording_pending: s.recording_pending(), queued_bytes: h.queued_bytes, pending_commands: s.waiting(),
         stored_frames: stored, dropped_frames: losses, unavailable_frames: s.media.unavailable,
-        lost_audio_frames: s.media.dropped_samples, skipped_ticks: h.view.skipped_ticks,
+        lost_audio_frames: s.media.dropped_samples, empty_deck_ticks: s.media.empty_ticks, skipped_ticks: h.view.skipped_ticks,
         media_bytes: if h.view.store is .Some(store) { store.media_bytes } else { 0 },
         protected_bytes: if h.view.store is .Some(store) { store.protected_bytes } else { 0 },
         recovered_frames: if h.view.mount is .Some(mount) { mount.recovered_frames } else { 0 },
@@ -249,6 +253,7 @@ pub fn ReplaySession.frame(
     let a = pair.state.a
     let b = pair.state.b
     s.media.state = pair.state
+    s.media.empty_ticks = s.media.empty_ticks.saturating_add(pair.empty)
     let format = project.settings.video
     let dims = format.dims
     let samples = mixer.next_frames()

@@ -1,0 +1,98 @@
+namespace freemix.live_replay
+
+// Show ticks for which a playing deck has nothing.
+
+test "deck count: two late turns in a row while a deck waits leave the show one tick short, and no late turn none" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        // The event's last tick is the 60th and reads into a frame that never comes, so the deck waits in the worker's 57th
+        // turn. A late turn ends after the show's next tick, so its work falls into the next one.
+        for (name, first, last, short) in [("on-time", 0u64, 0u64, 0u64), ("one", 58, 58, 0), ("two", 58, 59, 1)] {
+            let c = test_config("/deck-count-${name}")
+            c.fps_num = 30
+            c.variable_audio = .Some(.Resample)
+            let rate = TickRate { num: 30, den: 1 }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                let camera = freemix.replay.recorded_camera(1) ?? cam(1)
+                w.store.capture_recorded([rx_recording(1)], freemix.replay.ReplayEvent {
+                    id: ev(1), name: "goal", timeline: freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 2_000_000_000 }
+                    angles: [camera], preferred_angle: camera, tags: [], note: "", folders: []
+                })?
+                let segment = w.store.state.recordings[0].segment
+                for frame in 0..20u64 {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
+                }
+                assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille: 500 })
+                lead_decks(mut w)
+                let empty: Vec<u64> = []
+                for tick in 1..=70u64 {
+                    let shown = ReplayDesk.playout()
+                    if shown.empty > 0 {
+                        assert shown.empty == 1 && shown.a is .None
+                        empty.push(tick)
+                    }
+                    if tick == first || tick == last { continue }
+                    play_decks(mut w, tick_ns(rate, tick))
+                    lead_decks(mut w)
+                }
+                assert empty.len() == short && w.player_a.ended
+                if short > 0 { assert empty[0] == 60 }
+                stop_worker(mut w)?
+            }
+        }
+    }
+}
+
+test "deck count: the daemon's report counts a playing deck without a tick, and neither its start nor its rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = session_project()?
+        p.settings.frame_rate.num = 20
+        p.settings.video.rate = p.settings.frame_rate
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), p)?
+        let c = session_config("/count")
+        c.fps_num = 20
+        let mixer = freemix.live_audio.LiveAudio.new(p, core.show())?
+        let cache = freemix.live_video.Cache.new()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let session = ReplaySession.attach(mut core, c)?
+            for n in 0..20 {
+                let show = core.tick(n + 1, n * 50).show
+                blocks.clear()
+                session.frame(show, p, mut cache, mixer, mut frames, mut blocks, n * 50)
+                let _ = mixer.render(show, blocks.view_of())?
+                consume_queue(mut w)
+            }
+            assert did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [] })
+            let turn = 0u64
+            let n = 0u64
+            // What the operator does, the worker's turns before the show's tick, and the count after it.
+            for (order, turns, count) in [
+                ("play", 0u64, 0u64), ("", 1, 0), ("", 1, 0), ("", 0, 0), ("", 0, 1), ("", 1, 1), ("", 0, 2), ("pause", 1, 2), ("", 0, 2), ("", 0, 2),
+            ] {
+                if order == "play" {
+                    assert tell(mut w, .Cue { input: wid(11), event: 1, angle: .Some(wid(1)) }) == .Done(.Done)
+                    assert tell(mut w, .Play { input: wid(11), speed: .Full }) == .Done(.Done)
+                }
+                if order == "pause" { assert did(mut w, .Pause { deck: .A }) }
+                for _ in 0..turns {
+                    turn += 1
+                    play_decks(mut w, turn * 50_000_000)
+                }
+                let show = core.tick(n + 21, 1000 + n * 50).show
+                blocks.clear()
+                session.frame(show, p, mut cache, mixer, mut frames, mut blocks, 1000 + n * 50)
+                let _ = mixer.render(show, blocks.view_of())?
+                let told = session.diagnostics()
+                assert told.empty_deck_ticks == count && told.lost_audio_frames == 0
+                // The hole: the picture stays, the sound is silent.
+                if n == 4 { assert deck_red(frames.view_of(), 11) == 80 && !deck_tone(blocks.view_of(), 11) }
+                consume_queue(mut w)
+                n += 1
+            }
+        }
+    }
+}

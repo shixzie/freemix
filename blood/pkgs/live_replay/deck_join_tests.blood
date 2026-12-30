@@ -1,0 +1,207 @@
+namespace freemix.live_replay
+
+// Playlist entries that go on where the one before them ended, in the same recording.
+
+/// Records 90 frames of the first cameras at this rate. Their sound is 3 kHz, as a whistle has it: a step of one sample is large.
+priv fn dk_feed(mut w: Worker, rate: TickRate, cameras: u64 = 1) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    for n in 0..90u64 {
+        for camera in 1..=cameras {
+            let one = picture(camera, n, tick_ns(rate, n))
+            one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
+            let sound: Vec<f32> = []
+            for i in tick_sample(rate, n)..tick_sample(rate, n + 1) {
+                let x = (0.5 * std.f64.sin(std.f64.TAU * (i % 16).to_f64() / 16.0)).to_f32()
+                sound.push(x)
+                sound.push(x)
+            }
+            one.audio = move sound
+            ReplayFeed.captured(cam(camera), record_frame(mut w, one))
+        }
+    }
+}
+
+/// The left channel of deck A while it plays these entries from event 1 of camera 1 on, for this many ticks.
+priv fn dk_play(mut w: Worker, rate: TickRate, items: Vec<ReplayPlaylistItem>, ticks: u64) -> Vec<f32>
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts } {
+    let permille = items[0].permille
+    assert did(mut w, .SetPlaylist { deck: .A, items: items.clone() })
+    assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(cam(1)) }) && did(mut w, .Play { deck: .A, permille })
+    let left: Vec<f32> = []
+    for tick in 1..=ticks {
+        play_decks(mut w, tick_ns(rate, tick))
+        let .Some(o) = ReplayDesk.take(.A) else { assert false; return left }
+        assert o.moving
+        for i in 0..o.audio.len() / 2 { left.push(o.audio[2 * i]) }
+    }
+    left
+}
+
+/// Every 64 samples from `from` to `to` have the tone's full level.
+priv fn dk_whole(sound: Vec<f32>, from: u64, to: u64) -> bool {
+    let at = from
+    while at + 64 <= to {
+        let loudest = 0.0f32
+        for i in at..at + 64 { loudest = std.f32.max(loudest, std.f32.abs(sound[i])) }
+        if loudest < 0.4 { return false }
+        at += 64
+    }
+    true
+}
+
+test "deck join: a whistle goes on through playlist entries that follow each other, and any other cut keeps its edge" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        for (num, den, permille) in [(25u64, 1u64, 1000i64), (25, 1, 500), (30_000, 1001, 1000), (30_000, 1001, 500), (30_000, 1001, 250), (30, 1, 1000), (30, 1, 250)] {
+            let c = test_config("/deck-join-${num}-${permille}")
+            c.fps_num = num
+            c.fps_den = den
+            c.variable_audio = .Some(if permille == 1000 { .Mute } else { .Resample })
+            let rate = TickRate { num, den }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                dk_feed(mut w, rate)
+                // At 30000/1001 the second and the third begin one sample beside the sound. The fourth begins ten frames before
+                // the third ends.
+                for (from, to) in [(18u64, 36u64), (36, 46), (46, 68), (58, 73)] {
+                    let range = freemix.replay.TimelineRange { start_ns: tick_ns(rate, from).to_i64(), end_ns: tick_ns(rate, to).to_i64() }
+                    let _ = save_event(mut w, "part", range, [cam(1)])?
+                }
+                let slow = 1000 / permille.to_u64()
+                let items: Vec<ReplayPlaylistItem> = []
+                for n in 1..=4 { items.push(ReplayPlaylistItem { event: ev(n), permille }) }
+                let heard = dk_play(mut w, rate, items, 65 * slow)
+                // Not a tick more than the frames need.
+                assert w.player_a.ended
+                let cut = tick_sample(rate, 50 * slow)
+                assert heard.len() == tick_sample(rate, 65 * slow)
+                assert dk_whole(heard, freemix.replay_io.SOUND_EDGE, cut - freemix.replay_io.SOUND_EDGE)
+                assert dk_whole(heard, cut + freemix.replay_io.SOUND_EDGE, heard.len() - freemix.replay_io.SOUND_EDGE)
+                for i in cut - 32..cut + 32 { assert std.f32.abs(heard[i]) < 0.1 }
+                // The tone itself turns by 0.077 at most.
+                let sharpest = 0.0f32
+                for i in 1..heard.len() - 1 { sharpest = std.f32.max(sharpest, std.f32.abs(heard[i + 1] - 2.0 * heard[i] + heard[i - 1])) }
+                assert sharpest < 0.09
+                stop_worker(mut w)?
+            }
+        }
+    }
+}
+
+test "deck join: an entry that touches the one before it keeps its edge with another camera, another speed or three samples between" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        // The second entry's camera and speed, how far behind the first it begins, and whether the sound goes on.
+        for (name, camera, permille, later_ns, joins) in [
+            ("same", 1u64, 1000i64, 0i64, true), ("near", 1, 1000, 41_667, true), ("camera", 2, 1000, 0, false), ("speed", 1, 500, 0, false),
+            ("three", 1, 1000, 62_500, false),
+        ] {
+            let c = test_config("/deck-edge-${name}")
+            c.fps_num = 25
+            c.variable_audio = .Some(.Resample)
+            let rate = TickRate { num: 25, den: 1 }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                dk_feed(mut w, rate, 2)
+                let middle = tick_ns(rate, 40).to_i64()
+                let first = freemix.replay.TimelineRange { start_ns: tick_ns(rate, 20).to_i64(), end_ns: middle }
+                let second = freemix.replay.TimelineRange { start_ns: middle + later_ns, end_ns: tick_ns(rate, 60).to_i64() }
+                for range in [first, second] { let _ = save_event(mut w, "part", range, [cam(1), cam(2)])? }
+                let heard = dk_play(mut w, rate, [
+                    ReplayPlaylistItem { event: ev(1), angle: .Some(cam(1)) }, ReplayPlaylistItem { event: ev(2), angle: .Some(cam(camera)), permille },
+                ], 25)
+                let cut = tick_sample(rate, 20)
+                let around = 0.0f32
+                for i in cut - 32..cut + 32 { around = std.f32.max(around, std.f32.abs(heard[i])) }
+                assert dk_whole(heard, freemix.replay_io.SOUND_EDGE, cut - freemix.replay_io.SOUND_EDGE)
+                assert dk_whole(heard, cut + freemix.replay_io.SOUND_EDGE, heard.len())
+                assert if joins { dk_whole(heard, cut - freemix.replay_io.SOUND_EDGE, cut + freemix.replay_io.SOUND_EDGE) } else { around < 0.1 }
+                stop_worker(mut w)?
+            }
+        }
+    }
+}
+
+test "deck join: a deck waits for the frame behind its event where the last tick reads into it, and nowhere else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        // At 10 pictures a second the lead is one tick, which the show needs.
+        for (fps, permille, waits) in [(30u64, 500i64, true), (30, 1000, false), (10, 500, false)] {
+            let c = test_config("/deck-wait-${fps}-${permille}")
+            c.fps_num = fps
+            c.variable_audio = .Some(.Resample)
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                let camera = freemix.replay.recorded_camera(1) ?? cam(1)
+                w.store.capture_recorded([rx_recording(1)], freemix.replay.ReplayEvent {
+                    id: ev(1), name: "goal", timeline: freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 2_000_000_000 }
+                    angles: [camera], preferred_angle: camera, tags: [], note: "", folders: []
+                })?
+                let segment = w.store.state.recordings[0].segment
+                for frame in 0..20u64 {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
+                }
+                assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille })
+                let last = fps * 1000 / permille.to_u64()
+                for tick in 1..=last {
+                    let (held, _) = tick_decks(mut w, tick, true, true, false)
+                    assert held == (waits && tick == last)
+                }
+                if waits {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame: 20, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
+                    let (held, _) = tick_decks(mut w, last, true, true, false)
+                    assert !held
+                }
+                assert w.player_a.ended && ReplayDesk.health().faults == 0
+                stop_worker(mut w)?
+            }
+        }
+    }
+}
+
+test "deck join: a frame behind the event that never comes is not seen on the show, and only its samples are silent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        // Worker and show tick by clocks that may lie close together. This turn of the worker ends just after the show's
+        // next tick instead of just before it. The event's last tick is the 60th.
+        for late in [59u64, 0, 57, 58, 60] {
+            let c = test_config("/deck-never-${late}")
+            c.fps_num = 30
+            c.variable_audio = .Some(.Resample)
+            let rate = TickRate { num: 30, den: 1 }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                let camera = freemix.replay.recorded_camera(1) ?? cam(1)
+                for (id, start_ns, end_ns) in [(1u64, 1_000_000_000i64, 2_000_000_000i64), (2, 500_000_000, 1_500_000_000)] {
+                    w.store.capture_recorded([rx_recording(1)], freemix.replay.ReplayEvent {
+                        id: ev(id), name: "goal", timeline: freemix.replay.TimelineRange { start_ns, end_ns }
+                        angles: [camera], preferred_angle: camera, tags: [], note: "", folders: []
+                    })?
+                }
+                let segment = w.store.state.recordings[0].segment
+                // Event 1 ends where frame 20 begins.
+                for frame in 0..20u64 {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
+                }
+                assert did(mut w, .SetPlaylist { deck: .A, items: [ReplayPlaylistItem { event: ev(1), permille: 500 }, ReplayPlaylistItem { event: ev(2), permille: 500 }] })
+                assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille: 500 })
+                lead_decks(mut w)
+                assert w.owed_a == 0
+                let held = 0u64
+                let last: Vec<f32> = []
+                for tick in 1..=80u64 {
+                    // The show takes a tick whenever one is due, just before the worker's turn, and never finds nothing.
+                    let pair = ReplayDesk.playout()
+                    let .Some(o) = pair.a else { assert false; return }
+                    assert o.event == ev(if tick <= 60 { 1 } else { 2 }) && o.audio.len() == 3_200
+                    if tick == 60 { last = o.audio.clone() }
+                    if tick == late { continue }
+                    play_decks(mut w, tick_ns(rate, tick))
+                    lead_decks(mut w)
+                    held = std.num.max<u64>(held, w.owed_a)
+                }
+                // It did wait, for less than its lead of three ticks as the show sees it.
+                if late == 0 { assert held == 1 }
+                // The last tick goes down over its last 20 ms. Before them it is whole.
+                for i in 0..1_200 { assert last[i] > 0.24 }
+                assert last[3_199] == 0.0 && ReplayDesk.health().faults == 0
+                stop_worker(mut w)?
+            }
+        }
+    }
+}
