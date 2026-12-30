@@ -36,6 +36,17 @@ test "shortcut control: listing shows bindings and needs, or an honest count" {
     assert shortcuts_text([], 0) == "No shortcuts\n" && shortcuts_text([], 60).contains("60 shortcuts")
 }
 
+test "shortcut control: an overlay step plays its channel's transition unless it says cut" {
+    let channel = freemix.protocol.WireOverlayChannelId { number: 2 }
+    for (text, cut) in [("overlay:2:preview", false), ("overlay:2:preview:cut", true)] { assert shortcut_step(text)? == .OverlayOn { channel, input: .Preview, cut } }
+    for (text, cut) in [("overlay-off:2", false), ("overlay-off:2:cut", true)] { assert shortcut_step(text)? == .OverlayOff { channel, cut } }
+    for text in ["overlay:2:preview:fade", "overlay:2:cut", "overlay:2:preview:cut:cut", "overlay-off:2:fade", "overlay-off:cut", "overlay-off:2:cut:cut"] {
+        assert (try shortcut_step(text)).is_err()
+    }
+    let row = freemix.protocol.ShortcutEntry { id: 3, name: "Bug", run: .Actions { steps: [.Overlay] }, cuts: true }
+    assert shortcuts_text([row], 1) == "shortcut 3 name=\"Bug\" on runs=overlay cuts\n"
+}
+
 test "visual cue: shortcut grammar parses the exact control and rejects out-of-range and incomplete values" {
     assert shortcut_step("visual:5:1:prism:7:500000")? ==
         .Visual { control: freemix.types.VisualParameter { scene: 5, layer: 1, key: "prism", index: 7, millionths: 500_000 } }

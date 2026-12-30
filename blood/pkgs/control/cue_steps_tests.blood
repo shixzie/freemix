@@ -99,3 +99,46 @@ test "cue steps: a refused step keeps the whole GO off the show and out of the j
         assert core.show().switcher == before.switcher
     }
 }
+
+test "cue steps: a project from before an overlay step could say that it cuts does what it did, and shows it" {
+    let project = pc_new_project()?
+    let on: freemix.model.CueAction = .Overlay { channel: 2, input: cw_fix(4) }
+    project.cue_lists.push(freemix.model.CueList { id: 1, name: "Show", cues: [cw_cue(1, [on.clone()]), cw_cue(2, [.OverlayOff { channel: 2 }])] })
+    project.shortcuts.push(freemix.model.Shortcut { id: 1, name: "Key", action: sq_steps([on]) })
+    let made = riu_do(freemix.engine.from_project(project)?, .ConfigureOverlayTransition { channel: 2, transition: .Fade, duration_frames: 12 })
+    let saved = project_from_show(project, made)
+    assert save_cue_sheets(mut saved, made).is_ok()
+    let text = freemix.persistence.encode_project_document(saved)?
+    let before = text.replace(",\"cut\":true", "").replace(",\"cut\":false", "")
+    assert before != text && !before.contains("\"cut\":")
+    let show = freemix.engine.from_project(freemix.persistence.decode_project_document(before)?)?
+    assert show.switcher.overlays[1].transition == .Fade
+    let go: freemix.engine.EngineCommand = .CueControl { list: 1, operation: .Go { cue: .None }, frame: 10 }
+    let plain = riu_do(show, .TakeOverlay { channel: 2, source: cw_in(4) })
+    let shown = riu_do(show, go)
+    assert shown.switcher == plain.switcher && shown.switcher.overlays[1].opacity == 255 && !shown.switcher.overlays[1].is_transitioning()
+    assert riu_do(show, .FireShortcut { shortcut: 1, frame: 10 }).switcher == plain.switcher
+    // The step that takes a channel off has played since there is one.
+    let gone = riu_do(shown, go)
+    assert gone.switcher.overlays[1].active && gone.switcher.overlays[1].is_transitioning()
+    // An editor, the row of the shortcut and the preview of a GO say which of them cut.
+    let .Sheet { sheet } = cedit_ask(show, 1).reply else { assert false; return }
+    assert sheet.cues[0].steps == [.Overlay { channel: csc_channel(2), input: .Input(freemix.protocol.WireInputId { value: 4 }), cut: true }]
+    assert sheet.cues[1].steps == [.OverlayOff { channel: csc_channel(2), cut: false }]
+    assert public_shortcut(show, show.shortcuts[0]).cuts
+    let .Some(seen) = cue_go_preview(show, 1, .None, .None, 10) else { assert false; return }
+    assert seen.steps.len() == 1 && seen.steps[0].cut
+    // What an editor makes plays unless it says otherwise, in a cue and in a shortcut.
+    let cue = cedit_cue(3, [.Overlay { channel: csc_channel(2), input: .Selected }, .TitleOn { input: .Selected }, .Overlay { channel: csc_channel(2), input: .Selected, cut: true }])
+    let edited = cedit_run(show, .AddCue { list: 1, cue, index: .None })
+    let .Some(list) = edited.cues[0].saved else { assert false; return }
+    let .Some(fresh) = list.cue(3) else { assert false; return }
+    assert fresh.actions.map { a => a.cuts_overlay() } == [false, false, true]
+    for cut in [false, true] {
+        let steps: Vec<freemix.protocol.WireCueAction> = [.OverlayOn { channel: csc_channel(2), input: .Selected, cut }, .OverlayOff { channel: csc_channel(2), cut }]
+        for step in steps {
+            let .Ok(kept) = shortcut_saved_step(step) else { assert false; return }
+            assert kept.cuts_overlay() == cut && exchange_step(kept) == .Some(step.clone())
+        }
+    }
+}

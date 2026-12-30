@@ -132,6 +132,13 @@ test "script, shortcut and cue validation" {
     assert (try { validate_shortcuts([bad_scope])?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
     validate_cue_lists([CueList { id: 1, name: "Main".clone(), cues: [Cue { id: 1, name: "Go".clone(), actions: [CueAction.Cut], auto_follow: false }] }])?
     let bad_wait = CueAction.Wait { frames: 0 }
+    // An overlay step without the word `cut`, as projects held it before, is read as it behaved.
+    let bare = "{\"Fixed\":{\"input\":{\"value\":4}}}"
+    for (text, cuts) in [("{\"Overlay\":{\"channel\":2,\"input\":${bare}}}", true), ("{\"TitleOn\":{\"input\":${bare}}}", true),
+        ("{\"TitleOff\":{\"input\":${bare}}}", true), ("{\"OverlayOff\":{\"channel\":2}}", false)] {
+        let step = std.json.decode<CueAction>(text)?
+        assert step.cuts_overlay() == cuts && std.json.encode(step) == "${text[0..text.len() - 2]},\"cut\":${cuts}}}"
+    }
     assert !cue_action_is_valid(bad_wait)
     let bad_fade = CueAction.Fade { input: InputTarget.Fixed { input: iid(1) }, duration_frames: 0 }
     assert !cue_action_is_valid(bad_fade)

@@ -1370,8 +1370,9 @@ pub enum WireCueAction {
         effect: TransitionFavoriteEffect,
         duration_frames: u32,
     }
-    OverlayOn { channel: WireOverlayChannelId, input: WireInputTarget }
-    OverlayOff { channel: WireOverlayChannelId }
+    /// `cut`: at once, and not with the transition that the channel is set up with.
+    OverlayOn { channel: WireOverlayChannelId, input: WireInputTarget, cut: bool = false }
+    OverlayOff { channel: WireOverlayChannelId, cut: bool = false }
     TitleText { input: WireInputTarget, field: WireTitleFieldId, text: str }
     FadeToBlack { active: bool, duration_frames: u32 }
     Media { input: WireInputTarget, operation: WireCueMediaOperation }

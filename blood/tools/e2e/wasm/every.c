@@ -76,4 +76,12 @@ FM_RUN {
     sink = fm_try_stream_stop(number);
     fm_clock(at, at, at, at, number);
     sink = fm_try_clock(at, at, at, at, number);
+    fm_overlay_cut(number, at, at);
+    sink = fm_try_overlay_cut(number, at, at);
+    fm_overlay_off_cut(number);
+    sink = fm_try_overlay_off_cut(number);
+    fm_title_on_cut(at, at, number);
+    sink = fm_try_title_on_cut(at, at, number);
+    fm_title_off_cut(at, at);
+    sink = fm_try_title_off_cut(at, at);
 }

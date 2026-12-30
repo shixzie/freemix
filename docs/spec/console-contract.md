@@ -296,6 +296,17 @@ Unless a section says otherwise: no question is asked before an action, the gate
   the list goes on. A cue or shortcut that puts a title on names no channel: it uses the one
   that shows the title, also while it goes off, and else the lowest free one. A title that
   is on another channel already is put on the second one with a cut.
+- **Steps that cut:** each overlay and title step of a cue or a shortcut holds a flag `cut`, and
+  the lists of cues and shortcuts, the preview of a GO and the agents' reads show it. A new
+  step plays unless its author chooses the cut. A step saved before there was the flag keeps
+  what it did: overlay on, title on and title off cut, and overlay off plays. A step that cuts
+  is the plain command: "title on" plays the title in again if it is on already, from a
+  shortcut on the lowest free channel, and "title off" for a title that is not on air refuses
+  the list. "Overlay off" for a channel that is off already does nothing, cut or not. Scripts
+  are text and hold no flag: `overlay`, `overlay_off`, `title_on` and `title_off` play, and
+  `overlay_cut`, `overlay_off_cut`, `title_on_cut` and `title_off_cut` cut. These four are
+  reserved words, so no variable of a script can have such a name. A trigger fires a saved
+  shortcut and does what that holds; the title desk plays.
 - **What cuts:** an overlay of several mixes at once
   (`SetMixOverlay`) with Main among them fades there over its own length: it ends a wipe or
   another motion where it is, and plays no title.

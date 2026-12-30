@@ -26,8 +26,8 @@ priv fn cue_edit_saved_step(step: freemix.protocol.CueEditStep) -> Result<freemi
         .Take { input } => .Take { input: shortcut_saved_target(input) },
         .Cut => .Cut,
         .Fade { input, duration_frames } => .Fade { input: shortcut_saved_target(input), duration_frames },
-        .TitleOn { input } => .TitleOn { input: shortcut_saved_target(input) },
-        .TitleOff { input } => .TitleOff { input: shortcut_saved_target(input) },
+        .TitleOn { input, cut } => .TitleOn { input: shortcut_saved_target(input), cut },
+        .TitleOff { input, cut } => .TitleOff { input: shortcut_saved_target(input), cut },
         .TitleText { input, field, text } => .TitleText { input: shortcut_saved_target(input), field, text: text.clone() },
         .TitleNumber { input, field, update } => .TitleNumber { input: shortcut_saved_target(input), field, update: match update {
             .Set { value } => .Set { value }, .Add { delta } => .Delta { delta },
@@ -38,8 +38,8 @@ priv fn cue_edit_saved_step(step: freemix.protocol.CueEditStep) -> Result<freemi
         } },
         .Page { input, page } => .Page { input: shortcut_saved_target(input), page },
         .Stream { target, on } => .Stream { target, on },
-        .Overlay { channel, input } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
-            .Some(number) => .Overlay { channel: number, input: shortcut_saved_target(input) },
+        .Overlay { channel, input, cut } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .Overlay { channel: number, input: shortcut_saved_target(input), cut },
             .None => return .Err(ControlRefusal.invalid("steps", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
         },
         .AudioMute { input, muted } => .AudioMute { input: shortcut_saved_target(input), muted },
@@ -50,8 +50,8 @@ priv fn cue_edit_saved_step(step: freemix.protocol.CueEditStep) -> Result<freemi
         .Script { script } => .Script { script },
         .Cue { list, cue } => .Cue { list, cue },
         .Preview { input } => .Preview { input: shortcut_saved_target(input) },
-        .OverlayOff { channel } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
-            .Some(number) => .OverlayOff { channel: number },
+        .OverlayOff { channel, cut } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .OverlayOff { channel: number, cut },
             .None => return .Err(ControlRefusal.invalid("steps", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
         },
         .FadeToBlack { active, duration_frames } => .FadeToBlack { active, duration_frames },
@@ -82,8 +82,8 @@ priv fn cue_edit_wire_step(action: freemix.model.CueAction) -> freemix.protocol.
         .Take { input } => .Take { input: cue_edit_wire_target(input) },
         .Cut => .Cut,
         .Fade { input, duration_frames } => .Fade { input: cue_edit_wire_target(input), duration_frames },
-        .TitleOn { input } => .TitleOn { input: cue_edit_wire_target(input) },
-        .TitleOff { input } => .TitleOff { input: cue_edit_wire_target(input) },
+        .TitleOn { input, cut } => .TitleOn { input: cue_edit_wire_target(input), cut },
+        .TitleOff { input, cut } => .TitleOff { input: cue_edit_wire_target(input), cut },
         .TitleText { input, field, text } => .TitleText { input: cue_edit_wire_target(input), field, text: text.clone() },
         .TitleNumber { input, field, update } => .TitleNumber { input: cue_edit_wire_target(input), field, update: match update {
             .Set { value } => .Set { value }, .Delta { delta } => .Add { delta },
@@ -94,8 +94,8 @@ priv fn cue_edit_wire_step(action: freemix.model.CueAction) -> freemix.protocol.
         } },
         .Page { input, page } => .Page { input: cue_edit_wire_target(input), page },
         .Stream { target, on } => .Stream { target, on },
-        .Overlay { channel, input } =>
-            .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: cue_edit_wire_target(input) },
+        .Overlay { channel, input, cut } =>
+            .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: cue_edit_wire_target(input), cut },
         .AudioMute { input, muted } => .AudioMute { input: cue_edit_wire_target(input), muted },
         .AudioGain { input, gain_millidb } => .AudioGain { input: cue_edit_wire_target(input), gain_millidb },
         .Visual { control: p } => .Visual { control: p.clone() },
@@ -104,7 +104,7 @@ priv fn cue_edit_wire_step(action: freemix.model.CueAction) -> freemix.protocol.
         .Script { script } => .Script { script },
         .Cue { list, cue } => .Cue { list, cue },
         .Preview { input } => .Preview { input: cue_edit_wire_target(input) },
-        .OverlayOff { channel } => .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() } },
+        .OverlayOff { channel, cut } => .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, cut },
         .FadeToBlack { active, duration_frames } => .FadeToBlack { active, duration_frames },
     }
 }

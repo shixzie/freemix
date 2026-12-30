@@ -48,8 +48,8 @@ priv fn shortcut_saved_step(action: freemix.protocol.WireCueAction) -> Result<fr
             } }),
             _ => .Err(no_shortcut_action("this transition")),
         },
-        .OverlayOn { channel, input } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
-            .Some(number) => .Ok(.Overlay { channel: number, input: shortcut_saved_target(input) }),
+        .OverlayOn { channel, input, cut } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .Ok(.Overlay { channel: number, input: shortcut_saved_target(input), cut }),
             .None => .Err(ControlRefusal.invalid("channel", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
         },
         .TitleText { input, field, text } =>
@@ -60,8 +60,8 @@ priv fn shortcut_saved_step(action: freemix.protocol.WireCueAction) -> Result<fr
         .Visual { control: p } => .Ok(.Visual { control: p.clone() }),
         .RunScript { script } => .Ok(.Script { script }),
         .Preview { input } => .Ok(.Preview { input: shortcut_saved_target(input) }),
-        .OverlayOff { channel } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
-            .Some(number) => .Ok(.OverlayOff { channel: number }),
+        .OverlayOff { channel, cut } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .Ok(.OverlayOff { channel: number, cut }),
             .None => .Err(ControlRefusal.invalid("channel", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
         },
         .FadeToBlack { active, duration_frames } => .Ok(.FadeToBlack { active, duration_frames }),
@@ -120,10 +120,10 @@ priv fn shortcut_verb_action(verb: freemix.script.Verb) -> freemix.auth.Action {
         .Preview => .SelectPreview,
         .Cut => .Cut,
         .Transition | .Stinger => .AutoTransition,
-        .Overlay => .TakeOverlay,
-        .OverlayOff => .OverlayOff,
-        .TitleOn => .TakeTitle,
-        .TitleOff => .TitleOffAir,
+        .Overlay | .OverlayCut => .TakeOverlay,
+        .OverlayOff | .OverlayOffCut => .OverlayOff,
+        .TitleOn | .TitleOnCut => .TakeTitle,
+        .TitleOff | .TitleOffCut => .TitleOffAir,
         .TitleText => .SetTitleFields,
         // Live scoring, and clocks, are operator controls in the protocol.
         .TitleNumber | .TitleAdd | .Clock => .Transition,
@@ -302,6 +302,7 @@ pub fn public_shortcut(show: freemix.engine.ShowState, saved: freemix.model.Shor
         needs_selection: shown.selection,
         needs_edit: needs.contains(.EditProject),
         needs_audio: needs.contains(.ControlAudio),
+        cuts: saved.action is .Actions { actions } && (actions.any { action => action.cuts_overlay() }),
     }
 }
 

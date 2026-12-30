@@ -291,6 +291,7 @@ priv fn studio_spanish() -> Vec<(str, str)> {
         ("Page {value2} of {value3}", "Página {value2} de {value3}"),
         ("Shortcut {id}", "Atajo {id}"),
         ("Runs: {value}", "Ejecuta: {value}"),
+        ("Its overlay steps cut", "Sus pasos de superposición van al corte"),
         ("Shortcut {loaded} was removed", "Se quitó el atajo {loaded}"),
         ("Refresh Microphone Groups", "Actualizar grupos de micrófonos"),
         ("New Microphone Group", "Nuevo grupo de micrófonos"),

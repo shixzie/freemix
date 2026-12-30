@@ -297,10 +297,11 @@ priv fn cue_bound(target: freemix.model.InputTarget, targets: Option<freemix.mod
 
 /// The lowest channel that shows nothing. One that a step of this frame has put off is free too, so that a list which
 /// takes one title off and the next one on keeps its channel. One that began to go off earlier is still in the picture.
-priv fn cue_free_channel(show: ShowState) -> Result<u8, freemix.command.Rejection> {
+/// `cut`: a step that cuts looks for a channel as it always did, and one that goes off is not free for it.
+priv fn cue_free_channel(show: ShowState, cut: bool = false) -> Result<u8, freemix.command.Rejection> {
     for i in 0..show.switcher.overlays.len() {
         let ch = show.switcher.overlays[i].clone()
-        let left = ch.automatic is .Some(run) && !run.target_active && run.elapsed_frames == 0
+        let left = !cut && ch.automatic is .Some(run) && !run.target_active && run.elapsed_frames == 0
         if !ch.active || left { return .Ok((i + 1).to_u8()) }
     }
     .Err(reject_conflict("channel", "no_free_overlay", "every overlay channel is in use"))
@@ -334,12 +335,13 @@ pub fn visual_control_command(show: ShowState, p: freemix.types.VisualParameter)
 
 /// A visual edit is the only saved-layer change in a cue. GO and fire
 /// carry no inverse of their own, so keep the ordinary layer history.
-priv fn apply_cue_step(mut show: ShowState, command: EngineCommand, mut events: Vec<EngineEvent>)
+/// `cut`: an overlay step that is set to cut.
+priv fn apply_cue_step(mut show: ShowState, command: EngineCommand, cut: bool, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
     // An input that waits on Preview already is where the step wants it, as for a take.
     if command is .SelectPreview { input } && preview_rests_on(show, input) { return check_input_open(show, input) }
     let record = command is .EditSceneLayer { .. }
-    let .Some(step) = overlay_step(show, command)? else { return .Ok(()) }
+    let .Some(step) = overlay_step(show, command, cut)? else { return .Ok(()) }
     let _ = reduce_command(mut show, step, mut events, record)?
     .Ok(())
 }
@@ -364,9 +366,9 @@ priv fn cue_rebind_preview(mut show: ShowState, list: u64, input: freemix.types.
     show.cues[at].targets = .Some(freemix.model.TargetBindings { preview: .Some(input), ..bound })
 }
 
-/// What the operator's Off button sends: the channel goes with its own transition.
-priv fn overlay_off_step(channel: u8) -> EngineCommand {
-    .OverlayDesk { edit: OverlayDeskEdit { channel, change: .Off { cut: false } } }
+/// What the operator's Off button sends: the channel goes with its own transition, or with `cut` at once.
+priv fn overlay_off_step(channel: u8, cut: bool) -> EngineCommand {
+    .OverlayDesk { edit: OverlayDeskEdit { channel, change: .Off { cut } } }
 }
 
 /// Maps one saved action to its engine command, or refuses it.
@@ -377,12 +379,14 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
         .Cut => .Ok(.Cut),
         .Fade { input, duration_frames } =>
             .Ok(.TakeWithTransition { input: cue_bound(input, targets)?, kind: .Fade, duration_frames }),
-        .TitleOn { input } => {
+        .TitleOn { input, cut } => {
             let id = cue_bound(input, targets)?
-            let shown = overlay_step_channel(show, id)
-            .Ok(.TitleTake { input: id, channel: if shown is .Some(channel) { channel } else { cue_free_channel(show)? } })
+            // One that cuts asks only the title, as it always did.
+            let on_air: Option<u8> = if show.title_by_input(id) is .Some(title) { title.on_air_channel } else { .None }
+            let shown = if cut { on_air } else { overlay_step_channel(show, id) }
+            .Ok(.TitleTake { input: id, channel: if shown is .Some(channel) { channel } else { cue_free_channel(show, cut)? } })
         },
-        .TitleOff { input } => .Ok(.TitleOffAir { input: cue_bound(input, targets)? }),
+        .TitleOff { input, .. } => .Ok(.TitleOffAir { input: cue_bound(input, targets)? }),
         .TitleText { input, field, text } => .Ok(.SetTitleField {
             input: cue_bound(input, targets)?, field: freemix.titles.FieldId.new(field), value: .Text(text.clone()),
         }),
@@ -409,14 +413,14 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
             .Seek { frame: to } => .Seek { frame: to },
         } }),
         .Stream { target, on } => if on { .Ok(.StreamStart { target }) } else { .Ok(.StreamStop { target }) },
-        .Overlay { channel, input } => .Ok(.TakeOverlay { channel: channel.to_u8(), source: cue_bound(input, targets)? }),
+        .Overlay { channel, input, .. } => .Ok(.TakeOverlay { channel: channel.to_u8(), source: cue_bound(input, targets)? }),
         .AudioMute { input, muted } => .Ok(.SetStripMute { input: cue_bound(input, targets)?, muted }),
         .AudioGain { input, gain_millidb } => .Ok(.SetStripGain { input: cue_bound(input, targets)?, gain_millidb }),
         .Visual { control: p } => visual_control_command(show, p),
         .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame, public_only }),
         .Page { input, page } => .Ok(.TurnPage { input: cue_bound(input, targets)?, turn: .Goto { page } }),
         .Preview { input } => .Ok(.SelectPreview { input: cue_bound(input, targets)? }),
-        .OverlayOff { channel } => .Ok(overlay_off_step(channel.to_u8())),
+        .OverlayOff { channel, cut } => .Ok(overlay_off_step(channel.to_u8(), cut)),
         .FadeToBlack { active, duration_frames } => .Ok(.SetFadeToBlack { active, duration_frames }),
         .Script { .. } | .Wait { .. } | .Delay { .. } =>
             .Err(reject_unavailable("action", "action_unsupported", "this cue action has no engine command")),
@@ -448,6 +452,13 @@ priv fn cue_ran_input(show: ShowState, list: u64, fired: freemix.automation.Fire
     cue_bound(cue.actions[fired.step].target()?, row.targets).ok()
 }
 
+/// Whether the saved step is an overlay step that cuts.
+priv fn cue_step_cuts(show: ShowState, list: u64, fired: freemix.automation.FiredCueAction) -> bool {
+    if show.cue_list_index(list) is .Some(at) && show.cues[at].saved is .Some(saved) && saved.cue(fired.cue) is .Some(cue)
+        && fired.step < cue.actions.len() { return cue.actions[fired.step].cuts_overlay() }
+    false
+}
+
 priv fn cue_takes_program(command: EngineCommand) -> bool {
     match command {
         .Cut | .Fade { .. } | .Transition { .. } | .TakeInput { .. } | .TakeWithTransition { .. } | .FireStinger { .. } => true,
@@ -469,7 +480,8 @@ priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.Fir
             return .Err(reject_conflict("cue", "conflicting_takes", "one frame can take Program only once"))
         }
     }
-    apply_cue_step(mut run.show, command.clone(), mut run.events)?
+    let cut = cue_step_cuts(run.show, list, fired)
+    apply_cue_step(mut run.show, command.clone(), cut, mut run.events)?
     if command is .SelectPreview { input } { cue_rebind_preview(mut run.show, list, input) }
     run.commands.push(command)
     .Ok(())

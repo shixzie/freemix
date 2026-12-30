@@ -45,6 +45,10 @@ test "cue authoring: definitions read back exactly through the wire" {
         .Preview { input: .Selected }, .Preview { input: cw_fix(2) }, .OverlayOff { channel: 8 },
         .FadeToBlack { active: true, duration_frames: 1 }, .FadeToBlack { active: false, duration_frames: 3_600 },
     ]
+    for cut in [false, true] {
+        let four: Vec<freemix.model.CueAction> = [.Overlay { channel: 3, input: .Selected, cut }, .OverlayOff { channel: 3, cut }, .TitleOn { input: .Program, cut }, .TitleOff { input: .Preview, cut }]
+        for action in four { every.push(action.clone()) }
+    }
     for action in every { assert cue_edit_saved_step(cue_edit_wire_step(action)) == .Ok(action.clone()) }
     let show = cw_show([[cw_cue(1, [.Cut], true), cw_cue(2, [.Wait { frames: 3 }, .Cut])]])
     let msg = cedit_ask(show, 1)

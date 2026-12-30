@@ -14,13 +14,18 @@ priv fn sxs_row(id: u64, name: str, key: str) -> freemix.protocol.ShortcutEntry 
 }
 
 test "settings exchange: steps keep their meaning on the wire, and unsupported ones are named without their text" {
-    for token in ["take.-.cut.0", "take.4.fade.12", "overlay_on.8.selected", "title_text.program.3.c3b16f", "media_play.2", "media_pause.preview",
-        "media_restart.2", "media_seek.2.99", "run_script.5", "preview.selected", "overlay_off.8", "fade_to_black.1.10", "fade_to_black.0.3600"] {
+    for token in ["take.-.cut.0", "take.4.fade.12", "overlay_on.8.selected.play", "overlay_on.8.selected.cut", "title_text.program.3.c3b16f", "media_play.2", "media_pause.preview",
+        "media_restart.2", "media_seek.2.99", "run_script.5", "preview.selected", "overlay_off.8.play", "overlay_off.8.cut", "fade_to_black.1.10", "fade_to_black.0.3600"] {
         let spec = sxs_spec("S", "F4", token)
         let .Ok(wire) = settings_wire_spec(spec) else { assert false; return }
         assert settings_file_spec(wire) == .Some(spec)
     }
-    for token in ["take.1.wipe.10", "overlay_off.9", "fade_to_black.1.0", "fade_to_black.2.10", "page.1.next", "record.1.1", "title_text.1.2.hidden"] {
+    // A file from before the last word says what the step did then: on cut, and off played.
+    for (old, new) in [("overlay_on.8.selected", "overlay_on.8.selected.cut"), ("overlay_off.8", "overlay_off.8.play")] {
+        let .Ok(wire) = settings_wire_spec(sxs_spec("S", "F4", old)) else { assert false; return }
+        assert settings_file_spec(wire) == .Some(sxs_spec("S", "F4", new))
+    }
+    for token in ["take.1.wipe.10", "overlay_on.8.selected.fade", "overlay_off.8.fade", "overlay_off.9", "fade_to_black.1.0", "fade_to_black.2.10", "page.1.next", "record.1.1", "title_text.1.2.hidden"] {
         let .Err(why) = settings_wire_spec(sxs_spec("S", "F4", token)) else { assert false; return }
         assert why.contains(token.split(".")[0]) && !why.contains("hidden")
     }

@@ -182,7 +182,8 @@ test "script trials: every command is listed as the line of the language that gi
         let lines: Vec<str> = ["preview 1", "cut", "cut 3", "transition fade, 12", "transition fade, 12, 3", "stinger 1, 20, 3", "overlay 1, 3", "overlay_off 1",
             "title_on 2, 1", "title_text 2, 1, \"a \\\"b\\\"\"", "title_add 2, 2, 5", "title_number 2, 2, 7", "title_off 2", "ftb 10", "ftb_off 10", "playlist_start", "playlist_stop",
             "gain 1, -6000", "mute 1", "unmute 1", "record_start 1", "record_stop 1", "stream_start 1", "stream_stop 1", "play 1", "pause 1", "restart 1", "seek 1, 50",
-            "page_next 1", "page_previous 1", "page_first 1", "page_last 1", "page_goto 1, 2", "clock \"A\", \"start\"", "clock \"A\", \"set\", 5000000", "cut \"No such\""]
+            "page_next 1", "page_previous 1", "page_first 1", "page_last 1", "page_goto 1, 2", "clock \"A\", \"start\"", "clock \"A\", \"set\", 5000000", "cut \"No such\"",
+            "overlay_cut 1, 3", "overlay_off_cut 1", "title_on_cut 2, 1", "title_off_cut 2"]
         let wrong: Vec<str> = []
         for i in 0..lines.len() {
             let saved = sw_do(mut core, .Admin, "save${i}", sw_set(1, "${lines[i]}\n"))?

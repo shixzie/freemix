@@ -29,7 +29,7 @@ test "script capabilities: every built-in has exactly one, and no other lets it 
     let expected: Vec<(Capability, Vec<str>)> = [
         (.State, ["program", "preview"]), (.Wait, ["wait"]),
         (.Switch, ["preview", "cut", "transition", "stinger", "ftb", "ftb_off"]),
-        (.Overlays, ["overlay", "overlay_off", "title_on", "title_off"]), (.Scores, ["title_number", "title_add"]),
+        (.Overlays, ["overlay", "overlay_off", "title_on", "title_off", "overlay_cut", "overlay_off_cut", "title_on_cut", "title_off_cut"]), (.Scores, ["title_number", "title_add"]),
         (.Edit, ["title_text"]), (.Audio, ["gain", "mute", "unmute"]),
         (.Playback, ["playlist_start", "playlist_stop", "play", "pause", "seek", "restart",
             "page_next", "page_previous", "page_first", "page_last", "page_goto"]),

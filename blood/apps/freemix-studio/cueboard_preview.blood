@@ -38,7 +38,8 @@ priv fn cue_board_step_line(step: freemix.protocol.CueGoStep, view: freemix.stud
     let channel = if step.channel is .Some(number) { " ${number}" } else { "" }
     let after = if step.in_frames == 0 { "" } else { " +${cue_board_clock(step.in_frames, view.show_rate)}" }
     let action = if lang == .Es { words.1.clone() } else { words.0.clone() }
-    "${action}${channel}${target}${after}"
+    let cut = if step.cut { if lang == .Es { " (al corte)" } else { " (cuts)" } } else { "" }
+    "${action}${channel}${target}${cut}${after}"
 }
 
 /// "" while nothing is known about the cue that is on standby now.

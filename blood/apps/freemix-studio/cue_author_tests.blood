@@ -146,10 +146,10 @@ test "cue author desk: lists and paged cues are read, with the switched-off ones
 test "cue author desk: every step kind survives its form" {
     let input = freemix.protocol.WireInputTarget.Program
     let steps: Vec<freemix.protocol.CueEditStep> = [
-        cat_take(7), .Cut, .Fade { input, duration_frames: 45 }, .TitleOn { input }, .TitleOff { input }, .TitleText { input, field: 3, text: "Ana, live" },
+        cat_take(7), .Cut, .Fade { input, duration_frames: 45 }, .TitleOn { input }, .TitleOff { input, cut: true }, .TitleText { input, field: 3, text: "Ana, live" },
         .TitleNumber { input, field: 4, update: .Set { value: -12 } }, .TitleNumber { input, field: 4, update: .Add { delta: 3 } },
         .Media { input, operation: .Seek { frame: 900 } }, .Media { input, operation: .Next }, .Stream { target: 2, on: false },
-        .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 3 }, input: .Selected }, .AudioMute { input, muted: true },
+        .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 3 }, input: .Selected, cut: true }, .AudioMute { input, muted: true },
         .AudioGain { input, gain_millidb: -6_500 }, .Wait { frames: 60 }, .Delay { millis: 1_250 }].to_vec()
     let cue = cat_cue(9, "All", steps)
     cue.auto_follow = true
@@ -463,7 +463,7 @@ test "cue author desk: Preview, overlay off and both ways of Fade to Black are r
     ]
     for row in rows {
         let form = ca_step_form(row.0)
-        assert form.kind == row.1 && CA_KINDS.to_vec().contains(form.kind) && !ca_switched(form.kind) && ca_step_read(form) == .Ok(row.0.clone())
+        assert form.kind == row.1 && CA_KINDS.to_vec().contains(form.kind) && ca_switched(form.kind) == (row.1 == .OverlayOff) && ca_step_read(form) == .Ok(row.0.clone())
         assert ca_step_text(form, [(7, "Camera")], .En) == row.2 && ca_step_text(form, [(7, "Camera")], .Es) == row.3
         assert ca_targeted(form.kind) == (row.1 == .Preview) && ca_firsted(form) == (row.1 != .Preview)
         // As a new step it can be saved at once.
@@ -473,4 +473,31 @@ test "cue author desk: Preview, overlay off and both ways of Fade to Black are r
         assert ca_step_read(form).is_err()
     }
     assert ca_turned(CaStep {}, .Preview).target == .Program
+}
+
+test "cue author desk: the list says which overlay steps cut, a new one plays, and the switch changes a saved one" {
+    let input: freemix.protocol.WireInputTarget = .Input(input_wire(7))
+    let channel = freemix.protocol.WireOverlayChannelId { number: 2 }
+    let rows: Vec<(freemix.protocol.CueEditStep, CaKind, str, str)> = [
+        (.Overlay { channel, input, cut: true }, .Overlay, "Overlay 2, cuts  ·  7   Camera", "Superposición 2, al corte  ·  7   Camera"),
+        (.OverlayOff { channel, cut: true }, .OverlayOff, "Overlay off 2, cuts", "Quitar superposición 2, al corte"),
+        (.TitleOn { input, cut: true }, .TitleOn, "Title on, cuts  ·  7   Camera", "Mostrar título, al corte  ·  7   Camera"),
+        (.TitleOff { input, cut: true }, .TitleOff, "Title off, cuts  ·  7   Camera", "Ocultar título, al corte  ·  7   Camera"),
+    ]
+    for (saved, kind, en, es) in rows {
+        let form = ca_step_form(saved)
+        assert form.kind == kind && !form.on && ca_switched(kind) && ca_step_read(form) == .Ok(saved.clone())
+        assert ca_step_text(form, [(7, "Camera")], .En) == en && ca_step_text(form, [(7, "Camera")], .Es) == es
+        // The switch puts the channel's transition in place of the cut, and the line says no more of it.
+        form.on = true
+        let .Ok(played) = ca_step_read(form) else { assert false; return }
+        assert played != saved && !std.json.encode(played).contains("true")
+        assert ca_step_text(form, [(7, "Camera")], .En) == en.replace(", cuts", "")
+        // A step that is added or turned into this kind plays, also from a stream that is off.
+        for from in [CaStep {}, CaStep { kind: .Stream, on: false }] {
+            let fresh = ca_turned(from, kind)
+            let .Ok(made) = ca_step_read(fresh) else { assert false; return }
+            assert fresh.on && std.json.encode(made).contains("\"cut\":false")
+        }
+    }
 }

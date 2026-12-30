@@ -206,14 +206,20 @@ test "studio keymap: actions are explicit steps, cues or scripts that the show c
     assert plan_action(s, f) == .Ok(.Some(.Cue { list: 1, operation: .Go { cue: .None } }))
     f.action.mode = .Script
     assert plan_action(s, f).is_err()
-    for kind in [StepKind.Fade, .Overlay, .Title, .Seek, .Script, .OverlayOff, .ToBlack, .FromBlack] {
+    for kind in [StepKind.Fade, .Overlay, .OverlayCut, .Title, .Seek, .Script, .OverlayOff, .OverlayOffCut, .ToBlack, .FromBlack] {
         assert plan_step(s, ActionDraft { kind, number: "x" }).is_err() && !step_number_help(kind).is_empty()
     }
     assert plan_step(s, ActionDraft { kind: .Overlay, number: "9" }).is_err()
+    let channel = freemix.protocol.WireOverlayChannelId { number: 2 }
+    for (kind, cut, text) in [(StepKind.Overlay, false, "Overlay 2: Host"), (.OverlayCut, true, "Overlay 2: Host, cuts")] {
+        let made: freemix.protocol.WireCueAction = .OverlayOn { channel, input: .Input(input_wire(7)), cut }
+        assert plan_step(s, ActionDraft { kind, target: "7", number: "2" }) == .Ok(made.clone()) && step_text(s, made) == text
+    }
     // The steps that take nothing, and that Preview needs an input of this show.
     let rows: Vec<(StepKind, str, freemix.protocol.WireCueAction, str)> = [
         (.Preview, "", .Preview { input: .Input(input_wire(7)) }, "Select Host on Preview"),
         (.OverlayOff, "8", .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 } }, "Overlay 8 off"),
+        (.OverlayOffCut, "8", .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 }, cut: true }, "Overlay 8 off, cuts"),
         (.ToBlack, "12", .FadeToBlack { active: true, duration_frames: 12 }, "Fade to black in 12"),
         (.FromBlack, "3600", .FadeToBlack { active: false, duration_frames: 3_600 }, "Fade from black in 3600"),
     ]

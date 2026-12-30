@@ -72,7 +72,7 @@ priv fn step_needs(action: freemix.model.CueAction) -> PressNeeds {
             .Play | .Pause | .Stop | .Restart | .Seek { .. } => target_needs(input),
         },
         // A take names its own picture, and one point more is right at every score.
-        .Take { input } | .Fade { input, .. } | .Preview { input } | .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. }
+        .Take { input } | .Fade { input, .. } | .Preview { input } | .TitleOn { input, .. } | .TitleOff { input, .. } | .TitleText { input, .. }
         | .TitleNumber { input, .. } | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } =>
             target_needs(input),
     }

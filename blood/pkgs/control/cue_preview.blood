@@ -17,12 +17,13 @@ priv fn cue_ran_step(show: freemix.engine.ShowState, ran: freemix.engine.CueRan,
     let cue = row.saved?.cue(ran.cue)?
     if ran.step >= cue.actions.len() { return .None }
     let channel: Option<u8> = match cue.actions[ran.step] {
-        .Overlay { channel, .. } | .OverlayOff { channel } => .Some(channel.to_u8()),
+        .Overlay { channel, .. } | .OverlayOff { channel, .. } => .Some(channel.to_u8()),
         _ => .None,
     }
     .Some(freemix.protocol.CueGoStep {
         in_frames: ran.frame.saturating_sub(frame), list: ran.list, cue: ran.cue, step: ran.step.to_u32(),
         does: shortcut_public_step(cue.actions[ran.step]), input: cue_wire_input(ran.input), channel,
+        cut: cue.actions[ran.step].cuts_overlay(),
     })
 }
 

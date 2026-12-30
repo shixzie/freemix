@@ -5799,6 +5799,16 @@ implementation). Each part adds its sentence here when it lands.
   A build from before this addition cannot read a snapshot that contains one
   of the new steps, so it cannot connect to such a show, although it says
   2.201 too.
+- `Overlay`, `OverlayOff`, `TitleOn` and `TitleOff` of `CueEditStep`, and `OverlayOn`
+  and `OverlayOff` of a shortcut's steps, carry a Boolean `cut`, `false` if left out:
+  the step cuts, whatever its channel is set up with. In a project the same steps of
+  `CueAction` carry it, and there a step without it is read as it behaved before:
+  `Overlay`, `TitleOn` and `TitleOff` cut, `OverlayOff` does not. The format's number
+  does not change for it. `CueGoStep.cut` and `ShortcutEntry.cuts` tell everybody. A
+  shortcut in a settings file ends its overlay tokens with `.cut` or `.play`; without
+  either they mean what they meant.
+  The number is 2.202 since `cut`: a client that does not know it would write a cue
+  back without it, and the steps that cut would play.
 - A saved or wire scene layer can carry `modulation`, edited with
   `WireLayerChange.Modulation { settings }` (null clears it) and returned
   in scene order as optional `modulations` entries with `layer` and

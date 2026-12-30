@@ -106,6 +106,8 @@ pub struct ShortcutEntry {
     pub needs_selection: bool = false
     pub needs_edit: bool = false
     pub needs_audio: bool = false
+    /// An overlay step of it cuts, whatever its channel is set up with.
+    pub cuts: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -214,11 +216,11 @@ priv fn check_step(action: WireCueAction) fails { WireError } {
             if input is .Some(target) { check_target(target)? }
             if duration_frames > 3_600 { fail bad_shortcut("duration_frames") }
         },
-        .OverlayOn { channel, input } => {
+        .OverlayOn { channel, input, .. } => {
             check_target(input)?
             if channel.number < 1 || channel.number > 8 { fail bad_shortcut("channel") }
         },
-        .OverlayOff { channel } => if channel.number < 1 || channel.number > 8 { fail bad_shortcut("channel") },
+        .OverlayOff { channel, .. } => if channel.number < 1 || channel.number > 8 { fail bad_shortcut("channel") },
         .TitleText { input, field, text } => {
             check_target(input)?
             if field.value == 0 || !no_control_bytes(text) { fail bad_shortcut("title") }

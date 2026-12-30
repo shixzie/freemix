@@ -218,6 +218,16 @@ test "parser reports statement, let, action and block errors with spans" {
     assert arity.at == Span.new(1u32, 1u32)
     assert arity.message == "overlay takes 2 arguments, found 1"
 
+    // The words that cut take what the plain ones take, and are no names for a variable.
+    for line in ["overlay_cut 1, 2", "overlay_off_cut 1", "title_on_cut 2, 1", "title_off_cut \"Name\""] {
+        assert must_parse("${line}\n").verbs().len() == 1
+        let word = line.split(" ")[0]
+        assert is_reserved(word) && Verb.from_word(word) is .Some(verb) && verb.word() == word
+    }
+    assert parse_failure("overlay_cut 1").message == "overlay_cut takes 2 arguments, found 1"
+    // A `cut` behind the plain verb is no such word.
+    let _ = parse_failure("overlay 1, 2, cut")
+
     let trailing_arg = parse_failure("cut 1,")
     assert trailing_arg.at == Span.new(1u32, 6u32)
     assert trailing_arg.message == "expected an argument after ,"

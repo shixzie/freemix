@@ -451,7 +451,7 @@ test "script_action_to_command maps every verb family and rejects unsupported on
         freemix.script.ScriptAction.TitleOn { input: .Number(5u32), channel: 2 },
         freemix.script.ScriptAction.TitleText { input: .Number(5u32), field: 1, text: "hello".clone() },
         freemix.script.ScriptAction.TitleNumber { input: .Number(5u32), field: 1, add: true, value: 3 },
-        freemix.script.ScriptAction.TitleOff(.Number(5u32)),
+        freemix.script.ScriptAction.TitleOff { input: .Number(5u32) },
         freemix.script.ScriptAction.FadeToBlack { active: true, frames: 12 },
         freemix.script.ScriptAction.PlaylistStart,
         freemix.script.ScriptAction.PlaylistStop,

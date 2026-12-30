@@ -137,10 +137,12 @@ priv fn ca_step_text(step: CaStep, names: [(u64, str)], lang: freemix.ui.GuideLa
     }
     let out = ca_kind_text(step.kind).pick(lang)
     if step.kind == .Media { out.push(", ${ca_play_text(step.play).pick(lang)}") }
-    if ca_switched(step.kind) { out.push(", ${(if step.on { ca_text("on", "sí") } else { ca_text("off", "no") }).pick(lang)}") }
+    if ca_switched(step.kind) && !ca_overlaid(step.kind) { out.push(", ${(if step.on { ca_text("on", "sí") } else { ca_text("off", "no") }).pick(lang)}") }
     if step.kind == .Visual { return "${out} ${step.first} = ${step.second}" }
     if ca_seconded(step.kind) && step.kind != .Cue { out.push(", ${ca_text("field", "campo").pick(lang)} ${step.second}") }
     if step.kind == .Cue { out.push(" ${step.first}.${step.second}") } else if ca_firsted(step) && step.kind != .TitleText { out.push(" ${step.first}") }
+    // Said only of a cut: every other overlay step moves as its channel is set up.
+    if ca_overlaid(step.kind) && !step.on { out.push(", ${ca_text("cuts", "al corte").pick(lang)}") }
     if ca_targeted(step.kind) { out.push("  ·  ${ca_target_text(step.target, names, lang)}") }
     out
 }
@@ -268,7 +270,11 @@ priv fn ca_title(s: CaState, tag: i64) -> freemix.ui.GuideText {
         CA_STEP_ABOVE => ca_text("Previous Step", "Paso anterior"),
         CA_STEP_BELOW => ca_text("Next Step", "Paso siguiente"),
         CA_FOLLOW => ca_text("Follow on into the next cue", "Continuar con el cue siguiente"),
-        CA_ON => if ca_step(s) is .Some(step) && step.kind == .Mute { ca_text("Muted", "Silenciado") } else { ca_text("On", "Activada") },
+        CA_ON => {
+            let step = ca_step(s) ?? CaStep {}
+            if step.kind == .Mute { ca_text("Muted", "Silenciado") }
+            else if ca_overlaid(step.kind) { ca_text("With transition", "Con transición") } else { ca_text("On", "Activada") }
+        },
         CA_REPEAT => ca_text("Repeat exactly", "Repetir igual"),
         CA_DISMISS => ca_text("Dismiss", "Olvidar"),
         _ => ca_fine(),
@@ -302,7 +308,7 @@ priv fn ca_help(tag: i64) -> freemix.ui.GuideText {
         CA_STEP_ABOVE => ca_text("Choose the step before this one.", "Elegir el paso anterior a este."),
         CA_STEP_BELOW => ca_text("Choose the step after this one.", "Elegir el paso siguiente a este."),
         CA_FOLLOW => ca_text("When this cue is done, the next one fires by itself.", "Al terminar este cue, el siguiente se dispara solo."),
-        CA_ON => ca_text("Whether the step starts or stops the stream, or mutes or opens the sound.", "Si el paso inicia o detiene la emisión, o silencia o abre el sonido."),
+        CA_ON => ca_text("Whether the step starts or stops the stream, mutes or opens the sound, or uses the overlay channel's own transition. Without it an overlay cuts.", "Si el paso inicia o detiene la emisión, silencia o abre el sonido, o usa la transición propia del canal de superposición. Sin marcar, la superposición entra o sale al corte."),
         CA_REPEAT => ca_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
         CA_DISMISS => ca_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
         _ => ca_fine(),
@@ -346,7 +352,7 @@ priv fn ca_guides(mut o: Vec<GuideEntry>) {
             CA_BACK => ca_text("Previous cues", "Cues anteriores"), CA_NEXT => ca_text("Next cues", "Cues siguientes"),
             CA_EARLIER => ca_text("Move cue up", "Subir cue"), CA_LATER => ca_text("Move cue down", "Bajar cue"), CA_REMOVE => ca_text("Remove cue", "Quitar cue"),
             CA_STEP_EARLIER => ca_text("Move step up", "Subir paso"), CA_STEP_LATER => ca_text("Move step down", "Bajar paso"), CA_STEP_REMOVE => ca_text("Remove step", "Quitar paso"),
-            CA_ON => ca_text("Stream on, or muted", "Emisión activada, o silencio"),
+            CA_ON => ca_text("Stream on, muted, or with transition", "Emisión activada, silencio, o con transición"),
             _ => ca_title(CaState {}, tag),
         }
         let open = tag == CA_REFRESH || tag == CA_DISCARD || tag == CA_DISMISS || (tag >= CA_BACK && tag <= CA_STEP_BELOW)

@@ -258,7 +258,7 @@ test "action argument validation produces typed runtime errors" {
     }
 }
 
-test "all 32 action verbs build typed ScriptActions in order" {
+test "all 36 action verbs build typed ScriptActions in order" {
     provide { ScriptHost.Memory } {
         let source = r#"preview 1
 cut
@@ -298,11 +298,15 @@ clock "show", "pause"
 clock "show", "reset"
 clock "show", "set", 1000
 clock "show", "adjust", -50
+overlay_cut 2, 4
+overlay_off_cut 2
+title_on_cut 1, 3
+title_off_cut 1
 "#
         let report = mt_expect_ok(source, Limits.default())
-        assert report.actions == 38u32
+        assert report.actions == 42u32
         let actions = ScriptHostControl.actions()
-        assert actions.len() == 38u64
+        assert actions.len() == 42u64
         assert actions[0] == ScriptAction.Preview(InputRef.Number(1))
         assert actions[1] == ScriptAction.Take { input: Option.None, effect: TakeEffect.Cut, frames: 0u32 }
         assert actions[2] == ScriptAction.Take { input: Option.Some(InputRef.Name("cam")), effect: TakeEffect.Cut, frames: 0u32 }
@@ -315,7 +319,7 @@ clock "show", "adjust", -50
         assert actions[9] == ScriptAction.TitleText { input: InputRef.Number(1), field: 0u64, text: "hello" }
         assert actions[10] == ScriptAction.TitleNumber { input: InputRef.Number(2), field: 1u64, add: false, value: 42i64 }
         assert actions[11] == ScriptAction.TitleNumber { input: InputRef.Number(2), field: 1u64, add: true, value: -5i64 }
-        assert actions[12] == ScriptAction.TitleOff(InputRef.Number(1))
+        assert actions[12] == ScriptAction.TitleOff { input: InputRef.Number(1) }
         assert actions[13] == ScriptAction.FadeToBlack { active: true, frames: 12u32 }
         assert actions[14] == ScriptAction.FadeToBlack { active: false, frames: 8u32 }
         assert actions[15] == ScriptAction.PlaylistStart
@@ -341,6 +345,16 @@ clock "show", "adjust", -50
         assert actions[35] == ScriptAction.Clock { name: "show", operation: ClockOperation.Reset }
         assert actions[36] == ScriptAction.Clock { name: "show", operation: ClockOperation.Set(1000i64) }
         assert actions[37] == ScriptAction.Clock { name: "show", operation: ClockOperation.Adjust(-50i64) }
+        assert actions[38] == ScriptAction.OverlayOn { channel: 2u8, input: InputRef.Number(4), cut: true }
+        assert actions[39] == ScriptAction.OverlayOff { channel: 2u8, cut: true }
+        assert actions[40] == ScriptAction.TitleOn { input: InputRef.Number(1), channel: 3u8, cut: true }
+        assert actions[41] == ScriptAction.TitleOff { input: InputRef.Number(1), cut: true }
+        // An action is written as the line that makes it again.
+        for i in 0..actions.len() {
+            ScriptHostControl.reset()
+            let _ = mt_expect_ok(actions[i].source(), Limits.default())
+            assert (i, ScriptHostControl.actions()) == (i, [actions[i].clone()].to_vec())
+        }
     }
 }
 

@@ -99,7 +99,7 @@ pub fn Call.capability(call: Call) -> Capability {
 pub fn Verb.capability(verb: Verb) -> Capability {
     match verb {
         .Preview | .Cut | .Transition | .Stinger | .Ftb | .FtbOff => .Switch,
-        .Overlay | .OverlayOff | .TitleOn | .TitleOff => .Overlays,
+        .Overlay | .OverlayOff | .TitleOn | .TitleOff | .OverlayCut | .OverlayOffCut | .TitleOnCut | .TitleOffCut => .Overlays,
         .TitleNumber | .TitleAdd => .Scores,
         .TitleText => .Edit,
         .Gain | .Mute | .Unmute => .Audio,
