@@ -184,6 +184,55 @@ test "guest return: one encoder serves all who get the same, with a keyframe on 
     ReturnDesk.release(move desk)
 }
 
+/// Of the pictures that come after the encoder died and was started again: which are keyframes.
+priv fn rt_reborn(desk: ReturnDesk) -> Vec<bool> needs { std.test.Asserts, freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    provide { GuestReturns.On(desk) } {
+        let all = ReturnEncoders.new()
+        GuestReturns.watch([rt_key(1)], [])
+        let keyed: Vec<bool> = []
+        let killed: Option<u64> = .None
+        let asked = false
+        let started = gm_now()
+        let n: u64 = 0
+        // It ends with the twentieth picture of the second encoder. The limit is only for one that never comes.
+        while gm_now() < started + 60_000 && !(killed is .Some(first) && keyed.len() >= first + 20) {
+            let shade: Vec<u8> = Vec.filled<u8>(640 * 360 * 4, (n * 3 % 250).to_u8())
+            let _ = desk.offer(ReturnDrawn { source: .Program, at_ms: gm_now(), width: 640, height: 360, rgba: shade, clear: true, viewers: [rt_viewer(1, 5)] })
+            n += 1
+            for _ in 0..8 {
+                let _ = all.step(gm_now(), 4)
+                for p in move GuestReturns.take() { keyed.push(p.keyframe) }
+                // The guest asks while there is no encoder: before, the dying one would still take the wish.
+                if killed is .Some(_) && !asked && all.rows[0].out.codec.id is .None {
+                    GuestReturns.keyframe(rt_key(1))
+                    asked = true
+                }
+            }
+            if killed is .None && keyed.len() >= 5 && all.rows[0].out.codec.id is .Some(id) {
+                assert (try freemix.process.Processes.abort(id)).is_ok()
+                killed = .Some(keyed.len())
+            }
+        }
+        assert asked && all.rows[0].out.codec.run == 2
+        all.close()
+        keyed[(killed ?? 0)..keyed.len()].to_vec()
+    }
+}
+
+test "guest return: an encoder that died comes back with one keyframe, also if a guest asked for one meanwhile" {
+    let desk = ReturnDesk.new()
+    provide { GuestRig } { provide { freemix.process.Processes.Posix } {
+        if gm_ffmpeg() {
+            let keyed = rt_reborn(desk)
+            assert keyed.len() >= 20 && keyed[0]
+            let more: u64 = 0
+            for key in keyed { if key { more += 1 } }
+            assert more == 1
+        }
+    } }
+    ReturnDesk.release(move desk)
+}
+
 test "guest return: a telephone gets no picture larger or faster than it said it can take, and one of level 1 still gets one" {
     let canvas = (1920u64, 1080u64)
     // Macroblocks, those of a second, and bits a second: levels 3.1, 1.1 and 1, and one that can take nothing.

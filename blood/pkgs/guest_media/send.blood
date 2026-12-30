@@ -173,6 +173,8 @@ pub struct PictureOut {
     priv started_ms: Option<u64>
     priv last_ms: u64
     priv force: bool
+    /// No picture went into this run of the encoder yet.
+    priv fresh: bool = true
     priv keyframes: u64
     priv encoded: u64
 }
@@ -232,10 +234,13 @@ pub fn PictureOut.give(mut v: PictureOut, now_ms: u64, picture: [u8]) -> bool {
     v.started_ms = .Some(started)
     // Even stamps for ordinary pictures, the odd one after for a keyframe.
     let at = std.num.max((now_ms.saturating_sub(started)) / 2 * 2, v.last_ms / 2 * 2 + 2)
-    if v.force { at += 1 }
+    // An encoder begins with a keyframe anyway, and FFmpeg counts from its first stamp: an odd one there would make a
+    // keyframe of every picture after it.
+    if v.force && !v.fresh { at += 1 }
     if codec_offer_both(mut v.codec, now_ms, ivf_frame_head(at, picture.len).view_of(), picture) {
         v.last_ms = at
         v.force = false
+        v.fresh = false
         return true
     }
     false
@@ -261,6 +266,7 @@ priv fn picture_packets(mut out: Vec<Outgoing>, frame: EncodedFrame) {
 pub fn PictureOut.frames(mut v: PictureOut, now_ms: u64) -> Vec<EncodedFrame> needs { freemix.process.Processes, std.sys.Env } {
     if codec_start(mut v.codec, now_ms) {
         v.begun = false
+        v.fresh = true
         v.sets = []
         let (fourcc, w, h) = match v.feed { .Jpeg | .Shared => ("MJPG", 640u64, 360u64), .Planes { width, height } => ("I420", width, height) }
         let _ = codec_offer(mut v.codec, now_ms, ivf_header(fourcc, w, h).view_of())
