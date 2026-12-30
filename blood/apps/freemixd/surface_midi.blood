@@ -171,6 +171,8 @@ priv struct MidiDriver {
     /// Generations are never used twice, also not by two devices.
     last: u64 = 0
     scanned_ns: Option<u64> = .None
+    /// What that look found.
+    seen: Vec<str> = []
     lost: u64 = 0
     /// The device with timecode, what it sent, and whether the system is open for it or a surface.
     timecode: Option<str> = .None
@@ -213,8 +215,15 @@ priv fn midi_named(endpoints: [MidiEndpoint], name: str, input: bool) -> (Option
     (found, true)
 }
 
+priv fn midi_names(endpoints: [MidiEndpoint]) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in endpoints { if !row.name.is_empty() && !out.contains(row.name) { out.push(row.name.clone()) } }
+    out
+}
+
 priv fn midi_scan(mut d: MidiDriver) needs { MidiSystem } {
     let all = MidiSystem.endpoints()
+    d.seen = midi_names(all)
     for i in 0..d.slots.len() {
         let (input, one_input) = midi_named(all, d.slots[i].name, true)
         let (output, one_output) = midi_named(all, d.slots[i].name, false)
@@ -335,10 +344,10 @@ pub layer SurfaceMidi.Live: SurfaceMidi, TimecodeMidi needs { MidiSystem, std.sy
 
     fn names() -> Vec<str> {
         state.with { d =>
-            let out: Vec<str> = []
-            if !d.open { return out }
-            for row in MidiSystem.endpoints() { if !row.name.is_empty() && !out.contains(row.name) { out.push(row.name.clone()) } }
-            out
+            if !d.open { return [] }
+            // With a device to follow, the look for that one has just been made.
+            if d.scanned_ns.is_some() && !d.slots.is_empty() { return d.seen.clone() }
+            midi_names(MidiSystem.endpoints())
         }
     }
 
