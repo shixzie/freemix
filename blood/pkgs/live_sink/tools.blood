@@ -66,6 +66,8 @@ priv fn plain_number(text: str) -> bool {
 priv struct ToolRun {
     ok: bool
     text: str
+    /// It ended by itself with an error: neither killed nor out of time.
+    refused: bool = false
 }
 
 /// Runs FFmpeg to its end and returns its stdout. The time and the output are bounded.
@@ -104,7 +106,8 @@ priv fn collect_tool(id: u64, wait_ns: u64) -> ToolRun
     }
     if closed && exit is .Some(e) {
         freemix.process.Processes.release(id)?
-        return ToolRun { ok: e == .Code { code: 0 }, text: std.text.from_utf8_lossy(out.view_of()) }
+        let ok = e == .Code { code: 0 }
+        return ToolRun { ok, text: std.text.from_utf8_lossy(out.view_of()), refused: !ok && e is .Code { .. } }
     }
     freemix.process.Processes.abort(id)?
     ToolRun { ok: false, text: "" }
@@ -161,6 +164,24 @@ priv fn preset_works(program: str, dir: str, target: bool) -> bool
     if tried is .Ok(run) { run.ok } else { false }
 }
 
+/// For both runs of `puts_aac_8` together. Studio gives a daemon ten seconds to start.
+priv const TS_TRIAL_NS: u64 = 2_000_000_000
+
+/// Whether FFmpeg writes 7.1 AAC into MPEG-TS. False only if it ends with an error over 7.1 and not over 5.1: one that
+/// hangs, is killed or fails for another reason has not answered.
+priv fn puts_aac_8(program: str, limit_ns: u64 = TS_TRIAL_NS) -> bool needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let wide = try run_tool(program, ts_trial("7.1"), limit_ns)
+    if !(wide is .Ok(run) && run.refused) { return true }
+    let left = limit_ns.saturating_sub(std.sys.Clock.now() - began)
+    let narrow = try run_tool(program, ts_trial("5.1"), left)
+    !(narrow is .Ok(run) && run.ok)
+}
+
+priv fn ts_trial(layout: str) -> Vec<str> {
+    ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=${layout}:d=0.05", "-c:a", "aac", "-f", "mpegts", "pipe:1"].to_vec()
+}
+
 priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs }
     fails { SinkError } {
@@ -215,6 +236,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         scaling: rgb_yuv && ["crop", "pad", "setsar"].to_vec().all { name => listed(filters, name) }
         audio_tracks: track_tools(filters, encoders.text)
         ac3: listed(encoders.text, "ac3")
+        ts_aac_8: freemix.types.avformat_major(version.text) < 63 || puts_aac_8(config.ffmpeg)
         x264_ten: listed(encoders.text, "libx264") && encodes_format(config.ffmpeg, "libx264", "yuv420p10le")
         x265_ten: listed(encoders.text, "libx265") && encodes_format(config.ffmpeg, "libx265", "yuv420p10le")
         hevc_videotoolbox_ten: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: true })
@@ -247,6 +269,9 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceler
     if spec.tracks is .Some(tracks) {
         require(caps.audio_tracks, "the filter and encoder for extra audio tracks")?
         if tracks.codec == .Ac3 { require(caps.ac3, "the ac3 encoder")? }
+        else if !caps.ts_aac_8 && spec.target is .Srt { .. } && (tracks.tracks.any { track => track.channels == 8 }) {
+            fail SinkError.Unfit { what: "8-channel AAC tracks for SRT: use up to 6 channels a track, or FFmpeg 8.1" }
+        }
     }
     match spec.target {
         .File { container, .. } => {

@@ -71,6 +71,12 @@ priv fn storage_refused(mut d: Destination, now_ms: u64) {
 
 priv fn open_refused(mut d: Destination, error: freemix.live_sink.SinkError, now_ms: u64) {
     if d.recorder { d.refused = .Some(if error is .Exists { .. } { "file_exists" } else { "storage" }) }
+    if error is .Unfit { .. } {
+        // The answer stays the same while the daemon runs, so no further attempt is made by itself.
+        d.attempts = d.retries
+        output_failed(mut d, sink_error(error), now_ms, .FfmpegUnavailable)
+        return
+    }
     output_failed(mut d, sink_error(error), now_ms)
 }
 

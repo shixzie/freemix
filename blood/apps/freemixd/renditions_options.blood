@@ -154,7 +154,8 @@ priv fn size_streams(mut live: MediaState, l: RenditionLaunch) needs { freemix.l
             }
             d.spec.video_kbps = r.video_kbps
             d.spec.audio_kbps = r.audio_kbps
-            caps.require_spec(d.spec) catch { error => fail destination_error(id, sink_error(error)) }
+            let sized = d.spec.clone()
+            check_fit(mut d, caps, sized)?
         }
     }
     for id in l.low {

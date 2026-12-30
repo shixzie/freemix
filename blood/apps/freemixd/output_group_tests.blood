@@ -12,13 +12,22 @@ priv struct OgSink {
 
 priv service OgStage {
     fn refuse(port: u64)
+    /// From now on FFmpeg writes no 7.1 AAC into MPEG-TS.
+    fn narrow()
     fn kill(name: str)
     fn deafen(name: str)
     fn sinks() -> Vec<str>
     fn stops() -> Vec<str>
 }
 
-priv struct OgState { rows: Vec<OgSink> = [], refused: u64 = 0, stops: Vec<str> = [] }
+priv struct OgState { rows: Vec<OgSink> = [], refused: u64 = 0, stops: Vec<str> = [], narrow: bool = false }
+
+priv fn og_caps(narrow: bool) -> freemix.live_sink.SinkCaps {
+    freemix.live_sink.SinkCaps {
+        version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+        rtmp: true, rtmps: true, srt: true, private_options: true, audio_tracks: true, ts_aac_8: !narrow
+    }
+}
 
 priv fn og_name(target: freemix.live_sink.SinkTarget) -> str {
     match target { .Srt { port, .. } => "srt:${port}", .File { .. } => "file", _ => "other" }
@@ -37,17 +46,15 @@ priv fn og_answer(c: OgSink, handle: freemix.live_sink.SinkHandle) -> freemix.li
 priv layer OgCalls: freemix.live_sink.Sinks, OgStage {
     let state: std.sync.Mutex<OgState> = std.sync.Mutex.new(OgState {})
     fn refuse(port: u64) { state.with { mut s => s.refused = port } }
+    fn narrow() { state.with { mut s => s.narrow = true } }
     fn kill(name: str) { state.with { mut s => { for row in mut s.rows { if row.name == name { row.dead = true } } } } }
     fn deafen(name: str) { state.with { mut s => { for row in mut s.rows { if row.name == name { row.deaf = true } } } } }
     fn sinks() -> Vec<str> { state.with { s => s.rows.map { row => row.name.clone() } } }
     fn stops() -> Vec<str> { state.with { s => s.stops.clone() } }
-    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
-        freemix.live_sink.SinkCaps {
-            version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
-            rtmp: true, rtmps: true, srt: true, private_options: true, audio_tracks: true
-        }
-    }
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { og_caps(state.with { s => s.narrow }) }
     fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        // As the real one, before any FFmpeg starts.
+        og_caps(state.with { s => s.narrow }).require_spec(spec)?
         let name = og_name(spec.target)
         let id = state.with { mut s =>
             if name == "srt:${s.refused}" { 0u64 } else {
@@ -185,6 +192,41 @@ test "output group: five scripted publishers and a recorder start on one picture
         assert stops.len() == 11 && stops[10] == "file"
         assert og_states(live) == "1r=off 1s=off 2s=off 3s=off 4s=off 5s=off"
         for d in live.destinations { assert d.handle.is_none() && d.finishing.is_empty() }
+    }
+}
+
+test "output group: a stream that this FFmpeg cannot make fails alone, at once and in words, and the show starts without it" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let targets: Vec<freemix.model.StreamTarget> = []
+        for id in 1..=2 { targets.push(og_target(id, .Srt, "srt://192.0.2.1:${9_000 + id}")) }
+        for t in mut targets { t.reconnect_attempts = 10 }
+        let p = og_project(targets)?
+        let show = og_show(p)
+        let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+        config.record_program = .Some("/rec/show.mp4")
+        config.stream_targets = [1, 2]
+        let (_, tracks) = take_record_tracks(["--stream-track", "1:Wide=aux:A+aux:B+aux:C+aux:D"].to_vec())?
+        let live = new_media()
+        live.native = true
+        OgStage.narrow()
+        prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {}, tracks)?
+        // Told once at the start, though nobody has started the stream.
+        assert live.destinations.len() == 3 && live.destinations[1].news.len() == 1 && live.destinations[2].news.is_empty()
+        assert live.destinations[1].news[0].contains("destination 1: encoder lacks 8-channel AAC tracks for SRT")
+
+        let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Recorder { slot: 1 }]
+        assert og_send(mut show, .Start, all)
+        for _ in 0..200 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1r=recording 1s=failed 2s=live" && OgStage.sinks() == opt_strings(["srt:9002", "file"])
+        let one = live.destinations[1].status.clone()
+        assert one.reconnects == 0 && one.failure is .Some(why) && why.code == .FfmpegUnavailable
+        assert one.fault is .Some(words) && words.contains("use up to 6 channels a track")
+        for d in live.destinations { if d.status.id != 1 || d.recorder { assert d.status.accepted == 200 } }
+        // The operator may ask again, and gets the same answer.
+        assert og_send(mut show, .Retry, [.Stream { target: 1 }])
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1r=recording 1s=failed 2s=live" && live.destinations[1].status.reconnects == 0
     }
 }
 
