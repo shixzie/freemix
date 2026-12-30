@@ -142,12 +142,15 @@ priv fn serve(req: http.Request, path: str, tag: str, store: std.sync.Shared<std
     // A new pairing link replaces whatever this browser was signed in as.
     if path == "/pair" { found = .None }
     let .Some(session) = found else {
-        if posting || image { return problem(401, es) }
+        if posting { return ended_form(path, query, form, es, deck) }
+        if image { return problem(401, es) }
         let .Some(challenge) = nonce() else { return problem(503, es) }
         return set_cookie(signin(es, challenge, current, live, paired, focus), CHALLENGE, challenge, 600)
     }
+    // A form of another sign-in in this browser is never carried out, but what was typed into it is answered.
+    let strange = posting && !equal_secret(session.csrf, field(form, "csrf"))
+    if strange && !holds_words(path, form) { return problem(403, es) }
     if posting {
-        if !equal_secret(session.csrf, field(form, "csrf")) { return problem(403, es) }
         if path == "/logout" {
             store.with_mutex { mut sessions => purge(mut sessions, now, key) }
             TallyDesk.sign_out(key)
@@ -159,7 +162,8 @@ priv fn serve(req: http.Request, path: str, tag: str, store: std.sync.Shared<std
         store.with_mutex { mut sessions => purge(mut sessions, now, session.key) }
         TallyDesk.sign_out(session.key)
         WebPreviews.forget(session.key)
-        if posting || image { return sign_out(problem(401, es), paired) }
+        if posting { return sign_out(ended_form(path, query, form, es, deck), paired) }
+        if image { return sign_out(problem(401, es), paired) }
         // Someone who watched a light is asked to sign in where the light was.
         let .Some(challenge) = nonce() else { return sign_out(problem(503, es), paired) }
         return set_cookie(sign_out(signin(es, challenge, current, live, paired, focus, true), paired), CHALLENGE, challenge, 600)
@@ -186,6 +190,7 @@ priv fn serve(req: http.Request, path: str, tag: str, store: std.sync.Shared<std
     let plain = field(query, "plain") == "1"
     let ctx = Context { path: current.clone(), es, live, csrf: session.csrf.clone(), paired, deck, focus, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1",
         push: current == "/tally" && !posting && !plain && TallyDesk.enabled(), plain: plain && TallyDesk.enabled(), preview: WebPreviews.enabled() }
+    if strange { return strange_form(ctx, web, .Some("Bearer ${session.token}"), path, form) }
     let res = sure_or_not(if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else if ctx.path == LISTEN && !posting { listen_page(ctx, session.token) } else { answer(ctx, session, copies, web, form, posting, tag) }, path, form, es, deck)
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
@@ -225,7 +230,10 @@ priv fn answer(ctx: Context, session: Session, copies: std.sync.Mutex<DeskCopies
         if ctx.path == "/whoami" { return identity(ctx, who) }
         if ctx.push { return tally_live_page(ctx, who.role == "operator" || who.role == "admin") }
         // The form names which of the two mixer pages it came from.
-        if posting && ctx.path == "/mixer" { return mixer_action(ctx, caller, session.token, form)? }
+        if posting && ctx.path == "/mixer" {
+            let res = mixer_action(ctx, caller, session.token, form)?
+            return if res.status == 401 || res.status == 403 { problem(res.status, es, form_page("/mixer/action", form, ctx.deck), false, "", typed_words(es, form)) } else { res }
+        }
         // Before the show is read: a title form is answered with what was typed, also when the show does not answer.
         if posting && ctx.path == "/titles" { return title_action(ctx, caller, auth, form)? }
         let began = std.sys.Clock.now()
@@ -251,7 +259,11 @@ priv fn answer(ctx: Context, session: Session, copies: std.sync.Mutex<DeskCopies
         let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
         dashboard(ctx, state, who, levels, TallyDesk.alerts(), choices)
     } catch {
-        error => problem(http.status_of(error), es, back, false, refusal_said(es, error))
+        error => {
+            let said = refusal_said(es, error)
+            let status = http.status_of(error)
+            if posting { refused_form(ctx, caller, auth, form, status, said) } else { problem(status, es, back, false, said) }
+        }
     }
 }
 
