@@ -1,0 +1,101 @@
+namespace freemix.guest
+
+// What the producer is told of a camera whose pictures do not all reach the show. Test clock and the real lobby.
+
+priv fn cr_told() -> Option<LobbyCamera> needs { GuestLobby } fails { LobbyRefusal } { GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].camera }
+
+/// Ten pictures a second. The first begins the five seconds, and one after them ends them. The show takes one after every `every`, and the worker left `skipped` out before each.
+priv fn cr_run(guest: GuestId, key: str, every: u64, skipped: u64) needs { GuestLobby, MediaLinks, std.sys.Clock.TestControl, std.test.Asserts } fails { LobbyRefusal } {
+    let media = MediaLinks.lines()[0]
+    for seq in 1..52 {
+        lt_wait(100)
+        let _ = MediaLinks.receive_picture(key, MediaStamp { rtc: true, skipped, seq, term: media.video_term }, ml_jpeg(64, 36))?
+        if seq % every == 0 { assert MediaLinks.take_photo(guest, media.generation).is_some() }
+    }
+}
+
+test "guest camera: the producer is told how many pictures the show takes, while the camera is on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        assert cr_told()?.is_none()
+        cr_run(link.guest, key, 1, 0)?
+        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 10, skipped_per_s: 0 })
+        // Switched off, there is nothing to tell.
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows { audio: true } }).is_none()
+        assert cr_told()?.is_none()
+    } } }
+}
+
+test "guest camera: pictures that a newer one replaced are told as left out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        cr_run(link.guest, key, 2, 0)?
+        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 5, skipped_per_s: 5 })
+        // Nothing newer came: an old figure is not kept.
+        lt_wait(LOBBY_CAMERA_MS - 1)
+        assert cr_told()?.is_some()
+        lt_wait(1)
+        assert cr_told()?.is_none()
+    } } }
+}
+
+test "guest camera: what the worker left out counts too" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        cr_run(link.guest, key, 1, 2)?
+        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 10, skipped_per_s: 20, late_per_s: 20 })
+    } } }
+}
+
+test "guest camera: what the share of five or eight cameras leaves out is told apart from a busy computer" {
+    // Twenty-five pictures a second from each and a show of the same rate, for five seconds. It takes what is ready at once, or
+    // 20 ms after the pictures come: then most are replaced after their turn, and the share is still why.
+    let eight = LobbyCamera { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 13 }
+    let three = LobbyCamera { shown_per_s: 25, skipped_per_s: 0 }
+    let five = LobbyCamera { shown_per_s: 19, skipped_per_s: 6, over_share_per_s: 6 }
+    for (cameras, later, figure) in [(8u64, false, eight), (3u64, false, three), (5u64, true, five)] {
+        let s = camera_rig()?
+        s.show_us = 40_000
+        for i in 0..8 { s.rows[i].media.video_in = i < cameras }
+        for step in 0..1000 {
+            let now = step * 5
+            if now % 40 == 0 {
+                for i in 0..cameras { let _ = media_picture(mut s.rows[i], true, now / 40 + 1, .None, ml_jpeg(64, 36), now)? }
+            }
+            camera_dispatch(mut s, now * 1000)
+            if later && now % 40 != 20 { continue }
+            for i in 0..8 {
+                if !s.rows[i].camera.ready { continue }
+                s.rows[i].camera.ready = false
+                s.rows[i].photo = .None
+            }
+        }
+        let share = camera_period(s)
+        for i in 0..cameras { assert media_rate(mut s.rows[i], share, 40_000, 5_000) == .Some(figure) }
+    }
+}
+
+test "guest camera: a faster camera than the show loses pictures for no known cause, and a new permission counts anew" {
+    let s = camera_rig()?
+    s.show_us = 40_000
+    for i in 1..8 { s.rows[i].media.video_in = false }
+    for ms in 0..5001 {
+        // A camera of thirty, and a show of twenty-five that takes what is ready.
+        if ms % 100 == 0 || ms % 100 == 33 || ms % 100 == 66 { let _ = media_picture(mut s.rows[0], true, ms + 1, .None, ml_jpeg(64, 36), ms)? }
+        camera_dispatch(mut s, ms * 1000)
+        if ms % 40 == 0 && s.rows[0].camera.ready {
+            s.rows[0].camera.ready = false
+            s.rows[0].photo = .None
+        }
+    }
+    let share = camera_period(s)
+    let .Some(figure) = media_rate(mut s.rows[0], share, 40_000, 5_000) else { assert false; return }
+    assert figure.skipped_per_s > 0 && figure.over_share_per_s == 0 && figure.late_per_s == 0
+    let next = s.rows[0].media
+    next.video_term += 1
+    media_apply(mut s.rows[0], next)
+    assert media_rate(mut s.rows[0], share, 40_000, 60_000).is_none()
+}

@@ -23,6 +23,8 @@ pub const MAX_LOBBY_PIN_FAILURES: u32 = 5
 pub const LOBBY_CLAIM_RETRY_MS: u64 = 60_000
 /// Silence after which a connection counts as lost: no request of the page, and no sound or picture that the show may use.
 pub const LOBBY_SILENCE_MS: u64 = 15_000
+/// How long a figure of a guest's camera is shown without a newer one: two of the media link's, and a little.
+pub const LOBBY_CAMERA_MS: u64 = 12_000
 /// How long a lost guest keeps the seat.
 pub const LOBBY_RECONNECT_MS: u64 = 60_000
 /// No seat outlives this, connected or not.
@@ -219,6 +221,19 @@ pub struct LobbyGuestView {
     pub probe: u64
 }
 
+/// What became of a guest's camera pictures here, over the last seconds.
+@derive(Copy, Eq, Show)
+pub struct LobbyCamera {
+    pub shown_per_s: u32
+    /// They arrived and were left out.
+    pub skipped_per_s: u32
+    /// Of these, the ones left out because all cameras together have more than the show takes.
+    pub over_share_per_s: u32 = 0
+    /// Of these, the ones that a newer one had overtaken before this computer came to them: they came in bursts, or it is too
+    /// busy. The cause of the rest is not known. A faster camera than the show is the usual one.
+    pub late_per_s: u32 = 0
+}
+
 @derive(Show)
 pub struct LobbyPerson {
     pub guest: GuestId
@@ -235,6 +250,8 @@ pub struct LobbyPerson {
     /// Measured here, not reported by the guest.
     pub lag_ms: Option<u32>
     pub media: bool
+    /// While their camera is on and allowed.
+    pub camera: Option<LobbyCamera> = .None
 }
 
 @derive(Eq, Show)

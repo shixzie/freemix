@@ -19,6 +19,8 @@ pub const MEDIA_KEY_PREFIX: str = "fmm1_"
 pub const MEDIA_IDLE_MS: u64 = 10_000
 /// How often at most the lobby is told that a guest's sound or pictures come.
 priv const MEDIA_HEARD_EVERY_MS: u64 = 1_000
+/// Over how long a camera's pictures are counted.
+priv const MEDIA_RATE_MS: u64 = 5_000
 /// Sound for one guest that waits to be fetched: 500 ms. Older is dropped.
 pub const MAX_MEDIA_RETURN: u64 = 24_000
 /// A guest's sound starts once this much waits, 120 ms, or more when it
@@ -141,6 +143,15 @@ priv struct MediaRow {
     /// Something came that the show may use, and the lobby does not know yet; and when it was told last.
     came: bool = false
     told_ms: u64 = 0
+    /// Camera pictures that came, also those that a newer one replaced. `pictures` are the ones that the show was given.
+    arrived: u64 = 0
+    /// Of these, left out before they came here.
+    late: u64 = 0
+    /// Since when they are counted, from the first picture under each permission, and what they were then.
+    rate_ms: Option<u64> = .None
+    rate_arrived: u64 = 0
+    rate_pictures: u64 = 0
+    rate_late: u64 = 0
 }
 
 priv struct MediaCore {
@@ -212,7 +223,7 @@ priv fn media_apply(mut row: MediaRow, now: LobbyMedia) {
     if now.audio_term < old.audio_term || now.video_term < old.video_term || now.return_audio_term < old.return_audio_term
         || now.return_video_term < old.return_video_term || now.share_term < old.share_term { return }
     if !now.audio_in || now.audio_term != old.audio_term { media_quiet(mut row) }
-    if !now.video_in || now.video_term != old.video_term { row.photo = .None; row.camera.ready = false }
+    if !now.video_in || now.video_term != old.video_term { row.photo = .None; row.camera.ready = false; row.rate_ms = .None }
     if now.share_in is .None || now.share_term != old.share_term { row.share = .None }
     if now.return_audio_term != old.return_audio_term { media_cut(mut row) }
     if now.return_video_term != old.return_video_term { row.screen = [] }
@@ -292,16 +303,46 @@ priv fn media_picture(mut row: MediaRow, rtc: bool, seq: u64, term: Option<u64>,
         if !row.media.video_in || (term ?? row.media.video_term) != row.media.video_term { row.refused += 1 }
         else {
             if media_jpeg_size(jpeg).is_none() { fail LobbyRefusal.Malformed }
+            if row.rate_ms is .None { media_rate_from(mut row, now) }
             // A picture nobody took yet is out of date.
             row.photo = .Some(jpeg.to_vec())
             row.rtc = rtc
             row.came = true
+            row.arrived += 1
         }
     }
     row.picture_seq = seq
     row.seen_ms = now
     let screen = std.mem.replace(mut row.screen, [])
     MediaPicture { media: row.media, number: row.screens, jpeg: move screen }
+}
+
+priv fn media_each_second(n: u64, ms: u64) -> u32 { std.num.min((n * 1000 + ms / 2) / ms, 1000).to_u32() }
+
+priv fn media_rate_from(mut row: MediaRow, now: u64) {
+    row.rate_ms = .Some(now)
+    row.rate_pictures = row.pictures
+    row.rate_arrived = row.arrived
+    row.rate_late = row.late
+}
+
+/// The camera's figure, once for each stretch of `MEDIA_RATE_MS`. `share` and `show` are the time that each camera has for a
+/// picture among all of them, see `camera_period`, and the time between two pictures of the show, in us.
+priv fn media_rate(mut row: MediaRow, share: u64, show: u64, now: u64) -> Option<LobbyCamera> {
+    let .Some(since) = row.rate_ms else { return .None }
+    let past = now.saturating_sub(since)
+    if past < MEDIA_RATE_MS { return .None }
+    let shown = row.pictures - row.rate_pictures
+    let arrived = row.arrived - row.rate_arrived
+    let skipped = arrived.saturating_sub(shown)
+    let late = row.late - row.rate_late
+    // What came beyond the share is lost to it, whether a picture is replaced before its turn or before the show takes it.
+    let over = if share > show && row.rtc { std.num.min(skipped.saturating_sub(late), arrived.saturating_sub(past * 1000 / share)) } else { 0 }
+    media_rate_from(mut row, now)
+    .Some(LobbyCamera {
+        shown_per_s: media_each_second(shown, past), skipped_per_s: media_each_second(skipped, past), over_share_per_s: media_each_second(over, past),
+        late_per_s: media_each_second(late, past),
+    })
 }
 
 priv fn media_share(mut row: MediaRow, term: u64, jpeg: [u8], now: u64) fails { LobbyRefusal } {
@@ -480,6 +521,16 @@ priv fn media_heard_from(state: std.sync.Mutex<MediaCore>, guest: GuestId, gener
     if due { GuestLobby.heard(guest, generation) }
 }
 
+/// Tells the lobby what became of the camera's pictures, when it is time.
+priv fn media_counted(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64, now: u64) needs { GuestLobby } {
+    let figure: Option<LobbyCamera> = state.with { mut s =>
+        let share = camera_period(s)
+        let show = s.show_us
+        if media_row(s, guest, generation) is .Some(i) { media_rate(mut s.rows[i], share, show, now) } else { .None }
+    }
+    if figure is .Some(camera) { GuestLobby.camera(guest, generation, camera) }
+}
+
 /// One picture of a shared screen, after the lobby was asked.
 priv fn media_screen(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64, term: u64, jpeg: Vec<u8>) -> LobbyMedia
     needs { GuestLobby, std.sys.Clock } fails { LobbyRefusal } {
@@ -558,10 +609,15 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
             let taken = media_picture(mut s.rows[i], stamp.rtc, stamp.seq, .Some(stamp.term), jpeg, now)?
+            if s.rows[i].media.video_in {
+                s.rows[i].arrived += stamp.skipped
+                s.rows[i].late += stamp.skipped
+            }
             camera_dispatch(mut s, now * 1000)
             move taken
         }
         media_heard_from(state, guest, generation, now)
+        media_counted(state, guest, generation, now)
         move answer
     }
 
@@ -589,6 +645,7 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
             move taken
         }
         media_heard_from(state, guest, generation, now)
+        media_counted(state, guest, generation, now)
         move answer
     }
 

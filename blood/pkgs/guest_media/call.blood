@@ -353,6 +353,8 @@ priv fn call_step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSe
 pub fn GuestCall.voice(mut c: GuestCall) -> Vec<f32> { if c.voice_in.is_empty() { [] } else { c.voice_in[0].take() } }
 /// The guest's pictures since the last call, in the shape asked for.
 pub fn GuestCall.pictures(mut c: GuestCall) -> Vec<Vec<u8>> { if c.picture_in.is_empty() { [] } else { c.picture_in[0].take() } }
+/// Camera pictures that were decoded and left out since the last call.
+pub fn GuestCall.take_skipped(mut c: GuestCall) -> u64 { if c.picture_in.is_empty() { 0 } else { c.picture_in[0].take_skipped() } }
 /// Pictures of the guest's screen since the last call.
 pub fn GuestCall.screens(mut c: GuestCall) -> Vec<Vec<u8>> { if c.share_in.is_empty() { [] } else { c.share_in[0].take() } }
 /// The guest's own mix: interleaved stereo at 48 kHz.

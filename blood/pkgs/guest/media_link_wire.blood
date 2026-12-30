@@ -50,6 +50,8 @@ pub fn media_flags(media: LobbyMedia) -> u8 {
 pub struct MediaStamp {
     /// Internal only. Never read from the page.
     pub rtc: bool = false
+    /// Internal only: pictures that came before this one, since the last answer, and were left out.
+    pub skipped: u64 = 0
     pub seq: u64
     pub term: u64
     pub cut: bool = false

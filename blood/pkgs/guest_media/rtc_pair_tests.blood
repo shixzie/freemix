@@ -182,6 +182,36 @@ priv fn pair_run(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnDesk, vi
     provide { GuestReturns.On(desk), VtDeskOn(desk.state) } { paired_delivery(mut room, mut peer, desk, viewer)? }
 }
 
+test "RTC pair: what a connected seat left out reaches the producer, once" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live }
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (_, token) = gd_join(lobby, "Pair")?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let g = PairGuest { fragments: freemix.network.DtlsReassembly.new() }
+        let .Some(identity) = freemix.network.DtlsIdentity.from_key(g.signing, [9; 8], 1_700_000_000, 2_000_000_000) else { assert false; return }
+        let answer = GuestRtc.offer(token, pair_offer(identity.fingerprint()?.format()), "192.0.2.9")?
+        let room = RtcRoom.new()
+        defer pair_close(mut room)
+        assert room.step(rtc_now()).is_empty() && room.len() == 1
+        let check = gd_check(gd_line(answer, "a=ice-ufrag:"), gd_line(answer, "a=ice-pwd:"), 1)?
+        assert room.receive(rtc_now(), pair_peer(), check.view_of()).len() == 1
+        pair_handshake(mut room, mut g, identity, gd_line(answer, "a=fingerprint:"))?
+        assert room.seats[0].call.connected()
+        // The start of a JPEG picture of 64 by 36, as far as the link reads it.
+        let picture = [0xffu8, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xc0, 0, 11, 8, 0, 36, 0, 64, 1, 1, 0x11, 0, 0xff, 0xd9].to_vec()
+        // The first picture begins the five seconds, and the next one ends them.
+        room.seats[0].photo = .Some(picture.clone())
+        assert seat_camera(mut room.seats[0], true, 100, rtc_now())
+        gd_wait(5_000)
+        room.seats[0].photo = .Some(picture.clone())
+        room.seats[0].skipped = 50
+        assert seat_camera(mut room.seats[0], true, 101, rtc_now())
+        assert room.seats[0].skipped == 0 && room.seats[0].photo.is_none()
+        let .Some(told) = freemix.guest.GuestLobby.desk(freemix.guest.lobby_operator_grants(), 0)?.people[0].camera else { assert false; return }
+        assert told.late_per_s == 10 && told.skipped_per_s >= 10 && told.over_share_per_s == 0
+    } } } }
+}
+
 priv fn paired_software(desk: ReturnDesk, ending: std.sync.Atomic<bool>) needs { freemix.av.Video, freemix.process.Processes, std.sys.Clock, std.sys.Env } {
     provide { GuestReturns.On(desk) } { guest_video_serve(ending, true) }
 }

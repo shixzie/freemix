@@ -127,6 +127,8 @@ pub struct PictureIn {
     priv last_ms: u64
     priv pictures: Vec<Vec<u8>>
     priv decoded: u64
+    /// Of these, how many were left out here since somebody asked.
+    priv skipped: u64 = 0
     priv wait_ms: u64 = PICTURE_WAIT_MS
 }
 
@@ -194,13 +196,19 @@ pub fn PictureIn.pump(mut v: PictureIn, now_ms: u64) -> () needs { freemix.proce
     let good = try {
         while picture_next(mut v)? is .Some(picture) {
             v.decoded += 1
-            v.pictures.push(picture.clone())
-            // The newest matter: a consumer that fell behind loses the oldest.
-            if v.pictures.len() > MAX_PICTURES { v.pictures.drop_front(1) }
+            picture_put(mut v, picture)
         }
         true
     } catch { _ => false }
     if !good { codec_fail(mut v.codec, now_ms) }
+}
+
+/// The newest matter: a consumer that fell behind loses the oldest.
+priv fn picture_put(mut v: PictureIn, picture: Vec<u8>) {
+    v.pictures.push(picture.clone())
+    if v.pictures.len() <= MAX_PICTURES { return }
+    v.pictures.drop_front(1)
+    v.skipped += 1
 }
 
 priv fn picture_next(mut v: PictureIn) -> Option<Vec<u8>> fails { BadStream } {
@@ -223,6 +231,8 @@ pub fn PictureIn.flush(mut v: PictureIn) -> () needs { freemix.process.Processes
 
 /// Decoded pictures since the last call, oldest first.
 pub fn PictureIn.take(mut v: PictureIn) -> Vec<Vec<u8>> { std.mem.replace(mut v.pictures, []) }
+/// How many were left out since the last call, because nobody took them in time.
+pub fn PictureIn.take_skipped(mut v: PictureIn) -> u64 { std.mem.replace(mut v.skipped, 0) }
 /// Whether the guest should be asked for a keyframe. Only once a decoder runs that could use it.
 pub fn PictureIn.needs_keyframe(v: PictureIn) -> bool { v.codec.id is .Some(_) && v.frames.needs_keyframe() }
 pub fn PictureIn.missing(mut v: PictureIn, now_ms: u64) -> Vec<u16> { v.jitter.nacks(now_ms, NACK_EVERY_MS, NACK_MOST) }

@@ -67,6 +67,8 @@ priv struct LobbyMember {
     generation: u64 = 0
     pass: Option<LobbyPass> = .None
     media: bool = false
+    camera: Option<LobbyCamera> = .None
+    camera_ms: u64 = 0
     terms: LobbyTerms = LobbyTerms {}
     seq: u64 = 0
     to_guest: Vec<LobbySignal> = []
@@ -165,6 +167,7 @@ priv fn lobby_reset_media(mut m: LobbyMember) {
     m.generation += 1
     m.pass = .None
     m.media = false
+    m.camera = .None
     m.terms.audio = 1
     m.terms.video = 1
     m.terms.back = 1
@@ -614,6 +617,13 @@ priv fn lobby_heard(mut s: LobbyCore, guest: GuestId, generation: u64, now: u64)
     if (try lobby_path(s, guest, generation)) is .Ok(i) { s.members[i].seen_ms = now }
 }
 
+priv fn lobby_camera(mut s: LobbyCore, guest: GuestId, generation: u64, camera: LobbyCamera, now: u64) {
+    if (try lobby_path(s, guest, generation)) is .Ok(i) {
+        s.members[i].camera = .Some(camera)
+        s.members[i].camera_ms = now
+    }
+}
+
 priv fn lobby_signal_formed(kind: LobbySignalKind, body: str) -> bool {
     for i in 0..body.len() {
         let b = body.byte(i)
@@ -773,6 +783,7 @@ priv fn lobby_desk(s: LobbyCore, grants: [GuestManagerPermission], after: u64, n
             guest: m.id, invite: m.invite, stage: lobby_stage(s, m.id), connected: m.linked, allows: m.allows,
             name: match s.manager.identities.get_view(m.id.value) { .Some(who) => who.display_name(), .None => "" },
             talkback, return_video: video, return_audio: audio, report: m.report, report_age_ms: age, lag_ms: m.lag_ms, media: m.media,
+            camera: if lobby_sees(m) && now < m.camera_ms.saturating_add(LOBBY_CAMERA_MS) { m.camera } else { .None },
         })
     }
     let invites: Vec<LobbyInviteRow> = []
