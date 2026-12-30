@@ -44,7 +44,7 @@ report() { # EXPRESSION over r, the input's row
     [ "$(api "$VIEWER" GET /api/media/status)" = 200 ] && /usr/bin/python3 -B tools/e2e/device_reserve.py row "$FM_WORK/body" "$1"
 }
 # What FFmpeg hands over at once, in frames: most of its packets, of two channels with 16 bits.
-READ=$(timeout 20 ffprobe -v error -f pulse -i fm_desk.monitor -show_entries packet=size -of csv=p=0 -read_intervals '%+#20' 2>"$FM_WORK/ffprobe.err" |
+READ=$(timeout --foreground 20 ffprobe -v error -f pulse -i fm_desk.monitor -show_entries packet=size -of csv=p=0 -read_intervals '%+#20' 2>"$FM_WORK/ffprobe.err" |
     tr -d ',' | sort -n | uniq -c | sort -rn | awk 'NR == 1 { print int($2 / 4) }')
 [ "${READ:-0}" -gt 0 ] || { cat "$FM_WORK/ffprobe.err" >&2; fail "FFmpeg read nothing from the device"; }
 serve; stop_daemon TERM

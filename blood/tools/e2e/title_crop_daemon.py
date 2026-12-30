@@ -2,6 +2,7 @@
 length of its own first bar, whose crop opens in a straight line."""
 import json, os, secrets, signal, subprocess, sys, time
 from data_daemon import BIN, Daemon
+from program_film import whole_film
 
 ROOT = os.environ["FM_WORK"] + "/crop"
 W, H, RATE, TITLE = 640, 360, 30, 40
@@ -114,7 +115,7 @@ def main():
     d.agent("titles.takeOff", {"title": str(TITLE)}, "switch")
     time.sleep(OUT_MS / 1000 + 2)
     d.stop()
-    print("PASS the crops of a title follow their keys: " + judge(pictures(clip)), flush=True)
+    print("PASS the crops of a title follow their keys: " + judge(pictures(whole_film(clip))), flush=True)
     d = Daemon(P, bundle)
     need(saved(d) == SENT, "after a restart the keys are %r, not %r" % (saved(d), SENT))
     d.stop()

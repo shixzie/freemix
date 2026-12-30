@@ -14,6 +14,7 @@ ffmpeg-8.1	Linux-x86_64	ffmpeg.tar.xz	09fc77be269c7053e438b7e96548e4af97604faf96
 ffmpeg-8.1	Linux-aarch64	ffmpeg.tar.xz	177e40c91564dec3840096f3bf1ffe696b94330585972462cfc739fa29fe0e1a	https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n8.1.2-34-g9b6c8969e0-linuxarm64-gpl-8.1.tar.xz
 ffmpeg-source	any	ffmpeg.tar.xz	733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1	https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
 hls-js	any	hls.tgz	abcddc768851c45d70afb3edade9b3e5a2307e2d8380232446b0d51073e1a14e	https://registry.npmjs.org/hls.js/-/hls.js-1.7.5.tgz
+isf-js	any	isf.tgz	b9b465afe2a4dbe64edcbc70f5da846e7fd64735b44cc0a95fc7011ddab8e3d8	https://registry.npmjs.org/interactive-shader-format/-/interactive-shader-format-2.8.1.tgz
 ltc-tools	any	ltc-tools.tgz	5b7a2ab7f98bef6c99bafbbc5605a3364e01c9c19fe81411ddea0e1a01cd6287	https://codeload.github.com/x42/ltc-tools/tar.gz/refs/tags/v0.7.0
 ltc-tools	any	libltc.tgz	78ba31f784792b60be8ff407286f609f0c139b4fe885c714a9c4b580226fe0c8	https://codeload.github.com/x42/libltc/tar.gz/refs/tags/v1.3.2
 mcp	Linux-x86_64	node.tgz	c5837803b5c0718c66a8806db5293b7ea73e6c9cec668203eef3a446dd10d793f6d528dcf4d7683905a4f78618b3c2d035a09484decfd0acf4aae0bb43afbf4c	https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-24.24.0.tgz

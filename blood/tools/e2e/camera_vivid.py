@@ -1,5 +1,7 @@
 """The judge of camera_vivid.sh: python3 camera_vivid.py BIN WORK RANGE_NODE INTERLACED_NODE. Exit 77: no v4l2-ctl."""
 import json, os, re, secrets, shutil, signal, socket, subprocess, sys, time, urllib.error, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 BIN, WORK, RANGE, WOVEN = sys.argv[1:5]
 # The size of a PAL camera, so that nothing is scaled between the camera and the recording: scaling would blur the combs.
@@ -210,9 +212,9 @@ def recorded(number, name):
     cli("record", "stop", "1", "--wait", "--timeout-ms", "30000")
     made = [x for x in set(os.listdir(WORK)) - before if x.endswith(".mkv")]
     need(len(made) == 1, "one file was recorded", made)
-    path = WORK + "/" + name + ".mkv"
-    os.rename(WORK + "/" + made[0], path)
-    return combs(path)
+    path = whole_film(WORK + "/" + made[0])
+    os.rename(path, WORK + "/" + name + ".mkv")
+    return combs(WORK + "/" + name + ".mkv")
 
 
 def judge():

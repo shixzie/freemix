@@ -105,12 +105,12 @@ assemblyscript() {
     fresh "assemblyscript-$version"; npm_into "$FM_PEERS/assemblyscript-$version" 19b1458c0a4a2c69ff3ab3a0be41b3522efc4d0650ab0e7136f8225bef21a12d "assemblyscript@$version"
 }
 isf_js() { # the renderer of ISF's authors, for isf_reference.sh
-    need curl tar; lock=tools/e2e/isf_renderer.lock; of() { sed -n "s/^$1 //p" $lock; }
+    need tar; lock=tools/e2e/isf_renderer.lock; of() { sed -n "s/^$1 //p" $lock; }
     version=$(of version); name=interactive-shader-format; [ "$version" != - ] || fail "nobody has pinned a version in $lock yet"
-    fresh isf-js; at="$FM_PEERS/isf-js"
-    quietly curl -fsSL -m 120 "https://registry.npmjs.org/$name/-/$name-$version.tgz" -o "$WORK/isf.tgz"
-    echo "$(of archive-sha256)  $WORK/isf.tgz" | sha256sum --quiet -c - || fail "the archive is not the one of $lock"
-    tar -xzOf "$WORK/isf.tgz" "$(of build)" >"$WORK/isf.js" || fail "$PEER: no $(of build) in the archive"
+    fresh isf-js; files isf-js; at="$FM_PEERS/isf-js"
+    grep -qF "$name-$version.tgz" tools/ci/peers.tsv || fail "peers.tsv has another version of $name than $lock"
+    echo "$(of archive-sha256)  $at/isf.tgz" | sha256sum --quiet -c - || fail "the archive is not the one of $lock"
+    tar -xzOf "$at/isf.tgz" "$(of build)" >"$WORK/isf.js" || fail "$PEER: no $(of build) in the archive"
     echo "$(of build-sha256)  $WORK/isf.js" | sha256sum --quiet -c - || fail "the build is not the one of $lock"
     mv "$WORK/isf.js" "$at/build.js"
 }

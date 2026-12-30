@@ -10,6 +10,7 @@ import json, mmap, os, re, signal, struct, subprocess, sys, threading, time
 sys.path.insert(0, "tools/e2e")
 from web_cdp import BIN, WORK
 from delay_kit import FPS, coded
+from program_film import film_parts
 from schedule_media import H, W, read_pictures
 from wasm_daemon import Show, digest, expect, judge, module, passed
 
@@ -88,7 +89,7 @@ def begin(name, record=None):
 
 def judge_recording(path, cuts, bad):
     """The pictures from the first cut to the last: which movie, which of its pictures. `cuts` are all that the show was sent."""
-    seen = read_pictures(path)
+    seen = [row for one in film_parts(path) for row in read_pictures(one)]
     at = [i for i in range(1, len(seen)) if seen[i] and seen[i - 1] and seen[i][0] != seen[i - 1][0]]
     if len(at) != cuts:
         bad.append("%d cuts were sent and the recording of %d pictures has %d" % (cuts, len(seen), len(at)))

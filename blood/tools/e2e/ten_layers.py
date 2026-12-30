@@ -4,6 +4,7 @@ docs/spec/server-client-protocol.md ("Protocol 2.43"): crop, key, effects, then 
 Every source is a chart of flat cells, so a pixel away from the edges has one right colour, whatever filter a renderer scales with.
 `--self-test` shows without a daemon that the judge sees each part of each layer that is left out or done wrongly."""
 import copy, json, math, os, random, re, struct, subprocess, sys, time, zlib
+from program_film import whole_film
 
 W, H, LOW = 640, 360, 320                               # below LOW run the markers
 CW, CH, COLS, ROWS = 64, 40, 10, 9                      # the cells of a chart
@@ -387,15 +388,16 @@ def main():
         d.stop()
     finally:
         run.close()
-    seen = clock(run.RUN + "/program.mkv")
+    film = whole_film(run.RUN + "/program.mkv")
+    seen = clock(film)
     if not seen: sys.exit("FAIL no picture of the recording has both markers")
     print("the recording shows %d frames of the show, %d to %d" % (len(seen), min(seen), max(seen)), flush=True)
-    print("the encoder of the recording: " + coarseness(run.RUN + "/program.mkv"), flush=True)
+    print("the encoder of the recording: " + coarseness(film), flush=True)
     frames = [min(seen, key=lambda f: abs(f - t)) for t in TIMES]
     if any(abs(f - t) > 20 for f, t in zip(frames, TIMES)): sys.exit("FAIL no picture near the show frames %r: the nearest are %r" % (TIMES, frames))
     pictures = {}
     for f in frames:
-        want, got = Picture(LAYERS, f), picture(run.RUN + "/program.mkv", seen[f])
+        want, got = Picture(LAYERS, f), picture(film, seen[f])
         pictures[f] = want, got
         thin = enough(want, f)
         if thin: sys.exit("FAIL nothing can be judged: " + thin)

@@ -1,6 +1,7 @@
 """The launches of record_direct_crash.sh. Program, a camera that is stored as it comes and a published camera each have a folder of
 their own, so only the pass of each mends what lies in it. With one folder for all, the first pass would mend everything."""
 import glob, hashlib, json, os, re, secrets, signal, socket, struct, subprocess, sys, time
+from program_film import whole_film
 
 BIN, DIR = os.environ["FM_BIN"], os.environ["FM_WORK"]
 W, H, FPS, CAM, PUSHED = 320, 180, 30, 101, 102
@@ -154,6 +155,8 @@ try:
     # The same command. Each folder's own pass mends its file, the direct and the published one's last of all.
     second = launch(2)
     check("after a crash each recording is mended, and none is said to stay open", told(2) == [("recovered", 1)] * 3, told(2))
+    program = whole_film(DIR + "/program/show.mp4")
+    check("the crash left one complete Program recording", program == DIR + "/program/show.mp4", program)
     bad = play(old)
     check("the three files of the crash play whole", len(old) == 3 and not bad, bad)
     second.kill()

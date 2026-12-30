@@ -1,5 +1,6 @@
 """Judges a real freemixd that is fed input on which its checker traps, hangs or runs out of time."""
 import base64, hashlib, http.client, io, json, os, secrets, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time, zipfile, zlib
+from program_film import whole_film
 
 BIN, WORK = sys.argv[1], sys.argv[2]
 MARK = "VET" + secrets.token_hex(6)
@@ -792,7 +793,15 @@ def leftovers():
     show, rec = WORK + "/left.freemix", WORK + "/left-rec"
     os.makedirs(rec)
     record = ("--record-program", rec + "/program.mp4")
-    Daemon(show, more=record).end()
+    first = Daemon(show, more=record + ("--record-on-start",))
+    end = time.monotonic() + 5
+    while not os.path.exists(rec + "/program.mp4") and time.monotonic() < end:
+        time.sleep(0.05)
+    time.sleep(0.2)
+    first.end()
+    whole_film(rec + "/program.mp4")
+    for name in os.listdir(rec):
+        os.remove(rec + "/" + name)
     label, last = "10:00:00:00", 2 ** 64 - 1
     session = lambda name, **more: dict(schema=1, session=name, state="Complete", fps_num=25, fps_den=1, drop_frame=False, start_timecode=label, start_unix_ms=None,
                                         utc_offset_s=None, files=[], switches=[], switches_known_to=0, **more)

@@ -1,5 +1,6 @@
 """The launches of recordings_open.sh."""
 import json, os, re, secrets, socket, subprocess, sys, time
+from program_film import whole_film
 
 BIN, DIR = os.environ["FM_BIN"], os.environ["FM_WORK"]
 OWN, SPARE, NAME = DIR + "/own", DIR + "/spare", "show.mp4"
@@ -144,7 +145,7 @@ def cases():
     check("the row says none", third.row() == 0 and not third.alert(), third.row())
     done = listed("--all").get(NAME, {})
     # The last fragment may have reached the disk just before the manifest that counts it.
-    have = pictures(OWN + "/" + NAME)
+    have = pictures(whole_film(OWN + "/" + NAME))
     check("the recording is finished and the file has the pictures that the list tells", done.get("state") == "finished" and done["missing"] == 0 and
           have == done["pictures"] and done["pictures"] >= whole["pictures"], (have, done))
     third.p.terminate()

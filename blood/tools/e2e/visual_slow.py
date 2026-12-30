@@ -12,6 +12,7 @@ from pathlib import Path
 
 from data_daemon import BIN, Daemon, Run, need, read, recorder
 from modulation_daemon import H, ROOT, SCENE, W, fixture
+from program_film import whole_film
 
 FPS = 30000
 KEYS = ("heavy", "calm", "look")
@@ -284,7 +285,8 @@ def main():
         edit = waiting_edit(d, shader)
         need(recorder(d) == first, "the recording lost its origin, so a picture came too late")
         d.stop()
-        raw = read("ffmpeg", "-v", "error", "-i", video, "-vf", f"format=rgb24,crop={W}:1:0:{H // 2}",
+        recording = whole_film(video)
+        raw = read("ffmpeg", "-v", "error", "-i", recording, "-vf", f"format=rgb24,crop={W}:1:0:{H // 2}",
                    "-fps_mode", "passthrough", "-f", "rawvideo", "-")
         need(len(raw) % (3 * W) == 0, "a partial picture")
         judge_slow(raw, {k: v - first for k, v in slow.items()})

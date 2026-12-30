@@ -3,6 +3,7 @@ import os, shutil, subprocess, sys
 
 sys.path.insert(0, "tools/e2e")
 import stream_lab as lab
+from program_film import whole_film
 from schedule_restart import FAILED, check
 from stream_show import BIN, Show, target
 
@@ -55,7 +56,7 @@ try:
     code = show.end()
     check("the daemon ends with 1, because two outputs that were wanted never ran", code == 1, code)
     r = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0",
-                        show.dir + "/program.mp4"], capture_output=True, text=True)
+                        whole_film(show.dir + "/program.mp4")], capture_output=True, text=True)
     check("the recording of Program can be read", r.returncode == 0 and int(r.stdout.strip() or 0) > 30, r.stdout + r.stderr[-300:])
     check("no second file was made", not os.path.exists(WORK + "/second.mp4"))
     check("the stream key is nowhere", not show.leaks(), show.leaks())

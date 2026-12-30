@@ -1,6 +1,6 @@
 # The renderer of ISF's authors, a package of npm that isf_reference.sh compares FreeMix with. `sh tools/ci/peers.sh isf-js`
 # fetches the one archive and takes the one file out of it; nothing of it runs. isf_reference.py compares that file each time.
-version -
-archive-sha256 -
+version 2.8.1
+archive-sha256 b9b465afe2a4dbe64edcbc70f5da846e7fd64735b44cc0a95fc7011ddab8e3d8
 build package/dist/build.js
-build-sha256 -
+build-sha256 96dacaa8ca76ac455bf20ffc50a16e5a6055302fa04ef90a8a34425661745927

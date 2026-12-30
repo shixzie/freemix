@@ -11,6 +11,7 @@ Why 33 and 10. A plain colour is held as a picture of the whole canvas, however 
 Before this was drawn in parts, a picture had min(512, 268,435,456 / canvas) = 32 and 8 visits, and Program at rest took 3 and one for
 each layer: 36 > 32 and 13 > 8. So both shows must fail there with GraphLimit, before the fade begins."""
 import copy, json, os, random, subprocess, sys, time
+from program_film import film_parts
 
 COLS, ROWS = 8, 4
 SMALL = (COLS * 12, ROWS * 12)                          # the recording is judged at this size: a cell is 12 pixels wide
@@ -141,10 +142,13 @@ def recorder(d):
 
 def pictures(path):
     small = "scale=%d:%d:flags=area:in_color_matrix=bt709:in_range=limited,format=rgb24" % SMALL
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", small, "-f", "rawvideo", "-"], capture_output=True)
-    if r.returncode: raise RuntimeError("ffmpeg: %s" % r.stderr.decode(errors="replace")[-500:])
     size = SMALL[0] * SMALL[1] * 3
-    return [r.stdout[at:at + size] for at in range(0, len(r.stdout) - size + 1, size)]
+    out = []
+    for one in film_parts(path):
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", one, "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", small, "-f", "rawvideo", "-"], capture_output=True)
+        if r.returncode: raise RuntimeError("ffmpeg: %s" % r.stderr.decode(errors="replace")[-500:])
+        out += [r.stdout[at:at + size] for at in range(0, len(r.stdout) - size + 1, size)]
+    return out
 
 
 def show(name, w, h, count, root):

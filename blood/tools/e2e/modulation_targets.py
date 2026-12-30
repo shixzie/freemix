@@ -16,6 +16,7 @@ import sys
 import time
 
 from data_daemon import BIN, Daemon, Run, need, read
+from program_film import whole_film
 from real_time import CannotJudge, kept, status, told
 
 ROOT = Path(os.environ["FM_WORK"]).resolve()
@@ -456,8 +457,9 @@ def exercise(part, rate):
     finally:
         plan.close()
     frames = range(begin, end + 1)
-    by_value = [next(pictures(video, n - first, n - first)) for n in still]
-    moving = pictures(video, begin - first, end - first)
+    recording = whole_film(video)
+    by_value = [next(pictures(recording, n - first, n - first)) for n in still]
+    moving = pictures(recording, begin - first, end - first)
     if names:
         judge_targets(names, moving, frames, by_value, rate)
     else:
@@ -523,7 +525,8 @@ def helper(rate):
         plan.close()
     middle = 3 * (H // 2 * W + W // 2)
     frames = range(begin, end + 1)
-    drawn, plain = judge_helper([tuple(picture[middle:middle + 3]) for picture in pictures(video, begin - first, end - first)], frames, rate)
+    recording = whole_film(video)
+    drawn, plain = judge_helper([tuple(picture[middle:middle + 3]) for picture in pictures(recording, begin - first, end - first)], frames, rate)
     video.unlink()
     print(f"PASS helper: {drawn} pictures of the live helper follow the curve of its control, one frame behind, and {plain} are plain; none shows another value", flush=True)
 
