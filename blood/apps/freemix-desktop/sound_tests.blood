@@ -1,0 +1,51 @@
+namespace freemix_desktop
+
+priv fn tap_block(v: f32, samples: u64) -> Vec<freemix.devices.PipewireChunk> {
+    [freemix.devices.PipewireChunk { bytes: wide_bytes(Vec.filled(samples, v)), stride: 4 }]
+}
+
+/// Samples in bytes of two channels.
+priv fn tap_length(bytes: Vec<u8>) -> u64 { bytes.len() / 8 }
+
+test "system sound: a cycle in which the output was given nothing is as long as any other, each time" {
+    // As PipeWire 1.0.5 does it: 8,192 samples of silence, whatever the cycle has.
+    for count in [256u64, 1_024, 2_048] {
+        let tap = SinkTap {}
+        let all = 0u64
+        for n in 0..40u64 {
+            // Alone, and two of them one after the other.
+            let empty = n % 10 == 9 || n == 20
+            let bytes = if empty { tap.cycle(tap_block(0.0, 8_192), tap_block(0.0, 8_192), count) }
+                else { tap.cycle(tap_block(0.5, count), tap_block(0.25, count), count) }
+            all += tap_length(bytes)
+            assert tap_length(bytes) == count
+            // The sound beside it is whole: its first and its last sample.
+            if empty { continue }
+            assert bytes[0..8].to_vec() == wide_bytes([0.5, 0.25])
+            assert bytes[bytes.len() - 8..].to_vec() == wide_bytes([0.5, 0.25])
+        }
+        assert all == 40 * count
+    }
+}
+
+test "system sound: a block of the cycle before keeps its length when the cycles change theirs" {
+    // The node is one cycle behind: the first block after a change is still of the old length.
+    let tap = SinkTap {}
+    let lengths: Vec<u64> = []
+    let cycles = [(1_024u64, 1_024u64), (1_024, 2_048), (2_048, 2_048), (2_048, 1_024), (1_024, 1_024), (8_192, 1_024), (1_024, 1_024)]
+    for (block, count) in cycles {
+        lengths.push(tap_length(tap.cycle(tap_block(0.5, block), tap_block(0.5, block), count)))
+    }
+    assert lengths == [1_024u64, 1_024, 2_048, 2_048, 1_024, 1_024, 1_024].to_vec()
+}
+
+test "system sound: links are added up, a side without one is silent, and so is a broken value" {
+    let tap = SinkTap {}
+    let two = tap_block(0.5, 2)
+    for b in tap_block(0.25, 2) { two.push(b) }
+    assert tap.cycle(two, [], 2) == wide_bytes([0.75, 0.0, 0.75, 0.0])
+    let broken: Vec<u8> = []
+    for word in [0x7fc0_0000u32, 0x3f00_0000] { broken.push_u32_le(word) }
+    assert tap.cycle([], [freemix.devices.PipewireChunk { bytes: move broken, stride: 4 }], 2) == wide_bytes([0.0, 0.0, 0.0, 0.5])
+    assert tap.cycle([], [], 2).is_empty()
+}
