@@ -7,9 +7,18 @@ priv fn t_grid() -> freemix.protocol.WireMultiviewDefinition {
     }
 }
 
+/// A durable batch as the daemon sends it: the edit status travels beside the events.
+priv fn wbatch(revision: u64, payload: freemix.protocol.EventPayload) -> freemix.protocol.ServerMessage {
+    .DurableEventBatch(freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: identity(), revision },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: payload.kind(), payload: std.json.encode(payload) }],
+        edit_history: .Some(payload.history() ?? freemix.protocol.EditHistoryStatus.empty()),
+    })
+}
+
 priv fn t_saved(mut s: OutputSession, revision: u64, now: u64) needs { freemix.client.ClientTransport }
     fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
-    inject(batch(revision, .MultiviewChanged { slots: [freemix.protocol.WireMultiviewSlot { slot: 1, definition: t_grid() }] }))?
+    inject(wbatch(revision, .MultiviewChanged { slots: [freemix.protocol.WireMultiviewSlot { slot: 1, definition: t_grid() }] }))?
     s.step(target()?, now)
 }
 
@@ -125,7 +134,7 @@ priv fn t_both() -> OutputSession needs { freemix.client.ClientTransport }
     grid.sources = [.Input(freemix.protocol.WireInputId { value: 1 }), .Input(freemix.protocol.WireInputId { value: 2 })]
     grid.confidence = .InputsOnly
     s.watch([WallTarget { slot: 1, view: .Multiview }, WallTarget { slot: 1, view: .Confidence }].to_vec())
-    inject(batch(6, .MultiviewChanged { slots: [freemix.protocol.WireMultiviewSlot { slot: 1, definition: grid }] }))?
+    inject(wbatch(6, .MultiviewChanged { slots: [freemix.protocol.WireMultiviewSlot { slot: 1, definition: grid }] }))?
     move s
 }
 
@@ -137,11 +146,11 @@ test "wall: a change asks for the wall at once, also while another picture is on
         t_drawn(first[0])?
         assert t_views(mut s, 60)?.is_empty() && s.picture() is .Some(_)
         // It would be the turn of the other view, 40 ms from now.
-        inject(batch(7, ks_switch(2, 1)))?
+        inject(wbatch(7, ks_switch(2, 1)))?
         let cut = t_views(mut s, 70)?
         assert cut.len() == 1 && cut[0].view == .Multiview
         // Two were used within 87 ms: the next change waits for a third of them, but not for the picture that is on its way.
-        inject(batch(8, ks_switch(1, 2)))?
+        inject(wbatch(8, ks_switch(1, 2)))?
         assert t_views(mut s, 80)?.is_empty() && t_views(mut s, 96)?.is_empty()
         let next = t_views(mut s, 97)?
         assert next.len() == 1 && next[0].view == .Multiview && next[0].request_id != cut[0].request_id
@@ -153,7 +162,7 @@ test "wall: a change asks for the wall at once, also while another picture is on
         let other = t_views(mut s, 271)?
         assert other.len() == 1 && other[0].view == .Confidence
         // The view of the inputs is on its way when somebody cuts. Its picture comes first, and the wall is shown first.
-        inject(batch(9, ks_switch(2, 1)))?
+        inject(wbatch(9, ks_switch(2, 1)))?
         let wall = t_views(mut s, 280)?
         assert wall.len() == 1 && wall[0].view == .Multiview
         t_drawn(other[0])?
@@ -175,7 +184,7 @@ test "wall: Preview is chosen and then cut, 90 to 550 ms later, and both ask for
                 while quiet < 700 || !t_flow(mut s, now)?.0 { now += 1; quiet += 1 }
                 for _ in 0..after { now += 1; let _ = t_flow(mut s, now)? }
                 for step in 0..2u64 {
-                    inject(batch(revision, if step == 0 { ks_switch(1 + revision / 2 % 2, 3) } else { ks_switch(3, 1 + revision / 2 % 2) }))?
+                    inject(wbatch(revision, if step == 0 { ks_switch(1 + revision / 2 % 2, 3) } else { ks_switch(3, 1 + revision / 2 % 2) }))?
                     revision += 1
                     now += 1
                     assert t_flow(mut s, now)?.1
@@ -204,7 +213,7 @@ test "wall: whoever cuts all the time stays below the daemon's rate, and the vie
         let asked: Vec<u64> = []
         let others: Vec<u64> = []
         for i in 0..6_000u64 {
-            if i % 20 == 0 { inject(batch(7 + i / 20, ks_switch(1 + i / 20 % 2, 2 - i / 20 % 2)))? }
+            if i % 20 == 0 { inject(wbatch(7 + i / 20, ks_switch(1 + i / 20 % 2, 2 - i / 20 % 2)))? }
             for request in t_views(mut s, 10 + i)? {
                 asked.push(i)
                 if request.view == .Confidence { others.push(i) }
@@ -229,7 +238,7 @@ test "wall: after a refusal a cut does not ask early" {
         inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(first.request_id.clone()), current_revision: .None,
             error: freemix.protocol.StructuredError.new("resource_exhausted", "picture rate exceeded", true) }))?
         assert t_views(mut s, 20)?.is_empty() && !s.view().picture_problem.is_empty()
-        inject(batch(7, ks_switch(2, 1)))?
+        inject(wbatch(7, ks_switch(2, 1)))?
         assert t_views(mut s, 30)?.is_empty() && t_views(mut s, 1_019)?.is_empty()
         assert t_views(mut s, 1_020)?.len() == 1
     }

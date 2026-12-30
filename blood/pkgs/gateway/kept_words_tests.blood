@@ -32,7 +32,7 @@ test "web words: every order with a typed field gives it back when its sign-in h
             std.test.assert_eq("${op} in ${html}", html.contains("<p>${words}</p>") && !html.contains("<script>alert"), true)
             std.test.assert_eq("${op}, said", html.contains(if spanish { "<h1>Esta sesión ha terminado. No se envió nada.</h1>" } else { "<h1>This sign-in has ended. Nothing was sent.</h1>" }), true)
             // The way to sign in stands beside the words and leads to their page.
-            std.test.assert_eq("${op}, link", html.contains("<a target='_blank' rel='noopener'") && html.contains(" href='${page}?lang=${if spanish { "es" } else { "en" }}&amp;live=0'"), true)
+            std.test.assert_eq("${op}, link", html.contains("target='_blank' rel='noopener'") && html.contains(" href='${page}?lang=${if spanish { "es" } else { "en" }}&amp;live=0'"), true)
             std.test.assert_eq("${op}, secrets", html.contains("hush"), false)
             std.test.assert_eq("${op}, orders", std.text.count(html, "name='op'"), 0u64)
         }

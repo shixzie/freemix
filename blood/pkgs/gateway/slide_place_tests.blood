@@ -8,5 +8,5 @@ test "input page: the web page and the status tell the page of a slideshow, in b
     row.lifecycle.page = .Some(freemix.protocol.InputPage { page: 2, count: 12 })
     let shown = freemix.api.api_input_view(row)
     assert std.json.encode(shown).contains("\"page\":{\"page\":2,\"count\":12}")
-    assert page_note(false, shown.page) == "<p>Page 3 of 12</p>" && page_note(true, shown.page) == "<p>Página 3 de 12</p>"
+    assert freemix.catalog.catalog_unmark(page_note(false, shown.page), false) == "<p>Page 3 of 12</p>" && freemix.catalog.catalog_unmark(page_note(true, shown.page), true) == "<p>Página 3 de 12</p>"
 }

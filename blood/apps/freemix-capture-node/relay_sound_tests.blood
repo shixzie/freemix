@@ -65,7 +65,7 @@ test "relay app: the camera waits two seconds for the list of microphones, and a
 
 test "relay app: a camera without a named microphone, or whose microphone cannot be listed, is offered at once" {
     for named in [false, true] {
-        provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+        provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.PoolTasks, BenchLink,
             freemix.capture_node.RelayGate.Table(bench_grants()) } {
             ToolBench.mics(if named { BenchMic.Broken } else { BenchMic.Mute })
             let h = bench_host()?

@@ -361,7 +361,7 @@ test "relay app: the speaker's queue plays blocks in order, clipped, and silence
 }
 
 test "relay app: the studio opens a camera and a screen and gets their pictures and sound" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.PoolTasks, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -417,7 +417,7 @@ test "relay app: the studio opens a camera and a screen and gets their pictures 
 }
 
 test "relay app: cameras found between the hello and the welcome are offered, and the studio opens one" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.PoolTasks, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -460,7 +460,7 @@ test "relay app: nothing is listed or captured without the system's permission" 
 }
 
 test "relay app: a stopped helper is replaced and a changed one is not run" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.PoolTasks, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?

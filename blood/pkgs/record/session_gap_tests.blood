@@ -45,6 +45,7 @@ test "session gaps: after a kill the gaps come from the disk" {
 
 test "hostile: a session whose file claims more frames than numbers hold is refused and ends nobody" {
     let log = sg_log()
+    log.show(0)
     log.close(0, "stopped")
     log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(38), size: .Some(9) }], true, false, [])
     let m = log.manifest("/rec", true)
@@ -90,6 +91,7 @@ test "hostile: an unfinished session whose parts list the same missing frames is
 
 test "hostile: a session with a number that no recording reaches is refused before anything is added up" {
     let log = sg_log()
+    log.show(0)
     log.close(0, "stopped")
     log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(38), size: .Some(9) }], true, false, [])
     let m = log.manifest("/rec", true)

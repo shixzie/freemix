@@ -34,6 +34,11 @@ pub fn api_act(method: http.Method, path: str, query: str, body: str) -> ApiAct 
         return match (try parse_http_query(query)) {
             .Ok(.Call(call)) => if call.ends() { .Ends } else { .Acts },
             .Err(.MissingFunction) => .Reads,
+            // A known function in another case still stops or ends something; the parser itself stays exact.
+            .Err(.UnknownFunction { .. }) => match vmix_call_loose(query) {
+                .Some(call) => if call.ends() { .Ends } else { .Acts },
+                .None => .Acts,
+            },
             // One that cannot be read, or that nobody knows, is refused by the parser and costs as much.
             _ => .Acts,
         }
@@ -42,6 +47,26 @@ pub fn api_act(method: http.Method, path: str, query: str, body: str) -> ApiAct 
     if path == "/api/record/stop" || path == "/api/stream/stop" { return .Ends }
     if path == "/api/overlays" && (try std.json.decode<ApiOverlaySetRequest>(body)) is .Ok(asked) && !asked.active { return .Ends }
     .Acts
+}
+
+/// A query whose function name matches a known one only by letter case, parsed to classify it.
+priv fn vmix_call_loose(query: str) -> Option<VmixCall> {
+    let body = if std.text.starts_with(query, "?") { query[1..query.len()].clone() } else { query.clone() }
+    if body.len() > MAX_HTTP_QUERY_BYTES { return .None }
+    let parameters = vmix_parse_parameters(body) catch { _ => return .None }
+    let function = match vmix_optional(parameters, "Function") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let folded = std.text.ascii_lower_str(function)
+    for row in VMIX_FUNCTIONS {
+        if std.text.ascii_lower_str(row.name) != folded { continue }
+        match row.support {
+            .Mapped(op) => return .Some(VmixCall { function: row.name.clone(), op, parameters }),
+            .NoEquivalent(_) => return .None,
+        }
+    }
+    .None
 }
 
 /// Whether the function stops or ends something, takes it off the air or stops a camera head. A button that switches on

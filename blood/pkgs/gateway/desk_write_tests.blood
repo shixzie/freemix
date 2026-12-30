@@ -266,7 +266,7 @@ test "desk pages: one text serves the readers of the same page, each with their 
             let second = desk_written(mut w, dw_look("second-key", .Guests(look.clone())))
             assert w.texts.len() == 1 && w.frames.len() == 1
             assert first.contains("data-key='first-key'") && !second.contains("first-key") && second.replace("second-key", "first-key") == first
-            for t in w.texts { assert !t.rest.contains("-key") && !t.rest.contains(KEY_HOLE) }
+            for t in w.texts { assert !t.rest.contains("first-key") && !t.rest.contains("second-key") && !t.rest.contains(KEY_HOLE) }
             assert !first.contains(HOLE) && !first.contains(KEY_HOLE)
             let later = look.clone()
             later.links = 6

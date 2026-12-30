@@ -186,9 +186,6 @@ priv fn typed_switch_transition(body: ApiTransitionRequest, auth: Option<str>) -
     let caller = require_caller(auth)?
     let snapshot = authority_snapshot()?
     let effect = api_transition_kind(body.kind)?
-    if effect is .Stinger(_) && body.input.is_some() {
-        fail ApiError.BadRequest { detail: "a Stinger takes Preview; select its source there first" }
-    }
     let duration_ms = match body.duration_ms {
         .Some(value) => value,
         .None => DEFAULT_TRANSITION_MILLIS,

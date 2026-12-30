@@ -17,11 +17,11 @@ test "ControlApi transition: a named input goes out as one command with the revi
             assert transition_status(take) == 409
             let after = AuthorityProbe.commands()
             assert after.len() == 2 && after[1] == sent[0]
-            // No input 0, no cut, and a Stinger only takes what is on Preview.
-            for bad in [ApiTransitionRequest { input: .Some(0) }, ApiTransitionRequest { kind: "cut", input: .Some(3) },
-                ApiTransitionRequest { kind: "stinger_4", input: .Some(3), expected_revision: .Some(23) }] {
+            // No input 0 and no cut; a named Stinger is a guarded take of its configured slot.
+            for bad in [ApiTransitionRequest { input: .Some(0) }, ApiTransitionRequest { kind: "cut", input: .Some(3) }] {
                 assert transition_status(bad) == 400
             }
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(3), expected_revision: .Some(23) }) == 409
             assert AuthorityProbe.commands().len() == 2
         }
     }
