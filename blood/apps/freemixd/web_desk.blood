@@ -43,8 +43,8 @@ priv fn read_media_list(media: std.sync.Mutex<MediaState>, core: freemix.control
 }
 
 /// One message to guests, once for each `request_id`. A `Result` says that it waits and has not gone out
-/// (`unavailable`, to be asked again), that it was not sent and never will be (`journal_busy`), or, after a restart
-/// or a lost record, that nobody can say (`unavailable`, final).
+/// (`unavailable`, to be asked again), that it was not sent and never will be (`journal_busy`), or that nobody can
+/// say (`unavailable`, final): after a restart, or long after the disk refused the record of how it ended.
 priv fn web_guest_say(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<ActionDesk>,
     receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, native: freemix.ingress.CallerContext,
     request: freemix.protocol.GuestLobbyRequest, lobby: u64, to: freemix.protocol.GuestAddress, body: str, now_ms: u64) -> freemix.ingress.WebDeskAnswer
