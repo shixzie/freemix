@@ -11,7 +11,7 @@ web_install ffmpeg ffmpeg
 export PYTHONPATH=tools/e2e
 root="$FM_WORK"
 # Without Firefox the other stories are judged, and the end is 77.
-stories=${FM_RTC_STORIES:-show screen firefox crowd} firefox=1
+stories=${FM_RTC_STORIES:-show stuck screen firefox crowd} firefox=1
 case " $stories " in *" firefox "*) command -v firefox-esr >/dev/null || { firefox=""; stories=$(echo " $stories " | sed 's/ firefox / /'); } ;; esac
 n=1
 while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
