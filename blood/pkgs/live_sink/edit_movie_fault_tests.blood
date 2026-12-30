@@ -242,9 +242,9 @@ priv fn check_second_disk(encoder: SinkEncoder, root: str)
     let leaf = manifest_name("cut.mov")
     let .Some(book) = read_book(root, leaf) else { assert false; return }
     assert book.finished && book.parts.len() == 2 && read_book(other, leaf) == .Some(book.clone())
-    // Each folder counts its own files, so the first one of the second disk has the plain name too.
-    assert book.parts[0].number == 1 && book.parts[1].number == 1
-    let (one, two) = ("${root}/cut.mov", "${other}/cut.mov")
+    // The files count through the recording, wherever they lie, so one folder can take both.
+    assert book.parts[0].number == 1 && book.parts[1].number == 2
+    let (one, two) = ("${root}/cut.mov", "${other}/cut-part002.mov")
     let first = greys_told(one, 0)?
     let second = greys_told(two, first)?
     // Half of the second fragment was written on the first disk. All of it is on the second one, and once.

@@ -25,6 +25,7 @@ priv fn recorder_sample(d: DestinationStatus) -> freemix.protocol.RecorderStatus
         gaps: if d.repeated == 0 && d.missing == 0 { .None } else { .Some(freemix.protocol.RecordingGaps {
             repeated: d.repeated, silent: d.silent, missing: d.missing, cut_by: if d.missing > 0 { d.cut_by } else { .None },
         }) },
+        earlier_cuts: if d.missing > 0 && d.cut_by is .Some(_) { d.earlier_cuts.clone() } else { [] },
     }
 }
 

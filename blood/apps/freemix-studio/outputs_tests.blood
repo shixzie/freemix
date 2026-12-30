@@ -114,6 +114,13 @@ test "recording gaps: Studio separates disk losses, delayed encoding, skipped ti
     let es = recorder_text(row, .Es)
     for part in ["GRABANDO", "disco lento", "1 ciclo omitido", "se detuvo el codificador", "6 fotogramas sin confirmar",
         "repitió 8 imágenes", "1 ciclo (repetición sin sonido)"] { assert es.contains(part) }
+    // Another reason in the same take stands before the newest.
+    sample.earlier_cuts = [freemix.protocol.OutputFailure.new(.FellBehind)]
+    row.sample = .Some(sample.clone())
+    let .Some(slow) = freemix.ui.recording_failure_words(.FellBehind) else { assert false; return }
+    let told = recorder_text(row)
+    assert told.contains("${slow.en}, encoder stopped (137)") && recorder_text(row, .Es).contains(slow.es) && !en.contains(slow.en)
+    sample.earlier_cuts = []
     sample.take = .None
     sample.gaps = .Some(freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 10 })
     row.sample = .Some(move sample)

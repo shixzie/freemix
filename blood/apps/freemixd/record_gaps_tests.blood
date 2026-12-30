@@ -29,6 +29,30 @@ test "recording gaps: pictures cut from a failed file are told with the failure"
     }
 }
 
+test "recording gaps: a take whose files failed for two reasons tells both, the newest first of all" {
+    provide { RlSinks(100, 0), StorageReadings([]) } {
+        let d = rl_slot()?
+        let ended = freemix.protocol.OutputFailure { code: .FfmpegExited, exit_status: .Some(137) }
+        let slow = freemix.protocol.OutputFailure.new(.FellBehind)
+        for t in 0..10 { rl_tick(mut d, t) }
+        RlStage.fail(1, .Exited { exit: .Code { code: 137 } }, 4)
+        for t in 10..60 { rl_tick(mut d, t) }
+        assert RlStage.opened() == 2 && d.status.cut_by == .Some(ended) && d.status.earlier_cuts.is_empty()
+        RlStage.fail(2, .Stalled, 1)
+        for t in 60..130 { rl_tick(mut d, t) }
+        let sample = recorder_sample(d.status)
+        assert RlStage.opened() == 3 && sample.is_valid() && sample.earlier_cuts == [ended]
+        assert sample.gaps is .Some(g) && g.cut_by == .Some(slow)
+        // The first reason again is the newest now, and is told once.
+        RlStage.fail(3, .Exited { exit: .Code { code: 137 } }, 1)
+        rl_tick(mut d, 130)
+        let again = recorder_sample(d.status)
+        assert again.is_valid() && again.earlier_cuts == [slow] && again.gaps is .Some(h) && h.cut_by == .Some(ended)
+        fresh_take(mut d)
+        assert recorder_sample(d.status).earlier_cuts.is_empty() && d.status.earlier_cuts.is_empty()
+    }
+}
+
 test "recording gaps: a stop during a pause counts the ticks up to the stop" {
     provide { RlSinks(100, 3), StorageReadings([]) } {
         let show = freemix.engine.ShowState.demo()

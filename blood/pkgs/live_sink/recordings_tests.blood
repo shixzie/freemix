@@ -84,16 +84,16 @@ test "recordings: the files of a take are in its order with their folders, and o
         let found = found_recordings(both)
         assert found.len() == 1 && found[0].state == .Open && found[0].pictures == 4 && found[0].missing == 0
         assert found[0].manifests.len() == 2
-        assert found[0].files == [FoundFile { path: .Some("${dir}/primary.mp4"), pictures: 1 }, FoundFile { path: .Some("${other}/primary.mp4"), pictures: 2 },
-            FoundFile { path: .Some("${dir}/primary-part002.mp4"), pictures: 1 }].to_vec()
+        assert found[0].files == [FoundFile { path: .Some("${dir}/primary.mp4"), pictures: 1 }, FoundFile { path: .Some("${other}/primary-part002.mp4"), pictures: 2 },
+            FoundFile { path: .Some("${dir}/primary-part003.mp4"), pictures: 1 }].to_vec()
         // The same folder twice is one folder.
         assert found_recordings([dir.clone(), dir.clone(), other.clone()]) == found
         let half = found_recordings([dir.clone()])
         assert half.len() == 1 && half[0].missing == 2 && half[0].files[1] == (FoundFile { path: .None, pictures: 2 })
         // Another file under the name is not the take's.
-        let bytes = std.sys.Fs.read("${other}/primary.mp4")?
-        std.sys.Fs.rename("${other}/primary.mp4", "${other}/kept")?
-        std.sys.Fs.write_atomic("${other}/primary.mp4", bytes)?
+        let bytes = std.sys.Fs.read("${other}/primary-part002.mp4")?
+        std.sys.Fs.rename("${other}/primary-part002.mp4", "${other}/kept")?
+        std.sys.Fs.write_atomic("${other}/primary-part002.mp4", bytes)?
         assert found_recordings(both)[0].missing == 2
     } }
 }

@@ -1,12 +1,12 @@
 namespace freemix.gateway
 
 test "recording gaps: the control room tells a take's skipped, unconfirmed and repeated pictures apart, with the failure" {
-    let media = std.json.decode<RoomMedia>(r#"{"destinations":[{"kind":"recorder","id":1,"state":"recording","dropped":10,"cut":70,"missing":50,"cut_by":{"code":"FfmpegExited","exit_status":137},"repeated":3,"silent":1,"recording":{"number":2,"opened":true,"lost_frames":60}},{"kind":"recorder","id":2,"cut":70},{"kind":"stream","id":4,"dropped":5,"repeated":1},{"kind":"live_lan","id":0}]}"#)?
+    let media = std.json.decode<RoomMedia>(r#"{"destinations":[{"kind":"recorder","id":1,"state":"recording","dropped":10,"cut":70,"missing":50,"cut_by":{"code":"FfmpegExited","exit_status":137},"earlier_cuts":[{"code":"FellBehind","exit_status":null}],"repeated":3,"silent":1,"recording":{"number":2,"opened":true,"lost_frames":60}},{"kind":"recorder","id":2,"cut":70},{"kind":"stream","id":4,"dropped":5,"repeated":1},{"kind":"live_lan","id":0}]}"#)?
     let .Some(row) = room_out(media.destinations[0]) else { assert false; return }
-    assert row.dropped == 10 && row.unconfirmed == 40 && row.cut_by == "ffmpeg_exited" && row.disk_lost == 60 && row.repeated == 3
+    assert row.dropped == 10 && row.unconfirmed == 40 && row.cut_by == "ffmpeg_exited" && row.earlier_cuts == ["fell_behind"] && row.disk_lost == 60 && row.repeated == 3
     // `cut` counts since the launch, so it says nothing of a take that lost none.
     let .Some(whole) = room_out(media.destinations[1]) else { assert false; return }
-    assert whole.dropped == 0 && whole.unconfirmed == 0 && whole.cut_by.is_empty() && whole.disk_lost == 0
+    assert whole.dropped == 0 && whole.unconfirmed == 0 && whole.cut_by.is_empty() && whole.earlier_cuts.is_empty() && whole.disk_lost == 0
     assert room_out(media.destinations[2]) is .Some(stream) && stream.kind == "stream" && stream.dropped == 5 && stream.unconfirmed == 0
     assert room_out(media.destinations[3]) is .None
     let .Some(words) = freemix.ui.recording_failure_words(.FfmpegExited) else { assert false; return }

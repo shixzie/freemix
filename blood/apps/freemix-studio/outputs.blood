@@ -217,6 +217,7 @@ priv fn recorder_losses(sample: freemix.protocol.RecorderStatusSample, lang: fre
         out.push(freemix.ui.guide_count(skipped, "{n} tick skipped", "{n} ticks skipped",
             "{n} ciclo omitido", "{n} ciclos omitidos").pick(lang))
     }
+    for f in sample.earlier_cuts { if sample.failure != .Some(f) { out.push(", ${recorder_issue(f, lang)}") } }
     if g.cut_by is .Some(f) && g.cut_by != sample.failure { out.push(", ${recorder_issue(f, lang)}") }
     if unconfirmed > 0 {
         out.push(", ")

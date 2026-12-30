@@ -22,6 +22,28 @@ test "recording gaps: one take carries distinct losses and refuses inconsistent 
     assert (try encode_server_line(.RecorderStatus(message))) is .Err(.InvalidField { .. })
 }
 
+test "recording gaps: a take tells every other reason for a cut once, and only beside the newest" {
+    let message = test_recorder_status()
+    message.samples[0].dropped_frames = 5
+    message.samples[0].gaps = .Some(RecordingGaps { repeated: 5, silent: 2, missing: 4, cut_by: .Some(OutputFailure.new(.FellBehind)) })
+    assert !encode_server_line(.RecorderStatus(message.clone()))?.contains("earlier_cuts")
+    let ended = OutputFailure { code: .FfmpegExited, exit_status: .Some(137) }
+    message.samples[0].earlier_cuts = [ended, OutputFailure.new(.FfmpegExited)]
+    let line = encode_server_line(.RecorderStatus(message.clone()))?
+    assert line.contains(r#""earlier_cuts":[{"code":"FfmpegExited","exit_status":137},{"code":"FfmpegExited","exit_status":null}]"#)
+    assert decode_server_line(line)? == .RecorderStatus(message.clone())
+    // The newest is not among them, none comes twice, and there are at most four.
+    let many: Vec<OutputFailure> = []
+    for code in 1..=5 { many.push(OutputFailure { code: .FfmpegExited, exit_status: .Some(code) }) }
+    for bad in [[OutputFailure.new(.FellBehind)].to_vec(), [ended, ended].to_vec(), many] {
+        message.samples[0].earlier_cuts = bad.clone()
+        assert (try encode_server_line(.RecorderStatus(message.clone()))) is .Err(.InvalidField { .. })
+    }
+    message.samples[0].earlier_cuts = [ended]
+    message.samples[0].gaps = .Some(RecordingGaps { repeated: 5, silent: 2, missing: 4 })
+    assert (try encode_server_line(.RecorderStatus(message))) is .Err(.InvalidField { .. })
+}
+
 test "recording gaps: skipped and unconfirmed pictures are told from repeated ones" {
     let sample = RecorderStatusSample {
         recorder: WireRecorderSlot { value: 1 }, realized: .Recording, elapsed_ms: 1, failure: .None, free_bytes: .None, remaining_seconds: .None,

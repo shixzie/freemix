@@ -384,6 +384,24 @@ pub struct RecorderStatusSample {
     pub dropped_frames: u64 = 0,
     @std.Json(omit_empty: true) pub take: Option<RecordingTake> = .None,
     @std.Json(omit_empty: true) pub gaps: Option<RecordingGaps> = .None,
+    /// Other reasons why files of this take were cut before `gaps.cut_by`, each once, the oldest first.
+    @std.Json(omit_empty: true) pub earlier_cuts: Vec<OutputFailure> = [],
+}
+
+/// Reasons that one take tells besides the newest.
+pub const MAX_EARLIER_CUTS: u64 = 4
+
+priv fn earlier_cuts_valid(sample: RecorderStatusSample) -> bool {
+    if sample.earlier_cuts.is_empty() { return true }
+    let .Some(g) = sample.gaps else { return false }
+    let .Some(newest) = g.cut_by else { return false }
+    if sample.earlier_cuts.len() > MAX_EARLIER_CUTS { return false }
+    for i in 0..sample.earlier_cuts.len() {
+        let why = sample.earlier_cuts[i]
+        if why == newest || (why.exit_status.is_some() && why.code != .FfmpegExited) { return false }
+        for j in 0..i { if sample.earlier_cuts[j] == why { return false } }
+    }
+    true
 }
 
 /// Ticks of this take that no file was given. `dropped_frames` holds them together with the repeats.
@@ -398,6 +416,7 @@ pub fn RecorderStatusSample.unconfirmed_frames(sample: RecorderStatusSample) -> 
 
 pub fn RecorderStatusSample.is_valid(sample: RecorderStatusSample) -> bool {
     if sample.gaps is .Some(g) && !g.valid(sample.dropped_frames) { return false }
+    if !earlier_cuts_valid(sample) { return false }
     let elapsed = sample.elapsed_ms == 0 || sample.realized is .Recording
     let failure = match sample.failure {
         .None => !(sample.realized is .Failed),
