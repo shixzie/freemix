@@ -43,7 +43,9 @@ pub fn float_rem(x: f64, y: f64) -> f64 {
     std.f64.copysign(a, x)
 }
 
-/// The least remainder that is not negative, as `rem_euclid` of the standard library.
+/// `float_rem`, and `|y|` more if that is negative. The result is `|y|` itself, and not below it, when the
+/// remainder is so close under zero that the sum rounds up: a caller that needs less than `|y|` looks for that.
+/// Blood 0.0.23's `rem_euclid` did the same; the one of 0.0.26 gives 0 there.
 pub fn wrap_f64(x: f64, y: f64) -> f64 {
     let r = float_rem(x, y)
     if r < 0.0 { r + y.abs() } else { r }
