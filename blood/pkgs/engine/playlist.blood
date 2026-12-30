@@ -282,8 +282,12 @@ priv fn playlist_movie(show: ShowState, at: PlaylistCursor) -> Result<Option<(u6
     .Ok(.Some((index, move slot)))
 }
 
-priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation, frame: u64, mut events: Vec<EngineEvent>)
+priv fn apply_playlist_control(mut show: ShowState, asked: PlaylistOperation, sent: u64, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
+    let frame = playlist_landing_frame(show, asked, sent)
+    // A time that has passed while the disk was busy is now.
+    let operation = asked
+    if asked is .Schedule { start_frame, from } && show.landing.is_some() && start_frame < frame { operation = .Schedule { start_frame: frame, from } }
     let at = step_playlist(show.playlist, operation, frame,
         if operation is .TimedStart { late_frames, .. } && late_frames > 0 { .Some(timed_lengths(show)) } else { .None })?
     keep_to_time(show, mut at, operation, frame)
@@ -299,7 +303,9 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
             show.switcher = move before
             return .Err(reason.clone())
         }
-        if (operation is .Advance | .MediaEnded { .. } | .TimedStart { .. }) && show.switcher.stinger_on_next_tick {
+        // One that lands before the tick of its first picture is presented by that tick.
+        if (operation is .Advance | .MediaEnded { .. } | .TimedStart { .. }) && show.switcher.stinger_on_next_tick &&
+            first_picture(show, sent) <= show.current_frame {
             for event in freemix.switcher.present_pending_stingers(mut show.switcher) { staged.push(.Switcher(event)) }
         }
         for event in move staged { events.push(move event) }

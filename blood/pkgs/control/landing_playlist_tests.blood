@@ -1,0 +1,236 @@
+namespace freemix.control
+
+// Playlist steps on a disk that holds EVERY record for `held` pictures. A command pressed between two pictures is for the next
+// one, F, and lands with picture F + held - 1; what the show's own clock sends in the tick of F lands with F + held. The
+// playlist's clock goes on meanwhile. `jf_`, `lrf_`, `it_`, `pc_`, `pl_`, `pt_`, `zc_`, `sp_`, `cc_` and `tk_` are in other tests.
+
+priv const LP_HELD: [u64; 5] = [1, 2, 3, 6, 41]
+
+/// Input 3 for `first` pictures from picture 1 on, then input 4 for `second`. It stands at picture 5 and the disk is quick so far.
+priv fn lp_core(first: u64, second: u64, start: bool = true) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    project.playlist.entries = [
+        freemix.model.PlaylistEntry { id: 10, input: project.inputs[2].id, duration_frames: first },
+        freemix.model.PlaylistEntry { id: 42, input: project.inputs[3].id, duration_frames: second },
+    ]
+    lp_begin(ControlCore.from_project(jf_config(), project)?, start)?
+}
+
+/// The movie of input 5 to its end, then input 3.
+priv fn lp_movie() -> ControlCore
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let input = tk_input(5)
+    let show = it_step(freemix.engine.ShowState.demo(), .AddInput { input, name: "Clip", source: .Media { asset_uri: "asset://clip" } })
+    show = it_step(show, .MediaConfigure { input, config: freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 900,
+        complete: true, audio_tracks: [], selected_audio: .None,
+    } })
+    show.media[0].provider_clock = true
+    show = it_step(show, .SetPlaylist { loop_mode: .Off, entries: [
+        freemix.model.PlaylistEntry { id: 7, input, follow_media: true },
+        freemix.model.PlaylistEntry { id: 9, input: tk_input(3), duration_frames: 500 },
+    ] })
+    lp_begin(lrf_core(show, jf_config())?, true)?
+}
+
+priv fn lp_begin(move made: ControlCore, start: bool) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.ingress.AuthorityError } {
+    let core = move made
+    let _ = save_control_project(mut core)?
+    if start { assert lp_press(mut core, "start", .Start { at: .Now, from: .None }) is .Ok(.Accepted { .. }) }
+    lrf_ticks(mut core, 1, 5)
+    core
+}
+
+priv fn lp_press(mut core: ControlCore, key: str, operation: freemix.protocol.PlaylistOperation)
+    -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    jf_send(mut core, key, pl_command(key, operation).payload)
+}
+
+/// Program on each picture up to `to`, the first of them the next one.
+priv fn lp_play(mut core: ControlCore, held: u64, to: u64) -> Vec<u64>
+    needs { freemix.persistence.ProjectPersistence, freemix.persistence.JournalLane, freemix.auth.AuthGate, std.sys.Fs } {
+    let disk = freemix.persistence.JournalWriter.new()
+    let waited: u64 = 0
+    let seen: Vec<u64> = []
+    for frame in core.now_frame + 1..=to {
+        if core.append_under_way() {
+            waited += 1
+            if waited >= held {
+                jf_disk(mut disk, 1)
+                waited = 0
+            }
+        }
+        seen.push(cc_program(tick_control(mut core, frame, frame * 33).show))
+    }
+    seen
+}
+
+/// The picture, counted from `from`, on which `wanted` is on Program first. 0 if it never is.
+priv fn lp_first(seen: Vec<u64>, from: u64, wanted: u64) -> u64 {
+    for i in 0..seen.len() { if seen[i] == wanted { return from + i } }
+    0
+}
+
+priv fn lp_only(name: str, seen: Vec<u64>, wanted: u64) needs { std.test.Asserts } {
+    for i in 0..seen.len() { if seen[i] != wanted { std.test.fail_msg("${name}: input ${seen[i]} on Program at picture ${i} after the press, not ${wanted}"); return } }
+}
+
+test "landing playlist: a Stop is carried out however late it lands, and the list takes nothing any more" {
+    for held in LP_HELD {
+        for movie in [false, true] {
+            provide { SlowDisk } {
+                let core = if movie { lp_movie()? } else { lp_core(20, 20)? }
+                freemix.persistence.JournalLane.begin()
+                assert lp_press(mut core, "stop", .Stop) is .Err(.Pending)
+                let seen = lp_play(mut core, held, 5 + held + 100)
+                freemix.persistence.JournalLane.close()
+                let name = "held ${held}, movie ${movie}"
+                lp_only(name, seen, if movie { 5 } else { 3 })
+                if !(core.show().playlist.state is .Stopped) { std.test.fail_msg("${name}: the playlist runs on") }
+                std.test.assert_eq("${name}: revision", core.revision(), 2)
+            }
+        }
+    }
+}
+
+test "landing playlist: a Start puts the first item on Program as it lands, for its full length, also when its time has passed" {
+    for held in LP_HELD {
+        for timed in [false, true] {
+            provide { SlowDisk } {
+                let core = lp_core(20, 200, false)?
+                freemix.persistence.JournalLane.begin()
+                // Pressed for picture 6, to begin on 6 or on 7.
+                assert lp_press(mut core, "start", .Start { at: if timed { .At { frame: 7 } } else { .Now }, from: .None }) is .Err(.Pending)
+                let lands = 5 + held
+                let seen = lp_play(mut core, held, lands + 90)
+                freemix.persistence.JournalLane.close()
+                let name = "held ${held}, timed ${timed}"
+                // One that lands before its time is started by the clock, and that has a record of its own.
+                let early = timed && lands < 7
+                std.test.assert_eq("${name}: first picture", lp_first(seen, 6, 3), if early { 7 + held } else { lands })
+                let count: u64 = 0
+                for input in seen { if input == 3 { count += 1 } }
+                // The change to the next item is held up as well.
+                std.test.assert_eq("${name}: pictures of the first item", count, if early { 20 } else { 20 + held })
+                std.test.assert_eq("${name}: revision", core.revision(), if early { 3 } else { 2 })
+                assert core.show().playlist.state is .Playing { entry: 42, .. }
+            }
+        }
+    }
+}
+
+test "landing playlist: the end of a followed movie brings the next item with the first landing, and once" {
+    for held in LP_HELD {
+        provide { SlowDisk } {
+            let core = lp_movie()?
+            freemix.persistence.JournalLane.begin()
+            // The reader has given the last picture. The clock sends the step in the tick of picture 6.
+            core.engine.runtime_update { mut show => show.playlist_end = .Some(1) }
+            let seen = lp_play(mut core, held, 6 + held + 60)
+            freemix.persistence.JournalLane.close()
+            std.test.assert_eq("held ${held}: first picture of the next item", lp_first(seen, 6, 3), 6 + held)
+            std.test.assert_eq("held ${held}: revision", core.revision(), 2)
+            assert core.show().playlist.state == .Playing { entry: 9, take: 2, cycle: 0, started_frame: 6 + held }
+        }
+    }
+}
+
+test "landing playlist: a start at a time of day comes with the first landing, and once" {
+    for held in LP_HELD {
+        provide { SlowDisk } {
+            let core = ControlCore.from_project(jf_config(), pt_project()?)?
+            let _ = save_control_project(mut core)?
+            pt_tick(mut core, pt_ten() - 10 * PT_MINUTE)
+            assert zc_issue(zc_submit(mut core, pc_caller(.Graphics), pt_times("one", [pt_row(1, 10)]), .Ok(zc_file()))?) == "ok"
+            let base = core.revision()
+            let due = core.now_frame + 1
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let waited: u64 = 0
+            for i in 0u64..held + 100 {
+                if core.append_under_way() {
+                    waited += 1
+                    if waited >= held {
+                        jf_disk(mut disk, 1)
+                        waited = 0
+                    }
+                }
+                pt_tick(mut core, pt_ten() + (i * 40).to_i64())
+            }
+            freemix.persistence.JournalLane.close()
+            let playlist = core.show().playlist.clone()
+            if playlist.state != .Playing { entry: 10, take: 1, cycle: 0, started_frame: due + held } { std.test.fail_msg("held ${held}: ${playlist.state}, due on ${due}") }
+            std.test.assert_eq("held ${held}: revisions", core.revision() - base, 1)
+            let .Some(times) = playlist.times else { assert false; return }
+            assert times.starts[0].after_ms == pt_ten()
+        }
+    }
+}
+
+test "landing playlist: a Next begins its item as it lands, and a Pause never puts the next item on air" {
+    for held in LP_HELD {
+        provide { SlowDisk } {
+            let core = lp_core(20, 200)?
+            freemix.persistence.JournalLane.begin()
+            assert lp_press(mut core, "next", .Next) is .Err(.Pending)
+            let seen = lp_play(mut core, held, 5 + held + 50)
+            freemix.persistence.JournalLane.close()
+            std.test.assert_eq("Next, held ${held}: first picture", lp_first(seen, 6, 4), 5 + held)
+            assert core.revision() == 2 && core.show().playlist.state == .Playing { entry: 42, take: 2, cycle: 0, started_frame: 5 + held }
+        }
+        // The item is over on picture 21. Pressed with time left, and for its last picture.
+        for now in [5u64, 19] {
+            provide { SlowDisk } {
+                let core = lp_core(20, 200)?
+                if now > 5 { lrf_ticks(mut core, 6, now) }
+                freemix.persistence.JournalLane.begin()
+                assert lp_press(mut core, "pause", .Pause) is .Err(.Pending)
+                let seen = lp_play(mut core, held, now + held + 50)
+                freemix.persistence.JournalLane.close()
+                let name = "Pause for picture ${now + 1}, held ${held}"
+                lp_only(name, seen, 3)
+                let .Paused { entry, elapsed_frames, .. } = core.show().playlist.state else { std.test.fail_msg("${name}: not paused"); return }
+                std.test.assert_eq("${name}: item", entry, 10)
+                std.test.assert_eq("${name}: of it over", elapsed_frames, std.num.min(now + held, 20) - 1)
+                std.test.assert_eq("${name}: revision", core.revision(), 2)
+            }
+        }
+    }
+}
+
+test "landing playlist: a script stops and starts the list however late its part lands" {
+    for held in LP_HELD {
+        for stop in [true, false] {
+            provide { SlowDisk } {
+                let core = lp_core(20, 200, stop)?
+                sp_start(mut core, 1, "${if stop { "playlist_stop" } else { "playlist_start" }}\nmute 2\n")?
+                freemix.persistence.JournalLane.begin()
+                // The part is sent in the tick of picture 6.
+                let seen = lp_play(mut core, held, 6 + held + 15)
+                freemix.persistence.JournalLane.close()
+                let name = "held ${held}, stop ${stop}"
+                assert core.show().inputs[1].strip.muted && core.show().script_runs.is_empty()
+                if stop {
+                    lp_only(name, seen, 3)
+                    if !(core.show().playlist.state is .Stopped) { std.test.fail_msg("${name}: the playlist runs on") }
+                } else { std.test.assert_eq("${name}: first picture", lp_first(seen, 6, 3), 6 + held) }
+            }
+        }
+    }
+}
+
+test "landing playlist: the end of an item with a set length keeps its time, however late it lands" {
+    // Green before B2 was repaired too: this guards the exception in `playlist_landing_frame`.
+    for held in LP_HELD {
+        provide { SlowDisk } {
+            let core = lp_core(20, 200)?
+            freemix.persistence.JournalLane.begin()
+            let seen = lp_play(mut core, held, 21 + held + 30)
+            freemix.persistence.JournalLane.close()
+            std.test.assert_eq("held ${held}: first picture", lp_first(seen, 6, 4), 21 + held)
+            assert core.revision() == 2 && core.show().playlist.state == .Playing { entry: 42, take: 2, cycle: 0, started_frame: 21 }
+        }
+    }
+}

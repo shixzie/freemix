@@ -1,0 +1,117 @@
+namespace freemix.engine
+
+// From which picture a wait counts when the command that starts it lands late. `cs_`, `sp_` and `r_` are in other tests.
+
+/// Makes `cmd` as a landing does whose first picture is `shown`.
+priv fn lw_land(show: ShowState, cmd: EngineCommand, shown: u64) -> ShowState needs { std.test.Asserts } {
+    let next = show.clone()
+    let events: Vec<EngineEvent> = []
+    if reduce_engine(mut next, cmd, mut events, .Some(shown)) is .Err(why) { std.test.fail_msg("refused at the landing: ${why.message}") }
+    assert next.landing.is_none()
+    next
+}
+
+priv fn lw_due(show: ShowState, list: u64) -> u64 {
+    if show.cue_list_index(list) is .Some(i) && show.cues[i].state.pending is .Some(p) { p.due_frame } else { 0 }
+}
+
+priv fn lw_go(frame: u64) -> EngineCommand { .CueControl { list: 1, operation: .Go { cue: .None }, frame } }
+
+test "landing wait: the wait behind a step counts from the first picture that shows it, for a GO, a timed step and a cue in a cue" {
+    let fade = freemix.automation.StackCue.new(1, "Plain", [
+        .Action(.Transition { kind: .Fade, duration_ms: 100 }), .Wait(30u32), .Action(.Transition { kind: .Fade, duration_ms: 100 }), .Wait(7u32),
+        .Action(.Transition { kind: .Fade, duration_ms: 100 })], false)
+    let plain = r_ok(ShowState.demo(), .SetCueList { list: 1, cues: [fade].to_vec() })
+    let mute = freemix.model.CueAction.AudioMute { input: cs_fix(1), muted: true }
+    let steps: Vec<freemix.model.CueAction> = [.Fade { input: cs_fix(2), duration_frames: 3 }, .Wait { frames: 30 }, mute.clone(), .Wait { frames: 7 }, mute.clone()]
+    let nested = cs_show([cs_list(1, [cs_cue(1, [.Cue { list: 2, cue: 1 }, .Wait { frames: 30 }, mute.clone(), .Wait { frames: 7 }, mute.clone()])]),
+        cs_list(2, [cs_cue(1, [mute.clone(), .Wait { frames: 4 }, mute.clone()])])])
+    for (name, show) in [("plain list", plain), ("saved list", cs_one(steps)), ("cue in a cue", nested)] {
+        // For the frame that it was sent for if that is not over, and never from an earlier one.
+        for (shown, due) in [(0u64, 40u64), (10, 40), (11, 41), (15, 45)] {
+            let went = lw_land(show, lw_go(10), shown)
+            std.test.assert_eq("${name}, first seen on ${shown}", lw_due(went, 1), due)
+            if name == "cue in a cue" { std.test.assert_eq("the inner cue, first seen on ${shown}", lw_due(went, 2), due - 26) }
+        }
+        std.test.assert_eq("${name}, not late", lw_due(r_ok(show, lw_go(10)), 1), 40)
+        let went = r_ok(show, lw_go(10))
+        went.switcher.mixes[0].transition = .None
+        let timed = lw_land(went, .CueControl { list: 1, operation: .Advance, frame: 40 }, 52)
+        std.test.assert_eq("${name}, a timed step", lw_due(timed, 1), 59)
+    }
+}
+
+test "landing wait: an armed GO and a Hold keep the times that a person has set" {
+    let show = cs_one([.Wait { frames: 30 }, .AudioMute { input: cs_fix(1), muted: true }])
+    // It was to fire on frame 12, before anybody could see that it was armed.
+    let armed = lw_land(show, .CueControl { list: 1, operation: .Arm { cue: .Some(1), due_frame: 12 }, frame: 10 }, 15)
+    assert armed.cues[0].next_due() == .Some((12, .Armed))
+    // 25 frames were left at the press on frame 15.
+    let held = lw_land(r_ok(show, lw_go(10)), .CueControl { list: 1, operation: .Hold, frame: 15 }, 22)
+    let .Some(row) = held.cues[0].held else { assert false; return }
+    let .Some(wait) = row.waiting else { assert false; return }
+    std.test.assert_eq("left of the wait", wait.due_frame - row.frame, 25)
+}
+
+test "landing wait: a script's wait moves with its part, a resumed one does not, and the row of a module keeps its record's frames" {
+    let (show, grants) = sp_show(["mute 1\nwait 30\nmute 2\n"])
+    let part = sp_part(show, grants, 1, 11)
+    let sent = show.clone()
+    settle_script_run(mut sent, part)
+    // The saved rows are asked for modules only, so the run gets the manifest of one.
+    let zeros: str = ""
+    for _ in 0..64 { zeros = "${zeros}0" }
+    sent.scripts[0].source = "# freemix-wasm 1 sha256=${zeros} bytes=100\n"
+    let act = EngineCommand.RunScriptActions { run: 1, actions: part.actions.clone(), frame: 11 }
+    let before = interrupted_script_runs(sent)
+    assert before.len() == 1 && before[0].started_frame == 11 && before[0].due_frame == 41
+    for (shown, due) in [(0u64, 41u64), (11, 41), (12, 42), (19, 49)] {
+        let landed = lw_land(sent, act, shown)
+        std.test.assert_eq("due, first seen on ${shown}", landed.script_runs[0].due_frame, due)
+        assert interrupted_script_runs(landed) == before
+        assert landed.script_runs[0].waiting && tick_frame(landed, EngineRuntime.new(), due - 1, due * 33).script_work.is_empty()
+        assert tick_frame(landed, EngineRuntime.new(), due, due * 33).script_work.len() == 1
+    }
+    // The next part is not late because this one was.
+    let landed = lw_land(sent, act, 19)
+    settle_script_run(mut landed, part)
+    assert landed.script_runs[0].due_frame == 41 && interrupted_script_runs(landed) == before
+}
+
+test "landing wait: a script's stinger shows its first picture on the picture that starts it" {
+    let show = ShowState.demo()
+    show.switcher.stinger_on_next_tick = true
+    show = r_ok(show, .ConfigureStinger { slot: 1, descriptor: freemix.switcher.StingerDescriptor { media_input: r_input(4), preload: true,
+        cut_point_frames: 2, audio_policy: .Muted, missing_media_fallback: .KeepProgram } })
+    show = r_ok(show, .PreloadStinger { slot: 1, media_available: true })
+    show = ok(show, .SetScript { script: 1, name: "S", source: "stinger 1, 5, 2\nwait 5\ncut 3\n" }).show
+    show = ok(show, .RunScript { script: 1, frame: 10 }).show
+    let grants = ScriptGrants {}
+    grants.capture(show, false, freemix.script.CapabilitySet.full())
+    // `late`: the part lands before the tick of picture 14. Else it is carried out in the tick of picture 11.
+    for late in [false, true] {
+        let now = tick_frame(show, EngineRuntime.new(), 11, 363).show
+        let part = sp_part(now, grants, 1, 11)
+        let first: u64 = if late { 14 } else { 11 }
+        if late {
+            for frame in 12..=13u64 { now = tick_frame(now, EngineRuntime.new(), frame, frame * 33).show }
+            settle_script_run(mut now, part)
+            now = lw_land(now, .RunScriptActions { run: 1, actions: part.actions.clone(), frame: 11 }, 14)
+            now = tick_frame(now, EngineRuntime.new(), 14, 462).show
+        } else { now = sp_commit(now, part) }
+        for frame in first..first + 5 {
+            if frame > first { now = tick_frame(now, EngineRuntime.new(), frame, frame * 33).show }
+            let .Some(run) = now.switcher.mixes[0].transition else { std.test.fail_msg("late ${late}: no stinger on picture ${frame}"); return }
+            assert run.kind == .Stinger { slot: 1 } && !run.first_picture_pending
+            std.test.assert_eq("late ${late}: clip picture on ${frame}", run.elapsed_frames.to_u64(), frame - first)
+        }
+        let due = tick_frame(now, EngineRuntime.new(), first + 5, (first + 5) * 33)
+        if !(due.show.switcher.mixes[0].is_idle() && due.script_work.len() == 1) {
+            std.test.fail_msg("late ${late}: at the end of the wait idle ${due.show.switcher.mixes[0].is_idle()}, due ${due.script_work.len()}")
+        }
+        // The stinger of somebody else, pressed between two pictures, is not touched by a run that is resumed.
+        let pressed = ok(due.show, .ApplyMixEffect { targets: [1], effect: .Stinger { slot: 1, duration_frames: 5 } }).show
+        let resumed = ok(pressed, .RunScriptActions { run: 1, actions: [], frame: first + 5 }).show
+        assert resumed.switcher.mixes[0].transition is .Some(run) && run.first_picture_pending
+    }
+}

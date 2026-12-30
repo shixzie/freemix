@@ -202,8 +202,9 @@ pub fn CueStack.initial_state(c: CueStack) -> CueStackState {
     state
 }
 
-/// Fires `cue`, or the standby cue with `None`, on `frame`.
-pub fn CueStack.go(c: CueStack, state: CueStackState, cue: Option<u64>, frame: u64) -> CueFiring fails { CueStackError } {
+/// Fires `cue`, or the standby cue with `None`, on `frame`. `shown` is the first picture with its steps, if that is a later one:
+/// a wait that it leaves counts from there.
+pub fn CueStack.go(c: CueStack, state: CueStackState, cue: Option<u64>, frame: u64, shown: u64 = 0) -> CueFiring fails { CueStackError } {
     let target = match cue {
         .Some(value) => value,
         .None => match state.standby {
@@ -219,7 +220,7 @@ pub fn CueStack.go(c: CueStack, state: CueStackState, cue: Option<u64>, frame: u
     let next = state.clone()
     next.pending = .None
     next.fault = .None
-    c.run(next, index, 0, frame)?
+    c.run(next, index, 0, std.num.max(frame, shown))?
 }
 
 /// Arms a GO of `cue` (or standby) to fire on `due_frame`.
@@ -260,8 +261,8 @@ pub fn CueStack.due(state: CueStackState) -> Option<(u64, CueDue)> {
     }
 }
 
-/// Runs what is due by `frame`.
-pub fn CueStack.advance(c: CueStack, state: CueStackState, frame: u64) -> CueFiring fails { CueStackError } {
+/// Runs what is due by `frame`. `shown`: see `go`.
+pub fn CueStack.advance(c: CueStack, state: CueStackState, frame: u64, shown: u64 = 0) -> CueFiring fails { CueStackError } {
     match CueStack.due(state) {
         .Some((due, .Armed)) => {
             if due <= frame {
@@ -269,7 +270,7 @@ pub fn CueStack.advance(c: CueStack, state: CueStackState, frame: u64) -> CueFir
                     .Some(armed) => {
                         let next = state.clone()
                         next.armed = .None
-                        return c.go(next, .Some(armed.cue), frame)?
+                        return c.go(next, .Some(armed.cue), frame, shown)?
                     }
                     .None => {}
                 }
@@ -287,7 +288,7 @@ pub fn CueStack.advance(c: CueStack, state: CueStackState, frame: u64) -> CueFir
     }
     let next = state.clone()
     next.pending = .None
-    c.run(next, index, pending.step, frame)?
+    c.run(next, index, pending.step, std.num.max(frame, shown))?
 }
 
 priv fn CueStack.run(c: CueStack, state: CueStackState, index_param: u64, step_param: u64, frame: u64) -> CueFiring fails { CueStackError } {

@@ -185,11 +185,15 @@ test "journal flight: a playlist entry, a cue step and a script part that meet a
             }
             jf_disk(mut disk, 1)
             assert sp_tick(mut core, 21).show.current_program() == .Some(tk_input(3)) && core.revision() == base + 1
-            // Its wait was over long ago, so the second part is due at once.
+            // The wait counts from this picture, on which the cut is seen, and not from the one on which it was sent.
+            for frame in 22..=26 {
+                assert sp_tick(mut core, frame).show.current_program() == .Some(tk_input(3)) && core.revision() == base + 1
+                assert core.append_under_way() == (frame == 26)
+            }
             jf_disk(mut disk, 1)
-            assert sp_tick(mut core, 22).show.current_program() == .Some(tk_input(2))
+            assert sp_tick(mut core, 27).show.current_program() == .Some(tk_input(2))
             assert core.revision() == base + 2 && core.show().script_runs.is_empty() && core.script_grants.rows.is_empty()
-            let _ = sp_tick(mut core, 23)
+            let _ = sp_tick(mut core, 28)
             assert core.revision() == base + 2 && core.script_step.is_none()
             freemix.persistence.JournalLane.close()
         }

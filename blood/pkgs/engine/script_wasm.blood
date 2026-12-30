@@ -113,9 +113,11 @@ pub fn interrupted_script_runs(show: ShowState) -> Vec<freemix.model.ScriptRun> 
         if row.fault.is_some() || (!row.waiting && row.suspension.is_none()) { continue }
         let .Some(at) = show.script_index(row.script) else { continue }
         if freemix.script.wasm_reference(show.scripts[at].source).is_none() { continue }
-        // The frame of its last part. It must not change while the run waits.
-        let part = if row.suspension is .Some(waiting) { row.due_frame.saturating_sub(waiting.frames.to_u64()) } else { row.due_frame }
-        out.push(freemix.model.ScriptRun { run: row.run, script: row.script, started_frame: part, due_frame: row.due_frame })
+        // The frame of its last part. It must not change while the run waits, or the file with its memory would no longer
+        // belong to it. So a part that landed late keeps the frames that its record has.
+        let due = row.due_frame.saturating_sub(row.late)
+        let part = if row.suspension is .Some(waiting) { due.saturating_sub(waiting.frames.to_u64()) } else { due }
+        out.push(freemix.model.ScriptRun { run: row.run, script: row.script, started_frame: part, due_frame: due })
     }
     out
 }
