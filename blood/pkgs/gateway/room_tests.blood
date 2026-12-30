@@ -65,6 +65,8 @@ test "web room: every control of the page is explained in both languages, and a 
             let page = server.call(get("/room", jar))
             let policy = page.header("Content-Security-Policy") ?? ""
             assert policy.contains(std.enc.base64_str(std.crypto.sha256(ROOM_SCRIPT), .Standard)) && policy.contains("connect-src 'self'") && policy.contains("default-src 'none'")
+            // The daemon says under this name how often its pictures come, and the page looks there.
+            assert ROOM_SCRIPT.contains("r.headers.get('${PICTURE_PACE}')")
 
             let looking = extract(authenticate(server, "watch"), COOKIE)
             let .Some(seen) = rm_state(server, looking) else { assert false; return }

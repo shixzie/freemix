@@ -45,6 +45,12 @@ test "deep: shedding neither swings nor starts where it cannot help" {
     let none: Vec<u64> = []
     assert shed_play(mut plain, mut at, mut late, ShedCosts { always: 40_000, wall: 0, preview: 0 }, 500, mut none) > 0
     assert none.is_empty() && plain.step == 0
+    // A little too much, so that the block decides and not the delay: the line still says what gives way.
+    let (tight, slow, short) = (Shed {}, 0u64, 0u64)
+    let first: Vec<u64> = []
+    assert shed_play(mut tight, mut slow, mut short, ShedCosts { always: 31_000, wall: 3000, preview: 0 }, SHED_BLOCK, mut first) == 0
+    assert first == [1u64].to_vec()
+    assert shed_line(tight) == "freemixd: the show is short of time; MultiView is drawn on 1 frame in 2; Program and recordings keep every frame"
     // Without a MultiView it starts with Preview.
     let small = Shed {}
     let some: Vec<u64> = []
@@ -112,4 +118,88 @@ test "daemon: a picture that is nested too deep, and a set that is too large, ar
     assert picture_fault(.SetLimit) == "the virtual set has too many large layers for this picture size"
     for error in [freemix.live_video.VideoError.GraphLimit, .SetLimit] { assert picture_fault(error).len() <= freemix.protocol.MAX_STREAM_DETAIL_BYTES }
     assert picture_fault(.MissingBus) == std.text.show(freemix.live_video.VideoError.MissingBus)
+}
+
+test "deep: the pictures of a web room give way before Program does, and what they took counts" {
+    let budget: u64 = 33_333_333
+    // In microseconds: what every tick draws, and one picture of the room, which is drawn between two ticks.
+    for (always, sheet) in [(30_000u64, 30_000u64), (26_000, 60_000), (31_000, 20_000)] {
+        let shed = Shed {}
+        let shelf = RoomShelf {}
+        let behind: u64 = 0
+        let changes: u64 = 0
+        let deepest: u64 = 0
+        for frame in 1..=3000 {
+            let every = shed_glance(mut shed)
+            let aside: u64 = 0
+            if room_due(mut shelf, frame * 33, every) {
+                shelf.begun_ms = .None
+                aside = sheet
+            }
+            shed.aside_ns = aside * 1000
+            behind = (behind + (always + aside) * 1000).saturating_sub(budget)
+            // The clock forgives no more, and Program would lose a frame.
+            assert behind <= budget * MAX_CATCH_UP_FRAMES
+            let step = shed.step
+            shed_tick(mut shed, always * 1000, behind, budget)
+            if shed.step != step {
+                changes += 1
+                // The show has no MultiView, and nobody is told of one.
+                if shed.step > step {
+                    assert shed_line(shed) == "freemixd: the show is short of time; pictures for browsers are drawn 1 time in ${SHED_STEPS[shed.step].0}; Program and recordings keep every frame"
+                }
+            }
+            deepest = std.num.max<u64>(deepest, shed.step)
+        }
+        assert deepest >= 1
+        // It finds its rate and stays there: Preview is never touched.
+        assert deepest <= 2
+        assert changes <= 2
+    }
+    // On the slowest steps a page asks seldom, and it still counts as looking until it asks again.
+    let seldom = Shed { step: 3 }
+    assert shed_glance(mut seldom) == 8
+    for _ in 0..87 { shed_tick(mut seldom, 1_000_000, 0, 16_666_666) }
+    assert seldom.step == 3
+    assert shed_line(seldom).contains("pictures for browsers are drawn 1 time in 8")
+    // With time enough nothing gives way.
+    let calm = Shed {}
+    for _ in 0..300 {
+        assert shed_glance(mut calm) == 1
+        calm.aside_ns = 5_000_000
+        shed_tick(mut calm, 20_000_000, 0, budget)
+    }
+    assert calm.taken == 0
+}
+
+test "deep: after one bad second the pictures of a web room come back to their full rate while the page stays open" {
+    // Frames a second, then in microseconds: a tick in the bad second, a tick after it, and one picture of the room.
+    for (fps, bad, well, sheet) in [(30u64, 45_000u64, 23_300u64, 15_000u64), (60, 25_000, 9_000, 10_000)] {
+        let budget = 1_000_000_000 / fps
+        let shed = Shed {}
+        let shelf = RoomShelf {}
+        let behind: u64 = 0
+        let deepest: u64 = 0
+        let back: u64 = 0
+        for frame in 1..=fps * 61 {
+            let every = shed_glance(mut shed)
+            let aside: u64 = 0
+            if room_due(mut shelf, frame * 1000 / fps, every) {
+                shelf.begun_ms = .None
+                aside = sheet
+            }
+            let work = if frame <= fps { bad } else { well }
+            shed.aside_ns = aside * 1000
+            behind = (behind + (work + aside) * 1000).saturating_sub(budget)
+            if behind > budget * MAX_CATCH_UP_FRAMES { behind = 0 }
+            let step = shed.step
+            shed_tick(mut shed, work * 1000, behind, budget)
+            deepest = std.num.max<u64>(deepest, shed.step)
+            if shed.step != step { back = frame }
+        }
+        assert deepest == 3
+        // It does not stay slow for as long as somebody looks.
+        assert shed.step == 0
+        assert back <= fps * 12
+    }
 }

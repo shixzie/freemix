@@ -1,10 +1,10 @@
 namespace freemixd_main
 
 // What gives way when a machine cannot draw a whole show in time: first the
-// rate of every MultiView, then that of the Preview pictures. Program, the
-// other buses and whatever is recorded or sent from them are drawn on every
-// tick, always. A picture that is not drawn repeats the last one, so a
-// recording of a MultiView still has every tick.
+// rate of every MultiView and of the pictures for browsers, then that of the
+// Preview pictures. Program, the other buses and whatever is recorded or sent
+// from them are drawn on every tick, always. A picture that is not drawn
+// repeats the last one, so a recording of a MultiView still has every tick.
 //
 // Decided once in a block of ticks from the time they took, or at once when the
 // show falls behind its clock. A rate goes up again only when the block that
@@ -16,6 +16,9 @@ priv const SHED_BLOCK: u64 = 32
 /// Ticks between two steps while the show falls behind. The clock forgives `MAX_CATCH_UP_FRAMES`.
 priv const SHED_HURRY: u64 = 4
 priv const SHED_MOST_CALM: u64 = 64
+/// Ticks for which a browser that asked for a picture counts as looking at one. On the slowest steps a page asks again
+/// only after 1.44 s, which is 87 ticks at 60 a second.
+priv const SHED_LOOK: u64 = 128
 
 @derive(Copy, Eq)
 priv enum ShedKind { Always, Wall, Preview }
@@ -44,9 +47,15 @@ priv struct Shed {
     /// Of this block: its ticks, their time, and that of the ticks which drew something that may give way.
     ticks: u64 = 0
     work_ns: u64 = 0
+    /// Of this block: the pictures for browsers, drawn between its ticks and in no other sum.
+    asides_ns: u64 = 0
     full: u64 = 0
     full_ns: u64 = 0
     drew: bool = false
+    /// Spent since the last tick on pictures for browsers, which are drawn between two ticks.
+    aside_ns: u64 = 0
+    /// Ticks for which somebody still counts as looking at one of those.
+    looked: u64 = 0
     walls: bool = false
     previews: bool = false
     walls_shown: bool = false
@@ -128,9 +137,12 @@ priv fn shed_share(step: u64) -> f64 {
     if step > 3 { 1.0 / previews.to_f64() } else { 1.0 / walls.to_f64() }
 }
 
+/// Whether the show has anything that gives way with the first steps.
+priv fn shed_wide(shed: Shed) -> bool { shed.walls || shed.looked > 0 }
+
 /// The step after this one that would save something, or None.
 priv fn shed_next(shed: Shed) -> Option<u64> {
-    let next = if shed.walls { shed.step + 1 } else { std.num.max<u64>(shed.step + 1, 4) }
+    let next = if shed_wide(shed) { shed.step + 1 } else { std.num.max<u64>(shed.step + 1, 4) }
     if next >= SHED_STEPS.len() || (next > 3 && !shed.previews) { return .None }
     .Some(next)
 }
@@ -154,6 +166,7 @@ priv fn shed_restart(mut shed: Shed) {
     shed.walls_shown = shed.walls
     shed.ticks = 0
     shed.work_ns = 0
+    shed.asides_ns = 0
     shed.full = 0
     shed.full_ns = 0
     shed.since = 0
@@ -161,31 +174,43 @@ priv fn shed_restart(mut shed: Shed) {
     shed.previews = false
 }
 
-/// After every tick: what it took, and how far the show was behind its clock when it ended.
-priv fn shed_tick(mut shed: Shed, work_ns: u64, behind_ns: u64, budget_ns: u64) {
+/// How often pictures are drawn that a browser asks for: always while there is time, else one in as many as a MultiView.
+/// Whoever asks this looks at one, so they are among what may give way.
+priv fn shed_glance(mut shed: Shed) -> u64 {
+    shed.looked = SHED_LOOK
+    SHED_STEPS[shed.step].0
+}
+
+/// After every tick: what it took, and how far the show was behind its clock when it ended. What was drawn for browsers
+/// since the tick before counts with it: it is the same thread's time.
+priv fn shed_tick(mut shed: Shed, tick_ns: u64, behind_ns: u64, budget_ns: u64) {
     if budget_ns == 0 { return }
+    shed.asides_ns = shed.asides_ns.saturating_add(shed.aside_ns)
+    shed.aside_ns = 0
+    shed.looked = shed.looked.saturating_sub(1)
     shed.ticks += 1
     shed.since += 1
-    shed.work_ns = shed.work_ns.saturating_add(work_ns)
+    shed.work_ns = shed.work_ns.saturating_add(tick_ns)
     if shed.drew {
         shed.full += 1
-        shed.full_ns = shed.full_ns.saturating_add(work_ns)
+        shed.full_ns = shed.full_ns.saturating_add(tick_ns)
     }
     shed.drew = false
+    let mean = shed.work_ns.saturating_add(shed.asides_ns).to_f64() / shed.ticks.to_f64()
+    let budget = budget_ns.to_f64()
     // A clock that is seconds away is not this show's.
-    if behind_ns > budget_ns * 3 && behind_ns < budget_ns * 256 && behind_ns > shed.behind_ns && shed.since >= SHED_HURRY && shed.work_ns / shed.ticks > budget_ns / 4 * 3 {
+    if behind_ns > budget_ns * 3 && behind_ns < budget_ns * 256 && behind_ns > shed.behind_ns && shed.since >= SHED_HURRY && mean > budget * 0.75 {
         shed_down(mut shed)
         shed.behind_ns = behind_ns
         return
     }
     if shed.ticks < SHED_BLOCK { return }
     shed.behind_ns = std.num.min(shed.behind_ns, behind_ns)
-    let mean = shed.work_ns.to_f64() / shed.ticks.to_f64()
-    let budget = budget_ns.to_f64()
     shed.raised = shed.raised.saturating_add(1)
     if mean > budget * 0.97 {
         shed_down(mut shed)
-        shed_restart(mut shed)
+        // A step that was taken has begun a new block already.
+        if shed.ticks > 0 { shed_restart(mut shed) }
         return
     }
     if shed.spent {
@@ -199,7 +224,10 @@ priv fn shed_tick(mut shed: Shed, work_ns: u64, behind_ns: u64, budget_ns: u64) 
             shed.full_ns.to_f64() / shed.full.to_f64() - (shed.work_ns - shed.full_ns).to_f64() / lean.to_f64()
         }
         let before = shed_up(shed)
-        let then = mean + std.num.max(extra, 0.0) * (if before == 0 { 1.0 } else { shed_share(before) } - shed_share(shed.step))
+        // A picture for browsers comes once in so much time, not once in so many ticks: what they took grows with their rate.
+        let faster = SHED_STEPS[shed.step].0.to_f64() / SHED_STEPS[before].0.to_f64()
+        let asides = shed.asides_ns.to_f64() / shed.ticks.to_f64() * (faster - 1.0)
+        let then = mean + asides + std.num.max(extra, 0.0) * (if before == 0 { 1.0 } else { shed_share(before) } - shed_share(shed.step))
         if then < budget * 0.85 { shed.calm += 1 } else { shed.calm = 0 }
         if shed.calm >= shed.patience {
             shed.step = before
@@ -215,7 +243,7 @@ priv fn shed_tick(mut shed: Shed, work_ns: u64, behind_ns: u64, budget_ns: u64) 
 
 /// The step before this one that draws more of what this show has.
 priv fn shed_up(shed: Shed) -> u64 {
-    if shed.step == 4 && !shed.walls { return 0 }
+    if shed.step == 4 && !shed_wide(shed) { return 0 }
     shed.step - 1
 }
 
@@ -263,7 +291,15 @@ priv fn shed_line(shed: Shed, cause: str = "") -> str {
         return "freemixd: the show is short of time and nothing is left that may be drawn less often; Program and recordings may repeat pictures${cause}"
     }
     if shed.step == 0 { return "freemixd: the show has time again; every picture is drawn on every frame" }
-    let words = if shed.walls_shown && walls > 1 { "MultiView is drawn on 1 frame in ${walls}" } else { "" }
-    if previews > 1 { words = if words == "" { "Preview is drawn on 1 frame in ${previews}" } else { "${words} and Preview on 1 in ${previews}" } }
+    let words = ""
+    if shed.walls_shown && walls > 1 { words = "MultiView is drawn on 1 frame in ${walls}" }
+    if shed.looked > 0 && walls > 1 {
+        words = if words == "" { "pictures for browsers are drawn 1 time in ${walls}" } else { "${words}; pictures for browsers are drawn 1 time in ${walls}" }
+    }
+    if previews > 1 {
+        words = if words == "" { "Preview is drawn on 1 frame in ${previews}" }
+            else if shed.walls_shown && walls > 1 { "${words} and Preview on 1 in ${previews}" }
+            else { "${words}; Preview is drawn on 1 frame in ${previews}" }
+    }
     "freemixd: the show is short of time; ${words}; Program and recordings keep every frame${cause}"
 }
