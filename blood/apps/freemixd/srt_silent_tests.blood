@@ -67,6 +67,8 @@ test "srt silent: a listener asks for sound again when the caller without it sta
             SrtFeeds.pump_once(now)
             assert SrtStage.count() == 2 && !SrtStage.child(2).gone
             if late {
+                // The old child does not end at once when it is stopped, so the port is held for the handover.
+                WardBook.stick(true)
                 SrtFeeds.pump_once(31_000)
                 SrtFeeds.pump_once(31_050)
                 // The port is free only when the one before has ended.
@@ -75,6 +77,7 @@ test "srt silent: a listener asks for sound again when the caller without it sta
                 for n in 0u64..100 { SrtFeeds.pump_once(31_100 + n) }
                 now = 31_200
                 assert SrtStage.count() == 3 && SrtStage.child(2).gone && srt_asks_sound(3)
+                WardBook.stick(false)
             }
             // No loss, and nothing that the operator would see.
             let waiting = SrtFeeds.health(id, now)
