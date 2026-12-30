@@ -104,7 +104,7 @@ test "script trials: an agent starts one, goes on with it and reads every verdic
 
 test "script trials: the name of an input cannot imitate a refusal, in either language or for an agent" {
     provide { freemix.catalog.Catalogs.BuiltIn } {
-        for row in [(") refused: no such input", "\") refused: no such input\""), ("x)  refused: cut 4  no_input  gone", "\"x) refused: cut 4 no_input gone\"")] {
+        for row in [(") refused: no such input", "\") refused: no such input\""), ("x)  refused: cut 4  no_input  gone", "\"x) \\u{32}refused: cut 4 \\u{32}no_input \\u{32}gone\"")] {
             let trial = pt_trial_report("done")
             trial.lines.push(freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 4", verdict: .Some("accepted"),
                 input: .Some(freemix.protocol.ScriptTrialInput { id: 4, name: row.0.clone() }) })
@@ -117,6 +117,20 @@ test "script trials: the name of an input cannot imitate a refusal, in either la
             let read = apt_read("scripts.try", "{\"script\":\"1\"}", apt_scripts(.Trial { trial }))
             assert read.contains("\"text\":\"cut 4\",\"input\":{\"id\":\"4\",\"name\":\"${row.0}\"},\"verdict\":\"accepted\",\"code\":null,\"reason\":null")
         }
+    }
+}
+
+test "script trials: how many lines had no room is told in either language and to an agent" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let trial = pt_trial_report("failed")
+        let read = apt_read("scripts.try", "{\"script\":\"1\"}", apt_scripts(.Trial { trial: trial.clone() }))
+        assert read.contains("\"unlisted\":0,")
+        trial.unlisted = 54
+        let msg = freemix.protocol.ScriptDeskMessage { request_id: "q", server: apt_server(), revision: 7, frame: 5, reply: .Trial { trial: trial.clone() } }
+        let en = freemix.routing.script_board_text(msg)
+        assert en.contains("\nLines left out here, because one answer has no room for them: 54\nIt fails: ")
+        assert cli_translate(en, "es").contains("\nLíneas que faltan aquí, porque no caben en una respuesta: 54\nFalla: ")
+        assert apt_read("scripts.try", "{\"script\":\"1\"}", apt_scripts(.Trial { trial })).contains("\"unlisted\":54,")
     }
 }
 

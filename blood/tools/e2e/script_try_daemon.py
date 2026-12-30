@@ -127,7 +127,8 @@ def main():
     expect([r["input"]["id"] for r in text["lines"] if r["kind"] == "command"] == [2, 3, 1] and all(r["input"]["name"] for r in text["lines"] if r["kind"] == "command"),
            "the inputs that the text would take: %s" % text)
     expect(not [r for r in refused["lines"] + retry["lines"] if r.get("verdict") == "refused" and "input" in r], "a refused command names an input: %s %s" % (refused, retry))
-    expect(cutter["state"] == "cut" and cutter["issue"] == "rows" and len(cutter["lines"]) == 128, "cutter: %s" % str(cutter)[:600])
+    expect(cutter["state"] == "cut" and cutter["issue"] == "rows" and len(cutter["lines"]) == 128 and cutter["unlisted"] == 1, "cutter: %s" % str(cutter)[:600])
+    expect(all(t["unlisted"] == 0 for t in (text, module_ends, endless, refused, retry)), "a short trial says that lines are missing")
     expect(endless["state"] == "failed" and endless["issue"].startswith("script_failed:instructions:") and endless["instructions"] > 10**6, "endless: %s" % endless)
     expect([at for at, _ in commands(module_ends)] == [0, 7, 15, 24] and commands(module_ends, "dropped") == [(34, "cut 1")], "the module: %s" % module_ends)
     expect(refused["state"] == "failed" and commands(refused, "dropped") == [(5, "mute 1")] and commands(refused, "refused") == [(5, "preview 99")], "refused: %s" % refused)
