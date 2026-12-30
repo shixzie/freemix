@@ -178,6 +178,10 @@ priv fn WasmRun.arguments(run: WasmRun, call: WasmCall, mut cost: u64) -> Result
             values.push((ScriptValue.Int(low.to_i64()), place))
             continue
         }
+        if arg is .Input | .MaybeInput && len == 0xffff_ffff {
+            values.push((ScriptValue.InputId(low), place))
+            continue
+        }
         let most = if call is .Log { MAX_WASM_LOG_BYTES } else { DEFAULT_STRING_BYTES.to_u64() }
         if len > most { return .Err(wasm_refused(.Budget(.StringBytes), "${word} got a text of ${len} bytes; the most is ${most}")) }
         let .Some(bytes) = run.instance.read(low, len) else {

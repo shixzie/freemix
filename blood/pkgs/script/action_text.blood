@@ -5,7 +5,7 @@ namespace freemix.script
 // that the language cannot spell.
 
 priv fn InputRef.source(input: InputRef) -> str {
-    match input { .Number(n) => "${n}", .Name(name) => action_quoted(name) }
+    match input { .Number(n) => "${n}", .Name(name) => action_quoted(name), .Id(id) => "id ${id}" }
 }
 
 priv fn action_quoted(text: str) -> str {

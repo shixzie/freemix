@@ -97,6 +97,11 @@ test "script desk: dropped runs and broken scripts say why" {
     assert gone.text.is_none() && gone.ticket.is_none() && gone.row == rows[2]
 }
 
+test "script desk: a saved variable that holds an input's ID is shown as one" {
+    let pages = script_desk_pages("wait 5\n", [freemix.model.ScriptResumeVariable { name: "back", value: .Input { id: 50 } }])
+    assert pages.len() == 1 && pages[0].variables == [freemix.protocol.ScriptDeskVariable { name: "back", value: .Input { id: 50 } }]
+}
+
 test "script desk: hostile text is paged whole and every page fits" {
     let (_, show, held) = sd_shows(SD_SOURCE)
     // The variables come from the file, so they may hold any character.

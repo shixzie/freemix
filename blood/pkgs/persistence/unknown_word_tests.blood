@@ -1,0 +1,61 @@
+namespace freemix.persistence
+
+// A project that a newer program saved under the same schema number, with a word that this one does not know. A run
+// that waits with an input's ID in a variable is such a word to a program from before `id of program`.
+
+priv fn uw_show() -> freemix.model.Project {
+    let p = pw_show()
+    p.script_resume = [freemix.model.ScriptResume {
+        script: 1, source_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", wait: 100, left: 80,
+        path: [freemix.model.ScriptResumePoint { statement: 1 }],
+        variables: [freemix.model.ScriptResumeVariable { name: "back", value: .Input { id: 5 } }],
+        instructions: 12, actions: 2, waits: 1, wait_total: 100,
+    }]
+    p
+}
+
+/// The project as a program writes it whose word this one lacks.
+priv fn uw_newer() -> str fails { PersistenceError } {
+    encode_project_document(uw_show())?.replace("{\"Input\":{\"id\":5}}", "{\"Later\":{\"id\":5}}")
+}
+
+test "unknown word: a saved project that holds one is refused with the reason, and no file is touched" {
+    provide { std.sys.MemFs } {
+        let root = "newer.freemix"
+        save_project_bundle(root, uw_show())?
+        assert load_project_bundle(root)? == uw_show()
+        let text = uw_newer()?
+        assert text.contains("\"back\"") && text.contains("Later") && !text.contains("{\"Input\":{\"id\":5}}")
+        std.sys.Fs.write(manifest_path(root), std.bytes.of_str(text))?
+        let why = try std.json.decode<freemix.model.ProjectDocument>(text)
+        let .Err(bad) = why else { assert false; return }
+        for heal in [true, false] {
+            let refused = try recover_bundle(root, heal)
+            assert refused is .Err(.MalformedManifest { .. })
+            if refused is .Err(e) { assert e.message() == "malformed manifest: ${std.text.show(bad)}" }
+            assert std.sys.Fs.read_text(manifest_path(root))? == text
+        }
+        // The way back to the last checkpoint does not open it either: this is the last checkpoint.
+        assert (try abandon_to_checkpoint(root)).is_err() && std.sys.Fs.read_text(manifest_path(root))? == text
+    }
+}
+
+test "unknown word: a journal record that brings one is refused with the way out, which keeps the journal" {
+    provide { std.sys.MemFs } {
+        let root = "newer.freemix"
+        let plain = pw_show()
+        let (a, b) = (encode_project_document(plain)?, uw_newer()?)
+        let _ = append_prepared_delta(root, 0, "key-1", "run-1", "run", 0, plain, text_delta(a, sha256_text(a), b, sha256_text(b))?, [])?
+        let before = rn_files(root)?
+        for heal in [true, false] {
+            let refused = try recover_bundle(root, heal)
+            assert refused is .Err(.JournalStep { sequence: 1, revision: 1, checkpoint: 0, later: 1 })
+            if refused is .Err(e) {
+                assert e.message() == "journal record 1 (revision 1) does not fit the project before it; nothing was changed. The last checkpoint, revision 0, opens with `freemixd serve PROJECT --recover-to-checkpoint`: the 1 records after it are then not in the show, and the whole journal is kept in the project's journal folder"
+            }
+            assert rn_files(root)? == before
+        }
+        let report = abandon_to_checkpoint(root)?
+        assert report.batches.len() == 1 && report.archive.is_some() && recover_bundle(root)?.project == plain
+    }
+}

@@ -1991,6 +1991,19 @@ stored in the project and run on the authority.
   and including the refused one. A session lacking one is refused
   `permission_denied` (reason `permission_denied`, the message naming the
   missing permission) and nothing runs.
+- A script names an input by its place in the input list, counted from 1, by
+  its exact name in quotes, or by its ID, as in `cut id 50`. Places move when
+  an input is removed or reordered; names and IDs do not. An ID that no input
+  has is refused with `unknown_input`. `id` is no reserved word: it has this
+  meaning only before a number written out and before `of`. In a
+  WebAssembly module a name is an address and a length, a place is the number
+  and a length of 0, and an ID is the number and a length of -1. `program` and
+  `preview` as values are places. `id of program` and `id of preview` give the
+  ID of the input that is there, and fail the run when there is none. An ID can
+  be kept in a variable, compared with `==` and `!=` to another ID, and used by
+  every command that takes an input. A run that waits saves it as `Input` with
+  `id`, beside `Number`, `Flag` and `Text`, and the script desk shows it so. A
+  module has no such function.
 - `event=script_changed` carries `script`, `name`, and `source`;
   `event=script_removed` carries `script`; `event=script_ran` carries
   `script`, `frame`, `actions`, `instructions`, and the desired show state
@@ -6034,6 +6047,14 @@ implementation). Each part adds its sentence here when it lands.
   same word for `source`. The daemon reads the file again at growing intervals.
   `script_module_damaged` is left for a file that was read and is not the
   module.
+- A line of a script trial may have `input` (`id`, `name`): the input that the
+  place or name in the command finds in the show that was copied (RC-010). It is
+  left out of a refused command, whose number a reader could take for that ID,
+  and of a command that names no input. `text` is unchanged. The `message` of a
+  failed trial now has the sentence for a script in text too, as it had for a
+  module; the script log keeps to `script_failed:KIND:LINE:COLUMN` for those,
+  because the sentence can name variables and values, and the log stays on the
+  disk while the answer of a trial does not.
 - `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
   `headphones` and `patch`): the sound devices of the headphone bus and of the
   output patch (AU-005). Neither takes a number. The four kinds before them and

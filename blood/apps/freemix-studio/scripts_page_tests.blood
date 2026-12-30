@@ -65,7 +65,8 @@ priv fn srt_serve(mut r: SrtRig, passes: u64 = 16) -> Vec<freemix.protocol.Comma
                     if row.script != script { continue }
                     let reads = r.link.role is .Some(role) && freemix.protocol.script_desk_reads_text(role, false)
                     let text: Option<freemix.protocol.ScriptDeskText> = if reads && !row.missing { .Some(freemix.protocol.ScriptDeskText { source: r.source.clone(),
-                        variables: if row.held.is_some() { [freemix.protocol.ScriptDeskVariable { name: "laps", value: .Number { value: 3 } }] } else { [] } }) } else { .None }
+                        variables: if row.held.is_some() { [freemix.protocol.ScriptDeskVariable { name: "laps", value: .Number { value: 3 } },
+                            freemix.protocol.ScriptDeskVariable { name: "back", value: .Input { id: 50 } }] } else { [] } }) } else { .None }
                     reply = .Detail { detail: freemix.protocol.ScriptDeskDetail { row: row.clone(), ticket: if row.held.is_some() { r.ticket.clone() } else { .None }, page: 0, pages: 1, text } }
                 }
             }
@@ -250,7 +251,7 @@ test "script page: a held run goes on only on the second press and with the tick
         let r = srt_open(.Admin, [held])?
         r.ticket = .Some("t-1")
         let _ = srt_serve(mut r)?
-        assert scripts_page_line(r.page.state, r.page.data).en.contains("HELD") && scripts_page_held(r.page.state, r.page.data).en == "Variables: laps = 3"
+        assert scripts_page_line(r.page.state, r.page.data).en.contains("HELD") && scripts_page_held(r.page.state, r.page.data).en == "Variables: laps = 3, back = id 50"
         assert !srt_press(mut r, SR_RUN) && !srt_press(mut r, SR_RESUME)
         // Another run is held under the same number between the presses.
         r.ticket = .Some("t-2")
@@ -299,7 +300,7 @@ test "script page: a trial sends no command, waits for its end and stands where 
         r.rows[0].run = srt_waiting(9, 500)
         let _ = srt_serve(mut r)?
         let failed = srt_trial("failed", [
-            freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 2", verdict: .Some("accepted") },
+            freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 2", verdict: .Some("accepted"), input: .Some(freemix.protocol.ScriptTrialInput { id: 5, name: "Camera 5" }) },
             freemix.protocol.ScriptTrialLine { at: 0, kind: "waits", text: "30" },
             freemix.protocol.ScriptTrialLine { at: 30, kind: "command", text: "cut", verdict: .Some("dropped") },
             freemix.protocol.ScriptTrialLine { at: 30, kind: "command", text: "cut 9", verdict: .Some("refused"), code: .Some("unknown_input"), reason: .Some("input number 9 does not exist") }])
@@ -309,9 +310,9 @@ test "script page: a trial sends no command, waits for its end and stands where 
         assert srt_press(mut r, SR_TRY) && !srt_press(mut r, SR_TRY)
         assert srt_serve(mut r, 30)?.is_empty() && !scripts_page_open(r.page.state)
         let shown = scripts_page_below(r.page.state, r.page.data, SCRIPTS_LOG_SHOWN)
-        assert shown.len() == 4 && shown[0].en == "+0  would do: cut 2" && shown[1].es == "+0  esperaría 30 fotogramas"
+        assert shown.len() == 4 && shown[0].en == "+0  would do: cut 2 (\"Camera 5\")" && shown[0].es == "+0  haría: cut 2 (\"Camera 5\")" && shown[1].es == "+0  esperaría 30 fotogramas"
         assert shown[2].en.contains("not done") && shown[3].es == "+30  RECHAZADO: cut 9 (en inglés: input number 9 does not exist)"
-        assert r.page.state.note.en == "Tried: it FAILS after 30 frames: input number 9 does not exist. Nothing was changed."
+        assert r.page.state.note.en == "Tried: it FAILS after 30 frames: input number 9 does not exist. Nothing was changed. Names are as of this trial."
         assert scripts_page_below(r.page.state, r.page.data, 3)[2].en == "2 more lines with: script try 1"
         // Another script has its own log, not this trial.
         scripts_page_choose(mut r.page.state, r.page.data, 2)
@@ -325,6 +326,21 @@ test "script page: a trial sends no command, waits for its end and stands where 
     }
 }
 
+test "script page: a trial says of when its names are, and no name imitates the rest of its line" {
+    for state in ["done", "failed", "cut"] {
+        let said = scripts_page_tried(srt_trial(state, []))
+        assert said.en.ends_with(" Names are as of this trial.") && said.es.ends_with(" Los nombres son los del momento de la prueba.")
+    }
+    for row in [(") refused: no such input", "\") refused: no such input\""), ("x)  refused: cut 4  no_input  gone", "\"x) refused: cut 4 no_input gone\""),
+        ("a\") REFUSED", "\"a\\\") REFUSED\"")] {
+        let line = scripts_page_trial_line(freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 4", verdict: .Some("accepted"),
+            input: .Some(freemix.protocol.ScriptTrialInput { id: 4, name: row.0.clone() }) })
+        assert line.en == "+0  would do: cut 4 (${row.1})" && line.es == "+0  haría: cut 4 (${row.1})"
+    }
+    // The two marks that this page let through and the command line did not.
+    assert scripts_page_plain("a\u{61c}b\u{ad}c") == "a b c"
+}
+
 test "script page: a tag, title, help and reason for every control" {
     let actions = guide_actions()
     for row in SCRIPTS_PAGE_IDS {
@@ -336,5 +352,8 @@ test "script page: a tag, title, help and reason for every control" {
     let es = freemix.ui.guide_locale(.Es)
     for row in scripts_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
     assert guide_menu_title(es, "Scripts", 0) == "Guiones"
+    // The line of help in the window is cut at its end, so the warning comes first.
+    assert guide_fields().any { e => e.id == "scripts.file" && e.what.en.starts_with("In a script, cut 4 puts input 5 on air and nothing is refused") && e.what.es.starts_with("En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza") &&
+        e.what.en.contains("cut id 5 puts input 5 on air") && e.what.es.contains("cut id 5 pone al aire la entrada 5") }
     assert t_options(["--project", "a.freemix", "--scripts"].to_vec())?.page == .Scripts
 }
