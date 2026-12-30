@@ -14,7 +14,7 @@ priv fn plugin_desk_reason(issue: str) -> freemix.ui.GuideText {
         "unknown_input" | "unknown_plugin" | "unknown_plugin_slot" => freemix.ui.guide_text("This plugin is no longer there.", "Este plugin ya no está."),
         "plugin_not_granted" => freemix.ui.guide_text("No program was approved for this plugin on the server.", "En el servidor no se aprobó ningún programa para este plugin."),
         "plugin_setting_refused" => freemix.ui.guide_text("The plugin cannot run with this value.", "El plugin no puede funcionar con este valor."),
-        "invalid_parameter" | "invalid_plugin_chain" | "invalid_plugin_state" | "invalid_plugin_command" =>
+        "invalid_parameter" | "invalid_plugin_chain" | "invalid_plugin_state" | "invalid_plugin_command" | "invalid_plugin_editor" =>
             freemix.ui.guide_text("The server does not take this value.", "El servidor no admite este valor."),
         "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
         "unavailable" => freemix.ui.guide_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
@@ -155,7 +155,9 @@ priv fn plugin_desk_range_text(s: PluginDeskState) -> freemix.ui.GuideText {
 
 /// The change whose outcome is unknown.
 priv fn plugin_desk_act_text(act: PluginDeskAct) -> freemix.ui.GuideText {
-    let .Edit { command, .. } = act else { return freemix.ui.guide_text("Restart", "Reinicio") }
+    let .Edit { command, .. } = act else {
+        return if act is .Editor { .. } { freemix.ui.guide_text("Open editor", "Abrir editor") } else { freemix.ui.guide_text("Restart", "Reinicio") }
+    }
     match command.operation {
         .Bypass { bypassed } => if bypassed { freemix.ui.guide_text("Bypass", "Omitir") } else { freemix.ui.guide_text("Enable", "Activar") },
         .SetParameter { name, .. } => freemix.ui.guide_text("Save ${name}", "Guardar ${name}"),
@@ -176,6 +178,7 @@ priv fn plugin_desk_doubt_text(s: PluginDeskState, data: PluginDeskData, doubt: 
         .Changed => freemix.ui.guide_text("The chain has changed. Repeating cannot do it twice.", "La cadena ha cambiado. Repetirlo no lo hace dos veces."),
         .Gone => freemix.ui.guide_text("The show or the input was replaced. Dismiss it.", "El proyecto o la entrada se reemplazó. Descártalo."),
         .Restarted => freemix.ui.guide_text("Look at the number of starts, then dismiss it.", "Mira el número de arranques y descártalo."),
+        .Opened => freemix.ui.guide_text("The editor either opened or did not. Dismiss it.", "El editor se abrió o no. Descártalo."),
     }
     en.push(more.en)
     es.push(more.es)
@@ -210,6 +213,7 @@ priv fn plugin_desk_title(s: PluginDeskState, tag: i64) -> freemix.ui.GuideText 
         PD_EARLIER => freemix.ui.guide_text("Earlier", "Antes"),
         PD_LATER => freemix.ui.guide_text("Later", "Después"),
         PD_RESTART => freemix.ui.guide_text("Restart", "Reiniciar"),
+        PD_EDITOR => freemix.ui.guide_text("Open editor", "Abrir editor"),
         PD_PLAIN => freemix.ui.guide_text("Default state", "Estado de fábrica"),
         PD_VALUES_BACK => freemix.ui.guide_text("‹", "‹"),
         PD_VALUES_NEXT => freemix.ui.guide_text("›", "›"),
@@ -234,6 +238,7 @@ priv fn plugin_desk_help(tag: i64) -> freemix.ui.GuideText {
         PD_EARLIER => freemix.ui.guide_text("Process the sound one place earlier.", "Procesar el sonido un lugar antes."),
         PD_LATER => freemix.ui.guide_text("Process the sound one place later.", "Procesar el sonido un lugar después."),
         PD_RESTART => freemix.ui.guide_text("Press twice. Starts the plugin's process again. Operators only.", "Pulsa dos veces. Reinicia el proceso del plugin. Solo operadores."),
+        PD_EDITOR => freemix.ui.guide_text("Ask the plugin to show its own editor. It changes nothing saved.", "Pedir al plugin que muestre su propio editor. No cambia nada guardado."),
         PD_PLAIN => freemix.ui.guide_text("Press twice. Drops the plugin's saved state.", "Pulsa dos veces. Borra el estado guardado del plugin."),
         PD_VALUES_BACK => freemix.ui.guide_text("Previous values.", "Valores anteriores."),
         PD_VALUES_NEXT => freemix.ui.guide_text("Next values.", "Valores siguientes."),
@@ -254,13 +259,13 @@ priv fn plugin_desk_help(tag: i64) -> freemix.ui.GuideText {
 // No shortcuts: each of these changes the sound.
 priv fn plugin_desk_menu() -> Vec<MenuRow> {
     [menu_row("Refresh Plugins", PD_REFRESH), menu_row("Enable or Bypass Plugin", PD_SWITCH), menu_row("Process Plugin Earlier", PD_EARLIER),
-        menu_row("Process Plugin Later", PD_LATER), menu_row("Save Plugin Value", PD_SAVE), menu_row("Restart Plugin", PD_RESTART)].to_vec()
+        menu_row("Process Plugin Later", PD_LATER), menu_row("Save Plugin Value", PD_SAVE), menu_row("Open Plugin Editor", PD_EDITOR), menu_row("Restart Plugin", PD_RESTART)].to_vec()
 }
 
 /// For the window's Help. `.Audio` and `.Run` are only what to say: the page
 /// itself decides what is on.
 priv fn plugin_desk_guides(mut o: Vec<GuideEntry>) {
-    for row in [("plugin.refresh", PD_REFRESH), ("plugin.switch", PD_SWITCH), ("plugin.earlier", PD_EARLIER), ("plugin.later", PD_LATER), ("plugin.restart", PD_RESTART),
+    for row in [("plugin.refresh", PD_REFRESH), ("plugin.switch", PD_SWITCH), ("plugin.earlier", PD_EARLIER), ("plugin.later", PD_LATER), ("plugin.editor", PD_EDITOR), ("plugin.restart", PD_RESTART),
         ("plugin.plain", PD_PLAIN), ("plugin.back", PD_VALUES_BACK), ("plugin.next", PD_VALUES_NEXT), ("plugin.slider", PD_SLIDER), ("plugin.less", PD_LESS),
         ("plugin.more", PD_MORE), ("plugin.save", PD_SAVE), ("plugin.discard", PD_RELOAD), ("plugin.keep", PD_KEEP), ("plugin.default", PD_DEFAULT),
         ("plugin.name", PD_NAME), ("plugin.repeat", PD_REPEAT), ("plugin.dismiss", PD_DISMISS)] {

@@ -382,6 +382,7 @@ priv fn studio_spanish() -> Vec<(str, str)> {
         ("Process Plugin Earlier", "Procesar plugin antes"),
         ("Process Plugin Later", "Procesar plugin después"),
         ("Save Plugin Value", "Guardar valor del plugin"),
+        ("Open Plugin Editor", "Abrir editor del plugin"),
         ("Restart Plugin", "Reiniciar plugin"),
         ("MIC ON, nobody hears you", "MICRÓFONO ABIERTO, nadie te oye"),
         ("Opening the microphone", "Abriendo el micrófono"),

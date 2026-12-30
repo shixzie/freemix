@@ -399,12 +399,12 @@ priv fn plugin_session(
 priv fn plugin_remote_help() -> str {
     let out: str = "\nAudio plugins of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
     out.push("  R ${PLUGIN_USAGE}\n")
-    out.push("  Reading and editing need audio or operator access, a restart operator. Slots count from 1.\n")
+    out.push("  Reading and editing need audio or operator access, an editor audio access, a restart operator. Slots count from 1.\n")
     out.push("  A state is only reported as saved or default. It is never shown, and it is given in a file of at most\n")
     out.push("  ${PLUGIN_STATE_BYTES} bytes, not as an argument. plugin show INPUT SLOT lists the saved parameter values.\n")
     out.push("  settings=refused means the plugin did not take the saved settings and plays with earlier ones. The daemon\n")
     out.push("  cannot check parameter names, so look there after you set a new one.\n")
     out.push("  After exit code 3 an edit prints the --repeat and --key that repeat exactly it, which the daemon applies\n")
-    out.push("  only once. A restart has none: read plugins first.\n")
+    out.push("  only once. A restart or an editor has none: read plugins first.\n")
     out
 }

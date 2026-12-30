@@ -32,6 +32,7 @@ priv const PD_DEFAULT: i64 = 1615
 priv const PD_NAME: i64 = 1616
 priv const PD_REPEAT: i64 = 1617
 priv const PD_DISMISS: i64 = 1618
+priv const PD_EDITOR: i64 = 1619
 priv const PD_SLOT_ROW: i64 = 1621
 priv const PD_SLOT_ON: i64 = 1631
 priv const PD_SLOTS: u64 = 8
@@ -91,6 +92,7 @@ priv struct PluginDeskData {
 priv enum PluginDeskAct {
     Edit { command: freemix.protocol.PluginDeskCommand, revision: u64 }
     Restart { input: u64, generation: u64, fingerprint: u32, slot: u32 }
+    Editor { input: u64, generation: u64, fingerprint: u32, slot: u32 }
 }
 
 /// Send it once, now. `again` is the operator's own repeat of an edit whose
@@ -117,7 +119,7 @@ priv struct PluginDeskDoubt { operation: PluginDeskOperation, server: freemix.pr
 
 /// What the chain says about a doubt.
 @derive(Copy, Eq, Show)
-priv enum PluginDeskVerdict { Reading, Untouched, Looks, Changed, Gone, Restarted }
+priv enum PluginDeskVerdict { Reading, Untouched, Looks, Changed, Gone, Restarted, Opened }
 
 // The last accepted edit of this page, until its result is on screen.
 @derive(Copy)
@@ -452,7 +454,9 @@ priv fn plugin_desk_verdict(s: PluginDeskState, data: PluginDeskData) -> PluginD
     if !data.online || !data.current { return .Reading }
     let .Some(picture) = s.picture else { return .Reading }
     if !plugin_desk_home(picture.server, doubt.server) { return .Gone }
-    let .Edit { command, .. } = doubt.operation.act else { return .Restarted }
+    let .Edit { command, .. } = doubt.operation.act else {
+        return if doubt.operation.act is .Editor { .. } { .Opened } else { .Restarted }
+    }
     let .Some(chain) = plugin_desk_chain_of(s, command.input.value) else { return .Gone }
     if chain.generation != command.generation { return .Gone }
     if chain.fingerprint == command.fingerprint { return .Untouched }
@@ -466,6 +470,9 @@ priv fn plugin_desk_unrepeatable(s: PluginDeskState, data: PluginDeskData) -> fr
     let .Some(doubt) = s.doubt else { return freemix.ui.guide_text("There is nothing to repeat.", "No hay nada que repetir.") }
     if doubt.operation.act is .Restart { .. } {
         return freemix.ui.guide_text("A restart cannot be repeated safely. Look at the number of starts, then dismiss.", "Un reinicio no se puede repetir con seguridad. Mira el número de arranques y descártalo.")
+    }
+    if doubt.operation.act is .Editor { .. } {
+        return freemix.ui.guide_text("Opening an editor cannot be repeated safely. Look at the plugins, then dismiss.", "Abrir un editor no se puede repetir con seguridad. Mira los plugins y descártalo.")
     }
     match plugin_desk_verdict(s, data) {
         .Reading => freemix.ui.guide_text("Reading the plugins first.", "Antes se leen los plugins."),
@@ -495,6 +502,11 @@ priv fn plugin_desk_restartable(slot: freemix.protocol.PluginDeskSlot) -> bool {
     if slot.live is .Some(live) { !(live.phase is .BuiltIn | .NotGranted) } else { false }
 }
 
+/// Whether the place runs a plugin process that can show its own editor.
+priv fn plugin_desk_editorable(slot: freemix.protocol.PluginDeskSlot) -> bool {
+    if slot.live is .Some(live) { live.phase is .Running } else { false }
+}
+
 /// The command behind a control, or why it is off.
 priv fn plugin_desk_plan(s: PluginDeskState, data: PluginDeskData, tag: i64) -> Result<PluginDeskAct, freemix.ui.GuideText> {
     let why = plugin_desk_blocked(s, data)
@@ -517,6 +529,10 @@ priv fn plugin_desk_plan(s: PluginDeskState, data: PluginDeskData, tag: i64) -> 
             if !plugin_desk_operator(s.role) { return .Err(freemix.ui.guide_text("Only an operator or administrator can restart a plugin.", "Solo un operador o administrador puede reiniciar un plugin.")) }
             if !plugin_desk_restartable(slot) { return .Err(freemix.ui.guide_text("This plugin has no process of its own here.", "Este plugin no tiene aquí un proceso propio.")) }
             return .Ok(.Restart { input: s.input, generation: chain.generation, fingerprint: chain.fingerprint, slot: at })
+        }
+        PD_EDITOR => {
+            if !plugin_desk_editorable(slot) { return .Err(freemix.ui.guide_text("This plugin has no running process to show an editor.", "Este plugin no tiene un proceso en marcha que muestre un editor.")) }
+            return .Ok(.Editor { input: s.input, generation: chain.generation, fingerprint: chain.fingerprint, slot: at })
         }
         PD_PLAIN => {
             if !slot.has_state { return .Err(freemix.ui.guide_text("This plugin has no saved state.", "Este plugin no tiene estado guardado.")) }
@@ -707,6 +723,7 @@ priv fn plugin_desk_answer(mut s: PluginDeskState, token: u64, outcome: PluginDe
             let done = freemix.ui.guide_text("Done.", "Hecho.")
             match flight.operation.act {
                 .Restart { .. } => done = freemix.ui.guide_text("The server is starting the plugin again.", "El servidor está reiniciando el plugin."),
+                .Editor { .. } => done = freemix.ui.guide_text("The plugin was asked to open its editor.", "Se pidió al plugin que abra su editor."),
                 .Edit { command, .. } => {
                     let to = if command.operation is .Move { to } { to } else { command.slot }
                     s.own = .Some(PluginDeskOwn { revision, input: command.input.value, from: command.slot, to })

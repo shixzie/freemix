@@ -45,7 +45,7 @@ priv fn pdt_edit(operation: Option<PluginDeskOperation>) -> Option<freemix.proto
 }
 
 test "plugin studio: tags are unique, in range, and every control has words in both languages" {
-    let tags: Vec<i64> = [PD_REFRESH, PD_SWITCH, PD_EARLIER, PD_LATER, PD_RESTART, PD_PLAIN, PD_VALUES_BACK, PD_VALUES_NEXT, PD_SLIDER, PD_LESS, PD_MORE,
+    let tags: Vec<i64> = [PD_REFRESH, PD_SWITCH, PD_EARLIER, PD_LATER, PD_RESTART, PD_EDITOR, PD_PLAIN, PD_VALUES_BACK, PD_VALUES_NEXT, PD_SLIDER, PD_LESS, PD_MORE,
         PD_SAVE, PD_RELOAD, PD_KEEP, PD_DEFAULT, PD_NAME, PD_REPEAT, PD_DISMISS].to_vec()
     for tag in tags {
         let help = plugin_desk_help(tag)
@@ -199,6 +199,47 @@ test "plugin studio: only operators restart, and only with a second press in tim
         let .Some(operation) = pdt_press(mut s, data, PD_RESTART) else { assert false; return }
         assert operation.act == .Restart { input: 5, generation: 3, fingerprint: 70, slot: 1 }
     }
+}
+
+test "plugin studio: an editor opens from the audio role for a running process and never repeats in doubt" {
+    let built = pdt_data(.Audio)
+    let s = pdt_state(built)
+    assert !plugin_desk_enabled(s, built, PD_EDITOR)
+    let _ = pdt_press(mut s, built, PD_SLOT_ROW + 1)
+    assert plugin_desk_enabled(s, built, PD_EDITOR)
+    let .Some(operation) = pdt_press(mut s, built, PD_EDITOR) else { assert false; return }
+    assert operation.act == .Editor { input: 5, generation: 3, fingerprint: 70, slot: 1 }
+    assert plugin_desk_answer(mut s, operation.token, .Accepted { revision: 5 }) && s.flight.is_none() && s.own.is_none()
+
+    // A viewer cannot press it, and an audio role can.
+    let viewer = pdt_data(.Viewer)
+    assert !plugin_desk_enabled(pdt_state(viewer), viewer, PD_EDITOR)
+    for role in [freemix.protocol.Role.Audio, .Operator, .Admin] {
+        let data = pdt_data(role)
+        let page = pdt_state(data)
+        let _ = pdt_press(mut page, data, PD_SLOT_ROW + 1)
+        assert plugin_desk_enabled(page, data, PD_EDITOR)
+    }
+
+    // A process that is not running has no editor yet.
+    for phase in [freemix.protocol.PluginDeskPhase.Starting, .Restarting, .Quarantined, .Refused, .NotGranted, .BuiltIn] {
+        let chain = freemix.protocol.PluginDeskChain { input: input_wire(5), name: "Host", generation: 3, fingerprint: 70,
+            slots: [pdt_slot("Built", .BuiltIn), pdt_slot("Plugin 2", phase)].to_vec() }
+        let data = pdt_data(.Audio)
+        data.picture = .Some(PluginDeskPicture { server: td_server(), revision: 5, touched: 5, chains: [chain].to_vec() })
+        let page = pdt_state(data)
+        let _ = pdt_press(mut page, data, PD_SLOT_ROW + 1)
+        assert !plugin_desk_enabled(page, data, PD_EDITOR) && pdt_press(mut page, data, PD_EDITOR).is_none()
+    }
+
+    // Without an answer the editor is in doubt, cannot be repeated, and only dismissal ends it.
+    let r = pdt_state(built)
+    let _ = pdt_press(mut r, built, PD_SLOT_ROW + 1)
+    let _ = pdt_press(mut r, built, PD_EDITOR)
+    assert plugin_desk_answer(mut r, 1, .Unknown) && r.doubt.is_some()
+    assert !plugin_desk_enabled(r, built, PD_REPEAT) && !plugin_desk_enabled(r, built, PD_EDITOR) && pdt_press(mut r, built, PD_REPEAT).is_none()
+    let _ = pdt_press(mut r, built, PD_DISMISS)
+    assert r.doubt.is_none() && plugin_desk_enabled(r, built, PD_EDITOR)
 }
 
 test "plugin studio: an edit in doubt blocks the page and repeats only with its first token" {

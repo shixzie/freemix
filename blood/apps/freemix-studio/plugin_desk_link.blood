@@ -52,7 +52,8 @@ priv struct PluginLinkFrame { data: PluginDeskData, answers: Vec<PluginLinkAnswe
 @derive(Copy, Eq, Show)
 priv enum PluginLinkPhase { Idle, Greeting, Live }
 
-priv struct PluginLinkSent { token: u64, id: str, restart: bool, until_ms: u64 }
+/// `once` marks a request with no retry key: a restart or an editor.
+priv struct PluginLinkSent { token: u64, id: str, once: bool, until_ms: u64 }
 
 priv struct PluginLinkAsk { id: str, query: freemix.protocol.PluginDeskQuery, at_ms: u64 }
 
@@ -439,7 +440,7 @@ priv fn plugin_link_accept(mut s: PluginLink, line: str, now_ms: u64) needs { fr
 
 /// What a result says for certain. Only a refusal that names its reason proves
 /// that an edit was not made: the rest can also mean a lost store or reply.
-priv fn plugin_link_outcome(result: freemix.protocol.CommandResult, restart: bool) -> PluginDeskOutcome {
+priv fn plugin_link_outcome(result: freemix.protocol.CommandResult, once: bool) -> PluginDeskOutcome {
     match result {
         .Accepted { revision, .. } => .Accepted { revision },
         .Rejected { code, message, fields, reason, .. } => {
@@ -449,8 +450,8 @@ priv fn plugin_link_outcome(result: freemix.protocol.CommandResult, restart: boo
                 let issue = fields[0].code.clone()
                 return if issue == "input_changed" || issue == "plugins_changed" { .Stale } else { .Refused { issue } }
             }
-            // The daemon refuses a restart this way before it does anything.
-            if code == "unavailable" && !restart { return .Unknown }
+            // The daemon refuses a restart or an editor this way before it does anything.
+            if code == "unavailable" && !once { return .Unknown }
             .Refused { issue: code.clone() }
         }
     }
@@ -459,8 +460,8 @@ priv fn plugin_link_outcome(result: freemix.protocol.CommandResult, restart: boo
 priv fn plugin_link_settle(mut s: PluginLink, outcome: PluginDeskOutcome) {
     let .Some(sent) = s.sent.take() else { return }
     // Whatever became of it, the page goes on from what the server holds.
-    let revision: u64 = if outcome is .Accepted { revision } && !sent.restart { revision } else { 0 }
-    if !(outcome is .Refused { .. }) || sent.restart { plugin_link_stale(mut s, revision) }
+    let revision: u64 = if outcome is .Accepted { revision } && !sent.once { revision } else { 0 }
+    if !(outcome is .Refused { .. }) || sent.once { plugin_link_stale(mut s, revision) }
     plugin_link_report(mut s, sent.token, outcome)
 }
 
@@ -468,7 +469,7 @@ priv fn plugin_link_result(mut s: PluginLink, result: freemix.protocol.CommandRe
     let .Some(sent) = s.sent.clone() else { return }
     // Late answers to a first try find another ID here, and are dropped.
     if sent.id != freemix.client.command_result_id(result) { return }
-    let outcome = plugin_link_outcome(result, sent.restart)
+    let outcome = plugin_link_outcome(result, sent.once)
     plugin_link_settle(mut s, outcome)
 }
 
@@ -517,7 +518,7 @@ priv fn plugin_link_send(mut s: PluginLink, epoch: u64, operation: PluginDeskOpe
     if s.phase != .Live || s.sent.is_some() || s.resync { return plugin_link_report(mut s, token, .Unsent) }
     let key = plugin_link_key(s, token)
     let id = key.clone()
-    let restart = false
+    let once = false
     let message: Option<freemix.protocol.ClientMessage> = .None
     match operation.act {
         .Edit { command, revision } => {
@@ -548,13 +549,20 @@ priv fn plugin_link_send(mut s: PluginLink, epoch: u64, operation: PluginDeskOpe
             // It has no key, so a second one would be a second restart.
             if operation.again { return plugin_link_report(mut s, token, .Unsent) }
             if !plugin_desk_operator(s.role) { return plugin_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
-            restart = true
+            once = true
             message = .Some(.PluginRestartRequest(freemix.protocol.PluginRestartRequest { request_id: id.clone(), input: input_wire(input), generation, fingerprint, slot }))
+        }
+        .Editor { input, generation, fingerprint, slot } => {
+            // Opening an editor twice could open two windows.
+            if operation.again { return plugin_link_report(mut s, token, .Unsent) }
+            if !plugin_desk_audio(s.role) { return plugin_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            once = true
+            message = .Some(.PluginEditorRequest(freemix.protocol.PluginEditorRequest { request_id: id.clone(), input: input_wire(input), generation, fingerprint, slot }))
         }
     }
     let .Some(ready) = message else { return }
     let line = freemix.protocol.encode_client_line(ready) catch { _ => return plugin_link_report(mut s, token, .Unsent) }
-    s.sent = .Some(PluginLinkSent { token, id, restart, until_ms: now_ms.saturating_add(PLUGIN_LINK_COMMAND_MS) })
+    s.sent = .Some(PluginLinkSent { token, id, once, until_ms: now_ms.saturating_add(PLUGIN_LINK_COMMAND_MS) })
     // Part of the line may have left.
     if !plugin_link_write(s, line) { plugin_link_lost(mut s, now_ms) }
 }

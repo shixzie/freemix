@@ -43,6 +43,7 @@ priv fn plt_serve(mut r: PltRig, revision: u64, fingerprint: u32) -> Vec<freemix
                 },
                 .Command(command) => out.push(.Command(command.clone())),
                 .PluginRestartRequest(ask) => out.push(.PluginRestartRequest(ask.clone())),
+                .PluginEditorRequest(ask) => out.push(.PluginEditorRequest(ask.clone())),
                 _ => {},
             }
         }
@@ -227,6 +228,38 @@ test "plugin studio: a restart goes out once and is never repeated" {
         plt_press(mut r, PD_DISMISS)
         assert plt_serve(mut r, 5, 70)?.is_empty() && r.page.state.doubt.is_none()
     }
+}
+
+test "plugin studio: an editor request goes out once and is never repeated" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Audio)?
+        plt_press(mut r, PD_EDITOR)
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        plt_press(mut r, PD_SLOT_ROW + 1)
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        plt_press(mut r, PD_EDITOR)
+        let sent = plt_serve(mut r, 5, 70)?
+        assert sent.len() == 1 && sent[0] is .PluginEditorRequest(ask) && ask.input.value == 5 && ask.generation == 3 && ask.fingerprint == 70 && ask.slot == 1
+        let id = if sent[0] is .PluginEditorRequest(ask) { ask.request_id.clone() } else { "" }
+        td_answer(.Accepted { id: id.clone(), revision: 5, scheduled_frame: .None })?
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.data.current
+        // A lost reply leaves it in doubt, and Repeat does not send it again.
+        plt_press(mut r, PD_EDITOR)
+        let second = plt_serve(mut r, 5, 70)?
+        assert second.len() == 1 && second[0] is .PluginEditorRequest(ask) && ask.request_id != id
+        plugin_link_lost(mut r.link, r.now)
+        r.now += 2_000
+        plt_pass(mut r)?
+        td_hello(.Audio)?
+        assert plt_serve(mut r, 5, 70)?.is_empty() && r.page.state.doubt.is_some()
+        plt_press(mut r, PD_REPEAT)
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        plt_press(mut r, PD_DISMISS)
+        assert plt_serve(mut r, 5, 70)?.is_empty() && r.page.state.doubt.is_none()
+    }
+    let refused = freemix.protocol.CommandResult.Rejected { id: "a", code: "unavailable", message: "x", fields: [], current_revision: 5, retryable: false, reason: .None }
+    assert plugin_link_outcome(refused, true) == .Refused { issue: "unavailable" }
 }
 
 test "plugin studio: a role without audio is told so, and nothing is asked" {
