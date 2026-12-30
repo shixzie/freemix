@@ -276,8 +276,14 @@ pub fn DirectMuxer.audio(mut m: DirectMuxer, dts_ms: u64, data: [u8]) fails { Di
         let due = last.at + DIRECT_AAC_FRAME
         // One unit of jitter, and the two millisecond roundings.
         let slack = DIRECT_AAC_FRAME + rate / 500
+        let gap = rate * DIRECT_MAX_GAP_MS / 1000
+        let most = rate * (DIRECT_MAX_GROUP_MS + DIRECT_MAX_GAP_MS) / 1000
+        // Pictures that went on meanwhile must not lose their file to a microphone that was off: as far as a piece may last, the
+        // hole stays in it.
+        let seen = m.picture is .Some(p) && p.at * rate / 1000 + gap >= at
+        let base = if m.tones.rows.is_empty() { last.at } else { m.tones.base }
         let broken: Option<DirectBreak> = if at + slack < due { .Some(.Backwards) }
-            else if at > due + rate * DIRECT_MAX_GAP_MS / 1000 { .Some(.Gap) } else { .None }
+            else if at > due + gap && (!seen || at + DIRECT_AAC_FRAME > base + most) { .Some(.Gap) } else { .None }
         if broken is .Some(why) {
             m.tone = .Some(move last)
             fail why
@@ -285,11 +291,11 @@ pub fn DirectMuxer.audio(mut m: DirectMuxer, dts_ms: u64, data: [u8]) fails { Di
         if at <= due + slack { at = due }
         // Pictures stopped and the sound goes on. A longer piece would be refused before storage, with all its sound.
         if !m.alone && !m.tones.rows.is_empty() &&
-            at + DIRECT_AAC_FRAME - m.tones.base > rate * (DIRECT_MAX_GROUP_MS + DIRECT_MAX_GAP_MS) / 1000 {
+            at + DIRECT_AAC_FRAME - m.tones.base > most {
             m.tone = .Some(move last)
             fail DirectBreak.TooLarge
         }
-        // A short hole lengthens the unit before it, so later sound stays on time.
+        // A hole lengthens the unit before it, so later sound stays on time.
         let length = at - last.at
         m.tones.add(move last, length)
     }

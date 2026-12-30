@@ -89,6 +89,63 @@ test "direct ingest: short holes stay in place and long ones end the file withou
     assert scan.fragments[0].tracks[1].sample_durations == [24_000u32, 1024, 1024]
 }
 
+/// A picture each 500 ms with a key frame every two seconds, and sound but from `off` to `on`. Answers the file, and what ended it.
+priv fn direct_paused(end: u64, off: u64, on: u64) -> (Vec<u8>, Option<DirectBreak>) fails { DirectBreak } {
+    let (m, file) = DirectMuxer.start(direct_format(true))?
+    let heard = 0u64
+    for at in 0..end {
+        if at % 500 == 0 { file.push_bytes(m.video(at, 0, at % 2_000 == 0, [1])?) }
+        // Each unit is 1,024 of 48,000 samples.
+        if at * 48 < heard * 1024 { continue }
+        heard += 1
+        if at >= off && at < on { continue }
+        if (try m.audio(at, [2])) is .Err(why) {
+            file.push_bytes(m.finish())
+            return (file, .Some(why))
+        }
+    }
+    file.push_bytes(m.finish())
+    (file, .None)
+}
+
+test "direct ingest: sound that pauses while the pictures go on comes back into the same file, in its place" {
+    for on in [5_000u64, 9_500] {
+        let (file, ended) = direct_paused(12_000, 1_000, on)?
+        assert ended is .None
+        let g = DirectGate {}
+        assert direct_pass(mut g, file, 1_000)? == file && g.complete() && g.pictures == 24
+        let scan = scan_fmp4(file)
+        assert scan.error is .None && scan.fragments.len() == 6
+        let (due, longest, back) = (0u64, 0u64, 0u64)
+        for part in scan.fragments {
+            for run in part.tracks {
+                if run.track_id != DIRECT_AUDIO_TRACK { continue }
+                // No sample of time is missing or counted twice.
+                assert run.base_decode_time == due
+                for d in run.sample_durations {
+                    due += d.to_u64()
+                    if d.to_u64() > longest { longest = d.to_u64(); back = due }
+                }
+            }
+        }
+        // The hole ends where the sound comes back, to a unit of sound.
+        assert back >= on * 48 && back <= on * 48 + 1_100 && longest > (on - 1_000) * 48
+    }
+    // Longer than a piece may last, it ends the file as before.
+    assert direct_paused(20_000, 1_000, 15_500)?.1 == .Some(.Gap)
+}
+
+test "direct ingest: a hole in sound and pictures alike still ends the file" {
+    let (m, _) = DirectMuxer.start(direct_format(true))?
+    let _ = m.video(0, 0, true, [1])?
+    m.audio(0, [2])?
+    let _ = m.video(1_000, 0, false, [1])?
+    // The pictures have been away for more than two seconds too.
+    assert (try m.audio(3_100, [2])) is .Err(.Gap)
+    let _ = m.video(1_500, 0, false, [1])?
+    m.audio(3_100, [2])?
+}
+
 test "direct ingest: groups, packets and codecs are bounded" {
     let (m, _) = DirectMuxer.start(direct_format(false))?
     assert (try m.audio(0, [1])) is .Err(.Codec)
