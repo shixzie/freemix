@@ -260,7 +260,7 @@ pub struct ReplayMarks {
     pub out_frame: u64,
 }
 
-/// Why the folder of a camera takes no pictures now, or not all. The others go on.
+/// Why no pictures of a camera are recorded now, or not all. The others go on.
 @derive(Copy, Eq, Show, std.Json)
 pub enum ReplayDiskStop {
     /// Gone or exchanged. It takes a restart with the disk in place.
@@ -272,6 +272,8 @@ pub enum ReplayDiskStop {
     @std.Json(rename: "disk_fails") DiskFails,
     /// It takes pictures, but slower than they come, and some are lost.
     @std.Json(rename: "disk_slow") DiskSlow,
+    /// Its sender's clock jumped, so its pictures have no place in time. It takes a new connection, or a new start of recording.
+    @std.Json(rename: "clock_jumped") ClockJumped,
 }
 
 pub fn ReplayDiskStop.token(stop: ReplayDiskStop) -> str {
@@ -281,6 +283,7 @@ pub fn ReplayDiskStop.token(stop: ReplayDiskStop) -> str {
         .DiskFull => "disk_full",
         .DiskFails => "disk_fails",
         .DiskSlow => "disk_slow",
+        .ClockJumped => "clock_jumped",
     }
 }
 

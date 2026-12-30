@@ -6,6 +6,24 @@ namespace freemix.live_replay
 /// A segment ends every two seconds. Its mark is on the disk this much later, or an alert says that it is not.
 priv const DISK_LATE_NS: u64 = 2_000_000_000
 
+// THE RULE here, as in worker.blood: a good word is said only on proof, which is a job that wrote on THAT disk and came back
+// without an error. It is never said because nothing failed for a while: a disk that hangs fails at once or is left out, and
+// then nothing is late and nothing fails.
+//
+//   good word                                      its proof (each also takes ten seconds without trouble)
+//   "the disk has caught up"                       on every disk that was late a job was done since, and the writer has
+//                                                  nothing left to do (`judge_disk`)
+//   "the disk of the replay library saves again"   a job on the library's disk was done after the last one there that
+//                                                  failed or was late
+//   "its replay disk saves again"                  that disk took all that it had refused, and since its folder was last
+//                                                  not there, did not answer or had a job that was late, another job was
+//                                                  done (`tell_mended`)
+// A system may forget what a disk refused, and call the next flush of the same file good. So nothing is said for that media.
+
+priv const DISK_WELL_NS: u64 = 10_000_000_000
+/// One that stays late is told again after so long.
+priv const DISK_STILL_LATE_NS: u64 = 60_000_000_000
+
 /// Time is reserved again when this much of it is left.
 priv const EDGE_AHEAD_NS: i64 = 5_000_000_000
 
@@ -18,6 +36,12 @@ priv struct HeldAnswer {
     decks: Option<u64>
 }
 
+/// When a job was last done on the disk of a folder (see `ReplayStore.job_folders`), and when one last failed there.
+priv struct DiskProof { folder: u64, good_ns: Option<u64>, bad_ns: Option<u64> }
+
+/// A camera whose disk saves again, and since when, if its folder was there all the time.
+priv struct MendedDisk { camera: freemix.replay.CameraId, since_ns: Option<u64>, bad_ns: u64 }
+
 priv struct DiskWork {
     held: Vec<HeldAnswer> = []
     /// Jobs on their way and since when.
@@ -27,7 +51,16 @@ priv struct DiskWork {
     decks: Option<u64> = .None
     decks_failed: Option<(u64, str)> = .None
     edge: Option<(u64, i64)> = .None
+    /// The disk is slow, which was told: when it was seen last, when it was told last, and how far behind it was.
     late: bool = false
+    late_ns: u64 = 0
+    late_on: Vec<u64> = []
+    late_told_ns: u64 = 0
+    behind_ns: u64 = 0
+    /// When a job of the library's disk failed last, which was told.
+    failed_ns: Option<u64> = .None
+    mended: Vec<MendedDisk> = []
+    proofs: Vec<DiskProof> = []
     /// The longest that a job took in this run.
     longest_ns: u64 = 0
 }
@@ -65,6 +98,11 @@ priv fn note_flown(mut w: Worker, d: freemix.replay_io.DiskDone, now_ns: u64) ne
         let _ = w.disk.flying.try_remove(i)
         break
     }
+    if d.error.is_none() { for folder in w.store.job_folders(d.id) { note_proof(mut w, folder, true, now_ns) } }
+    if w.store.failed_on(d) is .Some(folder) {
+        note_proof(mut w, folder, false, now_ns)
+        if folder == 0 { w.disk.failed_ns = .Some(now_ns) }
+    }
     if d.error is .Some(e) && !w.store.tells(d) { ReplayFeed.fault_of("disk: ${e.words()}", "${e}") }
     for e in d.left { ReplayFeed.fault("disk: ${store_text(e)}") }
 }
@@ -89,11 +127,116 @@ priv fn follow_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, 
             w.disk.decks_failed = .Some((d.id, store_text(e)))
         }
     }
-    let late = false
-    for f in w.disk.flying { if now_ns >= f.1 + DISK_LATE_NS { late = true } }
-    if late && !w.disk.late { ReplayFeed.fault("the disk is slow: what was recorded 2 s ago is not safe from a power cut yet") }
-    w.disk.late = late
+    judge_disk(mut w, now_ns)
     if !w.disk.held.is_empty() { answer_held(mut w, now_ns) }
+}
+
+priv fn note_proof(mut w: Worker, folder: u64, good: bool, now_ns: u64) {
+    let at: Option<u64> = .Some(now_ns)
+    for i in 0..w.disk.proofs.len() {
+        if w.disk.proofs[i].folder != folder { continue }
+        if good { w.disk.proofs[i].good_ns = at } else { w.disk.proofs[i].bad_ns = at }
+        return
+    }
+    w.disk.proofs.push(DiskProof { folder, good_ns: if good { at } else { .None }, bad_ns: if good { .None } else { at } })
+}
+
+/// A job was done on this disk then or later, and none has failed there after it.
+priv fn is_proved(w: Worker, folder: u64, since_ns: u64) -> bool {
+    for p in w.disk.proofs {
+        if p.folder != folder { continue }
+        let .Some(good) = p.good_ns else { return false }
+        return good >= since_ns && (if p.bad_ns is .Some(bad) { bad < good } else { true })
+    }
+    false
+}
+
+/// How far the writer is behind, and the disks of the jobs that are late.
+priv fn late_jobs(w: Worker, now_ns: u64) -> (u64, Vec<u64>) {
+    let behind: u64 = 0
+    let on: Vec<u64> = []
+    for f in w.disk.flying {
+        let age = now_ns.saturating_sub(f.1)
+        behind = std.num.max<u64>(behind, age)
+        if age < DISK_LATE_NS { continue }
+        for folder in w.store.job_folders(f.0) { if !on.contains(folder) { on.push(folder) } }
+    }
+    (behind, move on)
+}
+
+/// Tells that the disk is slow, that it still is, and when that is over. Without the end a second time would be the same
+/// words as the first, which the log leaves out.
+/// "Behind" is the age of the oldest job. A segment is handed over at its end, so its media is up to two seconds older.
+priv fn judge_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed } {
+    let (behind, on) = late_jobs(w, now_ns)
+    if behind >= DISK_LATE_NS {
+        if !w.disk.late {
+            w.disk.late = true
+            w.disk.late_on = []
+            w.disk.late_told_ns = now_ns
+            w.disk.behind_ns = 0
+            ReplayFeed.fault("the disk is slow: what was recorded 2 s ago is not safe from a power cut yet")
+        } else if now_ns >= w.disk.late_told_ns + DISK_STILL_LATE_NS {
+            w.disk.late_told_ns = now_ns
+            ReplayFeed.fault("the disk is still slow: it is ${behind / 1_000_000_000} s behind, and what was recorded since is not safe from a power cut yet")
+        }
+        for folder in on { if !w.disk.late_on.contains(folder) { w.disk.late_on.push(folder) } }
+        w.disk.late_ns = now_ns
+        w.disk.behind_ns = std.num.max<u64>(w.disk.behind_ns, behind)
+    } else if w.disk.late && has_caught_up(mut w, now_ns) {
+        w.disk.late = false
+        ReplayFeed.tell("the disk has caught up. It was up to ${w.disk.behind_ns / 1_000_000_000} s behind")
+    }
+    if w.disk.failed_ns is .Some(at) {
+        if on.contains(0) {
+            // A flush that hangs there has not failed yet. The ten seconds begin again behind it.
+            w.disk.failed_ns = .Some(now_ns)
+            return
+        }
+        if w.unsaved || w.decks_unsaved || now_ns < at + DISK_WELL_NS || !is_proved(w, 0, at) { return }
+        w.disk.failed_ns = .None
+        ReplayFeed.tell("the disk of the replay library saves again")
+    }
+}
+
+priv fn has_caught_up(mut w: Worker, now_ns: u64) -> bool {
+    // A job that fails there is as bad as one that is late: a flush that never comes back lets all others fail at once.
+    let last = w.disk.late_ns
+    for p in w.disk.proofs { if p.bad_ns is .Some(bad) && w.disk.late_on.contains(p.folder) { last = std.num.max<u64>(last, bad) } }
+    w.disk.late_ns = last
+    if !w.disk.flying.is_empty() || now_ns < w.disk.late_ns + DISK_WELL_NS { return false }
+    // Only the files of an export were late. What waited behind them goes on the library's disk.
+    if w.disk.late_on.is_empty() { return is_proved(w, 0, w.disk.late_ns) }
+    for folder in w.disk.late_on { if !is_proved(w, folder, w.disk.late_ns) { return false } }
+    true
+}
+
+/// Cameras whose own disk did not save and has saved everything since, once that has lasted. A folder that is gone or does
+/// not answer is left out by every save, so it cannot fail and proves nothing.
+priv fn tell_mended(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
+    let well = w.store.mended()
+    let now = w.seen_ns
+    let (_, late) = late_jobs(w, now)
+    w.disk.mended.retain { x => well.contains(x.camera) }
+    for camera in well {
+        if !(w.disk.mended.any { x => x.camera == camera }) { w.disk.mended.push(MendedDisk { camera, since_ns: .Some(now), bad_ns: 0 }) }
+    }
+    for i in 0..w.disk.mended.len() {
+        let camera = w.disk.mended[i].camera
+        // A flush that hangs fails only after ten seconds, which is too late to hold the word back.
+        if w.store.camera_folder(camera) != .Here || late.contains(w.store.folder_number(camera)) {
+            w.disk.mended[i].since_ns = .None
+            w.disk.mended[i].bad_ns = now
+            continue
+        }
+        let .Some(since) = w.disk.mended[i].since_ns else {
+            if is_proved(w, w.store.folder_number(camera), w.disk.mended[i].bad_ns + 1) { w.disk.mended[i].since_ns = .Some(now) }
+            continue
+        }
+        if now < since + DISK_WELL_NS { continue }
+        w.store.mended_told(camera)
+        ReplayFeed.tell("input ${camera.input()}: its replay disk saves again. What it had refused may still not survive a power cut")
+    }
 }
 
 /// What the store met by itself, each once.

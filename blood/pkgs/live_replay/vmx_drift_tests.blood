@@ -189,6 +189,7 @@ test "vmx replay: a sender clock that jumped is refused, and that is told once" 
             report_view(mut w, 0, true)
             let rows = replay_status(wiring("/desk"), server_id(), 1, .None, .None)
             assert rows.recorded[0].last_frame == .Some(4) && rows.recorded[1].last_frame == .Some(39)
+            assert rows.recorded[0].stopped == .Some(.ClockJumped) && rows.recorded[1].stopped.is_none()
             assert rows.live_frame is .Some(live) && live >= 39
         }
     }

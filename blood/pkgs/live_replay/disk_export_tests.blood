@@ -161,6 +161,8 @@ test "a movie that cannot get its name fails its export and leaves the other fil
             std.sys.Fs.write(out, b"somebody else")?
             while write_all(mut w) > 0 {}
             assert told_state(mut w) is .Failed(_) && w.export is .Failed { .. }
+            // That says nothing of the library's disk.
+            assert w.disk.failed_ns.is_none()
             assert std.sys.Fs.read(out)?.view_of() == b"somebody else"
             assert !there("${out}.replay-1.partial") && !there("${out}.clips.json") && !there("${out}.edl") && !there("${out}.otio")
             ReplayFeed.disk_writer(false)

@@ -116,6 +116,12 @@ test "replay disks: a disk that fails every write is told once, and an answer sa
             save_again(mut w, 0)
             report_view(mut w, 0, true)
             assert !ReplayDesk.health().view.unsaved
+            // The end of it is told once that has lasted.
+            let end = "input 2: its replay disk saves again. What it had refused may still not survive a power cut"
+            assert !ReplayDesk.take_faults().contains(end)
+            w.seen_ns += DISK_WELL_NS
+            for _ in 0..2 { report_view(mut w, 0, true) }
+            assert ReplayDesk.take_faults().filter { x => x == end }.len() == 1
             stop_worker(mut w)?
             let back = freemix.replay_io.mount_replay(c.store)?
             assert back.store.state.events.events.len() == 4 && back.report.state.events_missing_media.is_empty()
@@ -195,5 +201,105 @@ test "replay disks: a deck that fails in every tick leaves the log room for the 
             w.seen_ns += DECK_FAULT_NS
         }
         assert ReplayDesk.health().faults == 6
+    }
+}
+
+/// The words of both cameras in the status.
+priv fn told_words() -> Vec<Option<freemix.protocol.ReplayDiskStop>> needs { ReplayDesk } {
+    replay_status(wiring("/t"), server_id(), 1, .None, .None).recorded.map { row => row.stopped }
+}
+
+test "replay desk: a sender's clock that jumped is told and in the status until a later picture is stored, each time" {
+    provide { ReplayDesk.Live(test_config("/t")) } {
+        for round in 0u64..2 {
+            let n = round * 10
+            for k in n..n + 2 { assert ReplayDesk.offer(picture(1, k, (k + 1) * FRAME)) == .Queued }
+            assert told_words() == no_words()
+            for k in n + 2..n + 5 { assert ReplayDesk.offer(ReplayInput { clock_jumped: true, ..picture(1, k, (k + 1) * FRAME) }) == .NotRunning }
+            let told = ReplayDesk.take_faults()
+            assert told.len() == 1 && told[0].contains("input 1: its sender's clock jumped")
+            // Connected again while the first two still wait.
+            for k in n + 5..n + 7 { assert ReplayDesk.offer(picture(1, k, (k + 1) * FRAME)) == .Queued }
+            // Those that were queued before it say nothing of the sender.
+            for _ in 0..2 { ReplayFeed.captured(cam(1), .Stored) }
+            assert told_words() == [.Some(.ClockJumped), .None].to_vec()
+            // The first later picture finds no room, and the second is stored.
+            ReplayFeed.captured(cam(1), .Full)
+            assert told_words() == [.Some(.ClockJumped), .None].to_vec() && ReplayDesk.take_faults().is_empty()
+            ReplayFeed.captured(cam(1), .Stored)
+            assert told_words() == no_words()
+            assert ReplayDesk.take_faults() == ["input 1 is recorded for replay again"].to_vec()
+        }
+        assert ReplayDesk.health().faults == 2
+    }
+}
+
+test "replay disks: a disk that is gone is not told to save again, and after that only once something was saved there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = split_live("/t")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            ReplayFeed.enter(.Running)
+            feed(mut w, 0, 12)
+            provide { BadSecondDisk } { assert ask_worker(mut w, .SaveLast { seconds: 1, name: "all", angles: [] })? is .Failed(.Unsaved { .. }) }
+            w.unsaved = true
+            w.retry_ns = 0
+            save_again(mut w, 0)
+            report_view(mut w, 0, true)
+            assert w.store.mended() == [cam(2)].to_vec()
+            let disk = std.path.OsPath.from_str("/two/out")
+            let off = std.path.OsPath.from_str("/away")
+            std.sys.Fs.rename_os(disk, off)?
+            for there in [false, true] {
+                if there { std.sys.Fs.rename_os(off, disk)? }
+                for _ in 0..3 {
+                    w.seen_ns += DISK_WELL_NS
+                    report_view(mut w, 0, true)
+                }
+            }
+            assert ReplayDesk.take_faults().filter { x => x.contains("saves again") }.is_empty()
+            note_proof(mut w, w.store.folder_number(cam(2)), true, w.seen_ns + 1)
+            for _ in 0..2 { report_view(mut w, 0, true) }
+            assert ReplayDesk.take_faults().filter { x => x.contains("saves again") }.is_empty()
+            w.seen_ns += DISK_WELL_NS
+            for _ in 0..2 { report_view(mut w, 0, true) }
+            assert ReplayDesk.take_faults().filter { x => x.contains("saves again") }.len() == 1
+        }
+    }
+}
+
+test "replay disks: a camera's disk is not told to save again while a flush hangs there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = split_live("/t")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            ReplayFeed.enter(.Running)
+            feed(mut w, 0, 12)
+            provide { BadSecondDisk } { assert ask_worker(mut w, .SaveLast { seconds: 1, name: "all", angles: [] })? is .Failed(.Unsaved { .. }) }
+            w.unsaved = true
+            w.retry_ns = 0
+            save_again(mut w, 0)
+            report_view(mut w, 0, true)
+            assert w.store.mended() == [cam(2)].to_vec()
+            // The next save flushes both disks. It begins two seconds later and does not come back.
+            w.store.hand_off(true)
+            w.store.save_library()?
+            let ids = w.store.take_jobs().map { j => j.id }
+            assert !ids.is_empty() && (ids.any { id => w.store.job_folders(id).contains(w.store.folder_number(cam(2))) })
+            let from = w.seen_ns + 2_000_000_000
+            for id in ids { w.disk.flying.push((id, from)) }
+            for _ in 0..3 {
+                w.seen_ns += DISK_WELL_NS
+                report_view(mut w, 0, true)
+            }
+            assert ReplayDesk.take_faults().filter { x => x.contains("saves again") }.is_empty()
+            let done = w.seen_ns + 1
+            for id in ids { note_flown(mut w, freemix.replay_io.DiskDone { id, steps: 1 }, done) }
+            for _ in 0..2 { report_view(mut w, 0, true) }
+            assert ReplayDesk.take_faults().filter { x => x.contains("saves again") }.is_empty()
+            w.seen_ns += DISK_WELL_NS
+            for _ in 0..2 { report_view(mut w, 0, true) }
+            assert ReplayDesk.take_faults().filter { x => x.contains("saves again") }.len() == 1
+        }
     }
 }

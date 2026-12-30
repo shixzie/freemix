@@ -4309,7 +4309,10 @@ Protocol 2.106 adds instant replay (OR-012, schema 82): the
   some seconds after a disk that only did not answer, or had too little free
   space, is well; once a picture could not be written, or the disk was too slow,
   it takes a stored picture. A disk that stops and goes on more than twice in a
-  minute keeps a word until it was well for thirty seconds.
+  minute keeps a word until it was well for thirty seconds. `clock_jumped`
+  is about no disk: the clock of the input's sender jumped, and its pictures are
+  refused until the input is reconnected or its recording is started again. It is
+  absent again with the first picture that is stored after that.
 - A shortcut key's `scope` may also name the `replay` panel, as in
   `F9@replay`; it answers only while the Replay panel has the console's focus.
 - Durability (schema 82): `project.json` gains `replay` (`sources`,
@@ -6165,6 +6168,12 @@ implementation). Each part adds its sentence here when it lands.
   or the server was too busy. The cause of the rest is not known; a faster
   camera than the show is the usual one. It is absent while the camera is off or not allowed, and when
   nothing newer was counted for 12 seconds.
+
+Protocol 2.202 adds one word:
+
+- A row of `recorded` in `replay_status` may have `stopped` `clock_jumped`
+  (OR-016). A client of 2.201 refuses a word that it does not know, so 2.201 is
+  refused.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

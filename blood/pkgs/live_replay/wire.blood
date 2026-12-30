@@ -460,7 +460,8 @@ pub fn replay_status(
     storage: Option<freemix.protocol.ReplayStorageStatus>, page: Option<freemix.protocol.ReplayPage> = .None,
 ) -> freemix.protocol.ReplayStatusMessage needs { ReplayDesk } {
     let r = status_rate(w)
-    let v = ReplayDesk.health().view
+    let h = ReplayDesk.health()
+    let v = h.view
     let library = if page is .Some(p) { ReplayDesk.page(.Events { page: p.clone(), fps_num: r.num, fps_den: r.den }) } else { ReplayDesk.library() }
     let settings = w.settings.clone()
     settings.storage_root = .None
@@ -472,7 +473,8 @@ pub fn replay_status(
         recorded.push(freemix.protocol.ReplaySourceStatus {
             input, segments: std.num.min<u64>(info.segments, 4_294_967_295).to_u32(), bytes: info.bytes
             first_frame: frame_option(r, info.first_ns), last_frame: frame_option(r, info.last_ns)
-            stopped: stop_word(info.stopped)
+            // No picture reaches its disk then, however that is.
+            stopped: if (h.cameras.any { c => c.camera == info.camera && c.clock_jumped }) { .Some(.ClockJumped) } else { stop_word(info.stopped) }
         })
     }
 

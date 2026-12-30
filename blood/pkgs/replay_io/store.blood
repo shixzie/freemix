@@ -452,7 +452,7 @@ priv fn save_here(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError
         let folder = media.again_folders[i]
         if (try run_step(check_step(s, folder))).is_err() || (try run_step(media.again[i])).is_err() { refused.push(folder) }
     }
-    for folder in media.again_folders { if !refused.contains(folder) { s.roots[folder].failing = false } }
+    for folder in media.again_folders { if !refused.contains(folder) { saves_again(mut s, folder) } }
 }
 
 priv fn save_document(s: ReplayStore, library: freemix.replay.LibraryLog) needs { std.sys.Fs } fails { ReplayIoError } {
