@@ -167,9 +167,9 @@ class Browser:
         self.begin(name, ["--host-resolver-rules=" + ("MAP 127.0.0.1:%d %s:%d, MAP * ~NOTFOUND" % (relay.port, relay.address, relay.port) if relay
                                                       else "MAP mixer.local 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")], trust)
 
-    def begin(self, name, words, trust):
+    def begin(self, name, words, trust, base=chromium_start.BASE):
         """Starts it with `words` and the root `trust`, if any, and speaks to it."""
-        self.child, self.profile = chromium_start.start(WORK, name, words, trust)
+        self.child, self.profile = chromium_start.start(WORK, name, words, trust, base)
         ports = os.path.join(self.profile, "DevToolsActivePort")
         wait("Chromium starts", 40, lambda: os.path.exists(ports) and open(ports).read().count("\n") >= 1)
         port = open(ports).read().split()[0]

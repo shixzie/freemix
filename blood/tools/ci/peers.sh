@@ -15,7 +15,7 @@ fail() { echo "FAIL $1"; exit 1; }
 need() { for tool in "$@"; do command -v "$tool" >/dev/null || fail "$PEER needs $tool"; done; }
 . tools/e2e/present.sh
 case "$FM_PEERS" in /*) ;; *) fail "FM_PEERS must begin with /" ;; esac
-RECIPES="pptx otio mcp node-vmix companion assemblyscript wasm-spec ltc-tools mtc-tools guest-kernel old-kernel omt root-forky root-noble"
+RECIPES="pptx otio mcp node-vmix companion assemblyscript isf-js wasm-spec ltc-tools mtc-tools guest-kernel old-kernel omt root-forky root-noble"
 TAB=$(printf '\t')
 [ $# -gt 0 ] || { echo "$RECIPES" $(sed '/^#/d' tools/ci/peers.tsv | cut -f1 | sort -u) | tr ' ' '\n' | sort -u | tr '\n' ' '; echo; exit 0; }
 umask 022 # some of it is read by servers that run as nobody
@@ -104,6 +104,16 @@ assemblyscript() {
     version=$(sed -n 's/^ASSEMBLYSCRIPT=//p' tools/e2e/wasm_tools.sh)
     fresh "assemblyscript-$version"; npm_into "$FM_PEERS/assemblyscript-$version" 19b1458c0a4a2c69ff3ab3a0be41b3522efc4d0650ab0e7136f8225bef21a12d "assemblyscript@$version"
 }
+isf_js() { # the renderer of ISF's authors, for isf_reference.sh
+    need curl tar; lock=tools/e2e/isf_renderer.lock; of() { sed -n "s/^$1 //p" $lock; }
+    version=$(of version); name=interactive-shader-format; [ "$version" != - ] || fail "nobody has pinned a version in $lock yet"
+    fresh isf-js; at="$FM_PEERS/isf-js"
+    quietly curl -fsSL -m 120 "https://registry.npmjs.org/$name/-/$name-$version.tgz" -o "$WORK/isf.tgz"
+    echo "$(of archive-sha256)  $WORK/isf.tgz" | sha256sum --quiet -c - || fail "the archive is not the one of $lock"
+    tar -xzOf "$WORK/isf.tgz" "$(of build)" >"$WORK/isf.js" || fail "$PEER: no $(of build) in the archive"
+    echo "$(of build-sha256)  $WORK/isf.js" | sha256sum --quiet -c - || fail "the build is not the one of $lock"
+    mv "$WORK/isf.js" "$at/build.js"
+}
 wasm_spec() { # the official test suite of WebAssembly, at the tags that wasm_spec.py names
     fresh wasm-spec
     python3 -B - "$FM_PEERS/wasm-spec" <<'P' || fail "wasm-spec"
@@ -179,6 +189,7 @@ for PEER in "$@"; do
         pptx | otio | mcp | companion) "$PEER" ;;
         node-vmix) node_vmix ;;
         assemblyscript*) assemblyscript ;;
+        isf-js) isf_js ;;
         wasm-spec) wasm_spec ;;
         ltc-tools) ltc_tools ;;
         mtc-tools) mtc_tools ;;

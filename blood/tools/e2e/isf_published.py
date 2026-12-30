@@ -5,7 +5,7 @@ isf_published.py set HOST PROBE WORK DIR    every .fs file directly in DIR. PROB
 
 DIR is not trusted. Its files are copied into a new directory below WORK and read by the confined helper only.
 """
-import json, os, re, shutil, stat, struct, subprocess, sys, tempfile, zlib
+import hashlib, json, os, re, shutil, stat, struct, subprocess, sys, tempfile, zlib
 
 WIDTH, HEIGHT = 64, 32
 # A scan takes 60 seconds at most, with a new process for each file.
@@ -243,10 +243,20 @@ def regular(path):
     return stat.S_ISREG(os.lstat(path).st_mode)
 
 
+def digest(source):
+    """One number for the shaders and pictures of a set, so that two scripts can say that they read the same bytes."""
+    whole = hashlib.sha256()
+    for name in sorted(n for n in os.listdir(source) if regular(os.path.join(source, n))):
+        with open(os.path.join(source, name), "rb") as file:
+            whole.update(hashlib.sha256(name.encode()).digest() + hashlib.sha256(file.read()).digest())
+    return whole.hexdigest()
+
+
 def published(host, probe, work, source):
     names = sorted(n for n in os.listdir(source) if n.endswith(".fs") and regular(os.path.join(source, n)))
     if not names:
         sys.exit(f"FAIL there is no .fs file in {source}")
+    print("the set:", len(names), "shaders, sha256", digest(source))
     rows, places = [], {}
     for start in range(0, len(names), FILES_PER_SCAN):
         folder = os.path.join(work, f"part{start // FILES_PER_SCAN}")
@@ -311,4 +321,5 @@ def main():
     sys.exit(1 if faults else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
