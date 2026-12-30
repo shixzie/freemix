@@ -1,0 +1,14 @@
+namespace freemix_studio_main
+
+test "inputs board: a slideshow tells its page, from a sample and from the console's status, in both languages" {
+    let at = freemix.protocol.InputPage { page: 2, count: 12 }
+    let view = input_check_view()
+    assert !input_state_text(view, view.catalogue[0]).contains("Page")
+    view.catalogue[0].lifecycle.page = .Some(at)
+    assert input_state_text(view, view.catalogue[0]).contains("Page 3 of 12")
+    assert input_state_text(view, view.catalogue[0], .Es).contains("Página 3 de 12")
+    let status = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    status.inputs[0].page = .Some(at)
+    let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
+    assert model.inputs[0].lifecycle.page == .Some(at) && model.inputs[1].lifecycle.page.is_none()
+}

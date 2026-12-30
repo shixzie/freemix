@@ -117,6 +117,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
 priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, status: MediaStatus) {
     if !status.native && status.inputs.is_empty() { return }
     for row in mut snapshot.inputs {
+        row.lifecycle.page = .None
         row.lifecycle.offline = .None
         row.lifecycle.preparing = false
         row.lifecycle.without_sound = .None
@@ -129,6 +130,7 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
         row.lifecycle.camera = .None
         row.lifecycle.cover_shown = .None
         if row.lifecycle.closed { continue }
+        row.lifecycle.page = input_page(status.inputs, row.input.value)
         row.lifecycle.set_hdr(input_hdr(status.inputs, row.input.value))
         row.lifecycle.camera = input_camera(status.inputs, row.input.value)
         if input_cover_shown(status.inputs, row.input.value) { row.lifecycle.cover_shown = .Some(true) }

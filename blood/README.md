@@ -817,7 +817,7 @@ MCP client entry (the token comes from the client's environment, never from a to
   `page_next 5`, `page_previous 5`, `page_first 5`, `page_last 5` and `page_goto 5, 2` turn a slideshow. Pages count
   from 0 and a turn past either end stays there. Accepted means ordered: the page turns with the next picture, or once
   the slideshow has loaded. After 300 frames, or if the input is closed or removed, the order is dropped: the daemon's log
-  and the presenter page say so. A restart does not turn a page again. An input that is no slideshow stops the run, also after `try`. A cue has a `page` step.
+  and the presenter page say so. Every client hears of a turned page at once (`input list`: `page=3/12`). A restart does not turn a page again. An input that is no slideshow stops the run, also after `try`. A cue has a `page` step.
   Cues and shortcuts can also select Preview, take an overlay off and fade to black or back. In a shortcut that is
   `freemix-cli remote HOST:PORT shortcut add 1 Dark do preview:4 overlay-off:2 to-black:25` (`from-black:25` comes back).
   Overlays that a cue, shortcut, trigger or script puts on or takes off use the transition of their channel.

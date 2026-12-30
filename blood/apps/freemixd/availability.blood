@@ -121,6 +121,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         if input_cover_shown(status.inputs, row.id.value) { covered.push(freemix.protocol.WireInputId { value: row.id.value }) }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
+        pages: input_pages(show, status.inputs),
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
         silent: move silent,
         without_sound: move soundless,

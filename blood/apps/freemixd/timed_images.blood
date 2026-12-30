@@ -32,6 +32,7 @@ pub struct TimedImages {
     thumbs: PageThumbs = PageThumbs {}
     /// Page turns that the show ordered.
     turner: PageTurner = PageTurner {}
+    told: PagesTold = PagesTold {}
 }
 
 priv fn is_timed_image(kind: freemix.model.InputKind) -> bool {
@@ -235,6 +236,7 @@ priv fn note_timed_status(mut item: TimedImage, present: bool) {
     if now.last_fault is .Some(fault) { status.fault = .Some(std.text.show(fault)) }
     status.generation = now.generation
     status.clip = now.slide
+    status.page = if status.kind == "slideshow" { freemix.protocol.InputPage.of(now.slide, now.slides) } else { .None }
     status.position_ms = now.position_ms
     status.duration_ms = now.duration_ms
     status.buffered = now.held_pictures

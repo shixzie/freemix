@@ -1,0 +1,69 @@
+namespace freemixd_main
+
+// Who follows the pages of a slideshow hears of a turn at once, not with the next second's report.
+
+/// The least time between two reports that a turned page causes. A show that changes with every picture would send a
+/// whole report for each of them otherwise.
+priv const PAGE_REPORT_MS: u64 = 100
+
+/// What the clients were told last.
+@derive(Eq, Show)
+pub struct PagesTold {
+    rows: Vec<freemix.protocol.InputPageStatus> = []
+    /// Of the show, when it was told. A client takes no second report of one frame.
+    frame: u64 = 0
+    /// The rows were new. They are told once more: a client passes over a report whose revision it does not have yet,
+    /// and none is made for one that is still reading the last.
+    again: bool = false
+}
+
+priv fn input_page(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputPage> {
+    for f in feeds { if f.input == id && f.state != "closed" && f.page.is_some() { return f.page } }
+    .None
+}
+
+priv fn input_pages(show: freemix.engine.ShowState, feeds: [FeedStatus]) -> Vec<freemix.protocol.InputPageStatus> {
+    let out: Vec<freemix.protocol.InputPageStatus> = []
+    for row in show.inputs {
+        if row.lifecycle.closed { continue }
+        if input_page(feeds, row.id.value) is .Some(at) { out.push(freemix.protocol.InputPageStatus { input: freemix.protocol.WireInputId { value: row.id.value }, at }) }
+    }
+    out
+}
+
+/// Whether a page stands on another place than the clients know, and they can be told on this frame.
+priv fn page_news(timed: TimedImages) -> bool {
+    let .Some(now) = timed.last_frame else { return false }
+    if now == timed.told.frame { return false }
+    if timed.told.again { return true }
+    for item in timed.inputs {
+        let .Some(at) = item.status.page else { continue }
+        let row = freemix.protocol.InputPageStatus { input: freemix.protocol.WireInputId { value: item.status.input }, at }
+        if !timed.told.rows.contains(row) { return true }
+    }
+    false
+}
+
+priv fn note_pages(mut timed: TimedImages, sample: Option<freemix.protocol.ServerMessage>) {
+    let .Some(.InputAvailability(said)) = sample else {
+        timed.told = PagesTold {}
+        return
+    }
+    // A second report of one frame, which the clients drop, is no repetition.
+    let again = said.pages != timed.told.rows || (timed.told.again && said.frame == timed.told.frame)
+    timed.told = PagesTold { again, rows: said.pages.clone(), frame: said.frame }
+}
+
+/// The state of the inputs, and what it says of the pages is told from now on.
+priv fn told_availability(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>) -> Option<freemix.protocol.ServerMessage> {
+    let sample = availability_with_rolls(core, media)
+    media.with { mut live => note_pages(mut live.images, sample) }
+    sample
+}
+
+/// A report between two of the regular ones, or None without news.
+priv fn page_sample(mut next: u64, now_ms: u64) -> Option<freemix.protocol.ServerMessage> needs { DaemonMaintenance } {
+    if now_ms < next || !DaemonMaintenance.page_news() { return .None }
+    next = now_ms.saturating_add(PAGE_REPORT_MS)
+    DaemonMaintenance.availability_sample()
+}

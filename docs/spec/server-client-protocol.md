@@ -2786,6 +2786,16 @@ generic paged-input step.
   the folder listing changes. `page` lies inside `count` (both 0 while the
   slideshow has no slides); `listing` is the folder listing generation;
   `label` is the slide's caption or file name, at most 256 bytes.
+- Everybody who is connected hears which page a slideshow shows, without asking.
+  `InputAvailability.pages` lists each open slideshow whose pages are known once,
+  as `{ input, at: { page, count } }`, and the snapshot has the same as `page` in
+  the input's `lifecycle`. `page` counts from 0 and is below `count`, which is at
+  most 65536; during a transition it is the page that comes. Besides the regular
+  sample of each second a turned page causes one with the next picture of the
+  show, whoever or whatever turned it, but no more than one in 100 ms, and that
+  one is repeated once. An absent list means that no pages are known. The field
+  comes from the media side alone and is refused in a change of an input. A
+  virtual input of a slideshow has none: read its source's.
 - `slideshow_slides_request` with `request_id`, `input`, `offset`, and
   `limit` (1 to 64) asks for a window of a slideshow's listing; the answer
   `slideshow_slides` carries `request_id`, `input`, `generation`, `offset`,

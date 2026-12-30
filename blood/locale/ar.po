@@ -38573,6 +38573,14 @@ msgctxt "studio.ffcbe11ce4a9"
 msgid "Page {value2} of {value3}"
 msgstr "الصفحة {value2} من {value3}"
 
+msgctxt "web.e80db00f5ef1"
+msgid "Page {page} of {count}"
+msgstr "الصفحة {page} من {count}"
+
+msgctxt "studio.e80db00f5ef1"
+msgid "Page {page} of {count}"
+msgstr "الصفحة {page} من {count}"
+
 msgctxt "studio.221a7b520896"
 msgid "Shortcut {id}"
 msgstr "الاختصار {id}"

@@ -1,0 +1,59 @@
+namespace freemix.protocol
+
+test "input page: a sample tells the page of a slideshow, the next one without it takes it back, and old lines stay as they were" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    assert !encode_server_line(.InputAvailability(sample.clone()))?.contains("pages")
+    let at = InputPage { page: 2, count: 12 }
+    sample.pages = [InputPageStatus { input: id1(), at }]
+    let line = encode_server_line(.InputAvailability(sample.clone()))?
+    assert decode_server_line(line)? == .InputAvailability(sample.clone())
+    assert sample.matches(9, 99, [id1(), id2()]) && !sample.matches(9, 99, [id2()])
+
+    let state = InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    let other = state.clone()
+    sample.apply_row(id1(), mut state)
+    sample.apply_row(id2(), mut other)
+    assert state.page == .Some(at) && other.page.is_none() && at.number() == 3
+    let empty = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 101, issues: [] }
+    empty.apply_row(id1(), mut state)
+    assert state.page.is_none()
+    state.closed = true
+    sample.apply_row(id1(), mut state)
+    assert state.page.is_none()
+}
+
+test "input page: a page past the end, a double and an input without a number are refused, and too many pages are not told" {
+    let row = InputPageStatus { input: id1(), at: InputPage { page: 0, count: 1 } }
+    let good = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [], pages: [row] }
+    good.validate()?
+    // A slideshow that is being prepared again may still have its page.
+    let again = InputAvailabilityMessage { issues: [InputIssue { input: id1(), reason: .None }], ..good.clone() }
+    again.validate()?
+    let cases: Vec<Vec<InputPageStatus>> = [
+        [row, row], [InputPageStatus { input: WireInputId { value: 0 }, at: row.at }],
+        [InputPageStatus { input: id1(), at: InputPage { page: 1, count: 1 } }],
+        [InputPageStatus { input: id1(), at: InputPage { page: 0, count: 0 } }],
+        [InputPageStatus { input: id1(), at: InputPage { page: 0, count: MAX_INPUT_PAGES + 1 } }],
+    ]
+    for pages in cases {
+        let bad = InputAvailabilityMessage { pages: pages.clone(), ..good.clone() }
+        assert (try bad.validate()).is_err()
+    }
+    assert InputPage.of(2, 3) == .Some(InputPage { page: 2, count: 3 }) && InputPage.of(65_535, 65_536).is_some()
+    assert InputPage.of(0, 0).is_none() && InputPage.of(3, 3).is_none() && InputPage.of(0, 65_537).is_none()
+}
+
+test "input page: only the media side says it, an edit keeps it and a new source loses it" {
+    let shown = catalogue_row(3)
+    shown.row.lifecycle.page = .Some(InputPage { page: 1, count: 4 })
+    validate_catalogue([shown.row.clone()], [])?
+    assert (try InputChange.Added { rows: [shown.clone()], refused: [] }.validate()).is_err()
+    let rows: Vec<InputStatus> = [shown.row.clone()]
+    let groups: Vec<InputCategoryStatus> = []
+    InputChange.Updated { row: catalogue_row(3), replaced: false }.apply(mut rows, mut groups)?
+    assert rows[0].lifecycle.page == .Some(InputPage { page: 1, count: 4 })
+    InputChange.Updated { row: catalogue_row(3), replaced: true }.apply(mut rows, mut groups)?
+    assert rows[0].lifecycle.page.is_none()
+    shown.row.lifecycle.closed = true
+    assert (try validate_catalogue([shown.row], [])).is_err()
+}

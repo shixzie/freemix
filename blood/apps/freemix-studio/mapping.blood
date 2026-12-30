@@ -348,6 +348,7 @@ pub fn studio_apply_api_status(
                 paused: view.paused,
                 closed: view.closed,
                 offline: view.offline.clone(),
+                page: view.page,
                 preparing: view.preparing,
                 silent: view.silent,
                 without_sound: view.without_sound,

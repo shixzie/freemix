@@ -152,6 +152,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     if s.cover_shown == .Some(true) { parts.push(input_cover_text().pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
     if !freeze.is_empty() { parts.push(freeze) }
+    if s.page is .Some(at) { parts.push(input_page_text(at).pick(lang)) }
     let late = input_delay_of(view, row.input.value)
     if late > 0 { parts.push(freemix.ui.guide_text("${late} frames late", "${late} fotogramas de retardo").pick(lang)) }
     if view.locked_inputs.contains(row.input.value) { parts.push(freemix.ui.guide_text("Locked", "Bloqueada").pick(lang)) }

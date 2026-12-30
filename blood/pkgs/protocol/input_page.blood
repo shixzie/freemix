@@ -1,0 +1,43 @@
+namespace freemix.protocol
+
+// The page that a slideshow shows, for everybody who follows it: a prompter, a second operator, an agent.
+
+/// As many as a folder of pictures can have in a show.
+pub const MAX_INPUT_PAGES: u32 = 65_536
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputPage {
+    /// Counted from 0, as in `page_navigate`. During a transition it is the page that comes.
+    pub page: u32
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputPageStatus {
+    pub input: WireInputId
+    pub at: InputPage
+}
+
+/// None for a show without pages, or with more than can be told.
+pub fn InputPage.of(page: u64, count: u64) -> Option<InputPage> {
+    if page >= count || count > MAX_INPUT_PAGES.to_u64() { return .None }
+    .Some(InputPage { page: page.to_u32(), count: count.to_u32() })
+}
+
+/// As people count.
+pub fn InputPage.number(at: InputPage) -> u32 { at.page + 1 }
+
+priv fn page_of(rows: [InputPageStatus], id: WireInputId) -> Option<InputPage> {
+    for row in rows { if row.input == id { return .Some(row.at) } }
+    .None
+}
+
+priv fn page_valid(at: InputPage) -> bool { at.page < at.count && at.count <= MAX_INPUT_PAGES }
+
+priv fn validate_pages(rows: [InputPageStatus]) fails { WireError } {
+    if rows.len() > MAX_LIST_ITEMS { fail catalogue_error("pages") }
+    for i in 0..rows.len() {
+        if rows[i].input.value == 0 || !page_valid(rows[i].at) { fail catalogue_error("pages") }
+        for j in 0..i { if rows[j].input == rows[i].input { fail catalogue_error("pages") } }
+    }
+}
