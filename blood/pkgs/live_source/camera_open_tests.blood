@@ -135,3 +135,22 @@ test "camera open: a camera that lists ranges in a format without a name is open
         Sources.close(id)?
     } }
 }
+
+test "camera open: a camera that comes back with another list is chosen from anew, and the log says that the list is another" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = webcam_open()?
+        wide_later(1)
+        assert webcam_asked() == "mjpeg" && Sources.note(id) is .Some(first) && !first.contains("before")
+        // In another socket it has its raw pictures only. The second time that is no news.
+        for news in [true, false] {
+            webcam_picture()
+            camera_unplug()
+            wide_later(1000)
+            let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video0")]))
+            let _ = camera_answer(camera_report(DESK_CAM, "Webcam"))
+            assert webcam_asked() == "yuyv422"
+            assert Sources.note(id) is .Some(line) && line.contains("; opens at 640x480 at 25 in yuyv422") && line.ends_with("; the camera lists other modes than before") == news
+        }
+        Sources.close(id)?
+    } }
+}

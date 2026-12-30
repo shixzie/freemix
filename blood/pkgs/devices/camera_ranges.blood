@@ -28,6 +28,21 @@ priv fn step_to(least: u64, most: u64, step: u64, wanted: u64) -> u64 {
     if above <= most && above - top < top - below { above } else { below }
 }
 
+/// The nearest to `target` in width that has its shape. Each side of `nearest` keeps to its own end of the range, so
+/// 3840x2160 becomes 3280x2160 in a range that ends at 3280x2464, and here 3280x1844. None: no such size, or it is the
+/// nearest one anyway.
+priv fn ModeRange.shaped(r: ModeRange, target: VideoMode) -> Option<VideoMode> {
+    if target.width == 0 || target.height == 0 { return .None }
+    let least = std.num.max<u64>(r.width, (r.height * target.width + target.height - 1) / target.height)
+    let most = std.num.min<u64>(r.most_width, r.most_height * target.width / target.height)
+    if least > most { return .None }
+    let near = r.nearest(target)
+    let width = step_to(r.width, most, r.step_width, std.num.max<u64>(target.width, least))
+    let height = step_to(r.height, r.most_height, r.step_height, (width * target.height + target.width / 2) / target.width)
+    let out = VideoMode { width, height, fps: near.fps, pixels: near.pixels }
+    if out == near || !same_shape(out, target) { .None } else { .Some(out) }
+}
+
 /// The mode in a range that is nearest to `target`. A rate that the camera does not say is taken for the asked one:
 /// the driver then gives what it can.
 priv fn ModeRange.nearest(r: ModeRange, target: VideoMode) -> VideoMode {
@@ -44,7 +59,7 @@ priv fn ModeRange.holds(r: ModeRange, width: u64, height: u64) -> bool {
     step_to(r.width, r.most_width, r.step_width, width) == width && step_to(r.height, r.most_height, r.step_height, height) == height
 }
 
-/// What there is to choose from for `target`: the listed modes, and the nearest one of each range.
+/// What there is to choose from for `target`: the listed modes, and of each range the nearest and the nearest of the shape.
 ///
 /// A range without rates comes last, since nobody knows what it gives: only when nothing else is listed, or when it
 /// alone has the wished format.
@@ -54,6 +69,7 @@ priv fn camera_offers(device: Device, target: VideoMode) -> Vec<VideoMode> {
     for r in device.ranges {
         let near = r.nearest(target)
         if r.fastest == 0 { silent.push(near) } else if !out.contains(near) { out.push(near) }
+        if r.shaped(target) is .Some(shaped) { if r.fastest == 0 { silent.push(shaped) } else if !out.contains(shaped) { out.push(shaped) } }
     }
     if out.is_empty() { return silent }
     if target.pixels != .Other && !(out.any { m => camera_mode_usable(m) && camera_meets(m.pixels, target.pixels) }) {
@@ -65,7 +81,11 @@ priv fn camera_offers(device: Device, target: VideoMode) -> Vec<VideoMode> {
 /// The mode that a camera is asked for. None: it is opened as it is. `plain` is the way out when nothing came in the
 /// chosen format, so it asks for nothing that only a range promised.
 priv fn camera_choice(device: Device, target: VideoMode, plain: bool) -> Option<VideoMode> {
-    closest(if plain { device.modes.clone() } else { camera_offers(device, target) }, target, plain)
+    closest(camera_pool(device, target, plain), target, plain)
+}
+
+priv fn camera_pool(device: Device, target: VideoMode, plain: bool) -> Vec<VideoMode> {
+    if plain { device.modes.clone() } else { camera_offers(device, target) }
 }
 
 /// WIDTHxHEIGHT, or the two steps with `/` between them.

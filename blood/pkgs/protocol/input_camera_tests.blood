@@ -27,7 +27,7 @@ test "input camera: a report names each camera once, and one without any is what
     message.cameras = [InputCameraStatus { input: id1(), camera: camera_seen() }, InputCameraStatus { input: id2(), camera: quiet.clone() }]
     let line = encode_server_line(.InputAvailability(message.clone()))?
     assert line.contains("\"cameras\":[{\"input\":1,\"camera\":{\"opened\":{\"width\":1280,") && decode_server_line(line)? == .InputAvailability(message.clone())
-    assert !std.json.encode(quiet).contains("saved")
+    assert !std.json.encode(quiet).contains("saved") && !line.contains("nearer")
     // A packing that a later daemon knows does not cost the whole report.
     assert (try decode_server_line(std.text.replace(line, "mjpeg", "p010"))).is_ok()
     assert (try decode_server_line(std.text.replace(line, "mjpeg", "<b>"))).is_err()
@@ -37,6 +37,20 @@ test "input camera: a report names each camera once, and one without any is what
     message.cameras[1].input = id2()
     message.cameras[1].camera.opened.width = 0
     assert (try message.validate()).is_err()
+}
+
+test "input camera: a nearer size stands beside the saved mode only, and its reason beside the size" {
+    let camera = camera_seen()
+    camera.nearer = .Some(WireCameraMode { width: 1280, height: 960, rate_num: 30, rate_den: 1, format: "mjpeg" })
+    assert camera.valid() && !std.json.encode(camera).contains("nearer_slow")
+    camera.nearer_slow = true
+    assert camera.valid() && std.json.decode<InputCamera>(std.json.encode(camera))? == camera
+    let alone = camera.clone()
+    alone.saved = .None
+    assert !alone.valid()
+    let reason = camera_seen()
+    reason.nearer_slow = true
+    assert !reason.valid()
 }
 
 test "input camera: an open input alone carries it, a command never, and the next report takes it away" {

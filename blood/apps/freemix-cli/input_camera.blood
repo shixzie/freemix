@@ -8,6 +8,8 @@ priv fn camera_sentences(inputs: [freemix.protocol.InputStatus]) -> str {
         let .Some(saved) = camera.saved.clone() else { continue }
         let id = row.input.value
         out.push("Input ${id}: the camera opened in ${camera.opened.text()}, not in the saved ${saved.text()}.\n")
+        let .Some(nearer) = camera.nearer.clone() else { continue }
+        out.push("Input ${id}: ${nearer.width}x${nearer.height} is nearer to the saved size, but ${if camera.nearer_slow { "gives only ${nearer.rate_text()} pictures a second" } else { "has another shape" }}.\n")
     }
     out
 }

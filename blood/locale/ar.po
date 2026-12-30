@@ -11813,6 +11813,14 @@ msgctxt "cli.3d71d94408c0"
 msgid "Input {id}: whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop."
 msgstr "المدخل {id}: يظهر أيضًا ما يغطي هذه النافذة. أبقِها مكشوفة، أو شغّل مدير تركيب على سطح المكتب هذا."
 
+msgctxt "cli.ac89811e70cc"
+msgid "Input {id}: {nearer} is nearer to the saved size, but has another shape."
+msgstr "المدخل {id}: الحجم {nearer} أقرب إلى الحجم المحفوظ، لكن نسبة أبعاده مختلفة."
+
+msgctxt "cli.a261d8653c85"
+msgid "Input {id}: {nearer} is nearer to the saved size, but gives only {rate} pictures a second."
+msgstr "المدخل {id}: الحجم {nearer} أقرب إلى الحجم المحفوظ، لكن عدد صوره في الثانية {rate} فقط."
+
 msgctxt "cli.9bb205e469a1"
 msgid "expected 48 kHz stereo audio"
 msgstr "يلزم صوت ستيريو بتردد 48 كيلوهرتز"

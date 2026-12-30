@@ -17,6 +17,8 @@ priv struct CameraWay {
     /// The running child was asked for something that the plain way leaves out: a format, or a size and rate that only
     /// a range promised.
     asked: bool = false
+    /// It came back with other modes than it had: another cable, or a socket that is slower.
+    relisted: bool = false
     /// What the running child says that it got.
     opened: Option<CameraOpened> = .None
 }
@@ -84,7 +86,7 @@ priv fn note_camera(mut s: Source) {
     s.camera.opened = .None
     s.camera.mode = if taken is .Some(m) && m.pixels != .Other { .Some(m) } else { .None }
     let line = freemix.devices.camera_account(d, mode, s.camera.plain)
-    tell(mut s, line)
+    tell(mut s, "${line}${if s.camera.relisted { "; the camera lists other modes than before" } else { "" }}")
 }
 
 /// The port at the end of an address without a query.

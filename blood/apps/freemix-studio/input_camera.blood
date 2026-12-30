@@ -1,6 +1,13 @@
 namespace freemix_studio_main
 
 /// A camera that gives another mode than the saved one, in the words of its row.
-priv fn input_camera_text(opened: freemix.protocol.WireCameraMode, saved: freemix.protocol.WireCameraMode) -> freemix.ui.GuideText {
-    freemix.ui.guide_text("Camera opened in ${opened.text()}, not in the saved ${saved.text()}", "La cámara se abrió en ${opened.text()}, no en el modo guardado ${saved.text()}")
+priv fn input_camera_text(camera: freemix.protocol.InputCamera, saved: freemix.protocol.WireCameraMode) -> freemix.ui.GuideText {
+    let why = freemix.ui.guide_text("", "")
+    if camera.nearer is .Some(nearer) {
+        let size = "${nearer.width}x${nearer.height}"
+        why = if camera.nearer_slow { freemix.ui.guide_text("; ${size} is nearer in size, but gives only ${nearer.rate_text()} pictures a second", "; ${size} se acerca más en tamaño, pero solo da ${nearer.rate_text()} imágenes por segundo") }
+            else { freemix.ui.guide_text("; ${size} is nearer in size, but has another shape", "; ${size} se acerca más en tamaño, pero tiene otra proporción") }
+    }
+    freemix.ui.guide_text("Camera opened in ${camera.opened.text()}, not in the saved ${saved.text()}${why.pick(.En)}",
+        "La cámara se abrió en ${camera.opened.text()}, no en el modo guardado ${saved.text()}${why.pick(.Es)}")
 }

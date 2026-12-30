@@ -6089,6 +6089,9 @@ implementation). Each part adds its sentence here when it lands.
   where the camera gives another. A rate of 0/1 is one that the driver does not
   say (FFmpeg's guess is not taken for it); no `format` under `saved` is one that
   nobody chose. A reader takes any `format` of up to 16 small letters and digits.
+  Beside `saved` there may be `nearer`, a mode of the camera that is nearer in
+  size and was passed over for its shape, or with `nearer_slow: true` for its
+  rate.
   `InputAvailability.cameras` lists these inputs, each once, as
   `{ input, camera }`. No command carries it.
 - A window input on X11 carries `cover_shown: true` in its `lifecycle` while it
