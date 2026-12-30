@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     members: ["pkgs/*", "apps/*", "vendor/psychoscript"]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
