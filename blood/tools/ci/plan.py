@@ -109,7 +109,8 @@ def change(tree, files, conf):
     reached = dependents(found, changed)
     members = sorted(found[n][0] for n in reached)
     steps = [dict(name="check", kind="check", argv=["blood", "check"], limit=900, weight=WEIGHT["check"], stop=True)]
-    entries = {r[0]: r[1] for r in table(inside(tree, os.path.join(tree, "tools/package/programs.tsv")), 2)}
+    listed = table(inside(tree, os.path.join(tree, "tools/package/programs.tsv")), 3)
+    entries, released = {r[0]: r[1] for r in listed}, {r[0] for r in listed if r[2] == "yes"}
     rows = {r[0]: r for r in table(inside(tree, os.path.join(tree, "tools/e2e/MANIFEST.tsv")), 7)}
     scripts = [s for s in conf["smoke"]]
     edited = set()
@@ -140,8 +141,14 @@ def change(tree, files, conf):
         if program == "freemixd":
             continue
         steps.append(dict(name="build " + program, kind="build", argv=["blood", "build", "--dev", entries[program], "-o", "$FM_BIN/" + program], limit=1500, program=program, weight=WEIGHT["build"], after=["check"]))
+    judged = [p for p in built if p in released]
+    if judged:
+        if conf["promise"] not in rows:
+            raise Wrong("%s is not in MANIFEST.tsv" % conf["promise"])
+        steps.append(script_step(rows[conf["promise"]][:1] + [",".join(judged)] + rows[conf["promise"]][2:]))
     for script in chosen:
-        steps.append(script_step(rows[script]))
+        if script != conf["promise"]:
+            steps.append(script_step(rows[script]))
     if members:
         steps.append(dict(name="tests", kind="test", argv=["blood", "test"], members=members, limit=3600, weight=WEIGHT["whole" if len(members) > 60 else "suites" if SUITES & set(members) else "test"], after=["check"]))
     steps.append(dict(name="quality", kind="script", argv=["sh", "tools/e2e/quality.sh"], limit=2400, again=False, needs_programs=[], weight=WEIGHT["quality"], db="quality", compare=True))

@@ -1,7 +1,7 @@
 """Runs the steps of one run on a build machine, each attempt in a container of its own.   python3 onhost.py RUN_DIR
 
 RUN_DIR holds run.json and the tools of the run's own tree. Results are appended to RUN_DIR/results.jsonl, one line for each attempt; the last
-line says "end". The programs and the compiler's database of a workspace stay in the volume fm-ws between runs."""
+line says "end". The compiler's database of a workspace stays in the volume fm-ws between runs, and so do its programs, except those of a change."""
 import fcntl
 import hashlib
 import json
@@ -12,8 +12,10 @@ import sys
 import threading
 import time
 
+# A machine is used again: no program that an earlier change built may stand in for one that this change does not build. Other slots keep theirs.
 SETUP = r"""set -e
-cd /root/ws; mkdir -p "$S/bin" "$S/blood"; rm -rf "$S/fresh"; mkdir "$S/fresh"
+cd /root/ws; [ "$S" != change ] || rm -rf "$S/bin"
+mkdir -p "$S/bin" "$S/blood"; rm -rf "$S/fresh"; mkdir "$S/fresh"
 [ "$(gzip -dc /run-dir/tree.tgz | sha256sum | cut -d' ' -f1)" = "$TREE" ] || { echo "the tree arrived damaged"; exit 90; }
 tar xzf /run-dir/tree.tgz --no-same-owner -C "$S/fresh"
 rsync -a --delete --checksum --exclude .blood "$S/fresh/blood/" "$S/blood/"; rm -rf "$S/fresh"

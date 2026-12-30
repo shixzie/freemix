@@ -51,6 +51,23 @@ class Selection(unittest.TestCase):
     def test_a_document_of_ci_does_not_select_everything(self):
         self.assertEqual(self.names("tools/ci/README.md")[0], ["check", "quality"])
 
+    def test_what_is_built_for_a_release_is_asked_for_its_glibc(self):
+        steps = {s["name"]: s for s in plan.change(TREE, ["pkgs/types/types.blood"], plan.pipeline("change"))[0]}
+        order, asked = list(steps), steps["glibc_promise.sh"]
+        self.assertLessEqual({"freemixd", "freemix-cli"}, set(asked["needs_programs"]))
+        for program in asked["needs_programs"]:
+            build = "freemixd, mem_daemon.sh" if program == "freemixd" else "build " + program
+            self.assertIn(build, asked["after"])
+            self.assertLess(order.index(build), order.index("glibc_promise.sh"))
+        self.assertLess(order.index("glibc_promise.sh"), order.index("daemon_smoke.sh"))
+        with open(os.path.join(TREE, "tools/package/programs.tsv"), encoding="utf-8") as file:
+            released = {line.split("\t")[0] for line in file if line.split("\t")[2:3] == ["yes"]}
+        self.assertLessEqual(set(asked["needs_programs"]), released)
+
+    def test_the_glibc_script_runs_once_when_it_changes(self):
+        names = self.names("tools/e2e/glibc_promise.sh")[0]
+        self.assertEqual([n for n in names if n in ("build freemix-cli", "glibc_promise.sh")], ["build freemix-cli", "glibc_promise.sh"])
+
     def test_heavy_steps_get_a_large_machine(self):
         self.assertEqual(plan.size(plan.change(TREE, [], plan.pipeline("change"))[0]), "large")
         for call, want in ((("test", ["apps/freemix-cli"]), "large"), (("test", ["-"]), "large"), (("test", ["pkgs/clock"]), "default"), (("script", ["tools/e2e/quality.sh"]), "large"),
@@ -153,6 +170,25 @@ class Order(unittest.TestCase):
         self.assertEqual(self.ran([dict(name="a", stop=True), dict(name="b")], fails=["a"]), (["+a", "-a"], ["b"]))
         steps = [dict(name="a", program="p"), dict(name="b", needs_programs=["p"], after=["a"]), dict(name="c")]
         self.assertEqual(self.ran(steps, fails=["a"]), (["+a", "-a", "+c", "-c"], ["b"]))
+
+
+class Again(unittest.TestCase):
+    """A machine that an earlier run has used."""
+
+    def left(self, slot):
+        """What is in the slot's bin/ after the beginning of SETUP. No tree has arrived, so it ends there, with 90."""
+        with tempfile.TemporaryDirectory() as top:
+            os.makedirs(os.path.join(top, slot, "bin"))
+            with open(os.path.join(top, slot, "bin", "freemix-cli"), "w") as file:
+                file.write("built from another change")
+            text = onhost.SETUP.replace("/root/ws", top).replace("/run-dir", top)
+            ended = subprocess.run(["sh", "-c", text], env=dict(os.environ, S=slot, TREE="none"), capture_output=True, text=True)
+            self.assertEqual(ended.returncode, 90, ended.stderr)
+            return os.listdir(os.path.join(top, slot, "bin"))
+
+    def test_a_change_finds_no_program_of_an_earlier_one(self):
+        self.assertEqual(self.left("change"), [])
+        self.assertEqual(self.left("mine"), ["freemix-cli"])
 
 
 class Outside(unittest.TestCase):
