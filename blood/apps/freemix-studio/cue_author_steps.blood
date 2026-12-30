@@ -204,13 +204,56 @@ priv fn ca_form(cue: freemix.protocol.CueEditCue) -> CaForm {
 
 priv fn ca_need(en: str, es: str) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> { .Err(freemix.ui.guide_text(en, es)) }
 
+/// The text or the number of a title field.
+priv fn ca_title_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
+    let .Some(field) = ca_count(step.second) else { return ca_need("Enter the number of the title field.", "Escribe el número del campo del título.") }
+    if step.kind == .TitleText {
+        if step.first.len() > freemix.protocol.MAX_CUE_EDIT_TEXT_BYTES { return ca_need("Title text holds up to 128 bytes.", "El texto del título admite hasta 128 bytes.") }
+        return .Ok(.TitleText { input: step.target, field, text: step.first.clone() })
+    }
+    let most: i64 = 999_999_999_999
+    let value = ca_decimal(step.first, 0) ?? most + 1
+    if value < -most || value > most { return ca_need("Enter a whole number of up to 12 digits.", "Escribe un número entero de hasta 12 cifras.") }
+    .Ok(.TitleNumber { input: step.target, field, update: if step.kind == .TitleSet { freemix.protocol.CueEditNumber.Set { value } } else { freemix.protocol.CueEditNumber.Add { delta: value } } })
+}
+
+priv fn ca_media_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
+    let operation: freemix.protocol.CueEditMedia = match step.play {
+        .Play => .Play, .Pause => .Pause, .Stop => .Stop, .Restart => .Restart, .Next => .Next, .Previous => .Previous,
+        .Seek => {
+            let .Some(frame) = ca_count(step.first) else { return ca_need("Enter the frame to go to.", "Escribe el fotograma de destino.") }
+            .Seek { frame }
+        }
+    }
+    .Ok(.Media { input: step.target, operation })
+}
+
+priv fn ca_overlay_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
+    let number = ca_count(step.first) ?? 0
+    if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
+    let channel = freemix.protocol.WireOverlayChannelId { number: number.to_u8() }
+    if step.kind == .Overlay { return .Ok(.Overlay { channel, input: step.target }) }
+    .Ok(.OverlayOff { channel })
+}
+
+priv fn ca_visual_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
+    let parts = step.first.trim().split("/")
+    if parts.len() != 4 {
+        return ca_need("Use scene/layer/key/index, for example 1/3/tint/0.", "Usa escena/capa/clave/índice, por ejemplo 1/3/tint/0.")
+    }
+    let control = freemix.types.VisualParameter {
+        scene: ca_count(parts[0]) ?? 0, layer: ca_count(parts[1]) ?? 0, key: parts[2].clone(),
+        index: ca_count(parts[3]) ?? freemix.types.MAX_VISUAL_VALUES, millionths: designer_parse(step.second, 6) ?? -1,
+    }
+    if !control.is_valid() {
+        return ca_need("Check scene/layer/key/index and enter 0 to 1 with up to six decimals.",
+            "Revisa escena/capa/clave/índice e introduce de 0 a 1 con hasta seis decimales.")
+    }
+    .Ok(.Visual { control })
+}
+
 priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
     let input = step.target
-    let field: u64 = 0
-    if ca_seconded(step.kind) && !(step.kind is .Cue | .Visual) {
-        let .Some(id) = ca_count(step.second) else { return ca_need("Enter the number of the title field.", "Escribe el número del campo del título.") }
-        field = id
-    }
     let made: freemix.protocol.CueEditStep = match step.kind {
         .Take => .Take { input },
         .Cut => .Cut,
@@ -232,61 +275,20 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
             if frames < 1 || frames > 3_600 { return ca_need("A fade takes 1 to 3600 frames.", "Un fundido dura de 1 a 3600 fotogramas.") }
             .FadeToBlack { active: step.kind == .ToBlack, duration_frames: frames.to_u32() }
         }
-        .TitleText => {
-            if step.first.len() > freemix.protocol.MAX_CUE_EDIT_TEXT_BYTES { return ca_need("Title text holds up to 128 bytes.", "El texto del título admite hasta 128 bytes.") }
-            .TitleText { input, field, text: step.first.clone() }
-        }
-        .TitleSet | .TitleAdd => {
-            let most: i64 = 999_999_999_999
-            let value = ca_decimal(step.first, 0) ?? most + 1
-            if value < -most || value > most { return ca_need("Enter a whole number of up to 12 digits.", "Escribe un número entero de hasta 12 cifras.") }
-            .TitleNumber { input, field, update: if step.kind == .TitleSet { freemix.protocol.CueEditNumber.Set { value } } else { freemix.protocol.CueEditNumber.Add { delta: value } } }
-        }
-        .Media => {
-            let operation: freemix.protocol.CueEditMedia = match step.play {
-                .Play => .Play, .Pause => .Pause, .Stop => .Stop, .Restart => .Restart, .Next => .Next, .Previous => .Previous,
-                .Seek => {
-                    let .Some(frame) = ca_count(step.first) else { return ca_need("Enter the frame to go to.", "Escribe el fotograma de destino.") }
-                    .Seek { frame }
-                }
-            }
-            .Media { input, operation }
-        }
+        .TitleText | .TitleSet | .TitleAdd => ca_title_read(step)?,
+        .Media => ca_media_read(step)?,
         .Stream => {
             let target = ca_count(step.first) ?? 0
             if target == 0 { return ca_need("Enter the number of the stream.", "Escribe el número de la emisión.") }
             .Stream { target, on: step.on }
         }
-        .Overlay => {
-            let number = ca_count(step.first) ?? 0
-            if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
-            .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input }
-        }
-        .OverlayOff => {
-            let number = ca_count(step.first) ?? 0
-            if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
-            .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() } }
-        }
+        .Overlay | .OverlayOff => ca_overlay_read(step)?,
         .Gain => {
             let gain_millidb = ca_decimal(step.first, 3) ?? 99_999
             if gain_millidb < -96_000 || gain_millidb > 12_000 { return ca_need("The gain is -96 to 12 dB.", "La ganancia es de -96 a 12 dB.") }
             .AudioGain { input, gain_millidb }
         }
-        .Visual => {
-            let parts = step.first.trim().split("/")
-            if parts.len() != 4 {
-                return ca_need("Use scene/layer/key/index, for example 1/3/tint/0.", "Usa escena/capa/clave/índice, por ejemplo 1/3/tint/0.")
-            }
-            let control = freemix.types.VisualParameter {
-                scene: ca_count(parts[0]) ?? 0, layer: ca_count(parts[1]) ?? 0, key: parts[2].clone(),
-                index: ca_count(parts[3]) ?? freemix.types.MAX_VISUAL_VALUES, millionths: designer_parse(step.second, 6) ?? -1,
-            }
-            if !control.is_valid() {
-                return ca_need("Check scene/layer/key/index and enter 0 to 1 with up to six decimals.",
-                    "Revisa escena/capa/clave/índice e introduce de 0 a 1 con hasta seis decimales.")
-            }
-            .Visual { control }
-        }
+        .Visual => ca_visual_read(step)?,
         .Wait => {
             let frames = ca_count(step.first) ?? 0
             if frames < 1 || frames > freemix.protocol.MAX_CUE_WAIT_FRAMES.to_u64() { return ca_need("A wait is 1 to 216000 frames.", "Una espera es de 1 a 216000 fotogramas.") }
