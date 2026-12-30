@@ -11,7 +11,7 @@ priv const FRONT: u64 = 36
 
 /// The engine that this package was built with: commit, and the sum of the vendored tree. A test holds
 /// it against the tree itself.
-pub const ENGINE: str = "psychoscript 430022e5 74bd6c6ae5fd3b3e"
+pub const ENGINE: str = "psychoscript 430022e5 8c05af4d05ce9341"
 
 @derive(std.Json)
 priv struct Head {

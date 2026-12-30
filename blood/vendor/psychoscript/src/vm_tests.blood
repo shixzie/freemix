@@ -498,6 +498,31 @@ for (let i = 0; i < 2000; i++) { let t = { i: i }; wm.set(t, new Array(500).fill
     }
 }
 
+test "vm: the remainder of two numbers is the one of the machine, bit for bit" {
+    let edges: Vec<f64> = [0.0, -0.0, 1.0, -1.0, 3.0, -3.0, 0.1, 5.5, -5.5, 360.0, 9007199254740991.0, 1e300, 5e-324, -5e-324, 2.2250738585072014e-308,
+        1.7976931348623157e308, -1.7976931348623157e308, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN]
+    for x in edges { for y in edges {
+        let got: f64 = val_rem_f64(x, y)
+        let ought: f64 = x % y
+        assert got.to_bits() == ought.to_bits() || (std.f64.is_nan(got) && std.f64.is_nan(ought))
+    } }
+    let seed: u64 = 0x9E3779B97F4A7C15u64
+    for _ in 0..20_000 {
+        let pair: Vec<u64> = []
+        for _ in 0..2 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            pair.push(seed)
+        }
+        let x: f64 = std.f64.from_bits(pair[0])
+        let y: f64 = std.f64.from_bits(pair[1])
+        let got: f64 = val_rem_f64(x, y)
+        let ought: f64 = x % y
+        assert got.to_bits() == ought.to_bits() || (std.f64.is_nan(got) && std.f64.is_nan(ought))
+    }
+}
+
 test "vm: max_steps stops an infinite loop with StepExceeded" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let kind: u8 = tvm_kind("""

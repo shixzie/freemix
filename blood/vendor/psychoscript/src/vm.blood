@@ -943,9 +943,9 @@ priv fn vm_drop_bin(mut vm: Vm, n: u64) {
 }
 
 /// `a % b` as the number `a % b` names. When both are non-negative exact integers inside 2^53 - 1
-/// the machine's integer remainder is that very number and needs no libm `fmod` call; every other
-/// shape (a fraction, a huge magnitude, `-0`, a negative divisor, NaN or an infinity) keeps `fmod`,
-/// which alone gets the sign and the edge cases right.
+/// the machine's integer remainder is that very number and needs no long division; every other
+/// shape (a fraction, a huge magnitude, `-0`, a negative divisor, NaN or an infinity) takes
+/// `val_rem_f64`, which gets the sign and the edge cases right.
 @inline
 priv fn vm_mod_f64(a: f64, b: f64) -> f64 {
     if (a > 0.0f64 || (a == 0.0f64 && !val_is_neg_zero(a))) && b > 0.0f64 {
@@ -965,7 +965,7 @@ priv fn vm_mod_f64(a: f64, b: f64) -> f64 {
             }
         }
     }
-    a % b
+    val_rem_f64(a, b)
 }
 
 /// The closure arena index the value `callee` names, or FRAME_NO_CLOSURE when it is not a live

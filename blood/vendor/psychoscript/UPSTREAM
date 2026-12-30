@@ -10,7 +10,7 @@ left out    host/ and ffi/ (files, network, processes and environment of the sys
 Sums of package.blood and src/, made in this folder with
   find package.blood src -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
 as it came  9a79b68dad990357e65a5a45c1a4403a7dfa18b7ebba45700303383b2f11656c
-as it is    74bd6c6ae5fd3b3ef5d2fd8f9a200fc1f327af77ca94b6a7882f36efa8296534
+as it is    8c05af4d05ce9341110e83e35dc9c7a7dae595fa69da3ada56a5b94759386ebe
 
 patches/ holds every change of ours, to be applied in the order of their names with "patch -p1". A test in pkgs/codemode takes them
 back in its memory and holds the result against the first sum. "Known" is upstream's own issue, looked up on 2026-12-24.
@@ -31,5 +31,8 @@ back in its memory and holds the result against the first sum. "Known" is upstre
                      asked for a collection exactly at the string limit; its figures are changed.
  07-long-map         map over more than 65,536 elements lost every result. Known: #479, no fix yet.
  08-error-fields     A host's refusal can carry fields (code, hint ...) that the program finds on the error. An addition, no fault.
+ 09-remainder        a % b of fractions and very large numbers, the same with two literals, and toString of another base called fmod of the
+                     C library. Linked on glibc 2.38 or newer, the program did not start on an older one. Now in Blood, with the same bits.
+                     Not looked up upstream.
 
 To take a newer commit: replace package.blood and src/, drop the patches that upstream has by then, apply the others, run upstream's own tests, then pkgs/codemode.
