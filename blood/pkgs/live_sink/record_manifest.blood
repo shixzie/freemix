@@ -95,8 +95,11 @@ priv fn valid_book(book: RecordBook, leaf: str) -> bool {
     true
 }
 
-priv fn read_book(dir: str, leaf: str) -> Option<RecordBook> needs { std.sys.Fs } {
-    let .Ok(fd) = (try std.sys.Fs.open(std.path.join(dir, leaf), .ReadNonBlockNoFollow)) else { return .None }
+priv fn read_book(dir: str, leaf: str) -> Option<RecordBook> needs { std.sys.Fs } { read_book_file(dir, leaf, leaf) }
+
+/// The manifest `leaf` from a file that may have another name.
+priv fn read_book_file(dir: str, file: str, leaf: str) -> Option<RecordBook> needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(std.path.join(dir, file), .ReadNonBlockNoFollow)) else { return .None }
     defer std.sys.Fs.close_quiet(move fd)
     let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return .None }
     if st.kind != .File || st.len == 0 || st.len > MANIFEST_LIMIT { return .None }

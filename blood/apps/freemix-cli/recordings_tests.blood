@@ -1,0 +1,64 @@
+namespace freemix_cli_main
+
+priv fn rec_usage(args: [str]) -> str { match (try parse_cli(args.to_vec())) { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "recordings: the three commands are read, and wrong words are refused before a folder is looked at" {
+    assert parse_cli(["recordings", "list", "/a", "--all", "b c", "--json"].to_vec())? == CliInvocation.Recordings { call: .List { folders: ["/a", "b c"].to_vec(), all: true, json: true } }
+    assert parse_cli(["recordings", "give-up", "/a", "cut.mov"].to_vec())? == CliInvocation.Recordings { call: .GiveUp { folder: "/a", name: "cut.mov" } }
+    assert parse_cli(["recordings", "take-back", "/a", "cut.mov"].to_vec())? == CliInvocation.Recordings { call: .TakeBack { folder: "/a", name: "cut.mov" } }
+    assert rec_usage(["recordings"]) == "recordings needs list, give-up or take-back" && rec_usage(["recordings", "remove", "/a"]) == "recordings needs list, give-up or take-back"
+    assert rec_usage(["recordings", "list"]) == "recordings list needs a folder"
+    // No pattern, no "all" and no second name: one recording for each call.
+    assert rec_usage(["recordings", "give-up", "/a"]) == "recordings give-up needs a folder and a name"
+    assert rec_usage(["recordings", "give-up", "/a", "a.mov", "b.mov"]) == "recordings give-up needs a folder and a name"
+    assert rec_usage(["recordings", "give-up", "/a", "--all"]) == "unknown option `--all`"
+    assert rec_usage(["recordings", "take-back", "/a", ""]) == "a folder or a name is empty"
+    assert complete_words(help_text(), ["recordings", ""]) == ["give-up", "list", "take-back"].to_vec()
+}
+
+test "recordings: the list has the files of a take in its order, what is missing, and the folders that have its manifest" {
+    let found = freemix.live_sink.FoundRecording { name: "cut.mov", state: .Open, pictures: 40, missing: 10,
+        files: [freemix.live_sink.FoundFile { path: .Some("/a/cut.mov"), pictures: 20 }, freemix.live_sink.FoundFile { path: .None, pictures: 10, before: 3 },
+            freemix.live_sink.FoundFile { path: .Some("/a/cut-part002.mov"), pictures: 10 }].to_vec(),
+        manifests: [freemix.live_sink.FoundManifest { folder: "/a", given_up: false }, freemix.live_sink.FoundManifest { folder: "/b\nc", given_up: true }].to_vec() }
+    let rows = [recording_row(found)].to_vec()
+    assert recordings_text(rows) == "recording cut.mov state=open pictures=40 missing=10\n  1. /a/cut.mov pictures=20\n  left out: 3 pictures\n  2. missing pictures=10\n  3. /a/cut-part002.mov pictures=10\n  manifest /a state=open\n  manifest /b?c state=given_up\n"
+    assert recordings_text([]) == "no recordings\n"
+    let json = std.json.encode(RecordingList { recordings: rows })
+    assert std.json.decode<RecordingList>(json)? == (RecordingList { recordings: rows }) && json.contains("\"state\":\"given_up\"")
+}
+
+test "recordings: every refusal is the sentence that was agreed, in Spanish too, and the way back can be pasted into a shell" {
+    let rows: [(freemix.live_sink.GiveUpRefusal, str); 11] = [
+        (.NoFolder, "/a is not a folder"), (.NotAName, "cut.mov is not the name of a recording; use the name that recordings list shows"),
+        (.NoRecording, "no recording cut.mov in /a"), (.InUse, "cut.mov is being recorded or repaired now"), (.Finished, "cut.mov is finished; there is nothing to give up"),
+        (.Repairable, "cut.mov can still be repaired in /a; start freemixd with this folder and it does so"), (.AlreadyGivenUp, "cut.mov was given up already"),
+        (.NotGivenUp, "cut.mov was not given up"), (.Unreadable, "the manifest of cut.mov cannot be read, or is not a file of its own"),
+        (.Taken { path: "/a/x" }, "/a/x is there already and was not replaced"), (.NotWritable, "cannot write in /a"),
+    ]
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        for (why, text) in rows {
+            let fault = recordings_refusal(why, "/a", "cut.mov")
+            assert fault.code == 1 && fault.message == text && cli_translate("error: ${text}", "es") != "error: ${text}"
+        }
+        assert cli_translate("error: no recording cut.mov in /a", "es") == "error: no hay ninguna grabación cut.mov en /a"
+        assert cli_translate("no recordings\n", "es") == "no hay grabaciones\n"
+    }
+    assert shell_word("/a/cut-1.mov") == "/a/cut-1.mov" && shell_word("My Show.mov") == "'My Show.mov'" && shell_word("it's") == "'it'\\''s'"
+}
+
+test "recordings: an empty folder has none, and what is no folder is refused" {
+    provide { std.sys.SystemFs, std.os.Libc, freemix.vetting.FileTrial.Off } {
+        let tmp = std.test.TempDir.with_prefix("recordings cli")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        std.sys.write_text("${dir}/file", "x")?
+        assert run_cli(["recordings", "list", dir.clone()].to_vec()) == CliOutcome.success("no recordings\n")
+        assert run_cli(["recordings", "list", "--json", dir.clone()].to_vec()).stdout == "{\"recordings\":[]}\n"
+        for path in ["${dir}/none", "${dir}/file"] {
+            assert run_cli(["recordings", "list", dir.clone(), path.clone()].to_vec()) == CliOutcome.failure(1, "error: ${path} is not a folder")
+        }
+        assert run_cli(["recordings", "give-up", dir.clone(), "cut.mov"].to_vec()) == CliOutcome.failure(1, "error: no recording cut.mov in ${dir}")
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}

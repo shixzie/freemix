@@ -740,6 +740,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     for words in copies_left_out(copies) { std.sys.Stdio.eprintln(words) }
     // Not earlier: `prepare_copies` has just mended the direct and the published recordings.
     report_open_recordings(options)
+    StatisticsDesk.recordings(recording_folders(options))
     let (watch, job) = direct_split(copies)
     for plan in publisher_job.plans {
         watch.shown.push(plan.input)

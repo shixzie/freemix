@@ -44,16 +44,24 @@ priv fn recover_sessions(options: DaemonRuntimeOptions) needs { std.sys.Process,
     }
 }
 
-/// Run after the last repair, the direct recordings' included: what is open now stays so. Prints a count only.
-priv fn report_open_recordings(options: DaemonRuntimeOptions) needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
-    let cwd = std.sys.cwd() catch { _ => return }
+/// Every folder where this launch may have left a recording or its manifest.
+priv fn recording_folders(options: DaemonRuntimeOptions) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.FsSys } {
+    let cwd = std.sys.cwd() catch { _ => return [] }
     let dirs = session_grants(options, cwd)
     // A recording whose own disk is gone has its only manifest in the fallback folder.
     for backup in [options.direct.fallback.clone(), options.publishers.fallback.clone()] {
         if backup is .Some(dir) && (try iso_real_dir(dir, cwd)) is .Ok(real) && !dirs.contains(real) { dirs.push(real.clone()) }
     }
-    let count = freemix.live_sink.open_recordings(dirs)
-    if count > 0 { std.sys.Stdio.eprintln("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=open\tcount=${count}") }
+    dirs
+}
+
+/// Run after the last repair, the direct recordings' included: what is open now stays so. Prints counts only.
+priv fn report_open_recordings(options: DaemonRuntimeOptions) needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
+    let found = freemix.live_sink.found_recordings(recording_folders(options))
+    for (state, word) in [(freemix.live_sink.RecordingState.Open, "open"), (freemix.live_sink.RecordingState.GivenUp, "given_up")] {
+        let count = found.count { r => r.state == state }
+        if count > 0 { std.sys.Stdio.eprintln("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=${word}\tcount=${count}") }
+    }
 }
 
 /// Reads and writes only in `dirs`: a manifest can name any path, but it grants none.

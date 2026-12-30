@@ -46,7 +46,8 @@ priv fn acquire_roots(mut w: RecordWriter, primary: str, fallback: Option<str>) 
     if w.roots.is_empty() { fail unavailable_storage() }
     for root in w.roots {
         let path = std.path.join(root.path, w.book.name)
-        if !absent(path) || (w.book.wav && !absent(wav_path(path))) || !absent(std.path.join(root.path, leaf)) {
+        if !absent(path) || (w.book.wav && !absent(wav_path(path))) || !absent(std.path.join(root.path, leaf)) ||
+            !absent(std.path.join(root.path, "${leaf}${GIVEN_UP_SUFFIX}")) {
             fail SinkError.Exists { path: path.clone() }
         }
     }

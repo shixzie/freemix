@@ -215,6 +215,7 @@ test "iso timecode: after a power cut the manifest is completed from what the fi
             report_open_recordings(options)
             assert std.sys.Stdio.Capture.stderr_text()? == "FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=open\tcount=${count}\n"
         }
+        ro_check(options, spare)
         provide { std.sys.Stdio.Capture } { recover_iso(launch, "/")? }
         options.direct = DirectLaunch {}
         options.iso = launch.clone()
