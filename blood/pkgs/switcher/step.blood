@@ -64,6 +64,18 @@ fn require_mix_idle(state: SwitcherState, index: u64) -> Result<(), Refusal> {
     }
 }
 
+/// Whether a take of `source` has nothing left to do on `mix`. While a transition runs, Program is still the source that it
+/// leaves (a stinger's: until its cut). That one is on its way out, so a take of it is refused and not called done. A held
+/// T-bar can end on either side: then no take is done.
+pub fn take_is_done(state: SwitcherState, mix: u8, source: MixSource) -> Result<bool, Refusal> {
+    let bank = state.mixes[require_mix_index(state, mix)?]
+    if bank.program != source { return .Ok(false) }
+    if bank.t_bar.is_some() || (bank.transition is .Some(run) && run.to != source) {
+        return .Err(Refusal.TransitionInProgress { mix })
+    }
+    .Ok(true)
+}
+
 fn validate_mix_duration(duration_frames: u32) -> Result<(), Refusal> {
     if duration_frames == 0 {
         return .Err(Refusal.ZeroDuration)

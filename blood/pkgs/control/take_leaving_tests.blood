@@ -1,0 +1,83 @@
+namespace freemix.control
+
+// A cue, a shortcut or a trigger that wants the source back which a running transition leaves. `tin_` is in take_input_tests, `cw_`, `sq_`
+// and `cc_` in the cue tests, `it_` in input_trigger_tests, `jf_` in journal_flight_tests.
+
+/// List 1 has one cue that takes input 1, shortcut 1 fires it and shortcut 2 takes input 1 itself.
+priv fn tlc_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    project.cue_lists.push(freemix.model.CueList { id: 1, name: "Show", cues: [cw_cue(1, [.Take { input: cw_fix(1) }])] })
+    project.shortcuts.push(freemix.model.Shortcut { id: 1, name: "Cue", action: sq_go(1, .Some(1)) })
+    project.shortcuts.push(freemix.model.Shortcut { id: 2, name: "Back", action: .Actions { actions: [.Take { input: cw_fix(1) }] } })
+    project
+}
+
+priv fn tlc_ways() -> Vec<freemix.protocol.CommandPayload> {
+    [.Cue { operation: cw_go(1) }, .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } }, .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } }]
+}
+
+test "take leaving: a cue and a shortcut are refused like a named take, and go back when the fade is over" {
+    for i in 0..tlc_ways().len() {
+        provide { CueClockTestHost } {
+            let way = tlc_ways()[i].clone()
+            let core = ControlCore.from_project(cc_config(), tlc_project()?)?
+            let _ = save_control_project(mut core)?
+            let _ = tick_control(mut core, 10, 330)
+            assert csc_send(mut core, "fade", tin_take(4, .Some(.Fade), 12))? is .Accepted { .. }
+            for frame in 11..=13u64 { let _ = tick_control(mut core, frame, frame * 33) }
+            let before = core.show()
+            let answer = csc_send(mut core, "early", way)?
+            if !(answer is .Rejected { code: "conflict", fields, .. } && fields[0].code == "transition_in_progress") {
+                std.test.fail_msg("way ${i}: ${std.text.show(answer)}")
+            }
+            assert core.revision() == 1 && core.show().switcher == before.switcher && core.show().cues == before.cues
+            for frame in 14..=30u64 { let _ = tick_control(mut core, frame, frame * 33) }
+            assert tin_buses(core) == (4, 1) && core.revision() == 1
+            assert csc_send(mut core, "later", way)? is .Accepted { .. }
+            assert tin_buses(core) == (1, 4)
+        }
+    }
+}
+
+test "take leaving: on a slow disk a refused shortcut has nothing under way that could cut back after the fade" {
+    provide { SlowDisk } {
+        let config = pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0)
+        let project = tlc_project()?
+        let show = freemix.engine.from_project(project)?
+        let (from, to) = (freemix.switcher.MixSource.Input(tk_input(1)), freemix.switcher.MixSource.Input(tk_input(4)))
+        show.switcher.mixes[0].program = from
+        show.switcher.mixes[0].preview = .Some(to)
+        show.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_mix(.Fade, from, to, 5))
+        let core = ControlCore.new(show, project_from_show(project, show), config)
+        let _ = save_control_project(mut core)?
+        freemix.persistence.JournalLane.begin()
+        let back: freemix.protocol.CommandPayload = .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } }
+        let answer = jf_send(mut core, "back", back)
+        let refused = answer is .Ok(.Rejected { fields, .. }) && fields[0].code == "transition_in_progress"
+        let waits = core.journal_busy()
+        for frame in 1..=6u64 { let _ = tick_control(mut core, frame, frame * 33) }
+        freemix.persistence.JournalLane.close()
+        assert refused && !waits
+        assert tin_buses(core) == (4, 1) && core.revision() == 0
+    }
+}
+
+test "take leaving: a trigger tries for four frames, then says that it was refused, and gets there if the fade ends in time" {
+    for (frames, tries, outcome, program) in [(20u32, 4u64, InputTriggerOutcome.Refused { code: "conflict" }, 2u64),
+        (3, 3, InputTriggerOutcome.Fired { revision: 2 }, 1)] {
+        provide { AatHost } {
+            let rig = it_rig(it_show(), [it_rule(1, 4, .OverlayIn, 1)])?
+            let _ = it_tick(mut rig, 1)
+            assert it_do(mut rig, "fade", tin_take(2, .Some(.Fade), frames)) && rig.core.revision() == 1
+            // Input 4 comes to an overlay, and that fires shortcut 1: take input 1.
+            let out = freemix.engine.step(rig.core.show(), .TakeOverlay { channel: 2, source: it_in(4) })
+            rig.watch.observe(out.show, out.events, 1)
+            for frame in 2..=30u64 { let _ = it_tick(mut rig, frame) }
+            let reports = rig.triggers.reports()
+            if reports.len() != 1 || reports[0].outcome != outcome || reports[0].frame != 1 + tries || it_program(rig) != program {
+                std.test.fail_msg("fade of ${frames}: ${std.text.show(reports)}, on Program ${it_program(rig)}")
+            }
+            assert rig.triggers.pending_len() == 0
+        }
+    }
+}
