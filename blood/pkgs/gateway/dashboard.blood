@@ -136,6 +136,7 @@ priv fn offline_reason(es: bool, reason: str) -> str {
         "network_unavailable" => tr(es, "The source cannot be reached over the network.", "No se puede llegar a la fuente por la red."),
         "source_missing" => tr(es, "The source was not found.", "No se ha encontrado la fuente."),
         "unsupported" => tr(es, "The source's format is not supported.", "El formato de la fuente no es compatible."),
+        "decode_failed" => tr(es, "The server cannot decode this source. Another format or a newer FFmpeg on the server may help.", "El servidor no puede decodificar esta fuente. Puede servir otro formato o un FFmpeg más nuevo en el servidor."),
         "tool_unavailable" => tr(es, "The server lacks a media tool that this source needs.", "Al servidor le falta una herramienta multimedia que esta fuente necesita."),
         "device_unavailable" => tr(es, "The device is not connected or cannot be opened.", "El dispositivo no está conectado o no se puede abrir."),
         _ => "",
