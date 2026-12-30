@@ -215,12 +215,12 @@ test "url transports: a playlist waits for its reader, so nothing of it is lost"
         let dir = std.test.TempDir.with_prefix("fmpace")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
-        if !make_stream(std.path.join(root, "whole.ts"), 6)? { return }
+        if !make_stream(std.path.join(root, "whole.ts"), 6, "aac")? { return }
         assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", std.path.join(root, "whole.ts"), "-c", "copy", "-f", "hls", "-hls_time", "2",
             "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
         let port = free_port()?
-        let server = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root) catch { _ => return }
-        std.sys.Clock.sleep(std.time.millis(700))
+        let server = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root) catch { _ => { skip_without("python3"); return } }
+        await_port(port)
         let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/a.m3u8"), video: .Some(SMALL), audio: true, retries: 0 })?
         assert drain(id, 1920, 1)?.ticks == 1
         let got = pace(id, 120)?

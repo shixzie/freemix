@@ -86,7 +86,7 @@ priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: fr
     needs { freemix.process.Processes, Sources, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.test.Asserts }
     fails { freemix.process.ProcError, SourceError, std.sys.IoError } {
     let again = height != 576 || pixel == "yuv422p10le"
-    if !again && !can_reach("srt") { return }
+    let srt = !again && ffmpeg_speaks("srt", true)
     let dir = std.test.TempDir.with_prefix("fmten")?
     defer std.test.TempDir.close_quiet(move dir)
     let root = std.test.TempDir.path(dir)
@@ -102,27 +102,30 @@ priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: fr
     if codec == "libx265" { how.append_cloned(["-x265-params", "pools=none:frame-threads=1:log-level=error"]) }
     how.append_cloned(["-f", "mpegts", few.clone()])
     let made = run("ffmpeg", how)? && run("ffmpeg", ["-nostdin", "-v", "error", "-stream_loop", "-1", "-i", few.clone(), "-f", "lavfi", "-i", "sine=sample_rate=48000",
-        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "mp2", "-t", "12", "-f", "mpegts", file.clone()])?
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-t", "12", "-f", "mpegts", file.clone()])?
     if !made {
         assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
         return
     }
     for way in ["srt", "hls", "rtmp"] {
         // These senders go when their first caller goes.
-        if again && way != "hls" { continue }
+        if again && way != "hls" || way == "srt" && !srt { continue }
         let port = free_port()?
         let canvas = Canvas { width: 1024, height: 576, rate: freemix.types.FPS_25, deep: true }
         let url = if way == "srt" { "srt://127.0.0.1:${port}" } else if way == "hls" { "http://127.0.0.1:${port}/a.m3u8" } else { "rtmp://127.0.0.1:${port}/live/a" }
         let sender = if way == "hls" {
             assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", file.clone(), "-c", "copy", "-f", "hls", "-hls_time", "2",
                 "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
-            background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+            let web = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+            await_port(port)
+            web
         } else if way == "srt" {
             background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c", "copy", "-f", "mpegts", "${url}?mode=listener&transtype=live"], root)?
         } else {
             background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c:v", "copy", "-c:a", "aac", "-f", "flv", "-listen", "1", url.clone()], root)?
         }
-        std.sys.Clock.sleep(std.time.millis(700))
+        // The other two take one caller only, so nobody may knock before the source does.
+        if way != "hls" { std.sys.Clock.sleep(std.time.millis(700)) }
         let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(canvas), audio: true, retries: 20 })?
         let seen: Vec<bool> = Vec.filled(1024, false)
         let (levels, worst, pictures) = (0u64, 0i64, 0u64)
