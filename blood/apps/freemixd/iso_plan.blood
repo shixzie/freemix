@@ -12,6 +12,8 @@ priv struct IsoPlan {
     sound: Option<(IsoSource, u64, u64)>
     /// The first take's target; later takes number the same name.
     spec: freemix.live_sink.SinkSpec
+    /// What the installed FFmpeg lacks for it. Each take then refuses this camera alone.
+    lacks: Option<str> = .None
 }
 
 /// Pictures reach replay in pieces of this length.
@@ -234,17 +236,9 @@ priv fn prepare_iso(
     let caps = freemix.live_sink.Sinks.probe() catch { error => fail iso_error(iso_sink_token(error)) }
     let seen: Vec<str> = []
     let used = 0u64
-    for plan in plans {
+    for plan in mut plans {
         let id = plan.source.input
-        caps.require_spec(plan.spec) catch { error => {
-            if error is .Missing { what } && plan.spec.acceleration != .Software {
-                fail input_error(id, "encoder_unsupported: this FFmpeg lacks ${what}")
-            }
-            if error is .Missing { .. } && !caps.has_encoder(plan.spec.encoder) {
-                fail input_error(id, "encoder_unsupported: this FFmpeg has no working ${plan.spec.encoder.name()} encoder")
-            }
-            fail input_error(id, iso_sink_token(error))
-        } }
+        plan.lacks = lacking(caps, plan.spec) catch { error => fail input_error(id, iso_sink_token(error)) }
         let .File { path, wav, .. } = plan.spec.target else { continue }
         iso_new_path(path, mut seen, id, strict)?
         used = std.num.max<u64>(used, target_numbers_used(plan.spec, strict))

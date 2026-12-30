@@ -564,7 +564,8 @@ priv fn host_signals(h: freemix.daemon_statistics.HostSample, report: freemix.da
 priv fn alert_body(run: u64, notice: freemix.protocol.HealthNotification, wall_ms: u64) -> str {
     let at = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ms.to_i64() * 1_000_000 })
     let value = if notice.value_milli is .Some(n) { "${n}" } else { "null" }
-    "{\"version\":1,\"id\":\"${run}-${notice.sequence}\",\"at\":\"${at}\",\"rule\":\"${notice.rule.token()}\",\"severity\":\"${notice.severity.token()}\",\"event\":\"${notice.kind.token()}\",\"value_milli\":${value}}"
+    let left_out = if notice.left_out > 0 { ",\"left_out\":${notice.left_out}" } else { "" }
+    "{\"version\":1,\"id\":\"${run}-${notice.sequence}\",\"at\":\"${at}\",\"rule\":\"${notice.rule.token()}\",\"severity\":\"${notice.severity.token()}\",\"event\":\"${notice.kind.token()}\",\"value_milli\":${value}${left_out}}"
 }
 
 pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): StatisticsDesk

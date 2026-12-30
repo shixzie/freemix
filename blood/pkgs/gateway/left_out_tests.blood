@@ -1,0 +1,14 @@
+namespace freemix.gateway
+
+test "left out: the browser's pages say that this server cannot make an output, and why" {
+    let alert = freemix.protocol.HealthAlert { rule: .OutputFailed, severity: .Critical, since_ms: 1, value_milli: .Some(1_000), acknowledged_until_ms: .None, left_out: 1 }
+    let rows = web_alerts([alert].to_vec())
+    let (en, es) = (alert_strip(false, rows), alert_strip(true, rows))
+    assert en.contains("Output not possible on this server") && en.contains("its FFmpeg lacks what the output needs") && !en.contains("Output failed")
+    assert es.contains("Salida imposible en este servidor") && es.contains("a su FFmpeg le falta lo que necesita") && !es.contains("Falló una salida")
+    alert.value_milli = .Some(2_000)
+    let both = alert_strip(false, web_alerts([alert].to_vec()))
+    assert both.contains("Output failed") && both.contains("One output cannot be made on this server")
+    alert.left_out = 0
+    assert !alert_strip(false, web_alerts([alert].to_vec())).contains("cannot be made")
+}

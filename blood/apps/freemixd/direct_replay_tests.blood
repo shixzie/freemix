@@ -425,7 +425,7 @@ priv layer DrNoHevc: freemix.live_sink.Sinks needs { freemix.live_sink.Sinks } {
     ..
 }
 
-test "direct replay: a launch that asks for HEVC without an encoder is refused by name before anything is created" {
+test "direct replay: a launch that asks for HEVC without an encoder leaves that file out by name and creates nothing" {
     provide { NativeTestHost } {
         let tmp = std.test.TempDir.with_prefix("freemix-no-hevc")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -437,12 +437,13 @@ test "direct replay: a launch that asks for HEVC without an encoder is refused b
         c.project = "${dir}/show.freemix"
         let launch = IsoLaunch { grants: [IsoGrant { input: p.inputs[0].id.value, path: "${dir}/iso/wide.mp4" }] }
         provide { IsoCalls(false, 1) } { provide { DrNoHevc } {
-            assert (try prepare_iso([], p, c, launch, "/")).is_ok()
+            assert prepare_iso([], p, c, launch, "/")?.plans[0].lacks.is_none()
             launch.codec = .Some(.Hevc)
             for (mac, name) in [(false, "libx265"), (true, "hevc_videotoolbox")] {
                 c.video_toolbox = mac
-                let refused = try prepare_iso([], p, c, launch, "/")
-                assert refused is .Err(e) && e.message.contains(name) && e.message.contains("encoder_unsupported") && !e.message.contains(dir)
+                let desk = prepare_iso([], p, c, launch, "/")?
+                assert desk.plans[0].lacks is .Some(what) && what.contains(name) && !what.contains(dir)
+                assert describe_iso(desk) is .Some(r) && r.lanes[0].state == "failed" && r.lanes[0].reason == .Some("encoder_unsupported")
             }
         } }
         assert std.sys.Fs.list("${dir}/iso")?.is_empty()

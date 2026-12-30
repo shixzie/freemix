@@ -15,6 +15,8 @@ pub const HEALTH_FRESH_MS: u64 = 5_000
 pub struct HealthReading {
     pub rule: freemix.protocol.HealthAlertRule
     pub milli: i64
+    /// How many of a count were there from the start and stay, as the outputs that this computer cannot make.
+    pub left_out: u32 = 0
 }
 
 /// One measurement. A rule without a reading could not be measured.
@@ -48,6 +50,9 @@ priv struct HealthRow {
     config: freemix.protocol.AlertRuleConfig
     phase: HealthPhase = .Quiet
     milli: Option<i64> = .None
+    left_out: u32 = 0
+    /// More fires than what was left out.
+    broke: bool = false
     /// The present alert has been announced.
     told: bool = false
     acknowledged: Option<u64> = .None
@@ -90,7 +95,7 @@ priv fn notify(mut desk: HealthDesk, row: HealthRow, kind: freemix.protocol.Heal
     if desk.history.len() >= freemix.protocol.MAX_ALERT_HISTORY { let _ = desk.history.try_remove(0) }
     let notice = freemix.protocol.HealthNotification {
         sequence: desk.next_notice, rule: row.rule, severity: row.config.severity, kind,
-        at_ms: desk.at, value_milli: row.milli,
+        at_ms: desk.at, value_milli: row.milli, left_out: row.left_out,
     }
     desk.notices.push(notice)
     desk.history.push(notice)
@@ -131,7 +136,15 @@ pub fn HealthDesk.observe(mut desk: HealthDesk, sample: HealthSample, now_ms: u6
         let policy = row.config
         if !policy.enabled { continue }
         row.milli = .None
-        for reading in sample.readings { if reading.rule == row.rule { row.milli = .Some(reading.milli) } }
+        let broke = row.broke
+        for reading in sample.readings {
+            if reading.rule != row.rule { continue }
+            row.milli = .Some(reading.milli)
+            row.left_out = reading.left_out
+            broke = reading.left_out == 0 || reading.milli > reading.left_out.to_i64() * 1_000
+        }
+        let worse = broke && !row.broke
+        row.broke = broke
         // A hold is only proven by readings without a gap.
         if row.phase is .Pending(_) && !continuous { row.phase = .Quiet }
         if row.milli is .Some(milli) {
@@ -145,6 +158,11 @@ pub fn HealthDesk.observe(mut desk: HealthDesk, sample: HealthSample, now_ms: u6
                 .Firing(_) => if rule_clears(policy, milli) {
                     if row.told { notify(mut desk, row, .Resolved) }
                     row.phase = .Quiet
+                    row.told = false
+                    row.acknowledged = .None
+                } else if worse {
+                    // What was left out fires for the whole show, seen or not. Something that breaks later is news.
+                    row.phase = .Firing(at)
                     row.told = false
                     row.acknowledged = .None
                 },
@@ -234,7 +252,7 @@ pub fn HealthDesk.health(desk: HealthDesk, now_ms: u64) -> freemix.protocol.Daem
         let held: Option<u64> = if row.acknowledged is .Some(until) && until > at { .Some(until) } else { .None }
         alerts.push(freemix.protocol.HealthAlert {
             rule: row.rule, severity: row.config.severity, since_ms,
-            value_milli: if fresh { row.milli } else { .None }, acknowledged_until_ms: held,
+            value_milli: if fresh { row.milli } else { .None }, acknowledged_until_ms: held, left_out: row.left_out,
         })
     }
     freemix.protocol.DaemonHealth {

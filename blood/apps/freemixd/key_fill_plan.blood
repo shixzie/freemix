@@ -238,12 +238,17 @@ priv fn prepare_key_fill(
     if plan is .Some(ready) {
         let caps = freemix.live_sink.Sinks.probe() catch { error => fail kf_error(iso_sink_token(error)) }
         let seen: Vec<str> = []
-        for spec in [ready.fill.clone(), ready.key.clone()] {
-            caps.require_spec(spec) catch { error => fail kf_error(iso_sink_token(error)) }
-            kf_new_place(spec, mut seen, strict)?
-        }
         let desk = KeyFillDesk { plan: .Some(ready.clone()), requested: true }
-        continue_key_fill(mut desk, strict)?
+        for (plane, spec) in [("fill", ready.fill.clone()), ("key", ready.key.clone())] {
+            let lacks = lacking(caps, spec) catch { error => fail kf_error(iso_sink_token(error)) }
+            kf_new_place(spec, mut seen, strict)?
+            if desk.lacks.is_some() || lacks.is_none() { continue }
+            desk.lacks = lacks
+            desk.latched = true
+            desk.fault = .Some(LACKS)
+            desk.plane = .Some(plane.clone())
+        }
+        if desk.lacks.is_none() { continue_key_fill(mut desk, strict)? }
         return move desk
     }
     KeyFillDesk { requested: true }

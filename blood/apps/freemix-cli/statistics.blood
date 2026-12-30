@@ -170,6 +170,7 @@ pub fn alert_page_text(page: freemix.protocol.AlertPage) -> str {
         out.push("firing ${a.rule.token()} ${a.severity.token()} since_ms=${a.since_ms}")
         if a.value_milli is .Some(n) { out.push(" value=${milli_text(n)}") }
         if a.slow_show() { out.push(" cause=show_below_${freemix.types.MIN_SHOW_FPS}_fps") }
+        if a.left_out > 0 { out.push(" cause=not_possible_on_this_server outputs=${a.left_out}") }
         if a.acknowledged_until_ms.is_some() { out.push(" acknowledged") }
         out.push("\n")
     }

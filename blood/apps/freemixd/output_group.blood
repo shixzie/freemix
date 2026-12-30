@@ -34,7 +34,7 @@ priv fn take_retry(mut d: Destination, desired: bool, show: freemix.engine.ShowS
     d.latched = false
     d.attempts = 0
     d.retry_at = 0
-    if !d.recorder { d.status.backup = false }
+    if !d.recorder { d.status.backup = d.only_backup }
     d.started_ms = .None
     d.confirmed = false
     fresh_take(mut d)

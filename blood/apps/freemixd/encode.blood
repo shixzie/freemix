@@ -71,12 +71,6 @@ priv fn storage_refused(mut d: Destination, now_ms: u64) {
 
 priv fn open_refused(mut d: Destination, error: freemix.live_sink.SinkError, now_ms: u64) {
     if d.recorder { d.refused = .Some(if error is .Exists { .. } { "file_exists" } else { "storage" }) }
-    if error is .Unfit { .. } {
-        // The answer stays the same while the daemon runs, so no further attempt is made by itself.
-        d.attempts = d.retries
-        output_failed(mut d, sink_error(error), now_ms, .FfmpegUnavailable)
-        return
-    }
     output_failed(mut d, sink_error(error), now_ms)
 }
 
@@ -340,6 +334,12 @@ priv fn opening_state(d: Destination) -> str {
 }
 
 priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.ShowState, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    if d.lacks.is_some() {
+        // The answer is the same for as long as the daemon runs, so a start or a retry changes nothing.
+        d.status.desired = desired
+        if output_ref(d) is .Some(output) { d.retries_seen = freemix.engine.output_retries(show, output) }
+        return
+    }
     let starts = if d.recorder { show.switcher.recording_starts(d.status.id) }
         else if d.status.kind == "stream" && show.switcher.stream_state(d.status.id) is .Some(stream) { stream.starts }
         else { d.starts }
@@ -356,7 +356,7 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
         d.status.desired = desired
         d.attempts = 0
         d.retry_at = 0
-        if !d.recorder { d.status.backup = false }
+        if !d.recorder { d.status.backup = d.only_backup }
         d.started_ms = .None
         d.on_air_from_ms = .None
         d.status.on_air_ms = .None
@@ -794,7 +794,8 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
             refresh_sink(mut slot, now)
             note_srt_queue(mut slot)
             if !slot.finishing.is_empty() { pending = true }
-            if slot.latched { ok = false }
+            // One that this computer cannot make is a failure only for who wanted it, which is counted above.
+            if slot.latched && slot.lacks.is_none() { ok = false }
         }
         // Before the deadline below, which matches the ISO desk's own.
         if poll_iso(mut live.iso, now) { pending = true }

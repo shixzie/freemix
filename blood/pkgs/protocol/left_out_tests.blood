@@ -1,0 +1,11 @@
+namespace freemix.protocol
+
+test "left out: an alert without the number is one about outputs that ran" {
+    let old = std.json.decode<HealthAlert>(r#"{"rule":"OutputFailed","severity":"Critical","since_ms":1,"value_milli":1000,"acknowledged_until_ms":null}"#)?
+    assert old.left_out == 0 && !old.only_left_out()
+    assert HealthAlert { left_out: 1, ..old }.only_left_out() && !HealthAlert { left_out: 1, value_milli: .Some(2_000), ..old }.only_left_out()
+    // Without a fresh number nobody knows whether others failed since.
+    assert !HealthAlert { left_out: 1, value_milli: .None, ..old }.only_left_out()
+    let now = HealthAlert { left_out: 2, ..old }
+    assert std.json.decode<HealthAlert>(std.json.encode(now))? == now
+}

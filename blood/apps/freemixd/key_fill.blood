@@ -88,6 +88,8 @@ pub struct KeyFillReport {
 
 priv struct KeyFillDesk {
     plan: Option<KeyFillPlan> = .None
+    /// What the installed FFmpeg lacks for either plane. The pair is then never sent.
+    lacks: Option<str> = .None
     /// File numbers that earlier launches used up, of either name.
     used: u64 = 0
     /// Its HLS directories, while they are still to be made ready to go on in.
@@ -173,7 +175,7 @@ priv fn start_key_fill(mut desk: KeyFillDesk, show: freemix.engine.ShowState, p:
 priv fn request_key_fill(mut desk: KeyFillDesk, on: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
     if desk.plan is .None { return }
     if on {
-        if desk.closed { return }
+        if desk.closed || desk.lacks.is_some() { return }
         desk.requested = true
         desk.latched = false
         desk.attempts = 0

@@ -81,6 +81,8 @@ priv struct RenditionRun {
     /// Failed until the operator stops and starts the target.
     latched: bool = false
     fault: Option<str> = .None
+    /// What the installed FFmpeg lacks for it. It then stays failed.
+    lacks: Option<str> = .None
     take: u64 = 0
     /// The current take's directory, created here.
     root: Option<ViewerRoot> = .None
@@ -246,6 +248,7 @@ priv fn sync_renditions(mut desk: RenditionDesk, show: freemix.engine.ShowState,
         // Stopped and started since the last tick.
         let restarted = wanted && r.desired && starts != r.starts
         r.starts = starts
+        if r.lacks.is_some() { r.desired = wanted; continue }
         if wanted != r.desired || restarted {
             r.desired = wanted
             r.latched = false
@@ -518,13 +521,15 @@ priv fn publish_renditions(mut desk: RenditionDesk, now_ms: u64)
 priv fn close_renditions(mut desk: RenditionDesk, now_ms: u64) needs { freemix.live_sink.Sinks } {
     desk.closed = true
     for r in mut desk.runs {
+        // Whether anybody wanted it decides over `renditions_ok`.
+        if r.lacks.is_some() { continue }
         r.desired = false
         halt_rendition(mut r, false, now_ms)
     }
 }
 
 /// False after a failure of a whole ladder, or a stop that left one unfinished.
-priv fn renditions_ok(desk: RenditionDesk) -> bool { desk.runs.all { r => r.fault is .None } }
+priv fn renditions_ok(desk: RenditionDesk) -> bool { desk.runs.all { r => r.fault is .None || (r.lacks.is_some() && !r.desired) } }
 
 /// Extra time for each output pump. Every rendition takes a whole raw frame.
 priv fn rendition_pump_us(desk: RenditionDesk) -> u64 {
@@ -616,6 +621,7 @@ priv fn rendition_failure_code(reason: str) -> freemix.protocol.OutputFailureCod
         "storage:low_space" => .DiskFull,
         "storage" | "storage:unavailable" | "storage_changed" | "directory_exists" | "incomplete" => .WriteError,
         "too_slow" => .FellBehind,
+        "encoder_unsupported" => .FfmpegUnavailable,
         _ => .Unknown,
     }
 }

@@ -1,0 +1,10 @@
+namespace freemix.protocol
+
+// Outputs that the daemon left out at its start, because its FFmpeg lacks what they need, count as failed from then on:
+// an operator learns it before the show. They never ran, so words about them must not say that something broke.
+
+/// Every output that `value_milli` counts was left out, so "failed" would be wrong.
+priv fn only_left_out(value_milli: Option<i64>, left_out: u32) -> bool { left_out > 0 && value_milli == .Some(left_out.to_i64() * 1_000) }
+
+pub fn HealthAlert.only_left_out(alert: HealthAlert) -> bool { only_left_out(alert.value_milli, alert.left_out) }
+pub fn HealthNotification.only_left_out(notice: HealthNotification) -> bool { only_left_out(notice.value_milli, notice.left_out) }

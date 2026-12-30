@@ -363,11 +363,11 @@ pub fn station_alert_lines(data: StationData) -> Vec<GuideText> {
         out.push(guide_text("No active alerts.", "No hay alertas activas."))
         return out
     }
-    let cause_at: Option<u64> = .None
+    let causes: Vec<u64> = []
     for wanted in [freemix.protocol.HealthSeverity.Critical, .Warning, .Info] {
         for a in page.health.alerts {
             if a.severity != wanted { continue }
-            let name = station_rule_name(a.rule)
+            let name = if a.only_left_out() { left_out_alert_name() } else { station_rule_name(a.rule) }
             let severity = station_severity_name(a.severity)
             let en = "${severity.en}: ${name.en}"
             let es = "${severity.es}: ${name.es}"
@@ -382,16 +382,20 @@ pub fn station_alert_lines(data: StationData) -> Vec<GuideText> {
             }
             out.push(guide_text(en, es))
             if a.slow_show() {
-                cause_at = .Some(out.len())
+                causes.push(out.len())
                 out.push(guide_text("The show's frame rate is below 12 frames per second. The mixer needs at least 12.",
                     "El programa va a menos de 12 fotogramas por segundo. El mezclador necesita al menos 12."))
+            }
+            if a.left_out > 0 {
+                causes.push(out.len())
+                out.push(left_out_alert_cause(a.left_out))
             }
         }
     }
     if out.len() > STATION_ALERTS {
         // Counts alerts, not lines.
         let rest = out.len() - STATION_ALERTS + 1
-        if cause_at is .Some(at) && at >= STATION_ALERTS - 1 { rest -= 1 }
+        for at in causes { if at >= STATION_ALERTS - 1 { rest -= 1 } }
         out.truncate(STATION_ALERTS - 1)
         out.push(guide_text("and ${rest} more", "y ${rest} más"))
     }

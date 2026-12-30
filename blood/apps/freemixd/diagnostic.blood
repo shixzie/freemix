@@ -138,14 +138,19 @@ priv fn sync_samples(marks: [SyncMark], readings: [SyncReading]) -> Vec<freemix.
 /// its queue is full; the queue lengths are not part of its status.
 priv fn output_readings(outputs: [DestinationStatus], mut out: Vec<freemix.control.HealthReading>) {
     let failed: u64 = 0
+    let left_out: u32 = 0
     let reconnecting: u64 = 0
     let congested = false
     for d in outputs {
-        if d.state == "failed" { failed += 1 }
+        if d.state == "failed" {
+            failed += 1
+            // Only the launch gives this reason. See `launch_lacks.blood`.
+            if d.failure is .Some(why) && why.code == .FfmpegUnavailable { left_out += 1 }
+        }
         if d.kind == "stream" && d.state == "waiting_to_reconnect" { reconnecting += 1 }
         if d.state == "congested" { congested = true }
     }
-    out.push(freemix.control.HealthReading { rule: .OutputFailed, milli: milli_of(failed) })
+    out.push(freemix.control.HealthReading { rule: .OutputFailed, milli: milli_of(failed), left_out })
     out.push(freemix.control.HealthReading { rule: .StreamReconnecting, milli: milli_of(reconnecting) })
     out.push(freemix.control.HealthReading { rule: .EncoderSaturated, milli: if congested { 1_000 } else { 0 } })
 }

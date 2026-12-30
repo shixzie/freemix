@@ -1,0 +1,37 @@
+namespace freemix.control
+
+priv fn lo_see(mut desk: HealthDesk, failed: i64, left_out: u32, at: u64) {
+    desk.observe(HealthSample { readings: [HealthReading { rule: .OutputFailed, milli: failed * 1_000, left_out }].to_vec() }, at)
+}
+
+test "left out: an output that never could run raises the alert at once, and one that fails later is told although the first was seen" {
+    let desk = HealthDesk.new(0)
+    lo_see(mut desk, 1, 1, 1_000)
+    assert desk.history().len() == 1 && desk.history()[0].kind == .Firing && desk.history()[0].only_left_out()
+    assert desk.health(1_000).alert(.OutputFailed) is .Some(a) && a.only_left_out() && a.since_ms == 1_000
+    assert desk.act(.OutputFailed, .Acknowledge { duration_ms: 3_600_000 }, 1_500)
+    lo_see(mut desk, 1, 1, 2_000)
+    assert desk.history().len() == 1
+
+    lo_see(mut desk, 2, 1, 3_000)
+    let told = desk.history()
+    assert told.len() == 2 && told[1].kind == .Firing && !told[1].only_left_out() && told[1].left_out == 1 && told[1].value_milli == .Some(2_000)
+    assert desk.health(3_000).alert(.OutputFailed) is .Some(b) && b.since_ms == 3_000 && b.acknowledged_until_ms.is_none()
+    // A third one is not told again, as without any that was left out.
+    lo_see(mut desk, 3, 1, 4_000)
+    assert desk.history().len() == 2
+    // They work again; what was left out stays. The next failure is news once more.
+    lo_see(mut desk, 1, 1, 5_000)
+    assert desk.history().len() == 2 && desk.health(5_000).alert(.OutputFailed) is .Some(c) && c.only_left_out()
+    lo_see(mut desk, 2, 1, 6_000)
+    assert desk.history().len() == 3
+    // It is gone.
+    lo_see(mut desk, 0, 0, 7_000)
+    assert desk.history().len() == 4 && desk.history()[3].kind == .Resolved && desk.health(7_000).alerts.is_empty()
+}
+
+test "left out: without such an output the alert is told once, as before" {
+    let desk = HealthDesk.new(0)
+    for (at, failed) in [(1_000u64, 1i64), (2_000, 2), (3_000, 1), (4_000, 2)] { lo_see(mut desk, failed, 0, at) }
+    assert desk.history().len() == 1 && !desk.history()[0].only_left_out()
+}

@@ -379,13 +379,20 @@ priv fn prepare_inputs(
         let id = row.id
         let .Some(index) = show.input_index(id) else { fail input_error(id, "input disappeared during preparation") }
         if config.capture_inputs.contains(id.value) || config.network_inputs.contains(id.value) {
-            let grant = BoundGrant { input: id, source: row.kind.clone() }
+            live.roster.grants.push(BoundGrant { input: id, source: row.kind.clone() })
             // Resolve the authorized screen index once on the main thread.
             // A later inventory reorder must never select a different display.
             if row.kind is .ScreenCapture { .. } && !show.inputs[index].lifecycle.closed {
-                grant_screen(mut live.screens, row, input_ticket(show.inputs[index]))?
+                let ticket = input_ticket(show.inputs[index])
+                grant_screen(mut live.screens, row, ticket) catch {
+                    error => {
+                        // A display that is not there today, or a window that is not open yet.
+                        if !stays_offline(error) { fail error }
+                        leave_out_input(mut live, ticket, error)
+                        continue
+                    }
+                }
             }
-            live.roster.grants.push(move grant)
         }
         if show.inputs[index].lifecycle.closed { clear_picture(mut live.frames, id.value); continue }
         let ticket = input_ticket(show.inputs[index])
@@ -400,11 +407,8 @@ priv fn prepare_inputs(
         let inspect = provide { TimedImageQueue.Off } {
             register_input(mut live, show, row, ticket, canvas, p.settings.video) catch {
                 error => {
-                    // Whether a server can be checked depends on the FFmpeg that is installed, and not on the show or the
-                    // command line. An update of either program must not keep the rest of the show off the air.
-                    if error.offline != .Some(.CertificateUntrusted) { fail error }
-                    leave_offline(mut live, ticket, error)
-                    live.refused_inputs.push("freemixd: ${error.message}. This input stays offline; everything else runs")
+                    if !stays_offline(error) { fail error }
+                    leave_out_input(mut live, ticket, error)
                     false
                 }
             }

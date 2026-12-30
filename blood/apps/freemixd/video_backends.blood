@@ -18,7 +18,7 @@ priv fn file_decoder(config: freemix.daemon_arguments.DaemonConfig) -> freemix.l
 /// Freeze auto before reporting a destination or starting any of its takes.
 priv fn select_video_encoder(mut slot: Destination, caps: freemix.live_sink.SinkCaps, p: freemix.model.Project)
     fails { MediaError } {
-    if slot.spec.acceleration == .Auto {
+    if slot.spec.acceleration == .Auto && slot.lacks.is_none() {
         let selected = caps.resolve_acceleration(slot.spec) catch { error => fail destination_error(slot.status.id, sink_error(error)) }
         slot.spec.acceleration = selected
     }

@@ -154,8 +154,7 @@ priv fn size_streams(mut live: MediaState, l: RenditionLaunch) needs { freemix.l
             }
             d.spec.video_kbps = r.video_kbps
             d.spec.audio_kbps = r.audio_kbps
-            let sized = d.spec.clone()
-            check_fit(mut d, caps, sized)?
+            check_fit(mut d, caps)?
         }
     }
     for id in l.low {
@@ -163,7 +162,7 @@ priv fn size_streams(mut live: MediaState, l: RenditionLaunch) needs { freemix.l
             if d.recorder || d.status.kind != "stream" || d.status.id != id { continue }
             if !(d.spec.target is .Hls { .. }) || d.alternate.is_some() { fail destination_error(id, "low latency needs an HLS target without a backup endpoint") }
             d.spec.low_latency = true
-            caps.require_spec(d.spec) catch { error => fail destination_error(id, sink_error(error)) }
+            check_fit(mut d, caps)?
         }
     }
 }

@@ -11,3 +11,18 @@ test "recorder desk: a start says whether the files are open, still opening or r
         assert refused_words(token).contains(words)
     }
 }
+
+test "recorder desk: a recorder that the daemon left out is refused at once, and no other failure without a take is" {
+    let s = freemix.protocol.RecorderStatusSample {
+        recorder: freemix.protocol.WireRecorderSlot { value: 1 }, realized: .Failed, elapsed_ms: 0,
+        failure: .Some(freemix.protocol.OutputFailure.new(.FfmpegUnavailable)), free_bytes: .None, remaining_seconds: .None,
+    }
+    assert left_out(s) == .Some(RecordingStart { take: 0, state: "refused", reason: .Some("ffmpeg_unavailable") })
+    assert refused_words("ffmpeg_unavailable").contains("FFmpeg cannot make it") && refused_words("encoder_unsupported").contains("FFmpeg cannot make it")
+    // The report can still be about the take before, or about a disk that has room again.
+    s.failure = .Some(freemix.protocol.OutputFailure.new(.DiskFull))
+    assert left_out(s).is_none()
+    s.failure = .Some(freemix.protocol.OutputFailure.new(.FfmpegUnavailable))
+    s.take = .Some(freemix.protocol.RecordingTake { number: 1 })
+    assert left_out(s).is_none()
+}

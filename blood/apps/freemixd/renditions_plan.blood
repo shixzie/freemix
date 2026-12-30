@@ -135,15 +135,19 @@ priv fn prepare_renditions(
     }
     let seen: Vec<str> = []
     let desk = RenditionDesk {}
-    for plan in mut plans { select_rendition_encoder(mut plan, caps)? }
-    for plan in move plans {
+    for row in move plans {
+        let plan = move row
+        let lacks: Option<str> = .None
         for i in 0..plan.ladder.rungs.len() {
-            caps.require_spec(plan.ladder.spec(i)) catch { error => fail rendition_error(plan.target, iso_sink_token(error)) }
+            if lacks.is_some() { break }
+            lacks = lacking(caps, plan.ladder.spec(i)) catch { error => fail rendition_error(plan.target, iso_sink_token(error)) }
         }
+        if lacks.is_none() { select_rendition_encoder(mut plan, caps)? }
         check_place(plan.ladder.dir, mut seen, plan.target, strict)?
         let place = hls_place(plan.ladder.dir, strict)
         arm_renditions(mut show, p, plan.target)
-        desk.runs.push(RenditionRun { plan: move plan, place })
+        let fault: Option<str> = if lacks.is_some() { .Some(LACKS) } else { .None }
+        desk.runs.push(RenditionRun { plan: move plan, place, latched: lacks.is_some(), fault, lacks })
     }
     move desk
 }

@@ -10223,6 +10223,38 @@ msgctxt "web.1959d4028796"
 msgid "FFmpeg is missing or cannot do this. Run freemix-cli doctor on the server."
 msgstr "برنامج FFmpeg غير موجود أو لا يستطيع ذلك. شغّل freemix-cli doctor على الخادم."
 
+msgctxt "web.0a8802f66bca"
+msgid "FFmpeg cannot make it"
+msgstr "لا يستطيع FFmpeg إنشاءه"
+
+msgctxt "studio.0a8802f66bca"
+msgid "FFmpeg cannot make it"
+msgstr "لا يستطيع FFmpeg إنشاءه"
+
+msgctxt "web.8743df915e17"
+msgid "Output not possible on this server"
+msgstr "إخراج غير ممكن على هذا الخادم"
+
+msgctxt "studio.8743df915e17"
+msgid "Output not possible on this server"
+msgstr "إخراج غير ممكن على هذا الخادم"
+
+msgctxt "web.7f6bbb3246ef"
+msgid "One output cannot be made on this server, because its FFmpeg lacks what the output needs. The server's log says what."
+msgstr "لا يمكن إنشاء أحد المخارج على هذا الخادم، لأن FFmpeg فيه ينقصه ما يحتاجه هذا المخرج. يوضح سجل الخادم ما ينقص."
+
+msgctxt "studio.7f6bbb3246ef"
+msgid "One output cannot be made on this server, because its FFmpeg lacks what the output needs. The server's log says what."
+msgstr "لا يمكن إنشاء أحد المخارج على هذا الخادم، لأن FFmpeg فيه ينقصه ما يحتاجه هذا المخرج. يوضح سجل الخادم ما ينقص."
+
+msgctxt "web.21067b574e8f"
+msgid "{count} outputs cannot be made on this server, because its FFmpeg lacks what they need. The server's log says what."
+msgstr "لا يمكن إنشاء {count} من المخارج على هذا الخادم، لأن FFmpeg فيه ينقصه ما تحتاجه. يوضح سجل الخادم ما ينقص."
+
+msgctxt "studio.21067b574e8f"
+msgid "{count} outputs cannot be made on this server, because its FFmpeg lacks what they need. The server's log says what."
+msgstr "لا يمكن إنشاء {count} من المخارج على هذا الخادم، لأن FFmpeg فيه ينقصه ما تحتاجه. يوضح سجل الخادم ما ينقص."
+
 msgctxt "web.8a12bbfeea78"
 msgid "The encoder ended without saying why. Press Retry, and collect a support report if it repeats."
 msgstr "انتهى المرمّز دون ذكر السبب. اضغط إعادة المحاولة، واجمع تقرير دعم إن تكرر ذلك."

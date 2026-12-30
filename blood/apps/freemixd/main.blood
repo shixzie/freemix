@@ -331,8 +331,8 @@ priv fn check_video_backend(config: freemix.daemon_arguments.DaemonConfig) -> bo
     if config.replay_dir.is_some() {
         let backend = if config.video_toolbox { freemix.live_sink.SinkAcceleration.VideoToolbox } else { video_acceleration(config) }
         if backend != .Auto && !(caps.hardware.any { h => h.acceleration == backend && h.codec == .H264 && !h.ten }) {
-            std.sys.Stdio.eprintln("freemixd: replay exports require a working ${backend.encoder_name(.H264)} encoder")
-            return false
+            // Each export is refused by itself, with the same reason.
+            std.sys.Stdio.eprintln(lacks_line("every replay export", "the ${backend.encoder_name(.H264)} encoder", "the option that names it"))
         }
     }
     true
@@ -728,6 +728,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     }
     if srt_version_words(initial.srt) is .Some(words) { std.sys.Stdio.eprintln(words) }
     for words in initial.refused_inputs { std.sys.Stdio.eprintln(words) }
+    for words in left_out(initial) { std.sys.Stdio.eprintln(words) }
     begin_browser_run(mut initial.browser, new_desk_run())
     let (copies, publisher_job) = prepare_copies(initial, core.project_template, options, publishers) catch {
         error => {
@@ -736,6 +737,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             return 1
         }
     }
+    for words in copies_left_out(copies) { std.sys.Stdio.eprintln(words) }
     let (watch, job) = direct_split(copies)
     for plan in publisher_job.plans {
         watch.shown.push(plan.input)

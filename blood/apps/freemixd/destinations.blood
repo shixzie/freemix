@@ -88,6 +88,10 @@ priv struct Destination {
     segment_frames: u64 = 0
     segment_count: u64 = 0
     alternate: Option<freemix.live_sink.SinkTarget> = .None
+    /// The installed FFmpeg cannot reach the first server, so `spec` has the backup's address and there is no other.
+    only_backup: bool = false
+    /// What the installed FFmpeg lacks for it. It is `failed` from the start on and never opened. See `launch_lacks.blood`.
+    lacks: Option<str> = .None
     delay: u64 = 0
     retries: u64 = 0
     retry_at: u64 = 0
@@ -168,7 +172,7 @@ priv fn destination_error(id: u64, reason: str) -> MediaError {
 priv fn sink_error(error: freemix.live_sink.SinkError) -> str {
     match error {
         .InvalidSpec { detail } => detail.clone(),
-        .Missing { what } | .Unfit { what } => "encoder lacks ${what}",
+        .Missing { what } => "encoder lacks ${what}",
         .TooManySinks => "encoder capacity exhausted",
         .Exists { .. } => "destination already exists",
         .Io { .. } => "destination I/O error",
@@ -327,15 +331,34 @@ priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_argumen
     move spec
 }
 
-/// Refuses the launch for what `spec` lacks. A stream that alone cannot work is told instead: the show goes on, and the
-/// stream is refused in the same words when it starts (`open_refused`).
-priv fn check_fit(mut d: Destination, caps: freemix.live_sink.SinkCaps, spec: freemix.live_sink.SinkSpec) fails { MediaError } {
-    caps.require_spec(spec) catch { error => {
-        let refusal = destination_error(d.status.id, sink_error(error))
-        if d.recorder || !(error is .Unfit { .. }) { fail refusal }
-        let line = "freemixd: ${refusal.message}. The show runs without this stream."
-        if !d.news.contains(line) { d.news.push(line) }
-    } }
+/// Leaves `d` out alone if the installed FFmpeg cannot make it. Of a stream with two servers that differ in what they
+/// need, the one that works is used by itself.
+priv fn check_fit(mut d: Destination, caps: freemix.live_sink.SinkCaps) fails { MediaError } {
+    let id = d.status.id
+    let lacks = lacking(caps, d.spec) catch { error => fail destination_error(id, sink_error(error)) }
+    let backup = d.alternate.clone()
+    if backup is .Some(other) {
+        let next = d.spec.clone()
+        next.target = other.clone()
+        let there = lacking(caps, next) catch { error => fail destination_error(id, sink_error(error)) }
+        if lacks.clone() is .Some(what) && there.is_none() {
+            d.news.push("freemixd: stream ${id} uses its backup server alone: for the first one the installed FFmpeg lacks ${what}")
+            d.spec = move next
+            d.only_backup = true
+            d.status.backup = true
+            d.alternate = .None
+            lacks = .None
+        } else if lacks.is_none() && there is .Some(what) {
+            d.news.push("freemixd: stream ${id} runs without its backup server: for that one the installed FFmpeg lacks ${what}")
+            d.alternate = .None
+        }
+    }
+    let .Some(what) = lacks else { return }
+    d.status.state = "failed"
+    d.status.fault = .Some("encoder lacks ${what}")
+    d.status.failure = .Some(freemix.protocol.OutputFailure.new(.FfmpegUnavailable))
+    d.latched = true
+    d.lacks = .Some(what.clone())
 }
 
 priv fn prepare_destinations(
@@ -405,14 +428,8 @@ priv fn prepare_destinations(
     }
     for slot in mut live.destinations {
         let id = slot.status.id
+        check_fit(mut slot, caps)?
         select_video_encoder(mut slot, caps, p)?
-        let next = slot.spec.clone()
-        let backup = slot.alternate.clone()
-        check_fit(mut slot, caps, next)?
-        if backup is .Some(other) {
-            next.target = other.clone()
-            check_fit(mut slot, caps, next)?
-        }
         match slot.spec.target {
             .File { path, wav, .. } => {
                 check_place(path, mut paths, id, strict)?
@@ -434,7 +451,10 @@ priv fn prepare_destinations(
             },
             _ => (),
         }
-        preflight_storage(mut slot)?
+        // A full disk can be emptied while the show runs. `start_encoder` asks again each time.
+        preflight_storage(mut slot) catch { error =>
+            slot.news.push("freemixd: ${error.message}. The show runs; this output is refused until there is room")
+        }
         budget += slot.spec.frame_bytes() * slot.spec.queue_frames
         if budget > freemix.live_sink.SINK_MAX_QUEUE_BYTES {
             fail destination_error(id, "encoder queue budget exceeded")
