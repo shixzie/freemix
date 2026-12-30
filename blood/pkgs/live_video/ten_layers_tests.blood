@@ -1,0 +1,44 @@
+namespace freemix.live_video
+
+// `lb_production`, the scene of ten foreground layers, on every system. The test beside it that draws the same scene on Metal
+// does nothing without a Mac.
+
+priv fn tl_draw(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, sources: [freemix.render.SourceFrame])
+    -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
+    render_fast(mut cache, show, project, sources, .Scene(freemix.types.SceneId { value: 1 }), 1920, 1080)?
+}
+
+test "layer parts: ten moving foreground layers at 1080p are the same bytes from the pool and from one thread, and each is seen and moves" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable } {
+        let (show, project) = lb_production()
+        for n in 1..11u64 {
+            let left = show.scenes[0].layers[n].geometry.translation_x
+            let path = track("x", [(0, left), (64, left + 96)])
+            path.layer = show.scenes[0].layers[n].id
+            show.scenes[0].animation.tracks.push(move path)
+        }
+        let sources: Vec<freemix.render.SourceFrame> = []
+        for n in 1..4u64 { sources.push(freemix.render.SourceFrame.new(n, lb_picture(1920, 1080, n))) }
+        let bus = Bus.Scene(freemix.types.SceneId { value: 1 })
+        // Two caches, so that neither way is handed what the other has drawn.
+        let (one, pool) = (Cache.new(), Cache.new())
+        let before: Vec<u8> = []
+        for frame in [0u64, 21, 43] {
+            show.current_frame = frame
+            let expected = render(mut one, show, project, sources, bus, 1920, 1080)?
+            assert expected == tl_draw(mut pool, show, project, sources)?
+            assert before != expected.data
+            before = expected.data.clone()
+        }
+        for n in 1..11u64 {
+            let without = show.clone()
+            without.scenes[0].layers[n].enabled = false
+            assert (n, tl_draw(mut pool, without, project, sources)?.data != before) == (n, true)
+            let still = show.clone()
+            still.scenes[0].animation.tracks[n - 1].keyframes.clear()
+            assert (n, tl_draw(mut pool, still, project, sources)?.data != before) == (n, true)
+        }
+        // After ten scenes that lacked something, the same cache gives the whole one again.
+        assert tl_draw(mut pool, show, project, sources)?.data == before
+    }
+}
