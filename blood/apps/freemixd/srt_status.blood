@@ -18,6 +18,24 @@ priv fn note_srt_queue(mut d: Destination) {
     d.status.srt = .Some(link)
 }
 
+/// Our own limit ended a connection that stood: a write found no room for too long. The network or the server can be the
+/// cause, or a receiver that asks for a longer latency than this output's.
+priv fn note_send_stall(mut d: Destination) {
+    let .Some(link) = d.status.srt else { return }
+    if link.send_stalls == 0 {
+        d.news.push("freemixd: stream ${d.status.id}: could not send for longer than its limit, so its connection ended. Check the network and the server. If the receiver asks for a longer latency than this output's ${link.latency_ms} ms, set this output's to at least the receiver's")
+    }
+    link.send_stalls = link.send_stalls.saturating_add(1)
+    d.status.srt = .Some(link)
+}
+
+/// The count is of the time since the operator's start.
+priv fn forget_send_stalls(mut d: Destination) {
+    let .Some(link) = d.status.srt else { return }
+    link.send_stalls = 0
+    d.status.srt = .Some(link)
+}
+
 /// Stopped before anybody had connected. That is no failure: nothing was sent, so nothing is missing.
 priv fn note_unmet(mut d: Destination) {
     d.news.push("freemixd: ${d.status.kind} ${d.status.id}: stopped; no listener had connected, so nothing was sent")

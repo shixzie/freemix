@@ -16,3 +16,28 @@ test "stream delivery: a stream row names its service with the day, and what dif
     assert stream_difference_words("too_slow:2500:5000").en == "2500 kbit/s is below the 5000 it asks for."
     assert stream_difference_words("from_a_newer_server:1").en == "It differs from what the service publishes."
 }
+
+test "srt send limit: a stream says what was seen and gives both advices, also when it is back" {
+    let s = freemix.protocol.StreamStatusSample {
+        target: freemix.protocol.WireStreamTargetId { value: 3 }, realized: .Live, connected: true, muxed_bytes: 0, enqueued_pairs: 0, dropped_pairs: 0,
+        reconnects: 2, uptime_ms: 5, bitrate_kbps: 0, failure: .None, local: .None,
+        srt: .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 200, encrypted: false, send_stalls: 2 }),
+    }
+    let words = send_stall_words("2", "200")
+    assert words.en.contains("2x") && words.en.contains("Check the network and the server.") && words.en.contains("200 ms")
+    assert words.es.contains("2x") && words.es.contains("Revisa la red y el servidor.") && words.es.contains("200 ms")
+    assert stream_row_advice(s) == words && stream_trouble_advice(s) == words && stream_urgency(s) == 1
+    // It says more than "the connection broke", and less than any other failure.
+    s.realized = .WaitingToReconnect
+    s.failure = .Some(freemix.protocol.OutputFailure.new(.ConnectionLost))
+    assert stream_row_advice(s) == words && stream_urgency(s) == 0
+    s.failure = .Some(freemix.protocol.OutputFailure.new(.StreamKeyRejected))
+    assert stream_row_advice(s) == output_failure_advice(.StreamKeyRejected)
+    // Nobody has to act on a stopped stream, or on one that was never held up.
+    s.failure = .None
+    s.realized = .Stopped
+    assert stream_row_advice(s).en.is_empty() && stream_urgency(s) == 2
+    s.realized = .Live
+    s.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 200, encrypted: false })
+    assert stream_row_advice(s).en.is_empty() && stream_urgency(s) == 2
+}

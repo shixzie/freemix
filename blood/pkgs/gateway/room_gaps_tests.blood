@@ -12,3 +12,13 @@ test "recording gaps: the control room tells a take's skipped, unconfirmed and r
     let .Some(words) = freemix.ui.recording_failure_words(.FfmpegExited) else { assert false; return }
     for es in [false, true] { assert room_cuts(es).contains("<li data-code='ffmpeg_exited'>${tr(es, words.en, words.es)}</li>") }
 }
+
+test "srt send limit: the control room has the count, the latency and the words for them" {
+    let media = std.json.decode<RoomMedia>(r#"{"destinations":[{"kind":"stream","id":4,"state":"live","srt":{"role":"Caller","latency_ms":200,"encrypted":false,"send_stalls":3}},{"kind":"stream","id":5}]}"#)?
+    let .Some(row) = room_out(media.destinations[0]) else { assert false; return }
+    assert row.stalls == 3 && row.latency_ms == 200
+    assert room_out(media.destinations[1]) is .Some(plain) && plain.stalls == 0
+    // The script looks for these letters.
+    for es in [false, true] { assert room_stalled(es).contains("({n}x ") && room_stalled(es).contains(" {ms} ms") }
+    assert ROOM_SCRIPT.contains(".replace('{n}',r.stalls).replace('{ms}',r.latency_ms)")
+}
