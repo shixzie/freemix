@@ -1,0 +1,86 @@
+namespace freemixd_main
+
+// How a stall of the network is heard and counted, on the way that a guest's
+// sound takes: `gk_*` come from guest_kept_tests. The same on the built daemon:
+// tools/e2e/guest_clock.sh (stalls) and rtc_daemon.sh (stall).
+
+/// The line stands still for `ms`, from `into` ms after the last hand-over on.
+priv fn gv_stall(rate: freemix.types.FrameRate, every: u64, ms: u64, into: u64) -> (KeptFeed, u64)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { freemix.guest.LobbyRefusal, MediaError, freemix.live_audio.RenderError } {
+    let rig = tb_rig()?
+    let f = gk_guest(mut rig, rate, every)?
+    assert rig.t.paths[0].short == 0 && f.holes == 0
+    gk_stall(mut f, into + ms)
+    gk_run(mut rig, mut f, 3_000)?
+    assert f.missing == 0 && rig.t.paths[0].voice.telemetry().overruns == 0 && rig.t.paths[0].away == 0
+    (move f, rig.t.paths[0].short)
+}
+
+priv fn gv_report(f: KeptFeed, on: bool) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.GuestLobby.report(f.guest.link, freemix.guest.LobbyReport {
+        preflight: freemix.guest.LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: freemix.guest.LatencyEchoHealth { round_trip_ms: .Some(40), echo_return_loss_db: .None } },
+        audio_on: on, video_on: true,
+    })?
+}
+
+test "guest voice: a stall of 80 ms is not heard, and one of 200 ms breaks the voice once, is counted and loses nothing" {
+    for rate in [freemix.types.FPS_60, freemix.types.FPS_25] {
+        for every in [60u64, 30] {
+            for into in [0u64, every / 2, every - 10] {
+                provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+                    let (short, none) = gv_stall(rate, every, 80, into)?
+                    assert none == 0 && short.holes == 0 && short.silent == 0
+                } } }
+                provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+                    let (long, count) = gv_stall(rate, every, 200, into)?
+                    // At 25 pictures a second 160 ms wait, and more right after a post.
+                    if into > 0 || rate == freemix.types.FPS_60 {
+                        std.test.assert_eq("holes at ${into} of ${every}", long.holes, 1u64)
+                        // A pull that is a few frames short is read slower and counts too, right before the one that breaks off.
+                        assert count == 1 || count == 2
+                    }
+                    // The queue waits for more after a large piece, so the silence is about as long as the stall.
+                    assert long.holes <= 1 && long.silent < 230 * 48
+                } } }
+            }
+        }
+    }
+}
+
+test "guest voice: the usual stall of 150 ms breaks the voice at 60 pictures a second, and never twice" {
+    let holes: u64 = 0
+    for every in [60u64, 30] {
+        for part in 0..4u64 {
+            provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+                let (heard, count) = gv_stall(freemix.types.FPS_60, every, 150, part * every / 4)?
+                assert heard.holes <= 1 && count >= heard.holes && count <= heard.holes + 1 && heard.silent < 160 * 48
+                holes += heard.holes
+            } } }
+        }
+    }
+    // Everybody would have to wait 60 ms more to end that. See `guest_voice`.
+    assert holes >= 3
+}
+
+test "guest voice: a guest who switches the microphone off has no break, though the word of it comes late" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gk_guest(mut rig, freemix.types.FPS_60, 60)?
+        f.off = true
+        gk_run(mut rig, mut f, 400)?
+        // All that waited was played, and the show still takes the microphone for on.
+        assert !rig.t.paths[0].voice.is_primed() && rig.t.paths[0].audio_in && rig.t.paths[0].away >= 1 && rig.t.paths[0].short == 0
+        gv_report(f, false)?
+        gk_run(mut rig, mut f, 1_000)?
+        gv_report(f, true)?
+        f.off = false
+        gk_run(mut rig, mut f, 3_000)?
+        assert rig.t.paths[0].voice.is_primed() && rig.t.paths[0].short == 0
+        // A stall after it counts as before.
+        gk_stall(mut f, 300)
+        gk_run(mut rig, mut f, 3_000)?
+        assert rig.t.paths[0].short == 1 || rig.t.paths[0].short == 2
+    } } }
+}

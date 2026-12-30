@@ -38,7 +38,7 @@ async function start(host){
   const glass=document.createElement('video'),sheet=document.createElement('canvas');
   glass.muted=true;glass.playsInline=true;
   let sharp=.85;
-  let source=null,mic=null,heard=null,pcm=[],seen=null,screen=null,quality=.6,turn=0;
+  let source=null,mic=null,heard=null,pcm=[],left=false,seen=null,screen=null,quality=.6,turn=0;
   // The requests that carry sound or a picture now.
   const carrying={sound:null,picture:null,share:null};
   // The number of the present permission, 0 before the first answer, and how
@@ -101,7 +101,7 @@ async function start(host){
     if(source)source.disconnect();
     if(mic){mic.port.onmessage=null;mic.disconnect();}
     source=mic=heard=null;
-    pcm=[];
+    pcm=[];left=false;
   }
 
   /// Stops an upload of what may no longer be sent.
@@ -135,10 +135,10 @@ async function start(host){
         heard=tracks.audio;
         mic=new AudioWorkletNode(audio,'freemix-mic',{numberOfInputs:1,numberOfOutputs:1});
         mic.port.onmessage=e=>{
-          if(!sendsSound()){pcm=[];return;}
+          if(!sendsSound()){pcm=[];left=false;return;}
           pcm.push(e.data);
-          // 400 ms, which is what one request may carry.
-          while(pcm.length>20)pcm.shift();
+          // 400 ms, which is what one request may carry. The studio is told what is left out.
+          while(pcm.length>20){pcm.shift();left=true;}
         };
         source=audio.createMediaStreamSource(new MediaStream([heard]));
         source.connect(mic);
@@ -343,12 +343,12 @@ async function start(host){
     terms.sound=terms.picture=0;flags=0;
   }
 
-  /// One request. Gives the answer, or null when the next one should be tried.
-  async function exchange(what,seq,parts){
+  /// One request. Gives the answer, or null when the next one should be tried. `lost` says that speech before it was left out.
+  async function exchange(what,seq,parts,lost=false){
     const head=new DataView(new ArrayBuffer(8)),from=performance.now();
     const said=cuts[what];
     head.setUint8(0,1);
-    head.setUint8(1,said?1:0);
+    head.setUint8(1,(said?1:0)+(lost?2:0));
     head.setUint16(2,terms[what],true);
     head.setUint32(4,seq,true);
     const body=new Blob([head.buffer,...parts]);
@@ -410,7 +410,11 @@ async function start(host){
   async function soundLoop(out){
     for(let seq=first;!over;seq++){
       const from=performance.now();
-      const back=await exchange('sound',seq,sendsSound()?pcm.splice(0):[]);
+      const parts=sendsSound()?pcm.splice(0):[],lost=left&&parts.length>0;
+      if(lost)left=false;
+      const back=await exchange('sound',seq,parts,lost);
+      // What a failed request carried is gone.
+      if(!back&&parts.length&&sendsSound())left=true;
       if(back){
         const n=back.getUint32(4,true)*4;
         if(n&&back.byteLength===16+n){const piece=back.buffer.slice(16);out.port.postMessage(piece,[piece]);}

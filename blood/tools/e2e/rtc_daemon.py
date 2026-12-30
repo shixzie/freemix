@@ -1,4 +1,6 @@
 """Real Chromium guests in the real daemon: from the invitation to Program and back. See rtc_daemon.sh."""
+import wave
+from held_line import HeldLine, breaks
 from rtc_lib import *
 
 RED_BLUE, GREEN_PURPLE = ("R", "B"), ("G", "RB")
@@ -195,6 +197,133 @@ def stuck(held):
 
 SLIDES = "<title>SLIDES</title><style>body{margin:0;display:flex;height:100vh}div{flex:1}i{position:fixed;left:0;right:0;top:45%;height:9%;background:#fff;animation:a 1s infinite alternate}" \
          "@keyframes a{to{top:55%}}</style><div style='background:#ff0'></div><div style='background:#0ff'></div><i></i>"
+
+
+# The studio is behind another port of this computer, and may not be reached beside it. ICE takes any path that answers.
+DETOUR = """{const P=RTCPeerConnection.prototype,real=P.setRemoteDescription;P.setRemoteDescription=function(d){
+  const sdp=d.sdp.split('\\r\\n').filter(l=>!/^a=candidate:\\S+ \\d+ tcp /i.test(l)).map(l=>/^a=candidate:/.test(l)?l.replace(/ %d typ /,' %d typ '):l).join('\\r\\n');
+  return real.call(this,{type:d.type,sdp});};}0"""
+
+
+# A voice without pauses: another of eight pitches every 100 ms. A break is a silence in it, speech that was thrown away a pitch
+# that never came.
+PITCHES = [500 + 150 * k for k in range(8)]
+
+
+def scale(path):
+    sound = []
+    for i in range(int(9.6 * 48000)):
+        turn = 2 * math.pi * PITCHES[i // 4800 % 8] * i / 48000
+        sound.append(int(9000 * math.sin(turn) + 3000 * math.sin(2 * turn)))
+    with wave.open(path, "wb") as out:
+        out.setparams((1, 2, 48000, 0, "NONE", ""))
+        out.writeframes(struct.pack("<%dh" % len(sound), *sound))
+
+
+def listen(take, start, end):
+    """Between two times: the silences of the voice in ms, and how many pitches were passed over."""
+    size, rows = 320, []
+    waves = [([math.cos(2 * math.pi * hz * i / 16000) for i in range(size)], [math.sin(2 * math.pi * hz * i / 16000) for i in range(size)]) for hz in PITCHES]
+    for at in range(int(start * 16000), min(int(end * 16000), len(take.sound)) - size, size):
+        piece = take.sound[at:at + size]
+        power = [sum(v * c for v, c in zip(piece, cos)) ** 2 + sum(v * s for v, s in zip(piece, sin)) ** 2 for cos, sin in waves]
+        rows.append((math.sqrt(sum(v * v for v in piece) / size), power.index(max(power))))
+    usual = sorted(level for level, _ in rows)[len(rows) // 2]
+    silences, passed, quiet, last, before = [], 0, 0, None, None
+    for level, pitch in rows:
+        if level < usual * 0.1:
+            quiet, before = quiet + 20, None
+            continue
+        if quiet:
+            silences.append(quiet)
+        quiet = 0
+        # A pitch counts once two windows in a row have it.
+        if pitch == before and pitch != last:
+            passed += (pitch - last - 1) % 8 if last is not None else 0
+            last = pitch
+        before = pitch
+    return usual, silences + [quiet] * (quiet > 0), passed
+
+
+def stall(held):
+    """The packets of a call over WebRTC stand still now and then. 80 ms are not noticed. 200 ms break the voice, are counted and
+    take nothing of what was said: the daemon's count and Program's recording say so, each for itself."""
+    (eyes, _), _ = devices()
+    mouth = "%s/scale.wav" % WORK
+    scale(mouth)
+    studio = Studio("stall", [5], [])
+    held.append(studio.stop)
+    studio.cli("guest", "open", role="ADMIN")
+    line = HeldLine(studio.rtc, udp=True)
+    held.append(line.stop)
+    browser = Chromium("ana", studio.ca, eyes, mouth)
+    held.append(browser.close)
+    print("browser %s" % browser.version, flush=True)
+    ana = Guest(studio, browser, "Ana")
+    ana.page.run(DETOUR % (studio.rtc, line.port))
+    ana.enter(5)
+    wait("Ana is over WebRTC", 10, lambda: ana.look()["state"] == "connected", 0.2)
+    studio.take(5)
+    pair, carried = ana.look().get("pair") or ["", ""], line.carried
+    check("her packets go through the line that can stand still", pair[1].endswith(":%d" % line.port), pair)
+    # The voice's queue comes to rest.
+    time.sleep(20)
+    check("and only there", line.carried - carried > 100_000, "%d bytes" % (line.carried - carried))
+    asked = time.time()
+    studio.cli("record", "start", "--wait")
+    began = time.time()
+    me, rounds = int(ana.id), []
+    calm = breaks(studio)[me]
+    time.sleep(10)
+    calm = breaks(studio)[me] - calm
+    # By the model of the queue 80 ms never break a voice at 25 pictures a second. 200 ms always do the first time; for a while after
+    # it the voice is late and bears more, so the second may pass.
+    for ms, times, rest in ((80, 5, 3), (200, 2, 40)):
+        before, pictures = breaks(studio)[me], ana.look()["out_video"]["frames"]
+        spans = []
+        for _ in range(times):
+            spans.append(line.hold(ms))
+            if ms == 200 and len(spans) == 1:
+                late = wait("the operator reads that the voice is late", 5, lambda: next(row for row in ana.lines() if row["guest"]["slot"] == ana.slot).get("voice_late_ms"), 0.2)[0]
+                check("by no more than the stall can explain", 20 <= late <= 300, "%d ms" % late)
+            time.sleep(rest)
+        count, sent = breaks(studio)[me] - before, ana.look()["out_video"]["frames"] - pictures
+        rounds.append((ms, spans, count, max((b - a) * 1000 for a, b in spans)))
+        check("the camera goes on through stalls of %d ms" % ms, sent > times * rest * 5, "%d pictures in %d s" % (sent, times * rest))
+    page = ana.look()
+    check("it is still the first connection", page["state"] == "connected" and page["tries"] == 1, ana.told())
+    told = next(row for row in ana.lines() if row["guest"]["slot"] == ana.slot)
+    check("the operator reads the same count as an agent", told.get("voice_underruns") == breaks(studio)[me], told.get("voice_underruns"))
+    studio.cli("record", "stop", "--wait")
+    time.sleep(1)
+    ana.page.clean("Ana's page", faults=True)
+    held.remove(studio.stop)
+    studio.stop()
+    # A time here is up to `early` later in the file.
+    take, early = Take(studio.record), began - asked
+    judged = []
+    for ms, spans, count, longest in rounds:
+        # Late speech would have been cut within two seconds of a stall.
+        heard = [listen(take, a - began - 0.5, b - began + early + 2.4) for a, b in spans]
+        silences, passed = [x for _, row, _ in heard for x in row], sum(n for _, _, n in heard)
+        print("  info %d stalls of %d ms (%.0f at most): the daemon counts %d, Program has silences of %s ms, %d pitches passed over"
+              % (len(spans), ms, longest, count, silences or "no", passed), flush=True)
+        judged.append((ms, spans, count, longest, heard, silences, passed))
+    level, silences, passed = listen(take, 2, 9)
+    # Holes that the daemon did not count point to the browser or to this test's voice, which it may have taken for noise.
+    check("without a stall her voice is whole in Program", level > 0.02 and not silences and not passed,
+          "level %.3f, silences %s, %d pitches passed over; the daemon counts %d in these 10 s" % (level, silences, passed, calm))
+    for ms, spans, count, longest, heard, silences, passed in judged:
+        if ms == 80 and longest > 100:
+            print("  NOTE the line stood still for %.0f ms, so nothing is said about short stalls" % longest, flush=True)
+            continue
+        if ms == 80:
+            check("stalls of 80 ms are not heard and not counted", not silences and count == 0)
+        else:
+            check("the first stall of %d ms breaks the voice" % ms, len(heard[0][1]) == 1, heard[0][1])
+            check("no stall breaks it twice, and each break is counted", all(len(row) <= 1 for _, row, _ in heard) and len(silences) <= count <= 2 * len(spans), "%d for %d silences" % (count, len(silences)))
+        check("nothing that she said during stalls of %d ms is missing" % ms, passed == 0, "%d pitches" % passed)
+    return "one guest whose line stands still"
 
 
 def screen(held):
@@ -431,7 +560,7 @@ if __name__ == "__main__":
     held, name = [], sys.argv[1]
     code = 1
     try:
-        line = {"show": show, "stuck": stuck, "screen": screen, "firefox": firefox, "crowd": crowd}[name](held)
+        line = {"show": show, "stuck": stuck, "stall": stall, "screen": screen, "firefox": firefox, "crowd": crowd}[name](held)
         code = 0
     except Failed as why:
         print("FAIL %s: %s" % (name, why), flush=True)

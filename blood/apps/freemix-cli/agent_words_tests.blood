@@ -40,7 +40,7 @@ test "agent words: the method that is meant comes first" {
 }
 
 test "agent words: the words of an operator find the method on the first page" {
-    let rows: [(str, str); 61] = [
+    let rows: [(str, str); 62] = [
         ("who is on air", "show.get"), ("start recording", "recorders.set"), ("stop the stream", "streams.set"),
         ("go live on youtube", "streams.set"), ("fade to black", "switcher.black"), ("dissolve", "switcher.transition"),
         ("cut", "switcher.cut"), ("list cameras", "inputs.list"), ("mute microphone", "mixer.mute"),
@@ -58,7 +58,7 @@ test "agent words: the words of an operator find the method on the first page" {
         ("learn midi", "surfaces.learn"), ("spreadsheet rows", "data.preview"),
         ("start iso recording", "iso.start"), ("change multiviewer layout", "multiview.set"), ("freeze delay", "delays.order"),
         ("set up stinger", "stingers.set"), ("bind keyboard key", "keys.set"), ("mouse wheel", "keys.list"),
-        ("t-bar", "mixes.tbarMove"), ("waiting guests", "guests.list"), ("paired browsers", "access.status"), ("title still", "titles.preview"),
+        ("t-bar", "mixes.tbarMove"), ("waiting guests", "guests.list"), ("guest voice breaks", "guests.voices"), ("paired browsers", "access.status"), ("title still", "titles.preview"),
         ("full screen display", "outputs.setDisplay"), ("m3u playlist", "medialists.importM3u"), ("delete reel", "reels.delete"),
         ("go live", "switcher.cut"), ("list the inputs", "inputs.list"), ("is the recorder running", "outputs.get"), ("put a camera on preview", "switcher.preview"),
     ]

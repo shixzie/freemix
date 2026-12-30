@@ -2,8 +2,11 @@
 clock. Sound that ran out is a silence inside it, sound that was left out makes one half second too short. The packets
 of an intercom channel are numbered and in the show's time, so both are measured in samples and not by this computer.
 At the end each says a steady tone and leaves right after a post of 60 ms was taken. The recording of Program then has as
-much less than was sent as waited in the show, or all of it if that was played after the guest had gone."""
-import statistics
+much less than was sent as waited in the show, or all of it if that was played after the guest had gone.
+
+`stalls` is another story: four guests with true clocks behind one line that stands still now and then. See `stalls`."""
+import statistics, types
+from held_line import HeldLine, breaks
 from intercom_daemon import *
 from program_film import whole_film
 
@@ -64,7 +67,9 @@ class Door(Operator):
 
 class Caller:
     """A guest without a browser: the page's own requests, 60 ms of sound at a time."""
-    def __init__(self, studio, name, ppm):
+    def __init__(self, studio, name, ppm, port=None):
+        """`port` is where a line to the daemon begins; None goes to it directly."""
+        self.door = types.SimpleNamespace(ca=studio.ca, web=port or studio.web)
         self.studio, self.name, self.speed, self.on, self.why = studio, name, 1 + ppm / 1e6, True, None
         self.seat, self.term, self.lates, self.sent = None, 0, [], 0
         self.left, self.waited, self.posts = 0, 0, 0
@@ -78,7 +83,8 @@ class Caller:
         threading.Thread(target=self.guard, args=(self.stay,), daemon=True).start()
 
     def ask(self, link, path, body, kind, head={}):
-        head = dict(head, **{"Content-Type": kind, "Origin": "https://127.0.0.1:%d" % self.studio.web})
+        at = "127.0.0.1:%d" % self.studio.web
+        head = dict(head, **{"Content-Type": kind, "Host": at, "Origin": "https://" + at})
         if self.seat:
             head["Authorization"] = "Bearer " + self.seat
         link.request("POST", "/v1/guest/" + path, body, head)
@@ -86,7 +92,7 @@ class Caller:
         return answer.status, answer.read()
 
     def post(self, path, body):
-        link = http_link(self.studio)
+        link = http_link(self.door)
         try:
             return json.loads(self.ask(link, path, json.dumps(body), "application/json")[1])
         finally:
@@ -132,7 +138,7 @@ class Caller:
         return next((row for row in rows if row["guest"]["slot"] == slot), None)
 
     def talk(self):
-        link, self.begin = http_link(self.studio), time.monotonic()
+        link, self.begin = http_link(self.door), time.monotonic()
         self.wall = time.time() - self.begin
         free = 0
         while self.on:
@@ -169,7 +175,7 @@ class Caller:
                 self.taken.set()
 
     def close(self):
-        link = http_link(self.studio)
+        link = http_link(self.door)
         link.connect()
         return lambda: self.ask(link, "media/close", b"", "application/json", {"X-FreeMix-Media": self.key})
 
@@ -188,8 +194,8 @@ class Caller:
         return sent * PIECE / 48, (time.monotonic() - asked) * 1000
 
 
-def judge(name, caller, listener, start):
-    """Silences, half seconds of a wrong length, and how long sound was on its way."""
+def slices(name, listener, start):
+    """The packets since `start`, the level and the time of every 5 ms in them, and the level of the louder half second."""
     rows = [(now, p) for now, _, p in list(listener.packets) if now >= start]
     levels, times = [], []
     for now, p in rows:
@@ -199,6 +205,12 @@ def judge(name, caller, listener, start):
     full = sorted(levels)[len(levels) * 3 // 4]
     if full < 0.02:
         raise Failed("%s is not heard" % name)
+    return rows, levels, times, full
+
+
+def judge(name, caller, listener, start):
+    """Silences, half seconds of a wrong length, and how long sound was on its way."""
+    rows, levels, times, full = slices(name, listener, start)
     faults, edges, quiet, state = [], [], 0, None
     for n, level in enumerate(levels):
         if level < full * 0.15:
@@ -325,16 +337,147 @@ def clocks(held):
         raise Failed("; ".join(bad))
 
 
-held = []
-try:
-    clocks(held)
-    print("PASS guest clocks at %d fps" % FPS, flush=True)
-except (Failed, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
-    print("FAIL %s" % str(e)[:2000], flush=True)
-    sys.exit(1)
-finally:
-    for close in reversed(held):
-        try:
-            close()
-        except Exception as e:
-            print("  NOTE closing: %r" % e, flush=True)
+# By the model of the queue, at 60 pictures a second and with posts of 60 ms: 80 ms never break a voice, 150 ms two times in
+# three and for 77 ms at most, 200 ms always and for 131 ms at most. After a break the voice is late by up to 130 ms, half
+# of it after 20 s and a tenth after a minute, and bears the next stall better. So only the first stall of a kind is sure,
+# and the long ones wait until that is over.
+STALLS = [(80, 5, 3, 0, 0), (150, 4, 20, 0, 1), (200, 2, 20, 60, 3)]     # ms, how often, seconds after each, seconds before the first, breaks at least
+# A break fades out and in, 5 ms each, and is measured in steps of 5 ms.
+EDGES = 15
+
+
+def silences(name, listener, start):
+    """When each silence inside the tone began, and how many ms it had."""
+    _, levels, times, full = slices(name, listener, start)
+    out, last = [], None
+    for at, level in zip(times, levels):
+        if level >= full * 0.15:
+            last = None
+        elif last is None:
+            last = len(out)
+            out.append([at, 5])
+        else:
+            out[last][1] += 5
+    return out
+
+
+def shortened(name, caller, listener, start):
+    """Where sound was left out: from there on the changes of the tone come earlier than they did."""
+    _, levels, times, full = slices(name, listener, start)
+    state, moves = None, []
+    for n in range(len(levels) - 4):
+        now = levels[n] > full * 0.75
+        if levels[n] >= full * 0.15 and now != state and all((v > full * 0.75) == now and v >= full * 0.15 for v in levels[n:n + 4]):
+            if state is not None:
+                moves.append(n)
+            state = now
+    late = [n - k * HALF / SLICE for k, n in enumerate(moves)]
+    # Three on each side: a break right at a change moves only that one.
+    return [times[moves[k]] for k in range(3, len(late) - 2)
+            if statistics.median(late[k:k + 3]) < statistics.median(late[k - 3:k]) - 5]
+
+
+def stalls(held):
+    """The network of four guests stands still. A short stall is not heard. A longer one breaks a voice once, for less than
+    it lasted, leaves nothing out, and the count of breaks that an agent and an operator read says so."""
+    studio = Stage("stalls", [5, 6, 7, 8], extra=[])
+    held.append(studio.stop)
+    studio.cli("guest", "open", role="ADMIN")
+    line = HeldLine(studio.web)
+    held.append(line.stop)
+    people = []
+    for channel, number in enumerate(studio.inputs, 1):
+        name = "guest %d" % channel
+        studio.cli("intercom", "set", channel, "name=Line%d" % channel, "page=on")
+        studio.cli("intercom", "hear", channel, number)
+        caller = Caller(studio, name, 0, line.port)
+        held.append(lambda c=caller: setattr(c, "on", False))
+        caller.enter(number)
+        studio.cli("intercom", "talk", channel, number)
+        listener = Listener(studio, channel)
+        listener.start()
+        held.append(lambda l=listener: setattr(l, "on", False))
+        people.append((name, caller, listener))
+    for name, _, listener in people:
+        wait("%s is heard" % name, 15, lambda: len(listener.packets) > 50 and listener.level(HZ) > 0.02, 0.1)
+    # The queues come to rest, and what broke while the guests came does not count.
+    time.sleep(20)
+    start, first, rounds = time.time(), breaks(studio), []
+    for ms, times, rest, pause, _ in STALLS:
+        time.sleep(pause)
+        before, spans = breaks(studio), []
+        for _ in range(times):
+            spans.append(line.hold(ms))
+            time.sleep(rest)
+        after = breaks(studio)
+        rounds.append((ms, spans, {guest: after[guest] - before[guest] for guest in before}))
+    late = {name: (caller.line(caller.slot) or {}).get("voice_late_ms") for name, caller, _ in people}
+    print("  late, 20 s after the last stall: %s" % ", ".join("%s %s ms" % (name, ms or 0) for name, ms in late.items()), flush=True)
+    for name, caller, listener in people:
+        if caller.why or listener.why:
+            raise Failed("%s or the listener broke off: %s %s" % (name, caller.why, listener.why))
+    bad, heard = [], {name: silences(name, listener, start) for name, _, listener in people}
+    if not any(late.values()):
+        bad.append("no voice is said to be late 20 s after a stall that breaks every voice")
+    if max(ms or 0 for ms in late.values()) > 300:
+        bad.append("a voice is %s ms late" % max(ms or 0 for ms in late.values()))
+    for (ms, spans, counted), (_, _, _, _, least) in zip(rounds, STALLS):
+        lengths = []
+        for name, caller, _ in people:
+            mine = 0
+            for a, b in spans:
+                # What was said before the stall is heard for up to 200 ms more.
+                here = [row for row in heard[name] if a <= row[0] < b + 1]
+                heard[name] = [row for row in heard[name] if row not in here]
+                mine += len(here)
+                lengths += [length for _, length in here]
+                if len(here) > 1:
+                    bad.append("%s broke %d times in one stall of %d ms" % (name, len(here), ms))
+            # A break of a few ms is no silence of 5 ms for `slices`.
+            if not mine <= counted[int(caller.id)] <= mine + 2:
+                bad.append("%s: %d silences are heard after stalls of %d ms, and the daemon counts %d" % (name, mine, ms, counted[int(caller.id)]))
+        chances, held_ms = len(spans) * len(people), max((b - a) * 1000 for a, b in spans)
+        print("  stalls of %d ms (%.0f at most): %d of %d break a voice, by the daemon's count %d; silences of %s ms"
+              % (ms, held_ms, len(lengths), chances, sum(counted.values()), " ".join(map(str, sorted(lengths))) or "-"), flush=True)
+        if ms <= 80 and held_ms > 100:
+            print("  NOTE the line stood still for %.0f ms instead of %d, so nothing is said about short stalls" % (held_ms, ms), flush=True)
+        elif ms <= 80 and (lengths or sum(counted.values())):
+            bad.append("stalls of %d ms are heard" % ms)
+        if len(lengths) < least:
+            bad.append("only %d of %d stalls of %d ms break a voice, so nothing is proved about the count" % (len(lengths), chances, ms))
+        if lengths and max(lengths) > held_ms - 80 + EDGES + 20:
+            bad.append("a stall of %d ms is heard for %d ms" % (ms, max(lengths)))
+    for name, caller, listener in people:
+        own = len(caller.lates) - caller.waited
+        if own:
+            bad.append("%s could not be judged: %d posts were late by this computer's own fault" % (name, own))
+        if heard[name]:
+            bad.append("%s breaks without a stall: %s" % (name, ["%d ms after %.1f s" % (length, at - start) for at, length in heard[name][:4]]))
+        if caller.left:
+            bad.append("%s left out %d posts" % (name, caller.left))
+        gone = shortened(name, caller, listener, start)
+        if gone:
+            bad.append("a part of what %s said is missing after %s s" % (name, " ".join("%.1f" % (at - start) for at in gone[:4])))
+        if listener.lost:
+            bad.append("the listener of %s lost %d packets" % (name, listener.lost))
+        told, last = caller.line(caller.slot), breaks(studio)[int(caller.id)]
+        if told is None or told.get("voice_underruns") != last or last < first[int(caller.id)]:
+            bad.append("%s: the operator reads %s breaks and an agent %s" % (name, told and told.get("voice_underruns"), last))
+    if bad:
+        raise Failed("; ".join(bad))
+
+
+if __name__ == "__main__":
+    held, story = [], sys.argv[1] if len(sys.argv) > 1 else "clocks"
+    try:
+        {"clocks": clocks, "stalls": stalls}[story](held)
+        print("PASS guest %s at %d fps" % (story, FPS), flush=True)
+    except (Failed, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        print("FAIL %s" % str(e)[:2000], flush=True)
+        sys.exit(1)
+    finally:
+        for close in reversed(held):
+            try:
+                close()
+            except Exception as e:
+                print("  NOTE closing: %r" % e, flush=True)

@@ -363,8 +363,10 @@ priv fn seat_step(mut s: RtcSeat, mut route: VtRoute, now_ms: u64, mut sends: Ve
         s.sound_ms = now_ms + SOUND_EVERY_MS
         // Asked also before the call stands and without sound: this is how a revoked guest ends.
         let piece = std.mem.replace(mut s.voice, [])
-        if piece.len() > freemix.guest.MAX_MEDIA_SAMPLES { piece.drop_front(piece.len() - freemix.guest.MAX_MEDIA_SAMPLES) }
-        let stamp = freemix.guest.MediaStamp { seq: turn, term: s.media.audio_term }
+        // After a longer stall the guest comes back in time and not late by all of it. It counts as a break.
+        let lost = piece.len() > freemix.guest.MAX_MEDIA_SAMPLES
+        if lost { piece.drop_front(piece.len() - freemix.guest.MAX_MEDIA_SAMPLES) }
+        let stamp = freemix.guest.MediaStamp { seq: turn, term: s.media.audio_term, lost }
         match (try freemix.guest.MediaLinks.receive_sound(s.token, stamp, piece)) {
             .Ok(sound) => {
                 seat_follow(mut s, sound.media, now_ms)

@@ -124,6 +124,10 @@ priv struct MediaRow {
     credit_ms: u64
     voice: Vec<f32> = []
     playing: bool = false
+    /// The host takes all that came into a queue of its own.
+    queued: bool = false
+    /// Times that speech was left out since the host last heard of it.
+    cuts: u64 = 0
     /// The largest recent piece, which says how unevenly sound arrives.
     piece: u64 = 0
     photo: Option<Vec<u8>> = .None
@@ -249,7 +253,7 @@ priv fn media_voice_target(row: MediaRow) -> u64 {
     std.num.min(std.num.max(MEDIA_VOICE_START, row.piece * 3 / 2), MAX_MEDIA_SAMPLES)
 }
 
-priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u64) fails { LobbyRefusal } {
+priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u64, lost: bool) fails { LobbyRefusal } {
     let earned = now.saturating_sub(row.credit_ms).saturating_mul(MEDIA_VOICE_RATE)
     row.credit = std.num.min(row.credit.saturating_add(earned), 48_000)
     row.credit_ms = now
@@ -262,24 +266,26 @@ priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u6
         row.refused += samples.len()
         return
     }
+    if lost { row.cuts += 1 }
     row.samples += samples.len()
     row.came = true
     row.piece = std.num.max(samples.len(), row.piece * 15 / 16)
     for v in samples { row.voice.push(v) }
     let target = media_voice_target(row)
-    if row.voice.len() > media_voice_most(target) {
+    if row.voice.len() > (if row.queued { MEDIA_VOICE_KEPT } else { media_voice_most(target) }) {
         // Catch up in one step, so that delay does not stay.
         let late = row.voice.len() - target
         row.voice.drop_front(late)
         row.dropped += late
+        row.cuts += 1
     }
 }
 
 /// `term` is the one the samples were captured in, or `None` for now.
-priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f32], now: u64) -> MediaSound fails { LobbyRefusal } {
+priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f32], now: u64, lost: bool = false) -> MediaSound fails { LobbyRefusal } {
     if seq <= row.sound_seq { fail LobbyRefusal.Malformed }
     if !row.sound_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
-    media_hear(mut row, term, samples, now)?
+    media_hear(mut row, term, samples, now, lost)?
     row.sound_seq = seq
     row.seen_ms = now
     let first_frame = row.back_first
@@ -597,7 +603,7 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
             camera_dispatch(mut s, now * 1000)
-            media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now)?
+            media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now, stamp.lost)?
         }
         media_heard_from(state, guest, generation, now)
         move answer

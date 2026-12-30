@@ -43,8 +43,15 @@ priv struct TalkPath {
     voice: freemix.audio.SourceSyncState
     /// What a media link asks `voice` to hold. 0 without one. See `guest_voice`.
     hold: u64 = 0
-    /// Ticks that found too little of this guest's voice while it was on.
+    /// What waited there lately. See `watch_guest_voice`.
+    waits: u64 = 0
+    /// Ticks that found too little of this guest's voice while it was on, and
+    /// how often speech was left out before or in `voice`.
     short: u64 = 0
+    /// Such ticks since the voice was last whole. They count once it is back:
+    /// a guest who switches the microphone off has no break, and the word of
+    /// that comes after the last sound.
+    away: u64 = 0
     out: TalkOut = TalkOut {}
 }
 
@@ -293,10 +300,19 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
             }
             t.paths[i].voice = move clean
             t.paths[i].term = term
+            t.paths[i].away = 0
         }
         // Also while off, so that nothing old is heard later.
+        watch_guest_voice(mut t.paths[i])
         let (voice, short) = pull_talk_in(mut t.paths[i].voice, frames)
-        if short && line.audio_in { t.paths[i].short += 1 }
+        if !line.audio_in {
+            t.paths[i].away = 0
+        } else if short {
+            t.paths[i].away += 1
+        } else if t.paths[i].voice.is_primed() {
+            t.paths[i].short += t.paths[i].away
+            t.paths[i].away = 0
+        }
         if line.audio_in {
             if line.input is .Some(input) {
                 feeds.push(VoiceFeed { input, guest, generation: line.generation, term })

@@ -33,3 +33,33 @@ test "guest media: a host with a queue of its own gets all that came, once, and 
         assert MediaLinks.hear_voice(link.guest, g).samples.is_empty()
     } } }
 }
+
+test "guest media: speech that was left out before or here is told once, with what came after it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let line = MediaLinks.lines()[0]
+        let g = line.generation
+        assert MediaLinks.hear_voice(link.guest, g).cuts == 0
+        let _ = MediaLinks.receive_sound(key, MediaStamp { seq: 1, term: line.audio_term, lost: true }, Vec.filled(960, 0.5f32))?
+        assert MediaLinks.hear_voice(link.guest, g).cuts == 1 && MediaLinks.hear_voice(link.guest, g).cuts == 0
+        // Sound of another term is not heard, so nothing of it is missing.
+        lt_wait(60)
+        let _ = MediaLinks.receive_sound(key, MediaStamp { seq: 2, term: line.audio_term + 1, lost: true }, Vec.filled(960, 0.5f32))?
+        assert MediaLinks.hear_voice(link.guest, g).cuts == 0
+
+        // A show that did not ask for 700 ms gets all of it. Beyond a second the oldest goes.
+        for seq in 3..15 {
+            lt_wait(60)
+            assert ml_sound(key, seq, 2_880).is_none()
+        }
+        let late = MediaLinks.hear_voice(link.guest, g)
+        assert late.samples.len() == 12 * 2_880 && late.cuts == 0
+        for seq in 15..33 {
+            lt_wait(60)
+            assert ml_sound(key, seq, 2_880).is_none()
+        }
+        let most = MediaLinks.hear_voice(link.guest, g)
+        assert most.samples.len() < 18 * 2_880 && most.cuts == 1 && MediaLinks.status(lobby_operator_grants())?[0].dropped > 0
+    } } }
+}

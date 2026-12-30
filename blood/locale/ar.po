@@ -34709,13 +34709,25 @@ msgctxt "studio.bc00d14c71d6"
 msgid "mic blocked"
 msgstr "الميكروفون محظور"
 
-msgctxt "studio.c96c6d5be8d0"
-msgid "input"
-msgstr "مدخل"
+msgctxt "studio.8351913b0dc4"
+msgid "input {number} ({name})"
+msgstr "المدخل {number} ({name})"
 
 msgctxt "studio.2f63eaba9940"
 msgid "no input"
 msgstr "بلا مدخل"
+
+msgctxt "studio.6bbcc3b230d2"
+msgid "voice broke once"
+msgstr "انقطع الصوت مرة واحدة"
+
+msgctxt "studio.9b997c308cb1"
+msgid "voice broke {n} times"
+msgstr "عدد مرات انقطاع الصوت: {n}"
+
+msgctxt "studio.20529032a1a6"
+msgid "voice {ms} ms late"
+msgstr "الصوت متأخر {ms} ms"
 
 msgctxt "studio.af8b64b09d8b.09a50b"
 msgid "macOS asks whether Studio may use the microphone."

@@ -5702,7 +5702,11 @@ implementation). Each part adds its sentence here when it lands.
   waits until the sound goes on where it stopped, so a pause of the client is
   none, and neither is sound that the client left out or that the daemon refused
   as `TooMuch`: the positions jump there. A `TalkLine` may carry `voice_underruns`: the same for that guest's
-  voice on this connection, while the microphone is on. A row of the relay's
+  voice on this connection, while the microphone is on, counted once the voice is back, and once more each time speech was left out after a
+  longer stall, from about 340 ms on. It does not say how long a break lasted, and what a decoder made up for lost packets
+  is not in it, nor is any gap of a telephone in G.711;
+  and `voice_late_ms`: how much later than usual the show has that voice after a stall,
+  absent below 20 ms. A row of the relay's
   `returns` in the media status may have `underruns`: how often the
   loudspeaker of that capture node found too little sound since the node began,
   as it says once a second. The statistics page has both for every session:
