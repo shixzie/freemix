@@ -1,0 +1,18 @@
+namespace freemix.protocol
+
+priv fn wished(wishes: Option<CameraWishes>) -> AdmissionSource {
+    .Camera { key: "v4l2:usb-1#Cam", width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "", wishes: wishes.clone() }
+}
+
+test "camera wishes: an admission without them is the text it always was, and one with them says only what was chosen" {
+    let plain = r#"{"Camera":{"key":"v4l2:usb-1#Cam","width":1920,"height":1080,"rate_num":25,"rate_den":1,"microphone":""}}"#
+    assert std.json.encode(wished(.None)) == plain
+    assert std.json.decode<AdmissionSource>(plain)? == wished(.None)
+    let both = r#"{"Camera":{"key":"v4l2:usb-1#Cam","width":1920,"height":1080,"rate_num":25,"rate_den":1,"microphone":"","wishes":{"format":"Mjpeg","scan":"InterlacedTff"}}}"#
+    let some = wished(.Some(CameraWishes { format: .Some(.Mjpeg), scan: .Some(.InterlacedTff) }))
+    assert std.json.encode(some) == both && std.json.decode<AdmissionSource>(both)? == some
+    some.validate()?
+    assert std.json.encode(wished(.Some(CameraWishes { format: .Some(.Nv12) }))).contains(r#""wishes":{"format":"Nv12"}}"#)
+    // A format that nobody knows is no admission at all.
+    assert (try std.json.decode<AdmissionSource>(both.replace("Mjpeg", "Av1"))).is_err()
+}

@@ -92,3 +92,9 @@ test "float remainders are those of fmod, and wrapped ones add the modulus to a 
         assert same_float(wrap_f32(a, b).to_f64(), wrap_rule_f32(a, b).to_f64())
     }
 }
+
+test "camera formats and scan modes have words that are read back" {
+    for format in CAMERA_FORMATS { assert camera_format_from_word(format.word()) == .Some(format) }
+    for scan in [ScanMode.Progressive, .InterlacedTff, .InterlacedBff] { assert scan_from_word(scan.word()) == .Some(scan) }
+    for word in ["", "yuyv", "NV12", "i"] { assert camera_format_from_word(word).is_none() && scan_from_word(word).is_none() }
+}

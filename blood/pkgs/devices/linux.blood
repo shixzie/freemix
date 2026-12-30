@@ -114,7 +114,7 @@ pub fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceError
     if !valid_text(card) || !valid_text(bus) || bus.contains("#") { fail DeviceError.MalformedInventory }
     .Some(Device {
         backend: .V4l2, kind: .Camera, key: "v4l2:${bus}#${card}", label: card,
-        source: path.clone(), modes: parse_modes(report)?, serial
+        source: path.clone(), modes: parse_modes(report)?, ranges: parse_ranges(report)?, serial
     })
 }
 

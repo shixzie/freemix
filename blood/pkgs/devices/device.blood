@@ -46,13 +46,15 @@ pub struct VideoMode {
 }
 
 /// Keys and labels contain local metadata. Show only to the local operator.
-/// An empty modes list means that the native modes are unknown.
+/// Without modes and ranges the native modes are unknown.
 pub struct Device {
     pub backend: Backend
     pub kind: Kind
     pub key: str
     pub label: str
     pub modes: Vec<VideoMode> = []
+    /// Of a camera that lets the caller choose any size or rate between two ends.
+    pub ranges: Vec<ModeRange> = []
     pub width: u64 = 0
     pub height: u64 = 0
     /// What tells this unit from another of its make, where it says so; else empty. Not part of the key.

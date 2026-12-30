@@ -195,10 +195,21 @@ priv fn sources_form(s: SourcesPageState) -> Result<freemix.protocol.AdmissionSo
         "omt" => .Omt { address: target }
         "sender" => .OmtSender { sender: target, address: "" }
         "camera" => {
-            let .Some((width, height, rate_num, rate_den)) = sources_mode(s.extra) else {
+            // The mode, and after it the packing that the camera is to use.
+            let parts: Vec<str> = []
+            for part in s.extra.split(" ") { if !part.is_empty() { parts.push(part.clone()) } }
+            let format: Option<freemix.types.CameraFormat> = .None
+            if parts.len() == 2 {
+                format = freemix.types.camera_format_from_word(parts[1])
+                if format.is_none() { return .Err(freemix.ui.guide_text("After the size and rate comes nothing, or one of yuyv422, uyvy422, nv12, yuv420p, mjpeg and h264.", "Tras el tamaño y la tasa no va nada, o bien yuyv422, uyvy422, nv12, yuv420p, mjpeg o h264.")) }
+            }
+            let mode = if parts.len() == 1 || parts.len() == 2 { sources_mode(parts[0]) } else { .None }
+            let .Some((width, height, rate_num, rate_den)) = mode else {
                 return .Err(freemix.ui.guide_text("Enter the format as 1920x1080@30 or 1920x1080@30000/1001.", "Indica el formato como 1920x1080@30 o 1920x1080@30000/1001."))
             }
-            .Camera { key: target, width, height, rate_num, rate_den, microphone: s.second.trim().clone() }
+            let scan: Option<freemix.types.ScanMode> = match s.options { 1 => .Some(.InterlacedTff), 2 => .Some(.InterlacedBff), _ => .None }
+            let wishes: Option<freemix.protocol.CameraWishes> = if format.is_none() && scan.is_none() { .None } else { .Some(freemix.protocol.CameraWishes { format, scan }) }
+            .Camera { key: target, width, height, rate_num, rate_den, microphone: s.second.trim().clone(), wishes }
         }
         "sound" => .Sound { key: target }
         "screen" => {
@@ -327,7 +338,14 @@ priv fn sources_detail(s: SourcesPageState, data: SourcesPageData) -> (str, free
         .Some(.Login { file }) => file.clone()
         .Some(.Omt { address }) => address.clone()
         .Some(.OmtSender { sender, address }) => if address.is_empty() { sender.clone() } else { "${sender}  (${address})" }
-        .Some(.Camera { key, width, height, rate_num, rate_den, .. }) => "${key}  ${width}x${height}@${rate_num}/${rate_den}"
+        .Some(.Camera { key, width, height, rate_num, rate_den, wishes, .. }) => {
+            let text = "${key}  ${width}x${height}@${rate_num}/${rate_den}"
+            if wishes is .Some(w) {
+                if w.format is .Some(format) { text.push("  ${format.word()}") }
+                if w.scan is .Some(scan) { text.push("  ${scan.word()}") }
+            }
+            text
+        }
         .Some(.Sound { key }) => key.clone()
         .Some(.Screen { screen, window, fps, .. }) => if window.is_empty() { "${screen}  @${fps}" } else { "${window}  @${fps}" }
         .Some(.Files { path }) => path.clone()
@@ -371,7 +389,7 @@ priv fn sources_target_help(kind: str) -> freemix.ui.GuideText {
 priv fn sources_extra_help(kind: str) -> freemix.ui.GuideText {
     match kind {
         "network" => freemix.ui.guide_text("Detail: the name of an admitted login, or empty. Second detail: retries, or empty.", "Detalle: el nombre de una credencial admitida, o vacío. Segundo detalle: reintentos, o vacío."),
-        "camera" => freemix.ui.guide_text("Detail: the format, such as 1920x1080@30. Second detail: a microphone's key, or empty.", "Detalle: el formato, como 1920x1080@30. Segundo detalle: la clave de un micrófono, o vacío."),
+        "camera" => freemix.ui.guide_text("Detail: size and rate, such as 1920x1080@30, or with a format, such as 1920x1080@30 mjpeg. Second detail: a microphone's key, or empty.", "Detalle: tamaño y tasa, como 1920x1080@30, o con un formato, como 1920x1080@30 mjpeg. Segundo detalle: la clave de un micrófono, o vacío."),
         "screen" | "window" => freemix.ui.guide_text("Detail: frames per second.", "Detalle: fotogramas por segundo."),
         _ => sources_none(),
     }
@@ -379,12 +397,14 @@ priv fn sources_extra_help(kind: str) -> freemix.ui.GuideText {
 
 /// Whether the kind uses the detail, the second detail and the switches.
 priv fn sources_uses(kind: str) -> (bool, bool, bool) {
-    match kind { "network" => (true, true, true), "camera" => (true, true, false), "screen" | "window" => (true, false, true), _ => (false, false, false) }
+    match kind { "network" => (true, true, true), "camera" => (true, true, true), "screen" | "window" => (true, false, true), _ => (false, false, false) }
 }
 
 priv fn sources_choices(kind: str) -> Vec<(u64, freemix.ui.GuideText)> {
     match kind {
         "network" => [(0, freemix.ui.guide_text("Call the sender", "Llamar al emisor")), (1, freemix.ui.guide_text("Wait for the sender", "Esperar al emisor"))]
+        "camera" => [(0, freemix.ui.guide_text("Whole pictures", "Imágenes completas")), (1, freemix.ui.guide_text("Interlaced, top field first", "Entrelazada, campo superior primero")),
+            (2, freemix.ui.guide_text("Interlaced, bottom field first", "Entrelazada, campo inferior primero"))]
         "screen" | "window" => [(0, freemix.ui.guide_text("Picture only", "Solo imagen")), (1, freemix.ui.guide_text("With pointer", "Con puntero")),
             (2, freemix.ui.guide_text("With sound", "Con sonido")), (3, freemix.ui.guide_text("With pointer and sound", "Con puntero y sonido"))]
         _ => [(0, freemix.ui.guide_text("No options", "Sin opciones"))]
@@ -417,7 +437,7 @@ priv fn sources_page_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "sources.target", .Open, "The source itself", "La fuente misma", "An address, device key, number, title or path. Never a password.", "Una dirección, clave, número, título o ruta. Nunca una contraseña.")
     guide_field(mut o, "sources.detail", .Open, "Detail of the source", "Detalle de la fuente", "A login's name, a camera's format or a display's frames per second.", "El nombre de una credencial, el formato de una cámara o los fotogramas por segundo de una pantalla.")
     guide_field(mut o, "sources.second", .Open, "Second detail of the source", "Segundo detalle de la fuente", "Retries of a stream, or a camera's microphone.", "Reintentos de una señal, o el micrófono de una cámara.")
-    guide_field(mut o, "sources.options", .Open, "Options of the source", "Opciones de la fuente", "Who calls whom, or whether a display brings its pointer and sound.", "Quién llama a quién, o si una pantalla trae su puntero y su sonido.")
+    guide_field(mut o, "sources.options", .Open, "Options of the source", "Opciones de la fuente", "Who calls whom, whether a camera's pictures are interlaced, or whether a display brings its pointer and sound.", "Quién llama a quién, si las imágenes de una cámara son entrelazadas, o si una pantalla trae su puntero y su sonido.")
 }
 
 priv fn sources_page_menu() -> Vec<MenuRow> {

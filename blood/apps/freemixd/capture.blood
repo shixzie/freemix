@@ -77,8 +77,8 @@ priv fn camera_binding(
 ) -> Camera fails { MediaError } {
     let request = freemix.io.CaptureFormat {
         width: capture.width, height: capture.height, rate: capture.frame_rate,
-        pixel_format: if kind == "camera_helper" || capture.pixel_format == .Bgra8 { .Bgra }
-            else if capture.pixel_format == .Nv12 { .Nv12 } else { .Yuyv },
+        pixel_format: if kind == "camera_helper" || capture.camera_format.is_none() && capture.pixel_format == .Bgra8 { .Bgra }
+            else if capture.camera_format == .Some(.Nv12) || capture.camera_format.is_none() && capture.pixel_format == .Nv12 { .Nv12 } else { .Yuyv },
         scan: match capture.scan {
             .Progressive => .Progressive, .InterlacedTff => .InterlacedTff, .InterlacedBff => .InterlacedBff,
         },

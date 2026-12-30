@@ -6169,6 +6169,14 @@ implementation). Each part adds its sentence here when it lands.
   camera than the show is the usual one. It is absent while the camera is off or not allowed, and when
   nothing newer was counted for 12 seconds.
 
+- An admitted camera may carry `wishes`, left out when nothing was chosen:
+  `format` (`Yuyv422`, `Uyvy422`, `Nv12`, `Yuv420p`, `Mjpeg` or `H264`), the
+  packing taken where the camera has it, before size and rate, and `scan`
+  (`Progressive`, `InterlacedTff` or `InterlacedBff`), how its pictures are
+  made. An input made from it saves both: `camera_format` in the project's
+  capture settings, absent when nothing was chosen, and `scan`. An admission
+  or a project without them asks the camera for what it always asked.
+
 Protocol 2.202 adds one word:
 
 - A row of `recorded` in `replay_status` may have `stopped` `clock_jumped`

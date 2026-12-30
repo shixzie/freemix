@@ -2,7 +2,8 @@ namespace freemix.live_source
 
 // A camera is asked for the format that reaches the show's rate. What it lists need not be what it gives, and with
 // Motion JPEG or H.264 FFmpeg tries nothing else. So when a camera gives no picture in the chosen format it is opened
-// once more at once, without a format, and FFmpeg takes the first that opens. The way that gave a picture is kept until
+// once more at once, without a format, and FFmpeg takes the first that opens. A camera that lists ranges is then asked
+// for no size and no rate either, whether its format has a name here or not. The way that gave a picture is kept until
 // the camera is unplugged. When neither gives one the fault is another, and the next round begins with the format again.
 
 @derive(Copy)
@@ -13,6 +14,9 @@ priv struct CameraWay {
     good: bool = false
     /// Of the running child, when it was asked for a format.
     mode: Option<freemix.devices.VideoMode> = .None
+    /// The running child was asked for something that the plain way leaves out: a format, or a size and rate that only
+    /// a range promised.
+    asked: bool = false
 }
 
 /// Faults that say nothing of the format: another program has the camera, it is gone, or nobody may open it.
@@ -23,7 +27,8 @@ priv fn camera_format_fault(e: SourceError) -> bool {
 /// After a run of a camera ended with `e`: whether to open it again at once, without a format.
 priv fn camera_goes_plain(mut s: Source, e: SourceError) -> bool {
     if !is_camera(s.spec.input) { return false }
-    let asked = s.camera.mode.is_some()
+    let asked = s.camera.asked
+    s.camera.asked = false
     s.camera.mode = .None
     if s.stage == .Running && frames_in(s) > s.run_frames {
         s.camera.good = true
@@ -50,8 +55,7 @@ pub struct CameraOpen {
 /// In the words that the capture report has for a mode, as in `1920x1080@30/1:mjpeg:p`.
 pub fn CameraOpen.token(c: CameraOpen) -> str {
     let pixels = match c.mode.pixels { .Yuyv => "yuyv", .Uyvy => "uyvy", _ => c.mode.pixels.name() }
-    let scan = match c.scan { .Progressive => "p", .InterlacedTff => "tff", .InterlacedBff => "bff" }
-    "${c.mode.width}x${c.mode.height}@${c.mode.fps}/1:${pixels}:${scan}"
+    "${c.mode.width}x${c.mode.height}@${c.mode.fps}/1:${pixels}:${c.scan.word()}"
 }
 
 priv fn camera_mode(s: Source) -> Option<CameraOpen> {
@@ -70,7 +74,10 @@ priv fn note_camera(mut s: Source) {
     let .Device(d) = s.spec.input else { return }
     let .Video { mode, .. } = device_format(s.spec) else { return }
     let taken: Option<freemix.devices.VideoMode> = .None
+    let bare: Option<freemix.devices.VideoMode> = .None
     if (try freemix.devices.negotiate(d, device_format(s.spec), s.camera.plain)) is .Ok(plan) { taken = plan.native_mode }
+    if (try freemix.devices.negotiate(d, device_format(s.spec), true)) is .Ok(plan) { bare = plan.native_mode }
+    s.camera.asked = taken != bare
     s.camera.mode = if taken is .Some(m) && m.pixels != .Other { .Some(m) } else { .None }
     let line = freemix.devices.camera_account(d, mode, s.camera.plain)
     tell(mut s, line)

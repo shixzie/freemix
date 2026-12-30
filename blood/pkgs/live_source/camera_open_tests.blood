@@ -111,3 +111,27 @@ test "camera open: a camera that is busy, gone or forbidden is not blamed on its
         } }
     }
 }
+
+test "camera open: a camera that lists ranges in a format without a name is opened with nothing asked when it refuses the size" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let report = std.text.replace(std.text.replace(camera_report(DESK_CAM, "Webcam"), "'YUYV' (YUYV 4:2:2)", "'GREY' (8-bit Greyscale)"),
+            "Size: Discrete 640x480\n\t\t\tInterval: Discrete 0.040s (25.000 fps)", "Size: Stepwise 32x32 - 1280x960 with step 2/2")
+        let .Some(d) = freemix.devices.camera_node("/dev/video0", report)? else { assert false; return }
+        let mode = freemix.devices.VideoMode { width: 640, height: 480, fps: 50 }
+        let id = Sources.open(SourceSpec { input: .Device(d), video: .Some(SMALL), device_mode: .Some(mode), stall_ms: 10_000 })?
+        wide_later(1)
+        let first = ScreenScript.args(ScreenScript.running("ffmpeg"))
+        assert webcam_asked() == "none" && first.contains("-video_size") && first.contains("640x480") && first.contains("-framerate")
+        // There is no format to report, and yet it was asked for something.
+        assert Sources.status(id)?.camera is .None
+        ScreenScript.finish(ScreenScript.running("ffmpeg"), "[video4linux2,v4l2 @ 0x1] ioctl(VIDIOC_S_PARM): Invalid argument\n[in#0 @ 0x1] Error opening input: Invalid argument\n", 234)
+        wide_later(1)
+        wide_later(200)
+        let next = ScreenScript.args(ScreenScript.running("ffmpeg"))
+        assert ScreenScript.live() == 1 && !next.contains("-video_size") && !next.contains("-framerate")
+        assert Sources.note(id) is .Some(line) && line.ends_with("it opens as it is, as before, because nothing came when it was asked for a mode")
+        webcam_picture()
+        assert Sources.status(id)?.reconnects == 0
+        Sources.close(id)?
+    } }
+}
