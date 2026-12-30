@@ -222,7 +222,7 @@ test "output group: a stream that this FFmpeg cannot make fails alone, at once a
         let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Recorder { slot: 1 }]
         assert og_send(mut show, .Start, all)
         for _ in 0..200 { rtm_tick(mut live, mut show, p, 0.0) }
-        assert og_states(live) == "1r=recording 1s=failed 2s=live" && OgStage.sinks() == opt_strings(["srt:9002", "file"])
+        assert og_states(live) == "1r=recording 1s=failed 2s=live" && OgStage.sinks() == opt_strings(["file", "srt:9002"])
         let one = live.destinations[1].status.clone()
         assert one.reconnects == 0 && one.failure is .Some(why) && why.code == .FfmpegUnavailable
         assert one.fault is .Some(words) && words.contains("use up to 6 channels a track")

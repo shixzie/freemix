@@ -18,8 +18,8 @@ test "page report: a turned page is news on the next picture, is told twice, and
         let order: Vec<u64> = []
         assert !page_news(timed)
         timed_turn(mut timed, mut show, mut frames)
-        // The pages are not known yet.
-        assert timed.inputs[0].status.page.is_none() && !page_news(timed)
+        // A list's pages are known from its first picture.
+        assert timed.inputs[0].status.page == .Some(freemix.protocol.InputPage { page: 0, count: 3 }) && page_news(timed)
         settle_timed(mut timed, mut order)?
         timed_turn(mut timed, mut show, mut frames)
         assert timed.inputs[0].status.page == .Some(freemix.protocol.InputPage { page: 0, count: 3 }) && page_news(timed)

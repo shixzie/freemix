@@ -46,7 +46,7 @@ test "social list: one that lost whole lines loads, and the page, the API and th
                 // Only whoever sees the blocked authors is told to check them.
                 let (page, other) = (su_page(.Graphics, false)?, su_page(.Operator, false)?)
                 assert page.contains(SLT_TOLD) && page.contains("<bdi>assets/social/desk.private</bdi>") && page.contains("Check the blocked authors on this page, then confirm them.")
-                assert su_count(page, "The blocked authors are right") == 1 && !other.contains("The blocked authors are right")
+                assert su_count(page, ">The blocked authors are right</button>") == 1 && !other.contains("The blocked authors are right")
                 assert other.contains(SLT_TOLD) && other.contains("Look at the author before you approve a message.") && !other.contains("Check the blocked authors")
                 let spanish = su_page(.Graphics, true)?
                 assert spanish.contains("no estaba como FreeMix la había guardado.") && !spanish.contains(SLT_TOLD)

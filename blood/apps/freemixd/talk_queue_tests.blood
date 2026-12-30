@@ -70,7 +70,9 @@ test "talk queue: posts of 40 and 60 ms play from the first one on, also when th
         let first = heard.len()
         for i in 0..heard.len() { if heard[i] > 0.0 && first == heard.len() { first = i } }
         assert first >= 1_920 && first < 3_840
-        for i in first + TALK_FADE..heard.len() { assert std.f32.abs(heard[i] - 0.5) < 0.000_1 }
+        for i in first + TALK_FADE + freemix.audio.SOUND_AHEAD + freemix.audio.SOUND_BEHIND..heard.len() {
+            assert std.f32.abs(heard[i] - 0.5) < 0.000_1
+        }
         for i in first + 1..first + TALK_FADE { assert heard[i] - heard[i - 1] < 0.01 }
         assert mic_short(b) == 0
     }
@@ -90,9 +92,12 @@ test "talk queue: posts of 60 ms that come 10 ms late have no hole, and neither 
     }
     let first = heard.len()
     for i in 0..heard.len() { if heard[i] > 0.0 && first == heard.len() { first = i } }
-    // A tick, 2 frames and 10 ms, and no more.
-    assert first >= 1_282 && first <= 1_284
-    for i in first + TALK_FADE..heard.len() { assert std.f32.abs(heard[i] - 0.5) < 0.000_1 }
+    // A tick, 2 frames and 10 ms, and no more. The reader's filter looks eight samples ahead,
+    // so its first small ripple may begin before the first sound.
+    assert first >= 1_282 - freemix.audio.SOUND_AHEAD && first <= 1_284
+    for i in first + TALK_FADE + freemix.audio.SOUND_AHEAD + freemix.audio.SOUND_BEHIND..heard.len() {
+        assert std.f32.abs(heard[i] - 0.5) < 0.000_1
+    }
     assert mic_short(b) == 0
 }
 
@@ -141,8 +146,9 @@ test "talk queue: posts of 20 ms go through the queue they always had, at every 
             assert got.len() == n && want.len() == n
             for i in 0..n {
                 let at = since + i
-                let rising = silent > 0 && at + 2 >= silent && at <= silent + TALK_FADE + 2
-                assert got[i] == want[i] || (rising && std.f32.abs(got[i]) <= 0.5)
+                let rising = silent > 0 && at + freemix.audio.SOUND_AHEAD + 2 >= silent &&
+                    at <= silent + TALK_FADE + freemix.audio.SOUND_BEHIND + 2
+                assert got[i] == want[i] || (rising && std.f32.abs(got[i]) <= 1.0)
                 loudest = std.f32.max(loudest, got[i])
             }
             if silent > 0 { since += n }

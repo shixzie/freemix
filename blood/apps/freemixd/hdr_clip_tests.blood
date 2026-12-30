@@ -42,7 +42,8 @@ priv fn hdr_reels(mut list: Vec<HdrReel>, movie: u8) -> Vec<(bool, bool)> {
 priv layer HdrReels: freemix.live_source.Sources needs { freemix.live_source.Sources, HdrReelNotes } {
     fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
         let id = freemix.live_source.Sources.open(spec)?
-        HdrReelNotes.note_reel(id, reel_number(spec), spec.audio, spec.hdr_unconverted)
+        // Feeds, movies and lists also open sources; this book counts the clips and their passes.
+        if spec.require_video { HdrReelNotes.note_reel(id, reel_number(spec), spec.audio, spec.hdr_unconverted) }
         id
     }
     fn status(id: u64) -> freemix.live_source.SourceStatus fails { freemix.live_source.SourceError } {

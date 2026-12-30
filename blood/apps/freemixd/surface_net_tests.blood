@@ -131,9 +131,9 @@ test "net tally: a group is reached through the interface that the file names" {
             provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 0
                 su_turn(1)
-                assert sn_read(member) == [b"\x81\x31ONE             ".to_vec()].to_vec()
+                assert sn_read(member) == [b"\x81\x31Camera 1        ".to_vec()].to_vec()
                 ControlSurface.close()
-                assert sn_read(member) == [b"\x81\x30ONE             ".to_vec()].to_vec()
+                assert sn_read(member) == [b"\x81\x30Camera 1        ".to_vec()].to_vec()
             }
         }
     }

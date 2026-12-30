@@ -172,10 +172,11 @@ test "guest speech: a guest whose sound is faster than any clock is held to a se
         let f = gd_guest(mut rig, 0)?
         let most = 0u64
         // 50 samples for every ms, which the media link still takes.
+        // 1250 samples every 25 ms stay under its 4 requests per 100 ms.
         for _ in 0..2_500 {
-            gm_wait(20)
+            gm_wait(25)
             f.seq += 1
-            let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(1_000, 0.5f32))?
+            let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(1_250, 0.5f32))?
             pull_guest_sound(mut rig.t, 960)
             let _ = begin_talkback(mut rig.t, rig.project, freemix.types.FPS_50, 960)
             most = std.num.max<u64>(most, rig.t.paths[0].voice.fill_frames())

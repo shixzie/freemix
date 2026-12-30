@@ -64,6 +64,7 @@ test "hdr switch: the daemon tells a movie, a list and a stream when they open, 
         let show = freemix.engine.from_project(p)?
         for i in 0..3 { show.inputs[i].lifecycle.hdr_unconverted = true }
         let live = test_roster(p)?
+        live.roster.generation = show.input_generation.wrapping_add(1)
         live.roster.grants.push(BoundGrant { input: p.inputs[1].id, source: freemix.control.project_from_show(p, show).inputs[1].kind.clone() })
         let list = p.inputs[0].id
         let stream = p.inputs[1].id

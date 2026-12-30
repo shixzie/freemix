@@ -186,7 +186,7 @@ test "social list: a block that the file had lost comes back from the saved name
                 // What was approved in the list in use stays.
                 assert seen.approved.len() == if older { 0u64 } else { 1u64 }
                 let page = su_page(.Graphics, false)?
-                assert su_count(page, en) == 1 && su_count(page, "Unblock author") == 2 && su_count(su_page(.Graphics, true)?, es) == 1
+                assert su_count(page, en) == 1 && su_count(page, ">Unblock author</button>") == 2 && su_count(su_page(.Graphics, true)?, es) == 1
                 // Told at the top too, to whoever sees the list.
                 assert su_count(page, top) == 1 && su_count(su_page(.Operator, false)?, top) == 0
                 // Nobody has touched the desk, and the block has its line again.

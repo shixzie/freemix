@@ -390,11 +390,11 @@ priv fn rtmp_trim(mut r: RtmpReader) {
 
 /// Lets the backlog of a new connection go by. True once the next tick may be shown.
 priv fn rtmp_open(mut r: RtmpReader) -> bool {
-    if r.pace.opening.passes(pace_fifth(r.plan.canvas.rate)) {
+    while rtmp_waiting(r) > r.reserve { rtmp_drop_tick(mut r) }
+    if rtmp_waiting(r) < r.reserve && r.pace.opening.passes(pace_fifth(r.plan.canvas.rate)) {
         rtmp_drop_tick(mut r)
         return false
     }
-    while rtmp_waiting(r) > r.reserve { rtmp_drop_tick(mut r) }
     // A full queue starts in any case.
     r.pace.begun = rtmp_waiting(r) >= r.reserve || r.deck.frames.len() >= r.most
     r.pace.begun

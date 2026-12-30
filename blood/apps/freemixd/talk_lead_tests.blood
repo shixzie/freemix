@@ -38,7 +38,7 @@ priv fn lead_word(rate: freemix.types.FrameRate, show: (u64, u64), phase: u64, p
         let sound = mic_tick(mut b, (tick + 1) * show.0 / show.1 - tick * show.0 / show.1)
         for i in 0..sound.len() {
             if word.begins is .Some(first) {
-                if from + i >= first + TALK_FADE && std.f32.abs(sound[i] - 0.5) >= 0.000_1 { word.wrong += 1 }
+                if from + i >= first + TALK_FADE + freemix.audio.SOUND_AHEAD + freemix.audio.SOUND_BEHIND && std.f32.abs(sound[i] - 0.5) >= 0.000_1 { word.wrong += 1 }
             } else if sound[i] > 0.0 {
                 word.begins = .Some(from + i)
             }

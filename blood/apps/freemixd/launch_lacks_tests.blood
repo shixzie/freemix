@@ -158,7 +158,6 @@ test "launch: a camera's file, the key and fill pair, a ladder and the clips of 
         provide { LackFfmpeg("scaling") } {
             let p = rend_project()?
             let config = rend_config()
-            config.stream_targets = [5]
             let show = rend_show(p, false)?
             live.renditions = prepare_renditions(new_media(), mut show, p, config, rend_launch(5)?, "/")?
             show.switcher.streams[0].running = false
@@ -246,10 +245,13 @@ test "launch: a file that an earlier take left open is repaired although its dir
         let id = p.inputs[2].id.value
         let path = "${dir}/rec/cam.mp4"
         let options = opt_serve(["serve", "${dir}/show.freemix", "--port", "8181", "--native-media", "--allow-network-input=${id}", "--record-direct", "${id}=${path}"])?
-        // The computer loses its power in the third fragment.
+        // The computer loses its power in the third fragment. The source is a
+        // plain number here, so opening it needs no TLS check and no name question.
+        let direct = p.clone()
+        direct.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://127.0.0.1/a" } }
         provide { SesPowerCut(2) } { provide { DirectPipe(direct_bytes(5)?, true) } {
-            let desk = direct_gated(p, options.direct)?
-            bind_direct(mut desk, freemix.engine.from_project(p)?, p)
+            let desk = direct_gated(direct, options.direct)?
+            bind_direct(mut desk, freemix.engine.from_project(direct)?, direct)
             for i in 0..4 { let _ = pump_direct(mut desk, i) }
             assert desk.rows[0].fault == .Some("storage")
         } }

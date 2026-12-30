@@ -50,7 +50,7 @@ priv fn waiting_inputs(live: MediaState) -> Vec<WaitLook> {
     for feed in live.feeds {
         let s = feed.status
         if feed.closed || !feed.video || s.kind != "network" || s.state != "buffering" { continue }
-        out.push(WaitLook { input: feed.id.value, run: (s.generation, s.reconnects), held: s.buffered, came: s.buffered + s.dropped,
+        out.push(WaitLook { input: feed.id.value, run: (s.generation, s.reconnects), held: s.buffered + s.dropped, came: s.buffered + s.dropped,
             wait: if feed.lacks_sound { .Sound } else { .Unknown } })
     }
     for feed in live.srt.feeds {
