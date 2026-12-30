@@ -38732,3 +38732,31 @@ msgstr "لم يتمكن الخادم من كتابة ملفات الإعادة. 
 msgctxt "studio.af0f3539156b"
 msgid "The input that shows the clip grid is padlocked. Open its padlock first."
 msgstr "المدخل الذي يعرض شبكة المقاطع مقفل. افتح قفله أولًا."
+
+msgctxt "web.3b6252ba51d5"
+msgid "Nothing was changed: this title’s padlock is closed, so its fields cannot be edited. The padlock is opened in Studio."
+msgstr "لم يتغير شيء: قفل هذا العنوان مغلق، لذلك لا يمكن تعديل حقوله. يُفتح القفل في Studio."
+
+msgctxt "web.706537efcaad"
+msgid "To take it as it is, open it again from All titles."
+msgstr "لإخراجه على الهواء كما هو، افتحه مرة أخرى من كل العناوين."
+
+msgctxt "web.a1d1089802e4"
+msgid "Nothing was changed: the server refused this. Trying again may not help. Look at the title in Studio."
+msgstr "لم يتغير شيء: رفض الخادم هذا. قد لا تفيد المحاولة مرة أخرى. راجع العنوان في Studio."
+
+msgctxt "web.24a97facd78b"
+msgid "This title is closed. Open it on the Inputs page or in Studio."
+msgstr "هذا العنوان مغلق. افتحه من صفحة المدخلات أو في Studio."
+
+msgctxt "web.46b4598d559a"
+msgid "This is what you typed:"
+msgstr "هذا ما كتبته:"
+
+msgctxt "web.6c252880e50f"
+msgid "Another project is open now, so your changes were not saved."
+msgstr "هناك مشروع آخر مفتوح الآن، لذلك لم تُحفظ تغييراتك."
+
+msgctxt "web.54ca5460e942"
+msgid "Nothing was changed."
+msgstr "لم يتغير شيء."

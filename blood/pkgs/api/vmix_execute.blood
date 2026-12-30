@@ -26,6 +26,12 @@ pub fn submit_api_command(
     expected_revision: Option<u64>,
 ) -> ApiCommandAck needs { freemix.ingress.Authority } fails { ApiError } {
     let said = try freemix.ingress.submit_now(caller, api_command(payload, cmd_id, expected_revision))
+    api_command_said(cmd_id, said)?
+}
+
+/// What the authority said to the command `cmd_id`, as the API tells a client that waited for it.
+pub fn api_command_said(cmd_id: str, said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) -> ApiCommandAck
+    fails { ApiError } {
     // With a key of the client's own the same request has the answer later, and acts once.
     if said is .Err(.OutcomeUnknown { detail }) {
         let way = if cmd_id.starts_with("retry-") { "repeat the request with the same idempotency_key for its answer" }

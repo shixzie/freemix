@@ -29,6 +29,8 @@ priv struct TitleStage {
     /// Every query and command so far was marked as a browser's.
     web: bool
     log: str
+    /// What `lose` was told.
+    lost: str = ""
 }
 
 priv service TitleProbe {
@@ -40,6 +42,9 @@ priv service TitleProbe {
     fn rival(id: u64, text: str)
     fn hide(id: u64)
     fn new_project()
+    /// From now on title 3 is `unloaded`, `gone` or, for "", back. `silent`: the show does not answer for titles,
+    /// `statusless`: it does not answer the read of its status, `mute`: neither.
+    fn lose(how: str)
 }
 
 priv fn stage_field(id: u64, name: str, exposed: bool, value: freemix.protocol.WireTitleValue) -> freemix.protocol.TitleFieldState {
@@ -90,13 +95,17 @@ priv fn stage_text(id: u64) -> str needs { TitleProbe } {
     ""
 }
 
-/// `mode` is empty, `leak` to send browsers hidden fields, or `down`.
+/// `mode` is empty, `leak` to send browsers hidden fields, `down`, or `refuse WORD` to refuse every title command for that reason.
 priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Authority, TitleProbe needs { freemix.ingress.Authority } {
     let stage: std.sync.Mutex<TitleStage> = std.sync.Mutex.new(stage_start())
 
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
         fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
-    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        let how = stage.with { s => s.lost.clone() }
+        if how is "mute" | "statusless" { fail freemix.ingress.AuthorityError.Unavailable { detail: "no answer" } }
+        freemix.ingress.Authority.snapshot()?
+    }
     fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.ingress.Authority.events_page(after_revision, max_batches)?
     }
@@ -108,6 +117,13 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
         let refused = freemix.protocol.CommandResult.Rejected {
             id: cmd.id.clone(), code: "conflict", message: "field 2 is hidden-value", fields: [],
             current_revision: now, retryable: false, reason: .Some(.Conflict),
+        }
+        if mode.starts_with("refuse ") {
+            return .Rejected {
+                id: cmd.id.clone(), code: if mode == "refuse permission_denied" { "forbidden" } else { "conflict" }, message: "field 2 is hidden-value",
+                fields: [freemix.protocol.FieldIssue.new("input", mode[7..].clone(), "field 2 is hidden-value")],
+                current_revision: now, retryable: false, reason: .Some(.Conflict),
+            }
         }
         let accepted = freemix.protocol.CommandResult.Accepted { id: cmd.id.clone(), revision: now, scheduled_frame: .None }
         let repeated = stage.with { mut s =>
@@ -160,19 +176,20 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
             if !caller.web { s.web = false }
             s.clone()
         }
-        if mode == "down" { return .None }
+        if mode == "down" || (seen.lost is "silent" | "mute") { return .None }
+        if seen.lost == "statusless" { seen.lost = "" }
         let reply: freemix.protocol.TitleReply = match request.query {
             .Index { offset } => {
                 let titles: Vec<freemix.protocol.TitleSummary> = []
                 for i in offset.to_u64()..std.num.min(70, offset.to_u64() + 64) {
-                    let ready = i != 1
+                    let ready = i != 1 && !(i == 0 && !seen.lost.is_empty())
                     titles.push(freemix.protocol.TitleSummary {
                         input: wire(i + 3), name: "Lower <${i}>", ready, field_revision: if ready { 5 } else { 0 }, fields: if ready { 5 } else { 0 },
                     })
                 }
                 .Index { offset, total: 70, titles }
             }
-            .Title { input, offset } => if input.value == 3 {
+            .Title { input, offset } => if input.value == 3 && seen.lost.is_empty() {
                 let fields: Vec<freemix.protocol.TitleFieldState> = []
                 for f in seen.fields { if f.exposed || mode == "leak" { fields.push(f.clone()) } }
                 let state = freemix.protocol.TitleState {
@@ -180,7 +197,7 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
                 }
                 .Title { state: state.page(offset) }
             } else {
-                .Unavailable { input, fault: if input.value == 4 { .NotReady } else { .UnknownTitle } }
+                .Unavailable { input, fault: if input.value == 4 || seen.lost == "unloaded" { .NotReady } else { .UnknownTitle } }
             }
         }
         .Some(freemix.protocol.TitleDeskMessage {
@@ -207,6 +224,7 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
         }
     }
     fn new_project() { stage.with { mut s => s.log = "log-2" } }
+    fn lose(how: str) { stage.with { mut s => s.lost = how.clone() } }
 }
 
 priv fn staff() -> Vec<freemix.api.TokenBinding> {
@@ -421,7 +439,10 @@ test "browser title: invalid values, hidden fields and other projects send nothi
                 }
                 TitleProbe.new_project()
                 let moved = title_send(server, jar, title_body(html, "title-save", [(1, "Kept")]))
-                assert moved.status == 409 && !std.text.contains(moved.body_text()?, "Kept")
+                assert moved.status == 409
+                // The text is there to copy; no form carries it into the other project.
+                let copy = moved.body_text()?
+                assert std.text.contains(copy, "<span class='value' dir='auto'>Kept</span>") && !std.text.contains(copy, "name='v1'")
                 assert TitleProbe.sent().is_empty()
             }
         }
