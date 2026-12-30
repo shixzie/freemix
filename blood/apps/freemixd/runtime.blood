@@ -68,6 +68,8 @@ pub service DaemonMaintenance {
     fn input_trial(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage) -> Option<freemix.control.InputTrial>
     fn offer_input_fault(fault: Option<freemix.control.InputFault>)
     fn offer_stored_module(_sha256: Option<str>) {}
+    /// The file of a script's module, as a worker read it.
+    fn take_module(move _read: freemix.control.ModuleRead) {}
     fn append_uncertain() -> bool
     fn progress() -> Option<ProgressWork>
     fn script_files(last: bool) -> Option<freemix.control.ScriptDiskWork>
@@ -780,6 +782,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn offer_input_fault(fault: Option<freemix.control.InputFault>) { state.with { mut core => core.offer_input_fault(fault) } }
     fn offer_stored_module(sha256: Option<str>) { state.with { mut core => core.offer_stored_module(sha256) } }
+    fn take_module(move read: freemix.control.ModuleRead) { state.with { mut core => core.take_module(move read) } }
 
     fn append_uncertain() -> bool { state.with { core => core.append_uncertain() } }
 
@@ -1228,6 +1231,7 @@ pub layer DaemonTicker(
                 let _ = DaemonMaintenance.tick(start_frame.saturating_add(frame), deadline)
             }
             if DaemonMaintenance.progress() is .Some(work) { ProgressQueue.offer(work) }
+            if ScriptDisk.take() is .Some(read) { DaemonMaintenance.take_module(move read) }
             if DaemonMaintenance.script_files(false) is .Some(work) { ScriptDisk.offer(move work) }
             let elapsed_work = FrameTiming { began_ns: began, io_ns: taken - began, work_ns: std.sys.Clock.now() - began, frames: last - first + 1, skipped: missed,
                 budget_ns: timebase.frame_to_ns(1) }

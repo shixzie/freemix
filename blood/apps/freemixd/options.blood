@@ -54,8 +54,10 @@ pub struct DaemonRuntimeOptions {
     pub recover_to_checkpoint: bool = false
     /// The script modules of the project that the checker has read: see `choose_project`. No other is loaded.
     checked_modules: Vec<str> = []
-    /// Those whose file has other bytes than its name says.
+    /// The files that are there and are no good module. Pictures and other assets are among them.
     damaged_modules: Vec<str> = []
+    /// See [[freemix.control.ControlConfig.unread_modules]].
+    unread_modules: Vec<str> = []
     pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
     /// One launch only. Do not persist, advertise or render in diagnostics.
     import_files: Vec<str> = []

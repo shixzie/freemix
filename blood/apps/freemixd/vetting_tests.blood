@@ -275,7 +275,7 @@ test "vetting: the daemon reads no LUT, language file or picture that its checke
 }
 
 priv fn vt_job(n: u64) -> VetJob {
-    VetJob { session: n, line: "line ${n}", about: "a${n}", kind: if n == 1 { .Playlist } else { .Module }, bytes: [] }
+    VetJob { session: n, line: "line ${n}", about: "a${n}", kind: .Some(if n == 1 { VetKind.Playlist } else { .Module }), bytes: [] }
 }
 
 test "vetting: eight lines wait, the ninth is told to come again, and an answer makes room" {
@@ -284,7 +284,7 @@ test "vetting: eight lines wait, the ninth is told to come again, and an answer 
         assert !VetDesk.offer(vt_job(8)) && VetDesk.take().is_none()
         for n in 0..3u64 {
             let .Some(next) = VetDesk.next() else { assert false; return }
-            VetDesk.finish(VetDone { session: next.session, line: next.line.clone(), about: next.about.clone(), fault: Vetting.check(next.kind, []) })
+            VetDesk.finish(VetDone { session: next.session, line: next.line.clone(), about: next.about.clone(), fault: Vetting.check(next.kind ?? .Module, []) })
             // Room is made only when the foreground has taken the answer.
             assert !VetDesk.offer(vt_job(9))
             assert VetDesk.take() is .Some(done) && done.session == n && done.line == "line ${n}" && done.fault.is_some() == (n == 1)

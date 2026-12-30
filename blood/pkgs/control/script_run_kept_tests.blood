@@ -1,0 +1,202 @@
+namespace freemix.control
+
+// Runs of scripts that a restart, a lost module or a disk that fails for long must not end. `sw_`, `se_`, `sp_`, `jf_` and
+// `pc_` are in other tests.
+
+/// Script 1 is the cutter at five frames a second, so that each of its waits lasts a second and is saved. It has cut on frames
+/// 1 and 6 and stands at its second `wait`. `runs` and `log` are what the worker has written.
+priv fn srk_core(mut runs: Vec<u8>, mut log: Vec<str>) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.ingress.AuthorityError, freemix.protocol.WireError } {
+    let core = sw_core(true)?
+    assert sw_do(mut core, .Admin, "set", sw_set(1, sw_send(mut core, WASM_CUTTER)?))? == "accepted"
+    assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+    for frame in 1..=8u64 {
+        let _ = sp_tick(mut core, frame)
+        sw_flush(mut core, mut runs, mut log)
+    }
+    assert sw_program(core) == 3 && !runs.is_empty()
+    core
+}
+
+/// Resumes the run of script 1 and lets it go on for five frames.
+priv fn srk_resume(mut core: ControlCore) -> str
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.ingress.AuthorityError } {
+    let .Some(at) = core.script_held.index(1) else { return "not held" }
+    let said = sw_do(mut core, .Operator, "go", .ScriptRecovery { operation: .Resume { script: 1, ticket: core.script_held.rows[at].ticket.clone() } })?
+    let from = core.now_frame
+    for frame in from + 1..=from + 5 { let _ = sp_tick(mut core, frame) }
+    said
+}
+
+test "kept runs: a held run whose module is gone, damaged or unread comes back with it, over restarts and other edits" {
+    let digest = sw_digest(sw_bytes(WASM_CUTTER))
+    for (why, issue) in [("gone", "script_module_missing"), ("damaged", "script_module_damaged"), ("unread", "script_module_unread")] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+            let runs: Vec<u8> = []
+            let log: Vec<str> = []
+            let _ = srk_core(mut runs, mut log)?
+            let whole = recover_control_core(sw_config(), SW_ROOT)?
+            whole.open_script_files(runs, [])
+            let left = whole.script_held.rows[0].row.left
+            let path = freemix.persistence.asset_blob_path(SW_ROOT, digest)?
+            if why == "gone" { std.sys.Fs.remove(path)? }
+            if why == "damaged" { std.sys.Fs.write_atomic(path, "not a module")? }
+            provide { PoorAssets(if why == "unread" { 1_000 } else { 0 }) } {
+                for turn in 0..3u64 {
+                    let core = recover_control_core(sw_config(), SW_ROOT)?
+                    core.open_script_files(runs, log)
+                    if !(core.script_held.rows.is_empty() && core.script_held.awaited.len() == 1) { std.test.fail_msg("${why}, start ${turn}: held ${core.script_held.rows.len()}, kept ${core.script_held.awaited.len()}") }
+                    std.test.assert_eq_str("${why}, start ${turn}", sw_issue(mut core, 1)?, issue)
+                    // Else the next start would clear a module away that can be read by then.
+                    assert core.needed_modules().contains(digest)
+                    for frame in core.now_frame + 1..=core.now_frame + 9 { let _ = sp_tick(mut core, frame) }
+                    // An edit writes the project's rows anew.
+                    assert sw_do(mut core, .Admin, "edit${turn}", sw_set(2, "wait ${turn + 1}"))? == "accepted"
+                    assert core.project_template.script_run.runs.len() == 1
+                    sw_flush(mut core, mut runs, mut log)
+                }
+            }
+            let core = recover_control_core(sw_config(), SW_ROOT)?
+            core.open_script_files(runs, log)
+            if why != "unread" {
+                assert core.script_held.rows.is_empty()
+                assert sw_send(mut core, WASM_CUTTER)?.contains("freemix-wasm")
+            }
+            assert core.script_held.rows.len() == 1 && core.script_held.awaited.is_empty() && sw_issue(mut core, 1)? == ""
+            // Not one frame of its wait has passed meanwhile.
+            std.test.assert_eq("${why}: left of the wait", core.script_held.rows[0].row.left.to_u64(), left.to_u64())
+            assert sw_program(core) == 3 && srk_resume(mut core)? == "accepted"
+            // The third cut, from the program that the module read before.
+            assert sw_program(core) == 1
+            let said = sw_log(mut core, 1)?
+            assert se_count(said, "interrupted") == 0 && said.contains("held the daemon ended; its module is not there, and the run comes back with it")
+        }
+    }
+}
+
+test "kept runs: a module that can be read again while the show runs brings its run back, but not one that the script no longer names" {
+    for edited in [false, true] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, AssetReads.Live } {
+            let runs: Vec<u8> = []
+            let log: Vec<str> = []
+            let _ = srk_core(mut runs, mut log)?
+            provide { PoorAssets(1) } {
+                let core = recover_control_core(sw_config(), SW_ROOT)?
+                core.open_script_files(runs, log)
+                assert core.script_held.awaited.len() == 1
+                if edited {
+                    assert sw_do(mut core, .Admin, "other", sw_set(1, "cut 1"))? == "accepted"
+                    assert core.script_held.awaited.is_empty() && core.project_template.script_run.runs.is_empty()
+                }
+                let _ = tick_control(mut core, core.now_frame + 1, 5_000)
+                assert sw_issue(mut core, 1)? == ""
+                std.test.assert_eq("held", core.script_held.rows.len(), if edited { 0u64 } else { 1u64 })
+                if !edited { assert sw_log(mut core, 1)?.contains("held its module is back") && srk_resume(mut core)? == "accepted" && sw_program(core) == 1 }
+            }
+        }
+    }
+}
+
+test "kept runs: the memory in the file belongs to the part that the journal has, also while the disk is at the next one" {
+    provide { SlowDisk } {
+        let core = sw_core(true)?
+        assert sw_do(mut core, .Admin, "set", sw_set(1, sw_send(mut core, WASM_CUTTER)?))? == "accepted"
+        assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        for frame in 1..=5u64 {
+            let _ = sp_tick(mut core, frame)
+            sw_flush(mut core, mut runs, mut log)
+        }
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        // The record of the second part is under way when the frame ends and the worker gets its files.
+        let _ = sp_tick(mut core, 6)
+        assert core.append_under_way()
+        sw_flush(mut core, mut runs, mut log)
+        srk_waits("while the disk writes", runs, 1)?
+        jf_disk(mut disk, 1)
+        // It has landed, and no frame has come since: the daemon may be stopping.
+        core.land_journal(0)
+        sw_flush(mut core, mut runs, mut log)
+        srk_waits("landed", runs, 2)?
+        for frame in 7..=8u64 {
+            let _ = sp_tick(mut core, frame)
+            sw_flush(mut core, mut runs, mut log)
+        }
+        srk_waits("a frame later", runs, 2)?
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+/// A crash now: the run is held at its `waits`th wait, with the memory of that wait.
+priv fn srk_waits(when: str, runs: Vec<u8>, waits: u64) needs { std.sys.Fs, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.ingress.AuthorityError } {
+    provide { freemix.persistence.ProjectPersistence.Disk } {
+        let core = recover_control_core(sw_config(), SW_ROOT)?
+        core.open_script_files(runs, [])
+        if core.script_held.rows.is_empty() { std.test.fail_msg("${when}: the run is not held") }
+        std.test.assert_eq("${when}: waits so far", core.script_held.rows[0].row.waits.to_u64(), waits)
+    }
+}
+
+test "kept runs: a script whose part the disk refuses for long is held at its wait, does nothing by itself, and goes on when asked" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        sp_start(mut core, 1, "let n = 3\nwait 2\ncut n\n")?
+        // This one has not come to a wait. It has done nothing, so it fails as before.
+        let _ = sp_tick(mut core, 1)
+        sp_start(mut core, 2, "cut 2\n")?
+        let base = core.revision()
+        provide { NoReturnWrites } { for frame in 3..=120 { let _ = sp_tick(mut core, frame) } }
+        assert core.show().script_runs.len() == 1 && script_playout_status(core.show(), 2, 120) is .Faulted { failure: .Refused, .. }
+        assert core.script_held.rows.len() == 1 && core.script_held.rows[0].row.left == 0 && core.script_grants.rows.is_empty()
+        let log = sw_log(mut core, 1)?
+        assert log[log.len() - 1] == "held the disk did not take its next part" && se_count(log, "failed") == 0 && se_count(log, "stopped") == 0
+        std.test.assert_eq("tried again", se_count(log, "retry"), 7)
+        // The disk is well, and nobody has asked.
+        for frame in 121..=400 { let _ = sp_tick(mut core, frame) }
+        assert sw_program(core) == 1 && core.revision() == base
+        // It is held after a restart too, before and after an edit.
+        for turn in 0..2u64 {
+            let back = recover_control_core(sw_config(), SW_ROOT)?
+            assert back.script_held.rows.len() == 1 && back.show().script_runs.is_empty()
+            assert sw_do(mut core, .Admin, "edit${turn}", .SelectPreview { input: tk_input(2) })? == "accepted"
+        }
+        assert srk_resume(mut core)? == "accepted"
+        assert sw_program(core) == 3 && core.script_held.rows.is_empty() && core.show().script_runs.len() == 1
+    }
+}
+
+test "kept runs: a module that the disk refuses for long is held with its memory, also after a wait too short to save" {
+    // Five frames a second and thirty: a second of waiting, and a sixth.
+    for slow in [true, false] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = sw_core(slow)?
+            assert sw_do(mut core, .Admin, "set", sw_set(1, sw_send(mut core, WASM_CUTTER)?))? == "accepted"
+            assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+            let runs: Vec<u8> = []
+            let log: Vec<str> = []
+            for frame in 1..=5u64 {
+                let _ = sp_tick(mut core, frame)
+                sw_flush(mut core, mut runs, mut log)
+            }
+            assert runs.is_empty() == !slow
+            provide { NoReturnWrites } {
+                for frame in 6..=120u64 {
+                    let _ = sp_tick(mut core, frame)
+                    sw_flush(mut core, mut runs, mut log)
+                }
+            }
+            assert core.script_held.rows.len() == 1 && core.script_modules.runs.is_empty() && core.show().script_runs.is_empty() && sw_program(core) == 2
+            let back = recover_control_core(sw_config(), SW_ROOT)?
+            back.open_script_files(runs, log)
+            for held in [0u64, 1] {
+                // In the show that saw the disk fail, and after a restart.
+                let next = if held == 0 { core.clone() } else { back.clone() }
+                assert next.script_held.rows.len() == 1 && next.script_held.rows[0].row.left == 0 && next.script_held.rows[0].row.waits == 1
+            }
+            assert srk_resume(mut back)? == "accepted" && sw_program(back) == 3
+        }
+    }
+}

@@ -122,13 +122,14 @@ pub fn interrupted_script_runs(show: ShowState) -> Vec<freemix.model.ScriptRun> 
     out
 }
 
-/// Writes that list, with the held ones. A project without modules stays as
+/// Writes that list, with the held ones and those that wait for their module. A project without modules stays as
 /// it was, to the byte.
 pub fn save_interrupted_runs(mut project: freemix.model.Project, show: ShowState, held: ScriptHeld) {
     let rows = interrupted_script_runs(show)
     for run in held.rows {
         if run.module is .Some(kept) && run.current(show) && rows.len() < freemix.script.MAX_SCRIPT_RUNS { rows.push(kept.saved) }
     }
+    for run in held.awaited { if run.current(show) && rows.len() < freemix.script.MAX_SCRIPT_RUNS { rows.push(run.saved) } }
     if rows.is_empty() && project.script_run.runs.is_empty() { return }
     for row in rows { project.script_run.last_run = std.num.max(project.script_run.last_run, row.run) }
     project.script_run.runs = rows

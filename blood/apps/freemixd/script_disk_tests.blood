@@ -34,3 +34,50 @@ test "wasm scripts: a disk that stops answering costs lines, never the offer" {
         assert ScriptDisk.next().is_none()
     }
 }
+
+test "wasm scripts: the disk worker reads the modules that the show asks for, compiled or with the reason, one to each look" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ScriptDisk.Live } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        let bytes = std.enc.base64_decode_vec(VO_MODULE, .Standard)?
+        let good = freemix.persistence.store_asset("show.freemix", bytes.view_of())?.hash.clone()
+        let text = freemix.persistence.store_asset("show.freemix", b"no module")?.hash.clone()
+        let gone: str = std.text.repeat("a", 64)
+        // Two offers before the worker looks: neither takes the other's place.
+        ScriptDisk.offer(freemix.control.ScriptDiskWork { log: "", runs: .None, modules: [good.clone()] })
+        ScriptDisk.offer(freemix.control.ScriptDiskWork { log: "{\"a\":1}\n", runs: .None, modules: [text.clone(), gone.clone()] })
+        ScriptDisk.close()
+        assert ScriptDisk.take().is_none()
+        script_disk_worker("show.freemix")
+        assert freemix.persistence.read_script_log("show.freemix").len() == 1
+        assert ScriptDisk.take() is .Some(first) && first.sha256 == good && first.found is .Good { script, bytes: had } && script.sha256 == good && had == bytes
+        assert ScriptDisk.take() == .Some(freemix.control.ModuleRead { sha256: text, found: .Damaged })
+        assert ScriptDisk.take() == .Some(freemix.control.ModuleRead { sha256: gone, found: .Missing }) && ScriptDisk.take().is_none()
+    }
+}
+
+/// Finds fault with a script unless it comes with the file of its module.
+priv layer VtNeedsModule: Vetting {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> { if kind == .Script && !freemix.vetting.vet_contains(bytes, "asm") { .Some(.Crashed) } else { .None } }
+    fn counts() -> VetCounts { VetCounts {} }
+}
+
+test "vetting: a script waits with its line for the file of its module, and is tried with it" {
+    provide { std.sys.MemFs, VtNeedsModule } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        let bytes = std.enc.base64_decode_vec(VO_MODULE, .Standard)?
+        let good = freemix.persistence.store_asset("show.freemix", bytes.view_of())?.hash.clone()
+        let job = VetJob { session: 3, line: "a line", about: "key", kind: .Some(.Script), bytes: std.bytes.of_str("cut 1\n").view_of().to_vec(), read: .Some(good.clone()) }
+        let done = vet_job("show.freemix", job)
+        assert done.fault.is_none() && done.session == 3 && done.line == "a line" && done.about == "key" && done.stored.is_none() && !done.unstored
+        assert done.read is .Some(read) && read.sha256 == good && read.found is .Good { .. }
+        // A file that is not there: the text alone is tried, and what a trial finds fault with is handed to nobody.
+        job.read = .Some(std.text.repeat("b", 64))
+        let bad = vet_job("show.freemix", job)
+        assert bad.fault == .Some(.Crashed) && bad.read.is_none()
+        // Only a file for a client. Nothing is tried.
+        job.kind = .None
+        job.read = .Some(good)
+        let sent = vet_job("show.freemix", job)
+        assert sent.fault.is_none() && sent.read is .Some(file) && file.found is .Good { .. }
+    }
+}

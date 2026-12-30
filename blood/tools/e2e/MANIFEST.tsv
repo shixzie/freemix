@@ -316,6 +316,7 @@ vmix_clients.sh	freemixd,freemix-cli	peer:dotnet,peer:node,peer:node-vmix,peer:v
 vmix_desks.sh	freemixd,freemix-cli,freemix-browser	chromium,peer:mediamtx	900	IN-028,RC-009	vmix	check	chromium,changes:tmp,changes:user
 wasm_hostile.sh	freemixd,freemix-cli	-	900	RC-011	scripts	check	quiet
 wasm_storage.sh	freemixd,freemix-cli	-	900	RC-011	scripts	check	-
+module_stall.sh	freemixd,freemix-cli	gcc	900	RC-010,RC-011,RC-012	scripts	check	quiet
 web_clocks.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	check	chromium
 web_clocks_cost.sh	freemixd,freemix-cli,freemix-web-probe	-	900	RC-003,RC-007	web	check	quiet
 web_engines.sh	freemixd,freemix-cli,freemix-web-probe,freemix-verify	firefox,webkitgtk	900	RC-016,RC-018	web	check	-

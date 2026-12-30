@@ -50,7 +50,7 @@ test "vetting open: the daemon may load the modules that its child was given, an
     }
 }
 
-test "vetting open: a script's module with other bytes is told as damaged, and one that is gone as missing" {
+test "vetting open: a script's module with other bytes is told as damaged, wherever they are, and one that is gone as missing" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let ready = ensure_daemon_bundle(VO_ROOT)?
         let core = freemix.control.recover_control_core(freemix.control.ControlConfig.demo().with_bundle(VO_ROOT).with_project(ready.project), VO_ROOT)?
@@ -70,6 +70,15 @@ test "vetting open: a script's module with other bytes is told as damaged, and o
             let bad = bytes.clone()
             for at in 40..44u64 { bad[at] = 255 }
             std.sys.Fs.write_atomic(path, bad.view_of())?
+            assert vo_issue(options)? == "script_module_damaged"
+            // The first four, which tell a module from a picture, and more bytes than a module can have.
+            let head = bytes.clone()
+            head[0] = 1
+            std.sys.Fs.write_atomic(path, head.view_of())?
+            assert vo_issue(options)? == "script_module_damaged"
+            let long = bytes.clone()
+            while long.len() <= freemix.protocol.MAX_SCRIPT_MODULE_BYTES { long.push(0) }
+            std.sys.Fs.write_atomic(path, long.view_of())?
             assert vo_issue(options)? == "script_module_damaged"
             std.sys.Fs.remove(path)?
             assert vo_issue(options)? == "script_module_missing"

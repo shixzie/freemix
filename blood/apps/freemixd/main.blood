@@ -570,6 +570,8 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     let admitted = Admissions.changed(0) ?? AdmissionSet {}
     core.admit_sources(admitted.sources())
     core.open_script_files(freemix.persistence.read_script_runs(ready.root), freemix.persistence.read_script_log(ready.root))
+    // The modules that the scripts name are at hand. From here on workers read and write such files.
+    core.leave_modules_to_host()
     if (try freemix.persistence.collect_script_modules(ready.root, core.needed_modules().view_of())) is .Err(_) {
         std.sys.Stdio.eprintln("freemixd: unused script modules could not be cleared away")
     }

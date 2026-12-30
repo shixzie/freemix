@@ -10,8 +10,11 @@ pub struct VetJob {
     session: u64
     line: str
     about: str
-    kind: VetKind
+    /// None if there is nothing to try and only `read` is wanted.
+    kind: Option<VetKind>
     bytes: Vec<u8>
+    /// The digest of a module to read from the project first. A script is tried with it.
+    read: Option<str> = .None
 }
 
 pub struct VetDone {
@@ -21,6 +24,8 @@ pub struct VetDone {
     fault: Option<freemix.vetting.VetFault>
     /// The digest of a module that is safely in the project now.
     stored: Option<str> = .None
+    /// The file that the job named, as it was read. Not if the trial went wrong.
+    read: Option<freemix.control.ModuleRead> = .None
     /// The module is fine, but the project folder did not take it.
     unstored: bool = false
 }
@@ -83,20 +88,38 @@ pub layer VetDesk.Live: VetDesk {
     }
 }
 
-/// Runs until `VetDesk.close`. A module goes into the project from here, so
-/// that its answer waits for the disk and the show does not.
+/// Runs until `VetDesk.close`. A module goes into the project from here, and comes out of it, so
+/// that the answer waits for the disk and the show does not.
 priv fn vet_worker(root: str) needs { VetDesk, Vetting, std.sys.Fs } {
-    while VetDesk.next() is .Some(job) {
-        let fault = Vetting.check(job.kind, job.bytes.view_of())
-        let done = VetDone { session: job.session, line: job.line.clone(), about: job.about.clone(), fault }
-        if job.kind == .Module && fault.is_none() && freemix.script.load_wasm_script(job.bytes).is_ok() {
-            match (try freemix.persistence.repair_asset(root, job.bytes.view_of())) {
-                .Ok(asset) => done.stored = .Some(asset.hash.clone()),
-                .Err(_) => done.unstored = true,
-            }
+    while VetDesk.next() is .Some(job) { VetDesk.finish(vet_job(root, job)) }
+}
+
+priv fn vet_job(root: str, job: VetJob) -> VetDone needs { Vetting, std.sys.Fs } {
+    let done = VetDone { session: job.session, line: job.line.clone(), about: job.about.clone(), fault: .None }
+    if job.read is .Some(sha256) { done.read = .Some(freemix.control.read_script_module(root, sha256)) }
+    let .Some(kind) = job.kind else { return move done }
+    // Without its module the text alone is tried. The command is then refused for want of the module.
+    let bytes = if kind == .Script { vet_script_bytes(job.bytes, done.read) } else { job.bytes.clone() }
+    done.fault = Vetting.check(kind, bytes.view_of())
+    if done.fault.is_some() { done.read = .None }
+    if kind == .Module && done.fault.is_none() && freemix.script.load_wasm_script(job.bytes).is_ok() {
+        match (try freemix.persistence.repair_asset(root, job.bytes.view_of())) {
+            .Ok(asset) => done.stored = .Some(asset.hash.clone()),
+            .Err(_) => done.unstored = true,
         }
-        VetDesk.finish(move done)
     }
+    move done
+}
+
+/// The text of a script and the file it stands for, as the child takes them apart.
+priv fn vet_script_bytes(text: Vec<u8>, read: Option<freemix.control.ModuleRead>) -> Vec<u8> {
+    let module: Vec<u8> = []
+    if read is .Some(row) && row.found is .Good { bytes, .. } { module = bytes.clone() }
+    let out = std.bytes.Bytes.with_capacity(8 + text.len() + module.len())
+    out.push_u64_le(text.len())
+    out.push_bytes(text.view_of())
+    out.push_bytes(module.view_of())
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Whether the line could hold such a command, without decoding it.
@@ -113,19 +136,29 @@ priv layer VetLines: freemix.server.LineGate needs { VetDesk, DaemonMaintenance 
         let message = freemix.protocol.decode_client_line(line) catch { _ => return false }
         let .Some(trial) = DaemonMaintenance.input_trial(caller, message) else { return false }
         let about = trial.about.clone()
-        let (kind, bytes): (VetKind, Vec<u8>) = match trial.input {
-            .TitleEdit { text } => (.Edit, std.bytes.of_str(text).view_of().to_vec()),
-            .Playlist { text } => (.Playlist, std.bytes.of_str(text).view_of().to_vec()),
-            .Module { bytes } => (.Module, bytes.clone()),
-            .Script { source, module } => {
-                let out = std.bytes.Bytes.with_capacity(8 + source.len() + module.len())
-                out.push_u64_le(source.len())
-                out.push_bytes(std.bytes.of_str(source).view_of())
-                out.push_bytes(module.view_of())
-                (.Script, std.bytes.Bytes.into_vec(move out))
+        let job = VetJob { session: session.id, line: line.clone(), about: about.clone(), kind: .None, bytes: [] }
+        match trial.input {
+            .TitleEdit { text } => {
+                job.kind = .Some(.Edit)
+                job.bytes = std.bytes.of_str(text).view_of().to_vec()
             },
+            .Playlist { text } => {
+                job.kind = .Some(.Playlist)
+                job.bytes = std.bytes.of_str(text).view_of().to_vec()
+            },
+            .Module { bytes } => {
+                job.kind = .Some(.Module)
+                job.bytes = bytes.clone()
+            },
+            // The daemon's show never reads a module itself, so `module` is empty here: see `leave_modules_to_host`.
+            .Script { source, wanted, .. } => {
+                job.kind = .Some(.Script)
+                job.bytes = std.bytes.of_str(source).view_of().to_vec()
+                job.read = wanted.clone()
+            },
+            .Stored { sha256 } => job.read = .Some(sha256.clone()),
         }
-        if VetDesk.offer(VetJob { session: session.id, line: line.clone(), about: about.clone(), kind, bytes }) { return true }
+        if VetDesk.offer(move job) { return true }
         DaemonMaintenance.offer_input_fault(.Some(vet_input_fault(about, .Busy)))
         false
     }
@@ -137,6 +170,7 @@ priv layer VetLines: freemix.server.LineGate needs { VetDesk, DaemonMaintenance 
                 message: "the project folder did not take the module; try again", retryable: true }))
         }
         DaemonMaintenance.offer_stored_module(done.stored)
+        if done.read is .Some(read) { DaemonMaintenance.take_module(read.clone()) }
         .Some(freemix.server.HeldLine { session: done.session, line: done.line.clone() })
     }
     fn submitted() {
