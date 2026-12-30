@@ -85,3 +85,15 @@ test "previews: the start and the end of a T-bar are for the picture on Preview,
     mine.follow(.Bank { operation: .SecondaryMixStartTBar { number: one, kind: .Fade } })
     assert mine.aim(.Bank { operation: .SecondaryMixCommitTBar { number: one } }) is .None
 }
+
+test "previews: a Stinger that names its source is good on every Preview, and leaves nothing that is known on its mixes" {
+    let (main, two) = (freemix.protocol.WireMixNumber { number: 1 }, freemix.protocol.WireMixNumber { number: 2 })
+    let slot = freemix.protocol.WireStingerSlotId { number: 1 }
+    let to = freemix.protocol.CommandPayload.Bank { operation: .StingerTo { targets: [main], source: .Input(pb_input(9)), slot, duration_frames: 5 } }
+    let second = freemix.protocol.CommandPayload.Bank { operation: .SecondaryMixCut { number: two } }
+    let book = preview_book(pb_input(1), pb_input(2), [pb_mix(2, 5, .Some(6))])
+    assert !takes_preview(to) && book.aim(to) is .None
+    let other = book.aim(second)
+    book.follow(to)
+    assert book.aim(.Cut) is .None && book.aim(second) == other
+}

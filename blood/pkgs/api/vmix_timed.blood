@@ -47,6 +47,9 @@ pub struct VmixTimed {
     pub place: u64 = 0
     /// The last step, if its answer was still out then.
     pub sent: Option<VmixRow> = .None
+    /// A fade that has made its very last step, and waits only for the answer. Until then a newer fade of the same fader finds
+    /// here what that step sets, and does not take it for somebody's hand.
+    pub over: bool = false
 }
 
 /// The first picture that a delay recording holds.
@@ -106,7 +109,7 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
             let step = move last
             match step.go_on(mut presets) {
                 .Some(.Err(_)) => continue,
-                .Some(.Ok(_)) => {},
+                .Some(.Ok(_)) => if task.over { continue },
                 .None => {
                     task.sent = .Some(move step)
                     behind = true
@@ -137,7 +140,7 @@ pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
                 late = .Some(move sent)
             },
         }
-        if next is .Some(more) { presets.timed.push(VmixTimed { sent: move late, ..more.clone() }) }
+        if next is .Some(more) && (!more.over || late.is_some()) { presets.timed.push(VmixTimed { sent: move late, ..more.clone() }) }
     }
 }
 
@@ -165,6 +168,8 @@ priv fn vmix_step(mut job: VmixJob, mut presets: VmixPresets, row: VmixTimed) ->
             if last is .None || now != gain_millidb { vmix_set_fader(mut job, input, bus, gain_millidb)? }
             next.task = .Fade { input, bus, from, to, found: gain_millidb, last: .Some(gain_millidb) }
             next.next_ms = job.now_ms + VMIX_FADE_STEP_MS
+            next.over = done
+            return .Some(move next)
         }
         .Layers { input, scene, gesture, a, b, begun } => {
             for (moving, end) in [(a, b), (b, a)] {
@@ -233,7 +238,7 @@ priv fn vmix_fade(mut job: VmixJob, mut presets: VmixPresets, bus: Option<u8>) n
     let found = vmix_fader(job, input, number)?
     let from = vmix_level_of(found)
     // The newer fade of a fader goes on from where the older one is. A step of that one may still wait for the disk, and is
-    // nobody's hand. Only if it was the very last one is nothing known of it here any more.
+    // nobody's hand, the very last one too.
     let last: Option<i32> = .None
     for row in presets.timed {
         if row.task is .Fade { input: other, bus: other_bus, last: ours, .. } && other == input && other_bus == number { last = ours }

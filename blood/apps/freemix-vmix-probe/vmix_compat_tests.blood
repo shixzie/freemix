@@ -532,3 +532,20 @@ test "vmix compat: replay sound selects a camera by number and both decks share 
         assert vp_asked("ReplaySetAudioSource&Value=Follow", mut presets) == "${follow}"
     } } }
 }
+
+test "vmix compat: a Stinger with an Input is one command, and on every mix that it names" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let before = freemix.ingress.Authority.snapshot()?
+        // The probe has no clips, so each slot cuts, and the pictures can be compared at once.
+        assert "${vp_as(vp_caller(3, .Operator), "Function=Stinger8&Input=5&Mix=0,1", "both", mut presets)}" == "Option.None"
+        let after = freemix.ingress.Authority.snapshot()?
+        assert after.revision == before.revision + 1 && after.desired_program == vp_wire(SPARE) && after.desired_preview == before.desired_program
+        let mix = freemix.api.snapshot_compat_state(after).mixes[0]
+        assert (mix.program, mix.preview) == (.Some(vp_wire(SPARE)), .Some(vp_wire(1)))
+        // Again: vMix's answer is OK, and the pictures stay.
+        assert "${vp_as(vp_caller(3, .Operator), "Function=Stinger1&Input=5", "again", mut presets)}" == "Option.None"
+        let still = freemix.ingress.Authority.snapshot()?
+        assert still.desired_program == after.desired_program && still.desired_preview == after.desired_preview
+    } } }
+}

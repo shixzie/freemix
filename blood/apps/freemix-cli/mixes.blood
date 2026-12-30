@@ -34,7 +34,7 @@ priv fn operation_ticks(op: freemix.protocol.BankCommand) -> u32 {
     match op {
         .SecondaryMixTransition { duration_frames, .. } | .SecondaryMixTransitionTo { duration_frames, .. }
         | .SecondaryMixFadeToBlack { duration_frames, .. } | .SetMixOverlay { duration_frames, .. }
-        | .MixStinger { duration_frames, .. } | .Stinger { duration_frames, .. } => duration_frames,
+        | .MixStinger { duration_frames, .. } | .Stinger { duration_frames, .. } | .StingerTo { duration_frames, .. } => duration_frames,
         _ => 0,
     }
 }

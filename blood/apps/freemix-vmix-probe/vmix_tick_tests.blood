@@ -120,3 +120,33 @@ test "vmix compat: layers on their way stop when one of them is deleted, also if
         assert presets.timed.is_empty() && freemix.ingress.Authority.snapshot()?.revision == stood
     } } } }
 }
+
+test "vmix compat: a newer fade of a fader goes on although the older one's very last step still waits for the disk" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { VtShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let operator = vp_caller(3, .Operator)
+        assert vp_as(operator, "Function=SetVolumeFade&Input=1&Value=50,200", "older", mut presets) is .None
+        for now in [1_000u64, 1_100] { freemix.api.vmix_tick(mut presets, now) }
+        let half = vp_gain(1)
+        VtDisk.slow(true)
+        freemix.api.vmix_tick(mut presets, 1_200)
+        assert VtDisk.waits() == 1 && vp_gain(1) == half
+        // The probe's clock says 1000 for every call, so the newer one lasts until 1500.
+        assert vp_as(operator, "Function=SetVolumeFade&Input=1&Value=10,500", "newer", mut presets) is .None
+        assert presets.timed.len() == 1
+        freemix.api.vmix_tick(mut presets, 1_250)
+        VtDisk.land()
+        assert vp_gain(1) == freemix.api.vmix_level_to_millidb(50.0)
+        VtDisk.slow(false)
+        for now in [1_300u64, 1_400, 1_500] { freemix.api.vmix_tick(mut presets, now) }
+        assert vp_gain(1) == freemix.api.vmix_level_to_millidb(10.0) && presets.timed.is_empty()
+        // A last step that nobody replaces leaves nothing behind once it is answered.
+        assert vp_as(operator, "Function=SetVolumeFade&Input=1&Value=60,100", "alone", mut presets) is .None
+        VtDisk.slow(true)
+        freemix.api.vmix_tick(mut presets, 1_600)
+        assert VtDisk.waits() == 1 && presets.timed.len() == 1
+        VtDisk.land()
+        freemix.api.vmix_tick(mut presets, 1_700)
+        assert presets.timed.is_empty() && VtDisk.waits() == 0 && vp_gain(1) == freemix.api.vmix_level_to_millidb(60.0)
+    } } } }
+}

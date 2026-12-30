@@ -4,6 +4,16 @@ namespace freemix.switcher
 pub enum MixEffect {
     Overlay { channel: u8, source: Option<MixSource>, duration_frames: u32 }
     Stinger { slot: u8, duration_frames: u32 }
+    /// It names the source that goes on air, whatever stands on Preview, and needs no Preview.
+    StingerTo { slot: u8, source: MixSource, duration_frames: u32 }
+}
+
+/// Whether the mix shows `source` and goes on showing it, or an automatic transition brings it there already. A held T-bar can
+/// end on either side, so nothing is there then.
+priv fn goes_to(mix: MixState, source: MixSource) -> bool {
+    if mix.t_bar.is_some() { return false }
+    if mix.transition is .Some(run) { return run.to == source }
+    mix.program == source
 }
 
 // `step` owns the private draft. No target, event or slot change can escape
@@ -28,6 +38,16 @@ priv fn apply_mix_effect(mut state: SwitcherState, targets: [u8], effect: MixEff
                 require_mix_idle(state, index)?
                 let .Some(to) = state.mixes[index].preview else { return .Err(.PreviewUnavailable { mix }) }
                 start_transition(mut state, index, .Stinger { slot }, duration_frames, to)?
+            }
+            .StingerTo { slot, source, duration_frames } => {
+                if goes_to(state.mixes[index], source) { continue }
+                require_mix_idle(state, index)?
+                validate_mix_route(state, mix, source)?
+                if state.mixes[index].preview is .Some(before) && before != source {
+                    state.mixes[index].preview = .Some(source)
+                    events.push(.PreviewSelected { mix, source })
+                }
+                start_transition(mut state, index, .Stinger { slot }, duration_frames, source)?
             }
         }
         for ev in move emitted { events.push(move ev) }

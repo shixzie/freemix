@@ -163,6 +163,12 @@ pub fn Replica.track_command(
             replica.optimistic_preview = Option.None
             replica.optimistic_command_id = Option.None
         }
+        .Bank { operation: .StingerTo { targets, .. } } => {
+            if (targets.any { n => n.is_main() }) {
+                replica.optimistic_preview = Option.None
+                replica.optimistic_command_id = Option.None
+            }
+        }
         _ => (),
     }
 }

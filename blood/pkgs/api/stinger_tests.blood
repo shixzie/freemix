@@ -76,7 +76,9 @@ test "ControlApi Stinger: unavailable or unguarded takes cannot select Preview o
             show.stingers = [http_stinger(4)]
             AuthorityProbe.set_snapshot(show)
             assert transition_status(ApiTransitionRequest { kind: "stinger_4" }) == 400
-            assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(1), expected_revision: .Some(7) }) == 400
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(3) }) == 400
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(0), expected_revision: .Some(7) }) == 400
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(3), duration_ms: .Some(250), expected_revision: .Some(7) }) == 409
             assert transition_status(ApiTransitionRequest { kind: "stinger_4", duration_ms: .Some(250), expected_revision: .Some(7) }) == 409
             assert transition_status(ApiTransitionRequest { kind: "stinger_4", expected_revision: .Some(6) }) == 409
             assert transition_status(ApiTransitionRequest { kind: "stinger_4", expected_revision: .Some(8), idempotency_key: .Some("future") }) == 409
@@ -140,5 +142,40 @@ test "ControlApi Stinger: retries keep the original key and revision for authori
             AuthorityProbe.set_reject(.Some("revision_conflict"))
             assert transition_status(take) == 409 && AuthorityProbe.commands().len() == 3
         }
+    }
+}
+
+priv fn named_stinger_payload(targets: Vec<u8>, frames: u32) -> freemix.protocol.CommandPayload {
+    .Bank { operation: .StingerTo { targets: targets.map { n => freemix.protocol.WireMixNumber { number: n } }, source: .Input(api_id(3)),
+        slot: freemix.protocol.WireStingerSlotId { number: 4 }, duration_frames: frames } }
+}
+
+test "named Stinger: the typed API and a vMix panel send one command, on the main mix and on others" {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        let show = api_snapshot(7)
+        show.stingers = [http_stinger(4)]
+        let others: Vec<u8> = [2, 3]
+        show.secondary_mix_states = others.map { n => freemix.protocol.WireSecondaryMixState { number: freemix.protocol.WireMixNumber { number: n },
+            program: .Some(.Input(api_id(1))), preview: if n == 2 { .Some(.Input(api_id(2))) } else { .None } } }
+        AuthorityProbe.set_snapshot(show)
+        provide { http.Call.Loopback } {
+            assert transition_status(ApiTransitionRequest { kind: "stinger_4", input: .Some(3), duration_ms: .Some(500), expected_revision: .Some(7) }) == 200
+        }
+        let frames = api_ms_to_frames(500, show.frame_rate)?
+        let second = api_ms_to_frames(DEFAULT_TRANSITION_MILLIS, show.frame_rate)?
+        // vMix counts its mixes from 0. Mix 3 has no Preview.
+        for query in ["Stinger4&Input=3", "Stinger4&Input=3&Mix=1", "Stinger4&Input=3&Mix=0,1,2"] {
+            let said = http.call(http.Method.Get, "/api?Function=${query}", "Authorization: Bearer test-token")
+            assert said.status == 200
+        }
+        assert AuthorityProbe.commands().map { sent => sent.payload.clone() } == [named_stinger_payload([1], frames),
+            named_stinger_payload([1], second), named_stinger_payload([2], second), named_stinger_payload([1, 2, 3], second)].to_vec()
+        // A mix that is not there: nothing is sent for the others either.
+        let gone = http.call(http.Method.Get, "/api?Function=Stinger4&Input=3&Mix=0,7", "Authorization: Bearer test-token")
+        assert gone.status != 200 && AuthorityProbe.commands().len() == 4
+        // Without an Input it takes what stands on Preview, as before.
+        let plain = http.call(http.Method.Get, "/api?Function=Stinger4", "Authorization: Bearer test-token")
+        let sent = AuthorityProbe.commands()
+        assert plain.status == 200 && sent.len() == 5 && sent[4].payload == .Bank { operation: .Stinger { slot: freemix.protocol.WireStingerSlotId { number: 4 }, duration_frames: second } }
     }
 }

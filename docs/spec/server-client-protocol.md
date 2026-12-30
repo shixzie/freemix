@@ -6249,6 +6249,18 @@ Protocol 2.202 adds one word:
   a scene that names one with `invalid_animation_change`: a layer's crop is
   still the box `crop_x`, `crop_y`, `crop_width` and `crop_height`. A build
   from before this addition refuses a project that holds such a key.
+- `Bank` operation `StingerTo { targets, source, slot, duration_frames }`
+  (`stinger_to`) plays the Stinger of `slot` to a named source on every mix in
+  `targets`, in one revision and from the same picture, whatever stands on
+  Preview there. `targets` has 1 to 16 different mixes, and mix 1 takes inputs
+  only. On a mix with a Preview the old Program goes there; a mix without one
+  takes it too, so `secondary_mix_states` can have a running Stinger with
+  `preview` null. A mix that shows the source, or goes there already, stays as
+  it is; any other transition or a held T-bar on one target refuses the whole
+  command. It needs both `select_preview` and `transition`. `Stinger` and
+  `MixStinger` still take Preview. vMix's `Stinger1` to `Stinger8` with an
+  `Input` and `POST /api/switch/transition` with a Stinger `kind` and an `input`
+  send it; the second still requires `expected_revision`.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

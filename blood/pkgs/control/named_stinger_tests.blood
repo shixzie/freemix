@@ -1,0 +1,74 @@
+namespace freemix.control
+
+priv fn nst_slot(value: u8) -> freemix.protocol.WireStingerSlotId { freemix.protocol.WireStingerSlotId { number: value } }
+
+priv fn nst_fire(targets: Vec<u8>, input: u64) -> freemix.protocol.CommandPayload {
+    .Bank { operation: .StingerTo { targets: targets.map { n => wire_number(n) }, source: .Input(pc_id(input)), slot: nst_slot(1), duration_frames: 5 } }
+}
+
+/// Its clip is not there, so it cuts, and the pictures can be compared at once.
+priv fn nst_configure() -> freemix.protocol.CommandPayload {
+    .Bank { operation: .ConfigureStinger { slot: nst_slot(1), media_input: pc_id(2), cut_point_frames: 3, preload: true,
+        audio_policy: .Muted, missing_media_fallback: .Cut } }
+}
+
+test "named Stinger: one command puts the source on Program of every mix in one revision, and a restart has the main one" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let admin = pc_caller(.Admin)
+        let _ = aat_commit(mut core, admin, "slot", nst_configure())?
+        let _ = aat_commit(mut core, admin, "mix", .Bank { operation: .SetSecondaryMix { number: west().number, config: west() } })?
+        let before = core.journal_sequence
+        // Main has 1 and 2, the other mix 3 and 4.
+        let _ = aat_commit(mut core, pc_caller(.Operator), "fire", nst_fire([9, 1], 4))?
+        assert tin_buses(core) == (4, 1) && core.journal_sequence == before + 1
+        let state = core.snapshot().secondary_mix_states[0]
+        assert state.program == .Some(.Input(pc_id(4))) && state.preview == .Some(.Input(pc_id(3)))
+        // On Program already: accepted, and the pictures stay.
+        let _ = aat_commit(mut core, pc_caller(.Operator), "again", nst_fire([1, 9], 4))?
+        assert tin_buses(core) == (4, 1) && core.snapshot().secondary_mix_states[0] == state
+        assert tin_buses(recover_control_core(pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0), TIN_ROOT)?) == (4, 1)
+    }
+}
+
+test "named Stinger: it needs the right to select Preview and the right to take, and the plain one only the second" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let _ = aat_commit(mut core, pc_caller(.Admin), "slot", nst_configure())?
+        assert payload_permitted_for_role(.Operator, nst_fire([1], 4)) && !payload_permitted_for_role(.Viewer, nst_fire([1], 4))
+        for missing in [freemix.auth.Action.SelectPreview, .AutoTransition] {
+            provide { TinWithout(missing) } {
+                assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("half", "half", nst_fire([1], 4)), 2)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+            }
+        }
+        assert core.revision() == 1 && tin_buses(core) == (1, 2)
+        provide { TinWithout(.SelectPreview) } {
+            let plain = pc_cmd("plain", "plain", .Bank { operation: .Stinger { slot: nst_slot(1), duration_frames: 5 } })
+            assert control_submit_at(mut core, pc_caller(.Operator), plain, 2)? is .Accepted { .. }
+        }
+        assert tin_buses(core) == (2, 1)
+    }
+}
+
+test "named Stinger: on a slow disk Preview and Program stay until the record is there, and change on the same picture" {
+    provide { SlowDisk } {
+        let core = ControlCore.demo(jf_config())
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        assert jf_send(mut core, "slot", nst_configure()) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        let before = tin_buses(core)
+        assert core.revision() == 1 && jf_send(mut core, "fire", nst_fire([1], 4)) is .Err(.Pending)
+        for frame in 1..=5 {
+            let _ = tick_control(mut core, frame, frame * 33)
+            assert tin_buses(core) == before
+        }
+        jf_disk(mut disk, 1)
+        let shown = tick_control(mut core, 6, 198)
+        assert core.revision() == 2 && tin_buses(core) == (4, before.0)
+        assert shown.show.current_program() == .Some(tk_input(4))
+        freemix.persistence.JournalLane.close()
+    }
+}

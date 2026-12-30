@@ -579,11 +579,16 @@ priv fn vmix_stinger(mut job: VmixJob, number: u8) needs { freemix.ingress.Autho
     if !(job.snapshot.stingers.any { row => row.slot == slot }) { fail vmix_unavailable("stinger ${number} is not set up") }
     let target = job.target()?
     let duration_frames = api_ms_to_frames(DEFAULT_TRANSITION_MILLIS, job.snapshot.frame_rate)?
+    let mixes = job.mixes()?
+    for mix in mixes { if mix > 1 { let _ = job.bank(mix)? } }
+    if target is .Some(input) {
+        // One command for all the mixes, so that it either happens or does not, whatever stands on their Previews.
+        let targets = mixes.map { n => vmix_wire_mix(n) }
+        return job.send(.Bank { operation: .StingerTo { targets, source: .Input(input), slot, duration_frames } })?
+    }
     let others: Vec<freemix.protocol.WireMixNumber> = []
-    for mix in job.mixes()? {
-        if target is .Some(input) { vmix_preview(mut job, mix, input)? }
+    for mix in mixes {
         if mix > 1 {
-            let _ = job.bank(mix)?
             others.push(vmix_wire_mix(mix))
         } else {
             job.send(.Bank { operation: .Stinger { slot, duration_frames } })?
