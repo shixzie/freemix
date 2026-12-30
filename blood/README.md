@@ -777,6 +777,26 @@ MCP client entry (the token comes from the client's environment, never from a to
   the input is removed. With no input there the script fails; `program` and `preview` are 0 then, so ask first where
   that can be. A WebAssembly module has only the places.
 
+  `program 2` and `preview 2` read another mix, 1 to 16 (1 is the main one), and `overlay 1` reads an overlay channel,
+  1 to 8. Each is a place, `id of` before it gives the ID, and all need the right `state`:
+
+  ```text
+  if overlay 1 == 0
+    overlay 1, id of program 2
+  end
+  ```
+
+  The number is written out, and one out of range is refused when the script is saved. The value is 0 when nothing is
+  there, when a mix shows another mix, and for the Preview of a mix that has none.
+
+  Program and an overlay differ while something changes. During a transition `program N` is still the scene that leaves
+  and `preview N` what was selected before; both change when the transition ends, with a Stinger at its cut. An overlay
+  on its way out already counts as gone, and one on its way in as there.
+
+  A mix that the show does not have stops the run: "the show has no mix 2". A FreeMix from before these
+  words opens a show whose scripts have them, and refuses to run those scripts with a syntax error and its line. A
+  WebAssembly module cannot read them yet.
+
   **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 ("Camera 5")`.
   A refused command names none. When a script fails they also say why. A second blank in a name is written `\u{32}`, so
   names that differ only in blanks do not look the same. A module can do more than one answer has room for: the first

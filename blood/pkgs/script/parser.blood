@@ -4,6 +4,20 @@ namespace freemix.script
 pub enum Builtin {
     Program,
     Preview,
+    /// `program 2` and `preview 2`: a mix by its number. Mix 1 is the main one.
+    Mix { number: u8, preview: bool },
+    /// `overlay 1`: what an overlay channel shows. One that is leaving shows nothing any more.
+    Overlay(u8),
+}
+
+/// As a script writes it.
+pub fn Builtin.word(which: Builtin) -> str {
+    match which {
+        .Program => "program",
+        .Preview => "preview",
+        .Mix { number, preview } => "${if preview { "preview" } else { "program" }} ${number}",
+        .Overlay(channel) => "overlay ${channel}",
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -38,7 +52,7 @@ pub enum ExprKind {
     Builtin(Builtin),
     /// `id 50`, an input by its ID.
     InputId(u64),
-    /// `id of program`: the ID of the input that is there now.
+    /// `id of program` or `id of overlay 1`: the ID of the input that is there now.
     IdOf(Builtin),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
@@ -551,10 +565,37 @@ priv fn Cursor.operand(mut c: Cursor) -> Result<Expr, ScriptFailure> {
     }
     if !(after.tok is .Ident("of")) { return c.sum() }
     c.next += 2
-    let program = c.is_word("program")
-    if !program && !c.is_word("preview") { return Result.Err(syntax(after.at, "id of takes program or preview")) }
+    for word in ["program", "preview", "overlay"] {
+        if !c.is_word(word) { continue }
+        let place = c.tokens[c.next].at
+        c.next += 1
+        return Result.Ok(Expr.leaf(ExprKind.IdOf(c.place(word, place)?), at))
+    }
+    Result.Err(syntax(after.at, "id of takes program, preview or overlay"))
+}
+
+/// What `word` at `at` reads, with the number that may stand behind it. The number is written out: a script that
+/// needs another mix or channel names it, and a wrong one is refused when the script is saved.
+priv fn Cursor.place(mut c: Cursor, word: str, at: Span) -> Result<Builtin, ScriptFailure> {
+    let overlay = word == "overlay"
+    let number: Option<(u64, Span)> = match c.peek() {
+        .Some(token) => match token.tok {
+            .Int(value) => .Some((value, token.at)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let .Some(found) = number else {
+        if overlay { return Result.Err(syntax(at, "as a value overlay needs its channel, as in overlay 1")) }
+        return Result.Ok(if word == "program" { Builtin.Program } else { Builtin.Preview })
+    }
     c.next += 1
-    Result.Ok(Expr.leaf(ExprKind.IdOf(if program { Builtin.Program } else { Builtin.Preview }), at))
+    let most = if overlay { MAX_SCRIPT_OVERLAY } else { MAX_SCRIPT_MIX }
+    if found.0 < 1 || found.0 > most.to_u64() {
+        return Result.Err(syntax(found.1, "${if overlay { "an overlay channel" } else { "a mix" }} has a number from 1 to ${most}"))
+    }
+    let n = found.0.to_u8()
+    Result.Ok(if overlay { Builtin.Overlay(n) } else { Builtin.Mix { number: n, preview: word == "preview" } })
 }
 
 priv fn Cursor.expression(mut c: Cursor) -> Result<Expr, ScriptFailure> {
@@ -742,10 +783,8 @@ priv fn Cursor.atom(mut c: Cursor) -> Result<Expr, ScriptFailure> {
                 Result.Ok(Expr.leaf(ExprKind.Bool(true), token.at))
             } else if word == "false" {
                 Result.Ok(Expr.leaf(ExprKind.Bool(false), token.at))
-            } else if word == "program" {
-                Result.Ok(Expr.leaf(ExprKind.Builtin(Builtin.Program), token.at))
-            } else if word == "preview" {
-                Result.Ok(Expr.leaf(ExprKind.Builtin(Builtin.Preview), token.at))
+            } else if word == "program" || word == "preview" || word == "overlay" {
+                Result.Ok(Expr.leaf(ExprKind.Builtin(c.place(word, token.at)?), token.at))
             } else if is_reserved(word) {
                 Result.Err(syntax(token.at, "unexpected ${word}"))
             } else {

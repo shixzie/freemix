@@ -72,6 +72,8 @@ pub fn WasmCall.name(call: WasmCall) -> str {
         .Script(.Act(verb)) => verb.word(),
         .Script(.Read(.Program)) => "program_input",
         .Script(.Read(.Preview)) => "preview_input",
+        // Not in `all`, so no module can import it.
+        .Script(.Read(which)) => which.word(),
         .Script(.Pause) => "wait",
     }
 }
@@ -271,6 +273,7 @@ priv fn wasm_manifest(sha256: str, bytes: u64, calls: Vec<WasmCall>) -> str {
         lines.push(match call {
             .Read(.Program) => "let a = program\n",
             .Read(.Preview) => "let b = preview\n",
+            .Read(which) => "let c = ${which.word()}\n",
             .Pause => "wait 1\n",
             .Act(verb) => {
                 let text = verb.word()

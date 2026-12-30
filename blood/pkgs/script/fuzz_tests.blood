@@ -120,6 +120,7 @@ priv fn ft_mutate(mut t: std.Tape, source: str) -> str {
 
 priv fn ft_base_script() -> str {
     r#"let n = 3
+let o = overlay 1
 if program == 2
   repeat n
     title_text 1, 0, "cam " + n

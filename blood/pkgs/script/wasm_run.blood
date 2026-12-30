@@ -213,6 +213,7 @@ priv fn WasmRun.perform(run: WasmRun, call: WasmCall, granted: CapabilitySet, lo
         },
         .Script(.Read(.Program)) => .Ok(.Value(ScriptHost.program().to_u64())),
         .Script(.Read(.Preview)) => .Ok(.Value(ScriptHost.preview().to_u64())),
+        .Script(.Read(_)) => .Err(wasm_refused(.Runtime, "a module cannot read ${word}")),
         .Script(.Pause) => {
             let .Int(frames) = values[0].0 else { return .Err(wasm_refused(.Runtime, "wait needs a number")) }
             if frames < 1 { return .Err(wasm_refused(.Runtime, "wait needs 1 or more frames, not ${frames}")) }

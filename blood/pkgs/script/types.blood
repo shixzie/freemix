@@ -21,6 +21,10 @@ pub const DEFAULT_WAITS: u32 = 32
 /// Default total frames one run's `wait`s may add up to.
 pub const DEFAULT_WAIT_FRAMES: u32 = 15_000
 
+/// The last mix that a script can read, and the last overlay channel. The engine's tests hold them to the show's.
+pub const MAX_SCRIPT_MIX: u8 = 16
+pub const MAX_SCRIPT_OVERLAY: u8 = 8
+
 /// Longest clock name a script action may name, in bytes.
 pub const MAX_CLOCK_NAME_BYTES: u64 = 64
 /// Largest magnitude a clock action sets or adjusts, in nanoseconds.

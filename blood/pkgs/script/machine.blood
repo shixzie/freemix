@@ -571,6 +571,20 @@ priv fn Machine.string(m: Machine, value: str, at: Span) -> Result<ScriptValue, 
     Result.Ok(ScriptValue.Str(value.clone()))
 }
 
+/// The place and the ID of the input that is there, both 0 without one. A mix that the show does not have is a
+/// mistake of the script or a mix that somebody removed: 0 would hide it.
+priv fn read_place(which: Builtin, at: Span) -> Result<(u32, u64), ScriptFailure> needs { ScriptHost } {
+    match which {
+        .Program => Result.Ok((ScriptHost.program(), ScriptHost.program_id())),
+        .Preview => Result.Ok((ScriptHost.preview(), ScriptHost.preview_id())),
+        .Mix { number, .. } => match ScriptHost.bus(which) {
+            .Some(found) => Result.Ok(found),
+            .None => Result.Err(runtime(at, "the show has no mix ${number}")),
+        },
+        .Overlay(_) => Result.Ok(ScriptHost.bus(which) ?? (0u32, 0u64)),
+    }
+}
+
 priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, ScriptFailure> needs { ScriptHost } {
     m.tick(expression.at)?
     let at = expression.at
@@ -589,22 +603,17 @@ priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, Sc
             }
             Result.Err(runtime(at, "${name} is not defined"))
         }
-        .Builtin(Builtin.Program) => {
-            m.permit(.Read(.Program), at)?
-            Result.Ok(ScriptValue.Int(ScriptHost.program().to_u64().to_i64()))
-        }
-        .Builtin(Builtin.Preview) => {
-            m.permit(.Read(.Preview), at)?
-            Result.Ok(ScriptValue.Int(ScriptHost.preview().to_u64().to_i64()))
+        .Builtin(which) => {
+            m.permit(.Read(which), at)?
+            let found = read_place(which, at)?
+            Result.Ok(ScriptValue.Int(found.0.to_u64().to_i64()))
         }
         .IdOf(which) => {
             m.permit(.Read(which), at)?
-            let (id, place) = match which {
-                .Program => (ScriptHost.program_id(), "program"),
-                .Preview => (ScriptHost.preview_id(), "preview"),
-            }
-            if id == 0 { return Result.Err(runtime(at, "there is no input on ${place}, so there is no ID; ${place} is 0 then")) }
-            Result.Ok(ScriptValue.InputId(id))
+            let place = which.word()
+            let found = read_place(which, at)?
+            if found.1 == 0 { return Result.Err(runtime(at, "there is no input on ${place}, so there is no ID; ${place} is 0 then")) }
+            Result.Ok(ScriptValue.InputId(found.1))
         }
         .Unary(UnaryOp.Not, operand) => match m.eval(operand.view())? {
             .Bool(value) => Result.Ok(ScriptValue.Bool(!value)),

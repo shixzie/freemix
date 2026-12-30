@@ -8,8 +8,8 @@ pub struct ScriptRefusal {
 
 /// The host a script acts through: the only capabilities a script has.
 ///
-/// The interpreter only ever calls these operations: which input is on Program
-/// and on Preview, read-only, and `act`, which the engine implements by
+/// The interpreter only ever calls these operations: which input is on Program,
+/// on Preview, on a mix and on an overlay, read-only, and `act`, which the engine implements by
 /// running an ordinary engine command. A script therefore cannot read
 /// files, clocks, environment, or sockets: its entire authority is this
 /// service, and the interpreter's `needs { ScriptHost }` row is the boundary.
@@ -21,6 +21,10 @@ pub service ScriptHost default ScriptHost.Memory {
     /// The same two by their IDs, `0` when none.
     fn program_id() -> u64
     fn preview_id() -> u64
+    /// The number and the ID of the input on a mix or an overlay channel, both
+    /// `0` when there is none, or a mix that shows another mix. None when the
+    /// show has no such mix.
+    fn bus(which: Builtin) -> Option<(u32, u64)>
     /// True means the draft accepted this command. Only a guarded command
     /// can return false. Authority and budget refusals always fail.
     fn act(action: ScriptAction, guarded: bool) -> bool fails { ScriptRefusal }
@@ -33,6 +37,8 @@ pub service ScriptHostControl {
     fn configure(program: u32, preview: u32)
     fn set_program(program: u32)
     fn set_preview(preview: u32)
+    /// Puts an input on a mix or an overlay channel. A mix is there once it was set.
+    fn set_bus(which: Builtin, place: u32)
     /// Queues a refusal message for the next `act`; queued refusals apply in
     /// order and an accepted action leaves them untouched.
     fn refuse_next(message: str)
@@ -54,9 +60,15 @@ pub service ScriptHostControl {
 pub struct ScriptHostMemoryState {
     pub program: u32,
     pub preview: u32,
+    pub buses: Vec<(Builtin, u32)>,
     pub actions: Vec<ScriptAction>,
     pub refusals: Vec<str>,
     pub refusal_at: u64,
+}
+
+priv fn memory_bus(buses: [(Builtin, u32)], which: Builtin) -> Option<(u32, u64)> {
+    for row in buses { if row.0 == which { return .Some((row.1, row.1.to_u64() * 10)) } }
+    if which is .Overlay(_) { .Some((0u32, 0u64)) } else { .None }
 }
 
 /// Deterministic, sandboxed `ScriptHost`: answers from test-configured
@@ -67,6 +79,7 @@ pub layer ScriptHost.Memory: ScriptHost, ScriptHostControl {
     let state: std.sync.Mutex<ScriptHostMemoryState> = std.sync.Mutex.new(ScriptHostMemoryState {
         program: 0u32,
         preview: 0u32,
+        buses: [],
         actions: [],
         refusals: [],
         refusal_at: 0u64,
@@ -87,6 +100,10 @@ pub layer ScriptHost.Memory: ScriptHost, ScriptHostControl {
 
     fn preview_id() -> u64 {
         state.with { mut s => s.preview.to_u64() * 10 }
+    }
+
+    fn bus(which: Builtin) -> Option<(u32, u64)> {
+        state.with { mut s => memory_bus(s.buses, which) }
     }
 
     fn act(action: ScriptAction, guarded: bool) -> bool fails { ScriptRefusal } {
@@ -118,6 +135,13 @@ pub layer ScriptHost.Memory: ScriptHost, ScriptHostControl {
 
     fn set_preview(preview: u32) {
         state.with { mut s => s.preview = preview }
+    }
+
+    fn set_bus(which: Builtin, place: u32) {
+        state.with { mut s =>
+            s.buses.retain { row => row.0 != which }
+            s.buses.push((which, place))
+        }
     }
 
     fn refuse_next(message: str) {
@@ -153,6 +177,7 @@ pub layer ScriptHost.Memory: ScriptHost, ScriptHostControl {
         state.with { mut s =>
             s.program = 0u32
             s.preview = 0u32
+            s.buses.clear()
             s.actions.clear()
             s.refusals.clear()
             s.refusal_at = 0u64
