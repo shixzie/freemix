@@ -81,21 +81,21 @@ test "cue steps: a GO ends where its preview says, over a wait and after a resta
 
 test "cue steps: a refused step keeps the whole GO off the show and out of the journal" {
     provide { CueClockTestHost } {
-        let core = csc_core([.Preview { input: cw_fix(3) }, .FadeToBlack { active: true, duration_frames: 4 }, .OverlayOff { channel: 5 }])?
+        let core = csc_core([.Preview { input: cw_fix(3) }, .FadeToBlack { active: true, duration_frames: 4 }, .Preview { input: cw_fix(1) }])?
         let _ = tick_control(mut core, 10, 330)
         let before = core.show()
         let .Some(seen) = cue_go_preview(before, 1, .None, .None, 10) else { assert false; return }
-        assert seen.refused == .Some("overlay_off") && seen.steps.is_empty()
+        assert seen.refused == .Some("preview_equals_program") && seen.steps.is_empty()
         let ways: Vec<freemix.protocol.CommandPayload> = [.Cue { operation: cw_go(1) }, .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } }]
         for i in 0..ways.len() {
-            assert csc_send(mut core, "way${i}", ways[i])? is .Rejected { fields, .. } && fields[0].code == "overlay_off"
+            assert csc_send(mut core, "way${i}", ways[i])? is .Rejected { fields, .. } && fields[0].code == "preview_equals_program"
             assert core.revision() == 0 && core.show().switcher == before.switcher && core.show().cues == before.cues
         }
-        // A shortcut that has only this step gives the same answer.
+        // An overlay that is off already is no refusal: the step has nothing to do.
         let off: freemix.protocol.WireCueAction = .OverlayOff { channel: csc_channel(5) }
         let spec = sc_spec("Off", "F9", [off])
         assert csc_send(mut core, "save", .Shortcut { operation: .Create { shortcut: 2, spec } }, .Admin)? is .Accepted { .. }
-        assert csc_send(mut core, "press", .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } })? is .Rejected { fields, .. } && fields[0].code == "overlay_off"
-        assert core.revision() == 1
+        assert csc_send(mut core, "press", .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } })? is .Accepted { .. }
+        assert core.show().switcher == before.switcher
     }
 }

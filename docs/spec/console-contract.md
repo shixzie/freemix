@@ -284,8 +284,19 @@ Unless a section says otherwise: no question is asked before an action, the gate
   steps. A fade starts at the opacity of now and takes the whole length of the channel from
   there. A title goes back over its own poses while its credit rolls run on. A title that is at rest, as one without a way out, stays whole.
   Another input comes in from the beginning, and a channel that is set to cut meanwhile cuts.
-- **What cuts:** scripts, cues, saved shortcuts and triggers, and the title desk's take and
-  off, whatever the channel is set up with. An overlay of several mixes at once
+- **Steps:** scripts, cues, saved shortcuts and triggers, and the title desk's take and off,
+  put an overlay on and off as `OverlayDesk` does: with the transition that the channel is
+  set up with, and its title plays in and out. A channel that is set to cut, or that nobody
+  has set up, comes on at once, and goes off when its title has played out (300 ms in the
+  newsroom designs). Until then the channel is in use: a list "title off, wait one frame,
+  title on" puts the next title on another channel, with that channel's place and border.
+  Without the wait it keeps the channel. A title that is only playing out is brought back. An
+  input that is on the channel already, or a channel that is off or going off already,
+  leaves the step of a script, cue, shortcut or trigger nothing to do: nothing changes and
+  the list goes on. A cue or shortcut that puts a title on names no channel: it uses the one
+  that shows the title, also while it goes off, and else the lowest free one. A title that
+  is on another channel already is put on the second one with a cut.
+- **What cuts:** an overlay of several mixes at once
   (`SetMixOverlay`) with Main among them fades there over its own length: it ends a wipe or
   another motion where it is, and plays no title.
 - **vMix functions:** `OverlayInputN`, `In` and `Last` bring back a channel that is going

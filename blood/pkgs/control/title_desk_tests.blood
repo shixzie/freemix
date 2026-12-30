@@ -102,6 +102,24 @@ test "title desk: take sets fields with the transition, and air state guards eve
     assert tk_refusal(show, .OffAir { input: tk_wire(1) }, false).ends_with("/unknown_title")
 }
 
+test "title desk: take and off play the transition that the channel is set up with, as the overlay desk does" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Fade, .Wipe, .Cut] {
+        let frames: u32 = if kind == .Cut { 1 } else { 12 }
+        let show = freemix.engine.step(tk_show(), .ConfigureOverlayTransition { channel: 2, transition: kind, duration_frames: frames }).show
+        let source = freemix.engine.OverlayDeskSource { input: tk_input(2), generation: 0 }
+        let (air, _) = tk_run(show, .Take { input: tk_wire(2), channel: 2, base_revision: 0, fields: [] })
+        let hand = freemix.engine.step(show, .OverlayDesk { edit: freemix.engine.OverlayDeskEdit { channel: 2, change: .Take { source, cut: false } } }).show
+        assert (kind, air.switcher == hand.switcher, air.titles == hand.titles) == (kind, true, true)
+        assert (kind, air.switcher.overlays[1].is_transitioning()) == (kind, kind != .Cut)
+        for frame in 1..=30 { air = freemix.engine.tick_frame(air, freemix.engine.EngineRuntime.new(), frame, frame * 40).show.clone() }
+        let (gone, _) = tk_run(air, .OffAir { input: tk_wire(2) })
+        let off = freemix.engine.step(air, .OverlayDesk { edit: freemix.engine.OverlayDeskEdit { channel: 2, change: .Off { cut: false } } }).show
+        assert (kind, gone.switcher == off.switcher, gone.titles == off.titles) == (kind, true, true)
+        assert gone.titles[0].on_air_channel.is_none()
+        assert kind == .Cut || gone.switcher.overlays[1].is_transitioning()
+    }
+}
+
 test "title desk: a saved project holds the edits and a reopened show has the same fields" {
     let show = tk_show()
     let template = freemix.model.Project.new(freemix.types.ProjectId { value: 7 }, "Template")?

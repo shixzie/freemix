@@ -741,6 +741,8 @@ MCP client entry (the token comes from the client's environment, never from a to
   and the presenter page say so. A restart does not turn a page again. An input that is no slideshow stops the run, also after `try`. A cue has a `page` step.
   Cues and shortcuts can also select Preview, take an overlay off and fade to black or back. In a shortcut that is
   `freemix-cli remote HOST:PORT shortcut add 1 Dark do preview:4 overlay-off:2 to-black:25` (`from-black:25` comes back).
+  Overlays that a cue, shortcut, trigger or script puts on or takes off use the transition of their channel.
+  An overlay that is on or off already as the step asks is left as it is, and the steps after it run.
   An input that is on Preview already may be selected again. While a fade runs nothing can be selected: put
   a wait a few frames longer than the fade first. A cue that another cue fires does not see the Preview which that cue selected.
   A shortcut that is pressed within the last picture before an automatic cue step, from a key, a control surface, a lighting

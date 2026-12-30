@@ -379,6 +379,26 @@ test "intent_to_command maps resolved automation actions and run_intents is budg
     assert result.show.action_budget_used == MAX_AUTOMATION_ACTIONS_PER_TICK
 }
 
+test "overlay off for an input that is on no overlay leaves the others alone and does not stop its list" {
+    // Channel 1 shows input 2. The list takes input 4 off, which is on none, and then input 3 to Program.
+    let show = r_ok(ShowState.demo(), .TakeOverlay { channel: 1, source: r_input(2) })
+    let off = freemix.automation.Action.Overlay { input: r_input(4), active: false }
+    let take = freemix.automation.Action.Program { input: r_input(3) }
+    let ran = run_intents(show, [freemix.automation.Intent.discrete(off, .Input(r_input(4)), 0), freemix.automation.Intent.discrete(take, .Input(r_input(3)), 1)], 5)
+    assert ran.show.switcher.overlays[0] == show.switcher.overlays[0] && ran.show.current_program() == .Some(r_input(3))
+    assert ran.applied == 1 && ran.failure is .None
+    assert ran.diagnostic is .Some(.RefusedWork { detail, .. }) && detail == "input 4 is not on an overlay"
+    // The same from a list in memory, by the plain path and by the planned one that a browser takes.
+    let listed = r_ok(show, .SetCueList { list: 1, cues: [freemix.automation.StackCue.new(1, "Off", [.Action(off), .Action(take)], false)] })
+    for web in [false, true] {
+        let out = r_ok(listed, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 5, public_only: web })
+        assert out.switcher.overlays[0] == show.switcher.overlays[0] && out.current_program() == .Some(r_input(3))
+    }
+    // On an overlay, it goes.
+    let gone = run_intents(show, [freemix.automation.Intent.discrete(.Overlay { input: r_input(2), active: false }, .Input(r_input(2)), 0)], 5)
+    assert !gone.show.switcher.overlays[0].active && gone.diagnostic is .None
+}
+
 test "script wait suspensions become due on the exact frame" {
     let base = r_ok(ShowState.demo(), .SetScript { script: 1, name: "s".clone(), source: "preview 3\n".clone() })
     let with_run = r_ok(base, .RunScript { script: 1, frame: 0 })

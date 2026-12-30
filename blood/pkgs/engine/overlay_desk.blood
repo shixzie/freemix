@@ -197,6 +197,13 @@ priv fn overlay_desk_shown(mut show: ShowState, channel: u8, input: freemix.type
     events.push(.TitlePlaybackChanged { input, state: "in" })
 }
 
+priv fn overlay_not_on(input: freemix.types.InputId) -> freemix.command.Rejection {
+    reject_conflict("input", "overlay_not_on", "input ${input.value} is not on an overlay")
+}
+
+/// Refused only because the overlay to take off is off: a list of steps goes on.
+priv fn is_overlay_not_on(why: freemix.command.Rejection) -> bool { why.fields.any { f => f.code == "overlay_not_on" } }
+
 /// How many frames a channel that cuts stays up after Off, so that its title can
 /// play out. Zero when there is nothing to wait for. A channel with a transition
 /// of its own goes off with that one. Ask before the title is released.
@@ -296,4 +303,84 @@ priv fn overlay_desk_move(mut queue: Vec<OverlayQueueEntry>, from: u64, to: u64)
     let i = from
     while i < to { queue.swap(i, i + 1); i += 1 }
     while i > to { queue.swap(i, i - 1); i -= 1 }
+}
+
+// ------------------------------- steps -------------------------------
+
+/// What a step of a cue, a shortcut, a trigger or a script does for `command`: an overlay goes on and off as by the
+/// desk's own buttons, with the transition that its channel is set up with, and its title plays. None: the overlay is so
+/// already, and the step changes nothing. Ask when the step is applied: the steps before it may have changed the channel.
+/// Where the desk refuses, the plain command stays and does what it can, or gives the refusal that it always had. Every
+/// other command comes back as it is.
+pub fn overlay_step(show: ShowState, command: EngineCommand) -> Result<Option<EngineCommand>, freemix.command.Rejection> {
+    match command {
+        .TakeOverlay { channel, source } => overlay_step_on(show, channel, source, command),
+        .TitleTake { input, channel } => {
+            let _ = title_index_required(show, input)?
+            overlay_step_on(show, channel, input, command)
+        }
+        .OverlayOff { channel } => .Ok(overlay_step_off(show, channel, command)),
+        .OverlayDesk { edit } => if edit.change is .Off { cut } && !cut {
+            .Ok(overlay_step_off(show, edit.channel, command))
+        } else {
+            .Ok(.Some(command.clone()))
+        },
+        .TitleOffAir { input } => {
+            let index = title_index_required(show, input)?
+            let .Some(channel) = overlay_step_shows(show, input, show.titles[index].on_air_channel) else { return .Ok(.None) }
+            .Ok(overlay_step_off(show, channel, command))
+        }
+        _ => .Ok(.Some(command.clone())),
+    }
+}
+
+/// The channel that shows `input` or brings it on: `first` if it does, else the lowest.
+priv fn overlay_step_shows(show: ShowState, input: freemix.types.InputId, first: Option<u8>) -> Option<u8> {
+    let found: Option<u8> = .None
+    for i in 0..show.switcher.overlays.len() {
+        let ch = show.switcher.overlays[i].clone()
+        if ch.source != .Some(input) || !overlay_desk_wanted(ch) { continue }
+        let channel = (i + 1).to_u8()
+        if first == .Some(channel) { return first }
+        if found.is_none() { found = .Some(channel) }
+    }
+    found
+}
+
+/// The channel for a title step that names none: where the title is on, else where it is still going off.
+priv fn overlay_step_channel(show: ShowState, input: freemix.types.InputId) -> Option<u8> {
+    let first: Option<u8> = if show.title_by_input(input) is .Some(title) { title.on_air_channel } else { .None }
+    if overlay_step_shows(show, input, first) is .Some(channel) { return .Some(channel) }
+    show.overlay_channel_of(input)
+}
+
+/// For a title that is on `channel` and plays out there by itself (`TitleAnimate`), after which the channel goes off: what
+/// brings it back. None if there is nothing to bring back.
+priv fn overlay_step_back(show: ShowState, channel: u8, input: freemix.types.InputId) -> Option<EngineCommand> {
+    let .Some(title) = show.title_by_input(input) else { return .None }
+    if title.on_air_channel != .Some(channel) || title.runtime.playback.state != .Out { return .None }
+    // Without a way in there is nothing to play back, and the title is whole at once.
+    if title.runtime.playback.in_duration_ms == 0 { return .Some(.TitleTake { input, channel }) }
+    .Some(.TitleAnimate { input, out: false })
+}
+
+priv fn overlay_step_on(show: ShowState, channel: u8, input: freemix.types.InputId, command: EngineCommand)
+    -> Result<Option<EngineCommand>, freemix.command.Rejection> {
+    check_input_open(show, input)?
+    if show.switcher.overlay_channel(channel) is .Some(ch) && ch.source == .Some(input) && overlay_desk_wanted(ch) {
+        return .Ok(overlay_step_back(show, channel, input))
+    }
+    // A step names an input and not what was seen of it.
+    let generation: u64 = if show.input_by_id(input) is .Some(row) { row.generation } else { 0 }
+    .Ok(.Some(overlay_step_desk(show, channel, .Take { source: OverlayDeskSource { input, generation }, cut: false }, command)))
+}
+
+priv fn overlay_step_off(show: ShowState, channel: u8, command: EngineCommand) -> Option<EngineCommand> {
+    if show.switcher.overlay_channel(channel) is .Some(ch) && !overlay_desk_wanted(ch) { return .None }
+    .Some(overlay_step_desk(show, channel, .Off { cut: false }, command))
+}
+
+priv fn overlay_step_desk(show: ShowState, channel: u8, change: OverlayDeskChange, plain: EngineCommand) -> EngineCommand {
+    let edit = OverlayDeskEdit { channel, change }
+    if check_overlay_desk(show, edit).is_ok() { .OverlayDesk { edit } } else { plain.clone() }
 }

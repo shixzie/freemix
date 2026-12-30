@@ -68,7 +68,7 @@ w["project"]["cue_lists"] = [{"id": 1, "name": "Steps", "cues": [
     {"id": 1, "name": "Dark", "actions": [{"Overlay": {"channel": 2, "input": fixed(4)}}, {"Preview": {"input": fixed(3)}}, {"Delay": {"millis": 4000}},
         {"OverlayOff": {"channel": 2}}, black(True)]},
     {"id": 2, "name": "Light", "actions": [{"Preview": {"input": fixed(2)}}, "Cut", black(False)]},
-    {"id": 3, "name": "Refused", "actions": [{"Preview": {"input": fixed(4)}}, black(True), {"OverlayOff": {"channel": 2}}]},
+    {"id": 3, "name": "Refused", "actions": [{"Preview": {"input": fixed(4)}}, {"OverlayOff": {"channel": 2}}, black(True), {"Preview": {"input": fixed(2)}}]},
     {"id": 4, "name": "Still", "actions": [{"AudioMute": {"input": fixed(1), "muted": False}}]}]}]
 json.dump(w, open(sys.argv[1], "w"))
 P
@@ -103,8 +103,8 @@ fire 2
 arrived "one GO selects, cuts and comes back from black"
 has "input 2 is on Program" "$GOT." "program=input:2."
 OUT=$(remote cue preview 1 3)
-has "a step that cannot run is named before the GO" "$OUT" "refused=overlay_off"
-if remote cue go 1 3 >"$FM_WORK/out" 2>&1; then fail "a cue took off an overlay that is off"; fi
+has "a step that cannot run is named before the GO" "$OUT" "refused=preview_equals_program"
+if remote cue go 1 3 >"$FM_WORK/out" 2>&1; then fail "a cue put the input that is on Program on Preview"; fi
 [ "$(picture now)" = "$GOT" ] || fail "a refused GO changed the show: $(picture now)"
 pass "a refused GO selects and fades nothing"
 
@@ -119,8 +119,9 @@ arrived "a shortcut selects and fades to black"
 remote shortcut run 2 >/dev/null || fail "run the shortcut that comes back"
 WANT="preview=input:2 program=input:4"
 arrived "a shortcut takes and comes back from black"
-if remote shortcut run 3 >"$FM_WORK/out" 2>&1; then fail "a shortcut took off an overlay that is off"; fi
-pass "a shortcut is refused like the operator's button"
+remote shortcut run 3 >/dev/null || fail "run the shortcut that takes off an overlay that is off already"
+[ "$(picture now)" = "$WANT" ] || fail "taking off an overlay that is off changed the show: $(picture now)"
+pass "a shortcut that takes off an overlay that is off already changes nothing and is no refusal"
 stop_daemon TERM
 no_secrets "no token on disk"
 echo "PASS schedule_cues"
