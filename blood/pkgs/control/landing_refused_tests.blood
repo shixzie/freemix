@@ -22,6 +22,9 @@ priv fn lrf_show(lists: Vec<Vec<freemix.model.Cue>> = [], out_ms: u64 = 100) -> 
         std.test.assert_eq_str("step ${i} at the start", if out.rejection() is .Some(why) { why.message } else { "" }, "")
         show = out.show
     }
+    // The fixture's own set-up is not an edit that an operator can undo.
+    show.history = freemix.engine.ShowHistory.empty()
+    show.next_edit = 1
     show
 }
 
@@ -339,7 +342,7 @@ priv fn lrf_script(late: bool) -> (bool, bool)
     let _ = save_control_project(mut core)?
     let begin = if late { 0u64 } else { 4 }
     lrf_ticks(mut core, 1, begin)
-    sp_start(mut core, 1, "title_off 2\nmute 1\nwait 2\nmute 3\n")?
+    sp_start(mut core, 1, "title_off_cut 2\nmute 1\nwait 2\nmute 3\n")?
     let base = core.revision()
     let disk = freemix.persistence.JournalWriter.new()
     freemix.persistence.JournalLane.begin()

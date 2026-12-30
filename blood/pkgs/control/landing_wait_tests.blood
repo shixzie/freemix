@@ -39,7 +39,7 @@ priv fn lwt_watch(mut core: ControlCore, wanted: u64, late: u64, to: u64, kind: 
             // Else a cut in place of the transition would pass for one.
             if kind is .Some(k) && !(run is .Some(r) && r.kind == k) { std.test.fail_msg("picture ${frame} has no ${k}") }
         }
-        if seen.last != 1 { left = true }
+        if seen.last != 1 || run.is_some() { left = true }
         if seen.took == 0 && left && run.is_none() && seen.last == wanted { seen.took = frame }
     }
     seen

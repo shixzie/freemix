@@ -25,7 +25,7 @@ pub fn ControlCore.write_early(mut core: ControlCore) needs { freemix.persistenc
     if core.early_tried == frame { return }
     // A control surface sends nothing while a record is under way. With a step on every picture it would get no turn at all.
     if core.surface_waits && core.early_shown == core.now_frame { return }
-    if !core.begin_together() { return }
+    if !core.begin_together(true) { return }
     core.early_tried = frame
     core.ahead_turn()
     let early = steps_ahead(mut core, frame)
@@ -95,8 +95,8 @@ priv fn every_change(show: freemix.engine.ShowState) -> StepChanges {
 }
 
 priv fn note_cue_step(mut core: ControlCore, base: u64, move changes: StepChanges) {
-    if core.cue_steps.len() >= KEPT_CUE_STEPS { let _ = core.cue_steps.try_remove(0) }
-    core.cue_steps.push(PastCueStep { base, changes: move changes })
+    if core.cue_steps.len() >= KEPT_CUE_STEPS { let _ = core.cue_steps.pop_front() }
+    core.cue_steps.push_back(PastCueStep { base, changes: move changes })
 }
 
 /// Goes with a press that has to wait, and says which show its sender saw.
@@ -122,10 +122,14 @@ pub fn ControlCore.early_press(core: ControlCore, cmd: freemix.protocol.CommandM
 pub fn ControlCore.missed_step(core: ControlCore, payload: freemix.protocol.CommandPayload, seen: u64) -> Option<bool> {
     let missed: Option<bool> = .None
     // The record is full and begins after the press: a step between them may be gone from it.
-    if core.cue_steps.len() >= KEPT_CUE_STEPS && core.cue_steps[0].base > seen &&
-        !press_holds(core, every_change(freemix.engine.authority_show_view(core.engine)), payload) { missed = .Some(true) }
-    for step in core.cue_steps {
-        if step.base >= seen && !press_holds(core, step.changes, payload) { missed = .Some((missed ?? false) || step.changes.preview) }
+    if core.cue_steps.len() >= KEPT_CUE_STEPS {
+        if core.cue_steps.get(0) is .Some(first) && first.base > seen &&
+            !press_holds(core, every_change(freemix.engine.authority_show_view(core.engine)), payload) { missed = .Some(true) }
+    }
+    for i in 0..core.cue_steps.len() {
+        if core.cue_steps.get(i) is .Some(step) {
+            if step.base >= seen && !press_holds(core, step.changes, payload) { missed = .Some((missed ?? false) || step.changes.preview) }
+        }
     }
     missed
 }
@@ -146,7 +150,9 @@ pub fn ControlCore.press_revision(core: ControlCore, press: EarlyPress, payload:
     // Any other that names a revision, as a button of the desk, is for that one.
     if !(payload is .Shortcut { .. }) { return .Some(press.seen) }
     let steps: u64 = 0
-    for step in core.cue_steps { if step.base >= press.seen { steps += 1 } }
+    for i in 0..core.cue_steps.len() {
+        if core.cue_steps.get(i) is .Some(step) && step.base >= press.seen { steps += 1 }
+    }
     .Some(press.seen + steps)
 }
 
@@ -250,14 +256,29 @@ priv fn land_early(mut core: ControlCore, wait_ns: i64) -> Vec<CueClockStep> nee
     early.steps
 }
 
+/// Whether the record of `key` failed and the disk is being checked before it is known whether it landed.
+priv fn append_check_waits(core: ControlCore, key: str) -> bool {
+    match core.checking {
+        .Some(.Append { keys, .. }) => keys.contains(key),
+        _ => false,
+    }
+}
+
 /// The picture of the early steps has come.
 priv fn show_early(mut core: ControlCore, mut tick: freemix.engine.FrameTick) needs { freemix.persistence.ProjectPersistence } {
     let budget = journal_budget_ns(core.project_template.settings.frame_rate)
     let steps = land_early(mut core, budget)
     if !steps.is_empty() { core.early_shown = core.now_frame }
+    let reported = false
     for step in steps {
         let key = cue_step_key(step)
-        let .Some(landing) = core.take_landing(key) else { continue }
+        let .Some(landing) = core.take_landing(key) else {
+            if !reported && append_check_waits(core, key) {
+                tick.diagnostics.push(.RefusedWork { frame: core.now_frame, detail: "cue journal append failed" })
+                reported = true
+            }
+            continue
+        }
         // `commit_cue_clock` finds a failure when it sends the step again, and says when the next try is.
         if landing.result is .Ok(_) { tell_cue_fault(core, mut tick, step.list) } else { keep_landing(mut core, key, landing.result.clone()) }
     }

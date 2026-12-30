@@ -13,6 +13,8 @@ pub struct JournalFlight {
     priv sender: Option<PlanSender> = .None
     /// A resumed run stays held and has no grant until its record lands.
     priv release: Option<ScriptRelease> = .None
+    /// Prepared on the copy for its own picture, before that picture came.
+    priv ahead: bool = false
 }
 
 /// Whose rights the scripts have that an accepted command started.
@@ -35,6 +37,8 @@ priv struct ShowAhead {
     inside: bool = false
     steps: Vec<freemix.persistence.ProjectStep> = []
     flights: Vec<JournalFlight> = []
+    /// The commands are cue steps for the next picture, and land on it exactly.
+    early: bool = false
 }
 
 /// More than ask for one: a script part, a trigger, two feeds and the first commands of the host's queue.
@@ -65,9 +69,9 @@ pub fn ControlCore.in_flight(core: ControlCore, key: str) -> bool {
 
 /// Starts to put commands together for one job of the writer. False if the journal cannot take any now.
 /// Between this and `end_together` the host sends each of them in `ahead_turn`.
-pub fn ControlCore.begin_together(mut core: ControlCore) -> bool {
+pub fn ControlCore.begin_together(mut core: ControlCore, early: bool = false) -> bool {
     if core.bundle_root.is_none() || core.journal_busy() || core.append_uncertain() || core.pending_manifest_sync { return false }
-    core.ahead = .Some(ShowAhead { engine: core.engine.clone(), project: core.project_template.clone() })
+    core.ahead = .Some(ShowAhead { engine: core.engine.clone(), project: core.project_template.clone(), early })
     true
 }
 
@@ -75,12 +79,8 @@ pub fn ControlCore.begin_together(mut core: ControlCore) -> bool {
 pub fn ControlCore.ahead_turn(mut core: ControlCore) {
     let .Some(taken) = core.ahead.take() else { return }
     let ahead = move taken
-    let engine = core.engine.clone()
-    let project = core.project_template.clone()
-    core.engine = ahead.engine.clone()
-    core.project_template = ahead.project.clone()
-    ahead.engine = move engine
-    ahead.project = move project
+    std.mem.swap(mut core.engine, mut ahead.engine)
+    std.mem.swap(mut core.project_template, mut ahead.project)
     ahead.inside = !ahead.inside
     core.ahead = .Some(move ahead)
 }
@@ -93,7 +93,7 @@ priv fn join_ahead(mut core: ControlCore, cmd: Submission, plan: ControlCommandP
         core.project_template = draft.project.clone()
         ahead.steps.push(freemix.persistence.ProjectStep { base_revision: draft.revision - 1, key: cmd.idempotency_key.clone(), command_id: cmd.id.clone(),
             payload: draft.audit.clone(), target_frame: if draft.group.is_empty() { draft.target_frame } else { 0 }, next: draft.project.clone(), outputs: draft.group.clone() })
-        ahead.flights.push(JournalFlight { cmd: cmd.clone(), plan: plan.clone(), now_ms, draft: move draft })
+        ahead.flights.push(JournalFlight { cmd: cmd.clone(), plan: plan.clone(), now_ms, draft: move draft, ahead: ahead.early })
     }
     core.ahead = .Some(move ahead)
 }
@@ -105,7 +105,7 @@ pub fn ControlCore.end_together(mut core: ControlCore) needs { freemix.persisten
     let .Some(root) = core.bundle_root.clone() else { return }
     if ahead.flights.is_empty() { return }
     core.flight = ahead.flights.try_remove(0)
-    core.followers = ahead.flights.clone()
+    let _ = std.mem.replace(mut core.followers, move ahead.flights)
     match (try freemix.persistence.ProjectPersistence.append_projects(root, core.project_template, ahead.steps)) {
         .Ok(run) => land_append(mut core, .Ok(.Ran(run.clone())), next_picture(core)),
         .Err(.Pending) => (),
@@ -191,9 +191,9 @@ priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.Jo
     }
     let .Some(first) = core.flight.take() else { return }
     let .Some(root) = core.bundle_root.clone() else { return }
-    let flights: Vec<JournalFlight> = [first.clone()]
-    for row in core.followers { flights.push(row.clone()) }
-    core.followers = []
+    let pending: Vec<JournalFlight> = [move first]
+    let rest = std.mem.replace(mut core.followers, [])
+    for row in move rest { pending.push(move row) }
     let run = match result {
         .Ok(.Wrote(record)) => freemix.persistence.ProjectRun { records: [record.clone()] },
         .Ok(.Ran(run)) => run.clone(),
@@ -201,13 +201,15 @@ priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.Jo
         .Err(error) => freemix.persistence.ProjectRun { failure: .Some(error.clone()) },
     }
     for i in 0..run.records.len() {
-        let answer = land_flight(mut core, root, flights[i], run.records[i], shown, i + 1 == run.records.len())
-        keep_landing(mut core, flights[i].cmd.idempotency_key, .Ok(answer))
+        let .Some(flight) = pending.try_remove(0) else { return }
+        let key = flight.cmd.idempotency_key.clone()
+        let answer = land_flight(mut core, root, move flight, run.records[i], shown, i + 1 == run.records.len())
+        keep_landing(mut core, key, .Ok(answer))
     }
     let .Some(error) = run.failure else { return }
-    if run.records.len() >= flights.len() { return }
+    if pending.is_empty() { return }
     let left: Vec<str> = []
-    for i in run.records.len()..flights.len() { left.push(flights[i].cmd.idempotency_key.clone()) }
+    for row in pending { left.push(row.cmd.idempotency_key.clone()) }
     // The writer says that it tried only the first of these. If it says nothing, any of them can be on the disk.
     let tried: Vec<str> = [left[0].clone()]
     let doubted = if result is .Ok(.Ran(_)) { tried.clone() } else { move left }
@@ -266,20 +268,26 @@ priv fn kept_draft(core: ControlCore, flight: JournalFlight, failed: Option<free
 }
 
 /// The disk has this one, and the picture `shown` is the first with it. `last` if the disk has nothing after it.
-priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, record: freemix.persistence.JournalMutation, shown: u64, last: bool)
+priv fn land_flight(mut core: ControlCore, root: str, move flight: JournalFlight, record: freemix.persistence.JournalMutation, shown: u64, last: bool)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
     let now = core.now_ms
     if flight.release is .Some(release) { land_script_release(mut core, release) }
     // The show went on while the disk was busy. Make the same command again on the show as it is, for the frame
     // it was sent at. The disk has it, so a refusal now cannot undo it: what is refused is left out. A wait that it starts
-    // counts from `shown`; a script that is resumed starts none, it has the rest of one.
+    // counts from `shown`; a script that is resumed starts none, it has the rest of one. A cue step that was made on the
+    // copy for this very picture lands as it was made: the show is the one it was made on.
     let plan = landing_plan(core, flight)
     let failed = failed_step(flight)
     let landing: Option<u64> = if lands_whole(flight) { .None } else { .Some(if flight.release.is_some() { 0 } else { shown }) }
-    let again: Option<PlanDraft> = if failed.is_some() { .None } else { draft_plan(mut core, flight.cmd, plan, flight.now_ms, landing).ok() }
+    // The beat clock takes its reading from the wall clock, which can differ between the copy and the show.
+    let as_made = flight.ahead && freemix.engine.authority_show_view(core.engine).tempo.is_none()
+    let again: Option<PlanDraft> = if failed.is_some() || as_made { .None } else { draft_plan(mut core, flight.cmd, plan, flight.now_ms, landing).ok() }
     core.now_ms = now
     keep_append(mut core, root, flight.draft.project, record, now, last)
-    let draft = match again { .Some(fresh) => move fresh, .None => kept_draft(core, flight, failed) }
+    let draft = match again {
+        .Some(fresh) => move fresh,
+        .None => if failed.is_none() && as_made { move flight.draft } else { kept_draft(core, flight, failed) },
+    }
     let answer = publish_plan(mut core, flight.cmd, plan, move draft, now)
     if answer is .Accepted { .. } && flight.sender is .Some(sender) { grant_to_sender(mut core, sender) }
     answer

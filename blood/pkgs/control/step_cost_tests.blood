@@ -53,7 +53,8 @@ test "cue step cost: what a step has changed is found quickly on the largest sho
             best = std.num.min(best, std.perf.now_ns() - start)
         }
         assert core.cue_steps.len() == KEPT_CUE_STEPS
-        assert core.cue_steps[KEPT_CUE_STEPS - 1].changes == StepChanges { lists: [8], clips: [cw_in(164)] }
+        let .Some(last) = core.cue_steps.get(KEPT_CUE_STEPS - 1) else { assert false; return }
+        assert last.changes == StepChanges { lists: [8], clips: [cw_in(164)] }
         if best > SCO_COMPARE_US * 1_000 { std.test.fail_msg("${best / SCO_LISTS} ns for one step, ${best} for eight") }
     }
 }
@@ -113,6 +114,7 @@ priv fn sco_added(early: ScoTimes, plain: u64) -> u64 { (early.ahead + early.ste
 test "cue step cost: the early write adds little to the two pictures of eight steps on the largest show" {
     let project = sco_project()?
     project.settings.frame_rate = freemix.types.FPS_60
+    project.settings.video.rate = freemix.types.FPS_60
     let runs: Vec<ScoTimes> = []
     for (early, lists) in [(false, 1u64), (true, 1), (true, SCO_LISTS)] { provide { SlowDisk } { runs.push(sco_times(project, early, lists)?) } }
     let (plain, one, eight) = (runs[0], runs[1], runs[2])

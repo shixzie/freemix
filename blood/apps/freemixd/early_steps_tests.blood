@@ -331,7 +331,7 @@ test "early cue steps: a key of a control surface is carried out although somebo
                 for frame in 21..=23u64 {
                     let _ = DaemonMaintenance.tick(frame, frame * 33)
                     ControlSurface.poll_once(frame * 33)
-                    if frame < 23 { assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other ${frame}"))) is .Err(.Pending) }
+                    if frame < 23 { assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other-${frame}"))) is .Err(.Pending) }
                     est_settle(mut disk)
                 }
                 assert DaemonMaintenance.revision() == 4 && ls_level(ll_strip(2)).muted
