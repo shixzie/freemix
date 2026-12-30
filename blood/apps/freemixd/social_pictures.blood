@@ -203,7 +203,9 @@ priv fn social_pin(mut m: SocialState) {
     m.pictures.pin(keys)
 }
 
-priv fn social_pins(m: SocialState, have: [str]) -> Option<SocialPins> {
+/// After a start the title can show a picture that this run has to read again. Its name goes to the renderer without pixels
+/// then, and they follow when they are here, once: a set that does not fit is not offered in each frame.
+priv fn social_pins(mut m: SocialState, have: [str]) -> Option<SocialPins> {
     let names: Vec<str> = []
     if !m.closed && !(m.title.slot is .Detached) {
         for key in m.title.pictures {
@@ -211,13 +213,18 @@ priv fn social_pins(m: SocialState, have: [str]) -> Option<SocialPins> {
             if !key.is_empty() && !names.contains(name) { names.push(name) }
         }
     }
-    if names.len() == have.len() && !(names.any { name => !(have.any { h => h == name }) }) { return .None }
+    let late = false
+    for key in m.title.bare { if names.contains(social_picture_uri(key)) && m.pictures.picture(key).is_some() { late = true } }
+    if !late && names.len() == have.len() && !(names.any { name => !(have.any { h => h == name }) }) { return .None }
     let pins = SocialPins { names: names.clone() }
+    let bare: Vec<str> = []
     for key in m.title.pictures {
         let name = social_picture_uri(key)
-        if !names.contains(name) || (have.any { h => h == name }) || (pins.fresh.any { f => f.0 == name }) { continue }
-        if m.pictures.picture(key) is .Some(picture) { pins.fresh.push((name, picture.clone())) }
+        let whole = (have.any { h => h == name }) && !m.title.bare.contains(key)
+        if !names.contains(name) || whole || (pins.fresh.any { f => f.0 == name }) { continue }
+        if m.pictures.picture(key) is .Some(picture) { pins.fresh.push((name, picture.clone())) } else if !bare.contains(key) { bare.push(key.clone()) }
     }
+    m.title.bare = bare
     .Some(pins)
 }
 

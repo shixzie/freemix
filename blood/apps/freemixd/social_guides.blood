@@ -18,6 +18,7 @@ priv fn social_guides() -> Vec<freemix.catalog.PageGuide> {
     social_row(mut o, "social.first", "Shows the oldest waiting messages again.", "Muestra otra vez los mensajes en espera más antiguos.")
     social_row(mut o, "social.next", "Shows more waiting messages.", "Muestra más mensajes en espera.")
     social_row(mut o, "social.resume_title", "Lets messages fill the title again, in place of what somebody typed.", "Deja que los mensajes vuelvan a llenar el título, en lugar de lo que alguien escribió.")
+    social_row(mut o, "social.confirm_blocked", "Ends the warning that the saved list was changed. It blocks and unblocks nobody.", "Quita el aviso de que la lista guardada cambió. No bloquea ni desbloquea a nadie.")
     social_row(mut o, "social.clear", "Takes the message that is on air off at once.", "Quita al instante el mensaje que está al aire.")
     social_row(mut o, "social.approve", "Allows this message on air. It does not show it yet.", "Permite sacar este mensaje al aire. Todavía no lo muestra.")
     social_row(mut o, "social.reject", "Removes this message from the list. The author is not told.", "Quita este mensaje de la lista. No se avisa al autor.")

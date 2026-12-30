@@ -162,6 +162,8 @@ test "social list: a block that the file had lost comes back from the saved name
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
         let good: Vec<u8> = []
         provide { SocialDesk.Live(launch) } { good = su_older(launch)? }
+        // With the short first line, or it would be saved again for having been changed. That is not what heals the file here.
+        good = std.bytes.of_str(slt_plain(slt_text(good))).view_of().to_vec()
         // Cut in the last line and ended by hand: it blocks `a` now, and only the name still tells of `a-old`.
         let ended = good[0..good.len() - 9].to_vec()
         ended.push(10)

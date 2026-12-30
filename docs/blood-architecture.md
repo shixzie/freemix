@@ -369,9 +369,28 @@ Unblock people on the page `/social`; that removes both lines. By hand it takes 
 daemon, and **both** lines must go. FreeMix never writes the first without the second, so a
 name without its block counts as a block whose line was lost: the next start blocks that
 author again, says so on the page and writes the line back. Keep the line break at the end
-of the file, without which it counts as cut off, and its mode 600. A file that does not read
-is set aside as `desk.damaged`; once it is repaired there, the next start adds its blocks to
-the list in use and renames it to `desk.taken-in`.
+of the file, without which it counts as cut off, and its mode 600.
+
+The first line is `freemix-social 1 <lines> <sha256>`: how many lines follow, and the SHA-256
+of all that follows its line break. After an edit by hand, or if the file was damaged, they no
+longer fit. The list loads all the same, for the blocks that are left are better than none. A
+line `changed <lines> <lines there should be>` then stands behind the first one, and every start
+warns on the page and in the log until somebody confirms the blocked authors there.
+
+`freemix-social 1` alone is a good first line too and stays one: whoever writes a list by hand
+need not count, and refusing it would unblock everybody on the lists of before. Nothing is
+checked then. So the count is no protection: whoever can write this file, which takes the
+account FreeMix runs in, can delete their own lines, write the short first line and be
+unblocked without a word.
+
+A FreeMix from before this line sets such a list aside and blocks nobody on it. Before you go
+back to one, stop the daemon, make the first line `freemix-social 1` and delete a line
+`changed`. A release that does not know the `author` lines either needs them deleted too.
+
+A file that does not read, or on which its checker fails although an empty list passes,
+is set aside as `desk.damaged`. In the second case the name says too much, for nobody has found
+a fault in the file: leave it as it is. Each start tries it again; once it reads, or was
+repaired there, its blocks join the list in use and it is called `desk.taken-in`.
 
 ### 5.3 A tick of the show
 

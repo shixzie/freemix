@@ -768,14 +768,20 @@ def starting():
     runs(d, "files of the start")
     said = [l for l in d.said().splitlines() if "language file" in l and "it.po" in l]
     check(len(said) == 1 and "the checker" in said[0], "language files: the slow one is left out: %s" % said)
-    check("the saved messages and the list of blocked people were not loaded: " in d.said(), "saved messages: the log tells: %s" % d.said()[-400:])
     lost = (d.get("/v1/social/desk", d.operator) or {}).get("not_loaded") or {}
-    # A machine with no time to spare may have ended the check first.
-    check(lost.get("code") in ("checker_too_slow", "checker_starved") and lost.get("saving") is False and lost.get("file") == "assets/social/desk.private",
-          "saved messages: the desk's API tells that the list of blocked authors is not loaded: %s" % lost)
+    # A machine with no time to spare may have ended the check first. That says nothing about the file, and it stays.
+    starved = lost.get("code") == "checker_starved"
+    if starved: print("   NOT SHOWN: the check of the saved messages got too little processor time, so nothing here proves that a slow file is set aside")
+    told = "the saved messages and the list of blocked people were not loaded: "
+    check(told in d.said() and "are damaged" not in d.said(), "saved messages: the log tells, and does not blame the file: %s" % d.said()[-400:])
+    check(starved or "The file is called assets/social/desk.damaged now" in d.said(), "saved messages: the log tells its new name: %s" % d.said()[-400:])
+    check(starved or lost.get("code") == "checker_too_slow", "saved messages: the desk's API tells why the list of blocked authors is not loaded: %s" % lost)
+    check(lost.get("saving") is not starved and lost.get("file") == "assets/social/desk." + ("private" if starved else "damaged"),
+          "saved messages: a file that is slow by itself stops no saving: %s" % lost)
     said = [l for l in d.said().splitlines() if "language file" in l and SAID in l]
     check(len(said) == 1 and "fr.po" in said[0], "language files: only the bad one is left out: %s" % said)
     d.end()
+    if not starved: os.rename(show + "/assets/social/desk.damaged", desk)
     check(tree(show + "/assets/social") == before, "saved messages: what nobody could judge is not written over")
     shutil.rmtree(show + "/assets/social")
 

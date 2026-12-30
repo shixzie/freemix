@@ -36,7 +36,14 @@ pub struct SocialArchive {
     pub title: Option<KeptTitle> = .None
     /// Who is blocked only because their name was saved: the document had lost their blocks. Not written.
     pub restored: Vec<BlockedAuthor> = []
+    /// Set if the text was not as `to_document` wrote it, though all of it read. Written, or the next save would make a list
+    /// with people missing look whole. Whoever has looked at the list takes it away.
+    pub changed: Option<ArchiveChange> = .None
 }
+
+/// How many lines follow the first one of a changed document, and how many there should be: 0 if that does not read.
+@derive(Copy, Eq, Show)
+pub struct ArchiveChange { pub lines: u64, pub saved_lines: u64 }
 
 /// Messages whose pictures are worth keeping, the most important first: on
 /// air, in rotation, then the other approved ones, newest first. Nobody has
@@ -95,8 +102,29 @@ pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk, unjudged: Vec
     out
 }
 
+/// The first line for `rest`, all that follows its line break: how many lines that has, and its SHA-256.
+priv fn archive_head(rest: str) -> str {
+    "${ARCHIVE_HEADER} ${archive_lines(rest)} ${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(rest).view_of()))}"
+}
+
+priv fn archive_lines(rest: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..rest.len() { if rest.byte(i) == '\n' { count += 1 } }
+    count
+}
+
+/// Whether `rest` is what the first line was written for. The short first line counted nothing, so nothing is known then: lists
+/// were saved with it before, and whoever writes one by hand need not count.
+priv fn archive_change(first: str, rest: str) -> Option<ArchiveChange> {
+    if first == ARCHIVE_HEADER || first == archive_head(rest) { return .None }
+    let told = first.split(" ")
+    let saved_lines: u64 = if told.len() > 2 { parse_dec(told[2].clone()) ?? 0 } else { 0 }
+    .Some(ArchiveChange { lines: archive_lines(rest), saved_lines })
+}
+
 pub fn SocialArchive.to_document(archive: SocialArchive) -> str {
-    let out = "${ARCHIVE_HEADER}\n"
+    let out: str = ""
+    if archive.changed is .Some(found) { out.push("changed ${found.lines} ${found.saved_lines}\n") }
     if archive.title is .Some(title) {
         out.push("title ${title.input} ${identity_document(title.template)} ${if title.current { "current" } else { "behind" }} ${if title.held { "held" } else { "free" }} ${title.pictures.len()}")
         for key in title.pictures { out.push(if key.is_empty() { " -" } else { " ${key}" }) }
@@ -116,13 +144,19 @@ pub fn SocialArchive.to_document(archive: SocialArchive) -> str {
         out.push("author ${identity_document(row.author.provider_id.value)} ${identity_document(row.author.account_id.value)} ${identity_document(row.author.author_id.value)} ${identity_document(name)}\n")
     }
     out.push(archive.desk.to_document())
-    out
+    "${archive_head(out)}\n${out}"
 }
 
 priv fn archive_key(text: str) -> bool {
     if text.len() != 64 { return false }
     for i in 0..64 { if hex_value(text.byte(i)) is .None { return false } }
     true
+}
+
+priv fn archive_changed(line: str) -> ArchiveChange fails { DeskDocumentError } {
+    let parts = line.split(" ")
+    if parts.len() != 3 { fail DeskDocumentError.State }
+    ArchiveChange { lines: parse_dec(parts[1].clone()) ?? fail DeskDocumentError.State, saved_lines: parse_dec(parts[2].clone()) ?? fail DeskDocumentError.State }
 }
 
 priv fn archive_title(line: str) -> KeptTitle fails { DeskDocumentError } {
@@ -170,39 +204,59 @@ priv fn take_author(mut names: Vec<(BlockedAuthor, str)>, line: str) fails { Des
     names.push((BlockedAuthor { provider_id: ProviderId.new(provider), account_id: AccountId.new(account), author_id: AuthorId.new(author) }, name))
 }
 
+/// What stands before the desk's own document.
+priv struct ArchiveRows {
+    changed: Option<ArchiveChange>
+    title: Option<KeptTitle> = .None
+    pictures: Vec<KeptPicture> = []
+    names: Vec<(BlockedAuthor, str)> = []
+}
+
+/// Where the line that begins at `from` ends. Every line has a line break.
+priv fn archive_line_end(text: str, from: u64) -> u64 fails { DeskDocumentError } {
+    for at in from..text.len() { if text.byte(at) == '\n' { return at } }
+    fail DeskDocumentError.State
+}
+
+/// False for a line that is not one of these.
+priv fn take_row(mut rows: ArchiveRows, line: str) -> bool fails { DeskDocumentError } {
+    if line.starts_with("changed ") {
+        if rows.title.is_some() || !rows.pictures.is_empty() || !rows.names.is_empty() { fail DeskDocumentError.State }
+        let before = archive_changed(line)?
+        // What this text has is news. What an earlier start found still stands.
+        if rows.changed is .None { rows.changed = .Some(before) }
+    } else if line.starts_with("title ") {
+        if rows.title.is_some() || !rows.pictures.is_empty() { fail DeskDocumentError.State }
+        rows.title = .Some(archive_title(line)?)
+    } else if line.starts_with("picture ") {
+        if rows.pictures.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
+        rows.pictures.push(archive_picture(line)?)
+    } else if line.starts_with("author ") {
+        take_author(mut rows.names, line)?
+    } else { return false }
+    true
+}
+
 /// Reads an archive back over `base`, an empty desk made from the launch file.
-/// Its settings and operators win over the saved ones.
+/// Its settings and operators win over the saved ones. A document that is not as it was saved is read all the same, and
+/// `changed` tells: to refuse it would let everybody on it in again because one of them may be missing.
 pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArchive fails { DeskDocumentError } {
-    let at: u64 = 0
-    let first = true
-    let title: Option<KeptTitle> = .None
-    let pictures: Vec<KeptPicture> = []
-    let names: Vec<(BlockedAuthor, str)> = []
+    let head = archive_line_end(text, 0)?
+    let first = freemix.types.text_between(text, 0, head)
+    if first != ARCHIVE_HEADER && !first.starts_with("${ARCHIVE_HEADER} ") { fail DeskDocumentError.Header }
+    let at = head + 1
+    let rows = ArchiveRows { changed: archive_change(first, freemix.types.text_from(text, at)) }
     loop {
-        let end = at
-        while end < text.len() && text.byte(end) != '\n' { end += 1 }
-        if end >= text.len() { fail DeskDocumentError.State }
-        let line: str = freemix.types.text_between(text, at, end)
-        if first {
-            if line != ARCHIVE_HEADER { fail DeskDocumentError.Header }
-            first = false
-        } else if line.starts_with("title ") {
-            if title.is_some() || !pictures.is_empty() { fail DeskDocumentError.State }
-            title = .Some(archive_title(line)?)
-        } else if line.starts_with("picture ") {
-            if pictures.len() >= ARCHIVE_MAX_ROWS { fail DeskDocumentError.State }
-            pictures.push(archive_picture(line)?)
-        } else if line.starts_with("author ") {
-            take_author(mut names, line)?
-        } else { break }
+        let end = archive_line_end(text, at)?
+        if !take_row(mut rows, freemix.types.text_between(text, at, end))? { break }
         at = end + 1
     }
     let desk = ModerationDesk.from_document(freemix.types.text_from(text, at), base.social)?
     if desk.rotation.len() > base.config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
     desk.config = base.config
     desk.operators = base.operators.clone()
-    let restored = name_blocked(mut desk, names)
-    SocialArchive { desk, pictures, title, restored }
+    let restored = name_blocked(mut desk, rows.names)
+    SocialArchive { desk, pictures: rows.pictures, title: rows.title, restored, changed: rows.changed }
 }
 
 /// The time the desk last saw. Its clock must not go back behind it.

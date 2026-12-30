@@ -134,7 +134,7 @@ priv fn social_page(view: SocialView, csrf: str, live: bool) -> str {
     let out: str = "<h1>${social_tr("Social", "Redes sociales")}</h1><p><a data-guide='social.refresh' href='/social?lang=${social_tr("en", "es")}'>${social_tr("Refresh", "Actualizar")}</a> · "
     out.push(if live { "<a data-guide='social.still' href='/social?lang=${social_tr("en", "es")}'>${social_tr("Stop updating", "Dejar de actualizar")}</a>" } else { "<a data-guide='social.live' href='/social?lang=${social_tr("en", "es")}&amp;live=1'>${social_tr("Update every 5 s", "Actualizar cada 5 s")}</a>" })
     out.push(" · <a href='/operator?lang=${social_tr("en", "es")}'>${social_tr("Operator", "Operador")}</a> · ${freemix.catalog.page_help_link(if live { "/social?lang=${social_tr("en", "es")}" } else { "" })}</p>")
-    out.push(social_unread_notice(view))
+    out.push(social_unread_notice(view, csrf))
     if view.title == "held" {
         out.push("<p role='alert'>${social_tr("Somebody else changed the title. Messages are not being shown on it.", "Alguien más cambió el título. Los mensajes no se muestran en él.")}</p>")
         if view.produce { out.push(social_button("resume_title", social_tr("Take the title back", "Recuperar el título"), csrf, .None)) }
