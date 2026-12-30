@@ -5,15 +5,18 @@ namespace freemix.plugins
 //   hello            -> ready
 //   setup (tag 6)    -> reply (18) for tag 6: ok with the text `latency N`, or a refusal
 //   block (tag 7)    -> rack samples (19), with the block's message ID and length
+//   editor (tag 8)   -> reply (18) for tag 8: ok when the plugin opens its editor, else a refusal
 //
 // Sound is interleaved 48 kHz stereo f32. Requests are answered in order. A
-// child that refuses a later setup keeps the one it had.
+// child that refuses a later setup keeps the one it had. An editor request
+// changes neither the active setup nor the order of blocks.
 
 pub const HOST_MSG_AUDIO_SETUP: u8 = 6
 pub const HOST_MSG_AUDIO_BLOCK: u8 = 7
+pub const HOST_MSG_EDITOR: u8 = 8
 /// The host API live audio plugins must accept in the hello.
 pub const AUDIO_API_MAJOR: u16 = 1
-pub const AUDIO_API_MINOR: u16 = 2
+pub const AUDIO_API_MINOR: u16 = 3
 pub const AUDIO_PLUGIN_RATE: u32 = 48_000
 pub const AUDIO_PLUGIN_MAX_FRAMES: u64 = 4096
 pub const AUDIO_PLUGIN_MAX_STATE: u64 = 65_535

@@ -61,13 +61,13 @@ test "session demo transcript roundtrips handshake controls commands rack and sh
     assert result.exit_code == EXIT_OK
     assert result.clean_shutdown
     assert result.stop is .Shutdown
-    assert result.metrics.frames_received == 11
-    assert result.metrics.replies_sent == 11
+    assert result.metrics.frames_received == 12
+    assert result.metrics.replies_sent == 12
     assert result.metrics.malformed_frames == 0
     assert result.metrics.fatal_replies == 0
     assert result.metrics.shutdown_requested
     let lines = render_reply_frames(result.output.view_of(), limits)?
-    assert lines.len() == 11
+    assert lines.len() == 12
     assert lines[0] == "ready"
     assert lines[1] == "pong"
     assert lines[2] == "status ready"
@@ -75,10 +75,11 @@ test "session demo transcript roundtrips handshake controls commands rack and sh
     assert lines[4] == "ok validated"
     assert lines[5] == "ok loaded"
     assert lines[6] == "ok started"
-    assert lines[7] == "ok capability-requested"
-    assert lines[8] == "ok capability-decided"
-    assert lines[9].starts_with("rack 2 samples:")
-    assert lines[10] == "shutting-down"
+    assert lines[7] == "ok editor-requested"
+    assert lines[8] == "ok capability-requested"
+    assert lines[9] == "ok capability-decided"
+    assert lines[10].starts_with("rack 2 samples:")
+    assert lines[11] == "shutting-down"
 }
 
 test "session enforces explicit grant ceiling and configured limits" {
@@ -126,7 +127,7 @@ test "incremental processor matches whole session byte-for-byte" {
     assert std.bytes.eq(out.view_of(), whole.output.view_of())
     let left = freemix.plugins.decode_all(out.view_of(), limits)?
     let right = freemix.plugins.decode_all(whole.output.view_of(), limits)?
-    assert left.len() == right.len() && left.len() == 11
+    assert left.len() == right.len() && left.len() == 12
     let idx: u64 = 0
     while idx < left.len() {
         assert left[idx].id == right[idx].id
@@ -283,12 +284,20 @@ test "shutdown command halts processing and ignores trailing frames" {
 test "once command lines produce deterministic replies" {
     let limits = test_limits()
     let args = once_host_args()
-    let good_frames = once_input_frames("discover dev.mixer 1 2 3")?
+    let good_frames = once_input_frames("discover dev.mixer 1 3 3")?
     let good = run_session_bytes(args.view_of(), good_frames.view_of())
     assert good.exit_code == EXIT_OK && good.clean_shutdown && good.stop is .EndOfInput
     let good_lines = render_reply_frames(good.output.view_of(), limits)?
     assert good_lines.len() == 2
     assert good_lines[0] == "ready" && good_lines[1] == "ok discovered"
+
+    let editor_frames = once_input_frames("editor dev.mixer")?
+    let editor = run_session_bytes(args.view_of(), editor_frames.view_of())
+    assert editor.exit_code == EXIT_OK && editor.clean_shutdown && editor.stop is .EndOfInput
+    let editor_lines = render_reply_frames(editor.output.view_of(), limits)?
+    assert editor_lines.len() == 2
+    assert editor_lines[0] == "ready"
+    assert editor_lines[1] == "rejected not-found plugin was not discovered"
 
     let bad_frames = once_input_frames("nonsense")?
     let bad = run_session_bytes(args.view_of(), bad_frames.view_of())
@@ -307,7 +316,7 @@ test "chunk partitions and command sequences are invariant" (seed: u64, mut t: s
     let steps = t.uint_span(1, 6)
     let id: u64 = 2
     for _ in 0..steps {
-        let kind = t.pick(9)
+        let kind = t.pick(10)
         if kind == 0 {
             append_frame(mut stream, id, freemix.plugins.encode_host_control("ping"), limits)?
         } else if kind == 1 {
@@ -318,7 +327,7 @@ test "chunk partitions and command sequences are invariant" (seed: u64, mut t: s
             append_frame(
                 mut stream,
                 id,
-                freemix.plugins.encode_host_plugin_line("discover dev.m 1 2 3"),
+                freemix.plugins.encode_host_plugin_line("discover dev.m 1 3 3"),
                 limits,
             )?
         } else if kind == 4 {
@@ -347,6 +356,13 @@ test "chunk partitions and command sequences are invariant" (seed: u64, mut t: s
                 mut stream,
                 id,
                 freemix.plugins.encode_host_plugin_line("request dev.m audio.process"),
+                limits,
+            )?
+        } else if kind == 8 {
+            append_frame(
+                mut stream,
+                id,
+                freemix.plugins.encode_host_plugin_line("editor dev.m"),
                 limits,
             )?
         } else {

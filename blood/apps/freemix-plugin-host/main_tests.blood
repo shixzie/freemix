@@ -15,6 +15,7 @@ test "main prints help and version and reports argument errors" {
         assert help_text.starts_with("Restricted child process for FreeMix plugins")
         assert help_text.contains("--mode <native|wasm>")
         assert help_text.contains("--once <COMMAND>")
+        assert help_text.contains("editor <id>")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
 
         cli_reset()
@@ -52,7 +53,7 @@ test "main runs deterministic demo and once smoke modes" {
         assert run_program()? == EXIT_OK
         let demo = std.sys.Stdio.Capture.stdout_text()?
         assert demo.starts_with("ready\npong\nstatus ready\n")
-        assert demo.contains("ok discovered\nok validated\nok loaded\nok started\n")
+        assert demo.contains("ok discovered\nok validated\nok loaded\nok started\nok editor-requested\n")
         assert demo.contains("rack 2 samples:")
         assert demo.ends_with("shutting-down\n")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -62,10 +63,18 @@ test "main runs deterministic demo and once smoke modes" {
         std.sys.Env.Test.push_arg("discover")
         std.sys.Env.Test.push_arg("dev.mixer")
         std.sys.Env.Test.push_arg("1")
-        std.sys.Env.Test.push_arg("2")
+        std.sys.Env.Test.push_arg("3")
         std.sys.Env.Test.push_arg("3")
         assert run_program()? == EXIT_OK
         assert std.sys.Stdio.Capture.stdout_text()? == "ready\nok discovered\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--once")
+        std.sys.Env.Test.push_arg("editor")
+        std.sys.Env.Test.push_arg("dev.mixer")
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "ready\nrejected not-found plugin was not discovered\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
 
         cli_reset()
@@ -89,12 +98,13 @@ test "main streams framed stdin replies and exits cleanly on EOF" {
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let output = std.sys.Stdio.Capture.stdout_bytes()
         let lines = render_reply_frames(output.view_of(), freemix.plugins.IpcLimits.default_limits())?
-        assert lines.len() == 11
+        assert lines.len() == 12
         assert lines[0] == "ready"
         assert lines[1] == "pong"
         assert lines[2] == "status ready"
         assert lines[3] == "ok discovered"
-        assert lines[10] == "shutting-down"
+        assert lines[7] == "ok editor-requested"
+        assert lines[11] == "shutting-down"
 
         cli_reset()
         std.sys.Env.Test.push_arg("--mode")

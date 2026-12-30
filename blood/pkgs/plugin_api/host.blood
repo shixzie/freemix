@@ -44,6 +44,7 @@ pub enum PluginCommand {
     CheckHeartbeatDeadline { plugin_id: PluginId, deadline: Deadline }
     Quarantine { plugin_id: PluginId, reason: QuarantineReason }
     ReportCrash(CrashReport)
+    ShowEditor { plugin_id: PluginId }
 }
 
 @derive(Eq, Show)
@@ -58,6 +59,7 @@ pub enum PluginCommandResult {
     SnapshotStored
     HeartbeatRecorded
     Quarantined
+    EditorRequested
 }
 
 @derive(Eq, Show)
@@ -76,6 +78,7 @@ pub enum PluginEvent {
     SnapshotStored { plugin_id: PluginId, version: StateVersion }
     HeartbeatRecorded { plugin_id: PluginId, sequence: u64 }
     CrashReported(CrashReport)
+    EditorRequested { plugin_id: PluginId }
 }
 
 @derive(Eq, Show)
@@ -427,6 +430,7 @@ priv fn apply_command(
             quarantine(mut host, mut events, plugin_id, reason, .None)?
         }
         .ReportCrash(report) => report_crash(mut host, mut events, report)?,
+        .ShowEditor { plugin_id } => show_editor(host, mut events, plugin_id)?,
     }
 }
 
@@ -716,4 +720,16 @@ priv fn report_crash(
         QuarantineReason.Crashed,
         .Some(report.clone()),
     )?
+}
+
+priv fn show_editor(
+    host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+) -> PluginCommandResult fails { HostRejection } {
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    require_state(record, [.Started], .Started)?
+    events.push(PluginEvent.EditorRequested { plugin_id: plugin_id.clone() })
+    PluginCommandResult.EditorRequested
 }

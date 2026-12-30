@@ -34,8 +34,11 @@ priv struct AudioPeer<T> {
     stopped: bool = false
 }
 
+priv fn audio_no_editor() -> bool { false }
+
 priv fn audio_answer<T: std.Storable>(mut peer: AudioPeer<T>, plugin: str, version: u32, message: IpcMessage,
-    configure: (AudioPluginSetup) -> Option<(T, u32)>, process: (mut T, mut [f32]) -> ()) -> Vec<u8> {
+    configure: (AudioPluginSetup) -> Option<(T, u32)>, process: (mut T, mut [f32]) -> (),
+    editor: () -> bool) -> Vec<u8> {
     if peer.stopped || message.id <= peer.last { return encode_child_fatal("unexpected message id") }
     let greeting = peer.last == 0
     peer.last = message.id
@@ -52,6 +55,13 @@ priv fn audio_answer<T: std.Storable>(mut peer: AudioPeer<T>, plugin: str, versi
             audio_configure(mut peer.active, setup, configure)
         }
         .AudioBlock { samples_bits } => audio_render(mut peer.active, samples_bits, process)
+        .Editor => {
+            if editor() {
+                encode_child_reply(HOST_MSG_EDITOR, true, "editor-opened")
+            } else {
+                encode_child_reply(HOST_MSG_EDITOR, false, "no editor")
+            }
+        }
         .Shutdown => { peer.stopped = true; encode_child_reply(HOST_MSG_SHUTDOWN, true, "shutting-down") }
         _ => encode_child_fatal("unexpected live audio request")
     }
@@ -59,10 +69,22 @@ priv fn audio_answer<T: std.Storable>(mut peer: AudioPeer<T>, plugin: str, versi
 
 /// Run from the plugin executable's --mode native entry. Configuration
 /// returns (new processor, latency in 48 kHz frames) or None. The second
-/// callback transforms an interleaved stereo block in place. Only this
-/// function uses stdin and stdout. False denotes a protocol failure.
+/// callback transforms an interleaved stereo block in place. Editor requests
+/// are answered `ok=false, "no editor"`. Only this function uses stdin and
+/// stdout. False denotes a protocol failure.
 pub fn serve_audio<T: std.Storable>(plugin: str, state_version: u32,
     configure: (AudioPluginSetup) -> Option<(T, u32)>, process: (mut T, mut [f32]) -> ())
+    -> bool needs { std.sys.Stdio } fails { std.sys.IoError, IpcError } {
+    serve_audio_with_editor<T>(plugin, state_version, configure, process, audio_no_editor)?
+}
+
+/// Like `serve_audio`, with `editor` called when the host asks the plugin to
+/// show its own editor. A true answer is `ok=true, "editor-opened"`, and false
+/// is `ok=false, "no editor"`. Editor requests do not change the active setup
+/// or the order of audio blocks. Only this function uses stdin and stdout.
+pub fn serve_audio_with_editor<T: std.Storable>(plugin: str, state_version: u32,
+    configure: (AudioPluginSetup) -> Option<(T, u32)>, process: (mut T, mut [f32]) -> (),
+    editor: () -> bool)
     -> bool needs { std.sys.Stdio } fails { std.sys.IoError, IpcError } {
     let limits = audio_ipc_limits()
     let stream = IpcStream.new(limits)?
@@ -74,7 +96,7 @@ pub fn serve_audio<T: std.Storable>(plugin: str, state_version: u32,
         stream.push(chunk.view_of())
         loop {
             let .Some(message) = stream.next_frame()? else { break }
-            let body = audio_answer(mut peer, plugin, state_version, message, configure, process)
+            let body = audio_answer(mut peer, plugin, state_version, message, configure, process, editor)
             let fatal = body[0] == CHILD_SIGNAL_FATAL
             let frame = encode_frame(IpcMessage { id: message.id, payload: move body }, limits)?
             std.sys.Stdio.write_out(frame.view_of())?

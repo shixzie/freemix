@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
-"""Project-owned cross-language FMPI 1.2 fixture. Stdio only, no SDK linkage."""
+"""Project-owned cross-language FMPI 1.3 fixture. Stdio only, no SDK linkage."""
 from collections import deque
 import math
+from pathlib import Path
 import struct
 import sys
 
@@ -11,6 +12,7 @@ FRAME = struct.Struct("<5sQI")
 PLUGIN = b"test.stereo.delay"
 SETTINGS = struct.Struct(f"<IIIIH{len(PLUGIN)}sIcHH4sf")
 LATENCY = 37
+EDITOR_MARKER = Path(__file__).resolve().with_name("editor-opened")
 
 
 def configure(body):
@@ -44,7 +46,7 @@ def run(reader, writer):
             return 2
         tag, body = packet[0], packet[1:]
         if not last:
-            if packet != b"\x01\x01\x00\x02\x00":
+            if packet != b"\x01\x01\x00\x03\x00":
                 return 2
             reply = b"\x10"
         elif tag == 6:
@@ -53,6 +55,15 @@ def run(reader, writer):
                 settings = draft
             text = b"latency 37" if draft is not None else b"invalid setup"
             reply = struct.pack("<BBBI", 18, 6, draft is not None, len(text)) + text
+        elif tag == 8:
+            if body:
+                return 2
+            try:
+                EDITOR_MARKER.write_text("opened\n", encoding="utf-8")
+            except OSError:
+                return 2
+            text = b"editor-opened"
+            reply = struct.pack("<BBBI", 18, 8, 1, len(text)) + text
         elif tag == 7 and settings and 0 < len(body) <= 4096 * 8 and len(body) % 8 == 0:
             left, right = settings
             out = bytearray(struct.pack("<BI", 19, len(body) // 4))

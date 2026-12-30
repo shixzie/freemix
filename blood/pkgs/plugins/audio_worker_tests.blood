@@ -29,6 +29,9 @@ priv fn example_send(mut bytes: Vec<u8>, id: u64, move data: Vec<u8>) fails { Ip
     bytes.push_bytes(encoded.view_of())
 }
 
+priv fn editor_opened() -> bool { true }
+priv fn editor_absent() -> bool { false }
+
 test "plugin SDK: fragmented setup, stateful blocks and refused edits preserve exact latency and samples" {
     provide { std.sys.Stdio.Capture } {
         let input: Vec<u8> = []
@@ -72,5 +75,92 @@ test "plugin SDK: a bad hello, reused id or nonfinite audio ends the worker" {
             let replies = decode_all(std.sys.Stdio.Capture.stdout_bytes().view_of(), audio_ipc_limits())?
             assert replies.len() == bad + 1 && decode_child_signal(replies[bad].payload) is .Fatal { .. }
         }
+    }
+}
+
+test "plugin SDK: an older API minor hello is refused" {
+    provide { std.sys.Stdio.Capture } {
+        let input: Vec<u8> = []
+        example_send(mut input, 10, encode_host_hello(AUDIO_API_MAJOR, AUDIO_API_MINOR - 1))?
+        std.sys.Stdio.Capture.feed(input.view_of())
+        assert !serve_audio<ExampleAudio>("example.echo", 2, example_setup, example_block)?
+        let replies = decode_all(std.sys.Stdio.Capture.stdout_bytes().view_of(), audio_ipc_limits())?
+        assert replies.len() == 1 && decode_child_signal(replies[0].payload.clone()) is .Fatal { .. }
+    }
+}
+
+test "plugin SDK: editor hook replies in order without disturbing setup or blocks" {
+    provide { std.sys.Stdio.Capture } {
+        let input: Vec<u8> = []
+        let setting = AudioPluginSetup { plugin: "example.echo", state_version: 2, latency_limit: 1, state: [2u8] }
+        example_send(mut input, 10, encode_host_hello(AUDIO_API_MAJOR, AUDIO_API_MINOR))?
+        example_send(mut input, 11, encode_host_editor())?
+        example_send(mut input, 12, encode_audio_setup(setting))?
+        example_send(mut input, 13, encode_audio_block([0.25f32, -0.5]))?
+        example_send(mut input, 14, encode_host_editor())?
+        example_send(mut input, 15, encode_audio_block([0.5f32, 0.25, 0.0, 0.0]))?
+        example_send(mut input, 16, encode_host_shutdown())?
+        std.sys.Stdio.Capture.feed(input.view_of())
+        provide { AudioFragments } {
+            assert serve_audio_with_editor<ExampleAudio>("example.echo", 2, example_setup, example_block, editor_opened)?
+        }
+        let replies = decode_all(std.sys.Stdio.Capture.stdout_bytes().view_of(), audio_ipc_limits())?
+        assert replies.len() == 7
+        for i in 0..replies.len() { assert replies[i].id == i + 10 }
+        assert decode_child_signal(replies[0].payload.clone()) is .Ready
+        assert replies[1].payload == encode_child_reply(HOST_MSG_EDITOR, true, "editor-opened")
+        assert replies[2].payload == encode_child_reply(HOST_MSG_AUDIO_SETUP, true, "latency 1")
+        assert replies[3].payload == encode_child_rack([0.0f32, 0.0])
+        assert replies[4].payload == encode_child_reply(HOST_MSG_EDITOR, true, "editor-opened")
+        assert replies[5].payload == encode_child_rack([0.5f32, -1.0, 1.0, 0.5])
+        assert replies[6].payload == encode_child_reply(HOST_MSG_SHUTDOWN, true, "shutting-down")
+        for i in 0..replies.len() {
+            assert replies[i].payload.len() <= audio_ipc_limits().max_message_bytes
+        }
+    }
+}
+
+test "plugin SDK: serve_audio refuses editor requests without disturbing setup or blocks" {
+    provide { std.sys.Stdio.Capture } {
+        let input: Vec<u8> = []
+        let setting = AudioPluginSetup { plugin: "example.echo", state_version: 2, latency_limit: 1, state: [2u8] }
+        example_send(mut input, 20, encode_host_hello(AUDIO_API_MAJOR, AUDIO_API_MINOR))?
+        example_send(mut input, 21, encode_host_editor())?
+        example_send(mut input, 22, encode_audio_setup(setting))?
+        example_send(mut input, 23, encode_audio_block([0.25f32, -0.5]))?
+        example_send(mut input, 24, encode_host_editor())?
+        example_send(mut input, 25, encode_audio_block([0.5f32, 0.25, 0.0, 0.0]))?
+        example_send(mut input, 26, encode_host_shutdown())?
+        std.sys.Stdio.Capture.feed(input.view_of())
+        provide { AudioFragments } {
+            assert serve_audio<ExampleAudio>("example.echo", 2, example_setup, example_block)?
+        }
+        let replies = decode_all(std.sys.Stdio.Capture.stdout_bytes().view_of(), audio_ipc_limits())?
+        assert replies.len() == 7
+        for i in 0..replies.len() { assert replies[i].id == i + 20 }
+        assert decode_child_signal(replies[0].payload.clone()) is .Ready
+        let absent = encode_child_reply(HOST_MSG_EDITOR, false, "no editor")
+        assert replies[1].payload == absent.clone()
+        assert replies[2].payload == encode_child_reply(HOST_MSG_AUDIO_SETUP, true, "latency 1")
+        assert replies[3].payload == encode_child_rack([0.0f32, 0.0])
+        assert replies[4].payload == absent
+        assert replies[5].payload == encode_child_rack([0.5f32, -1.0, 1.0, 0.5])
+        assert replies[6].payload == encode_child_reply(HOST_MSG_SHUTDOWN, true, "shutting-down")
+    }
+}
+
+test "plugin SDK: an editor hook returning false answers no editor" {
+    provide { std.sys.Stdio.Capture } {
+        let input: Vec<u8> = []
+        example_send(mut input, 30, encode_host_hello(AUDIO_API_MAJOR, AUDIO_API_MINOR))?
+        example_send(mut input, 31, encode_host_editor())?
+        std.sys.Stdio.Capture.feed(input.view_of())
+        provide { AudioFragments } {
+            assert serve_audio_with_editor<ExampleAudio>("example.echo", 2, example_setup, example_block, editor_absent)?
+        }
+        let replies = decode_all(std.sys.Stdio.Capture.stdout_bytes().view_of(), audio_ipc_limits())?
+        assert replies.len() == 2
+        assert decode_child_signal(replies[0].payload.clone()) is .Ready
+        assert replies[1].payload == encode_child_reply(HOST_MSG_EDITOR, false, "no editor")
     }
 }

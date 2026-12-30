@@ -83,6 +83,12 @@ test "plugin live: setup and blocks round trip and refuse damaged bytes" {
     let block = encode_audio_block([0.25f32, -0.5])
     assert decode_host_request(block) is .AudioBlock { samples_bits } && samples_bits.len() == 2
     assert decode_host_request(block.view_of()[0..5].to_vec()) is .Malformed { .. }
+    let editor = encode_host_editor()
+    assert editor.len() == 1 && editor[0] == HOST_MSG_EDITOR && HOST_MSG_EDITOR == 8u8
+    assert decode_host_request(editor.clone()) == HostRequest.Editor
+    let mut_editor = editor.clone()
+    mut_editor.push(0)
+    assert decode_host_request(mut_editor) is .Malformed { .. }
     assert parse_audio_latency(audio_latency_text(480)) == .Some(480u32)
     for bad in ["", "latency ", "latency -1", "latency +1", "latency 01", "latency 60001", "480"] { assert parse_audio_latency(bad).is_none() }
     let answer = encode_child_reply(HOST_MSG_AUDIO_SETUP, false, "latency 1")

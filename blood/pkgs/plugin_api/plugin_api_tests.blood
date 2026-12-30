@@ -31,7 +31,7 @@ priv fn grant_status(
 }
 
 priv fn test_manifest() -> PluginManifest {
-    PluginManifest.new(pid("dev.mixer"), ApiVersion.new(1, 2), StateVersion.new(3))
+    PluginManifest.new(pid("dev.mixer"), ApiVersion.new(1, 3), StateVersion.new(3))
 }
 
 priv fn snapshot_for(plugin: str, data: Vec<u8>) -> StateSnapshot fails { ExchangeError } {
@@ -72,8 +72,8 @@ test "status codes, bounded values, and handle lifecycle" {
     let record = ApiErrorRecord.new(.PermissionDenied, "denied")?
     assert record.code == .PermissionDenied
 
-    let abi = AbiVersion.new(1, 2, 0)
-    assert abi.major == 1 && abi.minor == 2 && abi.patch == 0
+    let abi = AbiVersion.new(1, 3, 0)
+    assert abi.major == 1 && abi.minor == 3 && abi.patch == 0
     assert !PluginId128.is_valid(PluginId128.invalid())
     let owner = PluginId128.new(1, 10)
     let borrower = PluginId128.new(2, 20)
@@ -474,7 +474,7 @@ test "permission manifest enforces exact ABI, grants, and policy" {
     let manifest = PermissionManifest.new(
         PluginId128.new(10, 20),
         AbiVersion.new(1, 0, 0),
-        AbiVersion.new(1, 2, 0),
+        AbiVersion.new(1, 3, 0),
         "mixer",
     )?
     let media = CapabilityGrant.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media")?
@@ -483,7 +483,7 @@ test "permission manifest enforces exact ABI, grants, and policy" {
     let wrong_abi = try {
         PermissionManifest.validate_current(
             manifest,
-            AbiVersion.new(1, 3, 0),
+            AbiVersion.new(1, 4, 0),
             GrantSet.empty(),
         )?
         false
@@ -493,7 +493,7 @@ test "permission manifest enforces exact ABI, grants, and policy" {
     }
     assert wrong_abi
     let no_grant = try {
-        PermissionManifest.validate_current(manifest, AbiVersion.new(1, 2, 0), GrantSet.empty())?
+        PermissionManifest.validate_current(manifest, AbiVersion.new(1, 3, 0), GrantSet.empty())?
         false
     } catch {
         ApiStatus.PermissionDenied => true
@@ -503,7 +503,7 @@ test "permission manifest enforces exact ABI, grants, and policy" {
     let grants = GrantSet.empty()
     GrantSet.push(mut grants, CapabilityGrant.new(.Filesystem, FILESYSTEM_READ, "/media")?)?
     let read_only = try {
-        PermissionManifest.validate_current(manifest, AbiVersion.new(1, 2, 0), grants)?
+        PermissionManifest.validate_current(manifest, AbiVersion.new(1, 3, 0), grants)?
         false
     } catch {
         ApiStatus.PermissionDenied => true
@@ -515,14 +515,14 @@ test "permission manifest enforces exact ABI, grants, and policy" {
         mut full_grants,
         CapabilityGrant.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media")?,
     )?
-    PermissionManifest.validate_current(manifest, AbiVersion.new(1, 2, 0), full_grants)?
+    PermissionManifest.validate_current(manifest, AbiVersion.new(1, 3, 0), full_grants)?
 
     let policy = PermissionPolicy.new()
     PermissionPolicy.add_rule(
         mut policy,
         PolicyRule.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media/*", .Allow)?,
     )?
-    PermissionManifest.validate_with_policy(manifest, AbiVersion.new(1, 2, 0), policy)?
+    PermissionManifest.validate_with_policy(manifest, AbiVersion.new(1, 3, 0), policy)?
     let denied_policy = PermissionPolicy.new()
     PermissionPolicy.add_rule(
         mut denied_policy,
@@ -533,7 +533,7 @@ test "permission manifest enforces exact ABI, grants, and policy" {
         PolicyRule.new(.Filesystem, FILESYSTEM_WRITE, "/media/*", .Deny)?,
     )?
     let policy_denied = try {
-        PermissionManifest.validate_with_policy(manifest, AbiVersion.new(1, 2, 0), denied_policy)?
+        PermissionManifest.validate_with_policy(manifest, AbiVersion.new(1, 3, 0), denied_policy)?
         false
     } catch {
         ApiStatus.PermissionDenied => true
@@ -543,7 +543,7 @@ test "permission manifest enforces exact ABI, grants, and policy" {
     let bad_manifest = PermissionManifest.new(
         PluginId128.invalid(),
         AbiVersion.new(1, 0, 0),
-        AbiVersion.new(1, 2, 0),
+        AbiVersion.new(1, 3, 0),
         "bad",
     )?
     let invalid_manifest = try {
@@ -557,7 +557,7 @@ test "permission manifest enforces exact ABI, grants, and policy" {
     let unnamed = PermissionManifest.new(
         PluginId128.new(1, 1),
         AbiVersion.new(1, 0, 0),
-        AbiVersion.new(1, 2, 0),
+        AbiVersion.new(1, 3, 0),
         "",
     )?
     let empty_name = try {
@@ -607,7 +607,7 @@ test "catalog manifest parsing and resilient entry scanning" {
 
     let entries: Vec<(str, str)> = Vec.new()
     entries.push(("zz-dup".clone(), "id=com.example.eq\n".clone()))
-    entries.push(("first".clone(), "id=com.example.eq\nname=Example EQ\napi_major=1\napi_minor=2\n".clone()))
+    entries.push(("first".clone(), "id=com.example.eq\nname=Example EQ\napi_major=1\napi_minor=3\n".clone()))
     entries.push(("second".clone(), "id=com.example.clip\n".clone()))
     entries.push(("broken".clone(), "id=two words\n".clone()))
     entries.push(("huge".clone(), std.text.repeat("#", 5000)))
@@ -1209,7 +1209,7 @@ test "reference processors resolve state, parameters, and sample kernels" {
 test "host lifecycle enforces transitions, capabilities, snapshots, and deadlines" {
     let bad_host = try {
         let _ = PluginHost.new(
-            ApiVersion.new(1, 2),
+            ApiVersion.new(1, 3),
             ProtocolLimits { max_event_bytes: 0, ..lim() },
             StateEpoch.new(1),
         )?
@@ -1218,7 +1218,7 @@ test "host lifecycle enforces transitions, capabilities, snapshots, and deadline
         HostError.InvalidLimits(e) => e is ExchangeError.InvalidLimits
     }
     assert bad_host
-    let host = PluginHost.new(ApiVersion.new(1, 2), lim(), StateEpoch.new(7))?
+    let host = PluginHost.new(ApiVersion.new(1, 3), lim(), StateEpoch.new(7))?
     let manifest = test_manifest().requesting(cid("audio.process"))
     let discover = host.execute(.Discover(manifest.clone()), 0)
     assert discover.applied && discover.revision == 1
@@ -1358,7 +1358,7 @@ test "host lifecycle enforces transitions, capabilities, snapshots, and deadline
     )
     assert !request_after.applied
 
-    let crash_plugin = PluginManifest.new(pid("dev.crash"), ApiVersion.new(1, 2), StateVersion.new(1))
+    let crash_plugin = PluginManifest.new(pid("dev.crash"), ApiVersion.new(1, 3), StateVersion.new(1))
     assert host.execute(.Discover(crash_plugin), 0).applied
     let report = CrashReport.new(pid("dev.crash"), 555, "segfault", [9u8, 8u8].to_vec(), lim())?
     let crashed = host.execute(.ReportCrash(report), 555)
@@ -1374,7 +1374,7 @@ test "host lifecycle enforces transitions, capabilities, snapshots, and deadline
     )
     assert quarantine_policy.applied
     assert host.require_plugin(pid("dev.old"))?.quarantine_reason() is .Some(_)
-    let policy_empty = PluginManifest.new(pid("dev.empty"), ApiVersion.new(1, 2), StateVersion.new(1))
+    let policy_empty = PluginManifest.new(pid("dev.empty"), ApiVersion.new(1, 3), StateVersion.new(1))
     assert host.execute(.Discover(policy_empty), 0).applied
     let bad_policy = host.execute(
         .Quarantine { plugin_id: pid("dev.empty"), reason: .Policy("".clone()) },
@@ -1383,4 +1383,98 @@ test "host lifecycle enforces transitions, capabilities, snapshots, and deadline
     assert !bad_policy.applied
     assert PluginHost.plugins(host).len() == 4
     assert PluginHost.limits(host) == lim()
+}
+
+test "host show editor requires a started plugin and changes no durable state" {
+    let host = PluginHost.new(ApiVersion.new(1, 3), lim(), StateEpoch.new(7))?
+    let missing = host.execute(.ShowEditor { plugin_id: pid("dev.mixer") }, 0)
+    assert !missing.applied && missing.result.is_none() && missing.events.is_empty()
+    assert missing.revision == 0
+    match missing.rejection {
+        .Some(rejection) => {
+            assert rejection.code is .NotFound
+            assert rejection.message == "plugin was not discovered"
+        }
+        .None => assert false,
+    }
+
+    let manifest = test_manifest()
+    assert host.execute(.Discover(manifest), 0).applied
+    let discovered = host.execute(.ShowEditor { plugin_id: pid("dev.mixer") }, 0)
+    assert !discovered.applied && discovered.result.is_none() && discovered.events.is_empty()
+    assert discovered.revision == 1
+    match discovered.rejection {
+        .Some(rejection) => {
+            assert rejection.code is .Conflict
+            assert rejection.message == "invalid plugin lifecycle transition from discovered"
+        }
+        .None => assert false,
+    }
+
+    assert host.execute(.Validate { plugin_id: pid("dev.mixer") }, 1).applied
+    let validated = host.execute(.ShowEditor { plugin_id: pid("dev.mixer") }, 1)
+    assert !validated.applied && validated.result.is_none() && validated.events.is_empty()
+    assert validated.revision == 2
+    match validated.rejection {
+        .Some(rejection) => {
+            assert rejection.code is .Conflict
+            assert rejection.message == "invalid plugin lifecycle transition from validated"
+        }
+        .None => assert false,
+    }
+
+    assert host.execute(.Load { plugin_id: pid("dev.mixer"), snapshot: .None }, 2).applied
+    let loaded = host.execute(.ShowEditor { plugin_id: pid("dev.mixer") }, 2)
+    assert !loaded.applied && loaded.result.is_none() && loaded.events.is_empty()
+    assert loaded.revision == 3
+    match loaded.rejection {
+        .Some(rejection) => {
+            assert rejection.code is .Conflict
+            assert rejection.message == "invalid plugin lifecycle transition from loaded"
+        }
+        .None => assert false,
+    }
+
+    assert host.execute(.Start { plugin_id: pid("dev.mixer") }, 3).applied
+    let before = host.require_plugin(pid("dev.mixer"))?
+    let before_revision = PluginHost.revision(host)
+    let shown = host.execute(.ShowEditor { plugin_id: pid("dev.mixer") }, 4)
+    assert shown.applied && shown.revision == before_revision + 1
+    assert shown.result == .Some(.EditorRequested)
+    assert shown.events.len() == 1
+    let event = shown.events[0].clone()
+    match event {
+        .EditorRequested { plugin_id } => assert plugin_id == pid("dev.mixer"),
+        _ => assert false,
+    }
+    let after = host.require_plugin(pid("dev.mixer"))?
+    assert PluginRecord.state(after.clone()) is .Started
+    assert after.clone() == before.clone()
+    assert PluginRecord.snapshot(after.clone()).is_none()
+
+    assert host.execute(.Stop { plugin_id: pid("dev.mixer") }, 5).applied
+    let stopped = host.execute(.ShowEditor { plugin_id: pid("dev.mixer") }, 5)
+    assert !stopped.applied && stopped.result.is_none() && stopped.events.is_empty()
+    match stopped.rejection {
+        .Some(rejection) => {
+            assert rejection.code is .Conflict
+            assert rejection.message == "invalid plugin lifecycle transition from stopped"
+        }
+        .None => assert false,
+    }
+
+    assert host.execute(
+        .Quarantine { plugin_id: pid("dev.mixer"), reason: .Policy("manual".clone()) },
+        6,
+    ).applied
+    let quarantined = host.execute(.ShowEditor { plugin_id: pid("dev.mixer") }, 6)
+    assert !quarantined.applied && quarantined.result.is_none() && quarantined.events.is_empty()
+    match quarantined.rejection {
+        .Some(rejection) => {
+            assert rejection.code is .Conflict
+            assert rejection.message == "invalid plugin lifecycle transition from quarantined"
+        }
+        .None => assert false,
+    }
+    assert host.require_plugin(pid("dev.mixer"))?.state() is .Quarantined
 }

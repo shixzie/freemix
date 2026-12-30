@@ -448,6 +448,7 @@ pub enum HostRequest {
     ProcessRack { stages: Vec<RackStageSpec>, samples_bits: Vec<u32> }
     AudioSetup { setup: AudioPluginSetup }
     AudioBlock { samples_bits: Vec<u32> }
+    Editor
     Malformed { detail: str }
 }
 
@@ -503,6 +504,12 @@ pub fn encode_host_plugin_line(line: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_byte(HOST_MSG_PLUGIN_LINE)
     out.push_str(line)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_host_editor() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HOST_MSG_EDITOR)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -677,6 +684,12 @@ pub fn decode_host_request(payload: Vec<u8>) -> HostRequest {
         }
         return .Malformed { detail: "audio block length is invalid" }
     }
+    if tag == HOST_MSG_EDITOR {
+        if payload.len() != 1 {
+            return .Malformed { detail: "editor payload must be 1 byte".clone() }
+        }
+        return .Editor
+    }
     .Malformed { detail: "unknown host request tag" }
 }
 
@@ -761,6 +774,7 @@ pub enum HostPluginCommandLine {
     Load { plugin: str }
     Start { plugin: str }
     Stop { plugin: str }
+    Editor { plugin: str }
     RequestCapability { plugin: str, capability: str }
     DecideCapability { plugin: str, capability: str, decision: freemix.plugin_api.CapabilityDecision }
     Heartbeat { plugin: str, sequence: u64, sent_at_millis: u64, deadline_millis: u64 }
@@ -817,6 +831,12 @@ pub fn parse_plugin_command_line(line: str) -> HostPluginCommandLine fails { Hos
         if command == "load" { return .Load { plugin: words[1].clone() } }
         if command == "start" { return .Start { plugin: words[1].clone() } }
         return .Stop { plugin: words[1].clone() }
+    }
+    if command == "editor" {
+        if words.len() != 2 {
+            fail HostProtocolError.BadCommand { detail: "editor needs one plugin id".clone() }
+        }
+        return .Editor { plugin: words[1].clone() }
     }
     if command == "request" {
         if words.len() != 3 {
@@ -898,6 +918,7 @@ priv fn command_result_label(result: freemix.plugin_api.PluginCommandResult) -> 
         .SnapshotStored => "snapshot-stored"
         .HeartbeatRecorded => "heartbeat-recorded"
         .Quarantined => "quarantined"
+        .EditorRequested => "editor-requested"
     }
 }
 
@@ -914,6 +935,7 @@ pub fn execute_plugin_command_line(
         .Load { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
         .Start { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
         .Stop { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .Editor { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
         .RequestCapability { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
         .DecideCapability { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
         .Heartbeat { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
@@ -939,6 +961,9 @@ pub fn execute_plugin_command_line(
             plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
         },
         .Stop { plugin } => freemix.plugin_api.PluginCommand.Stop {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+        },
+        .Editor { plugin } => freemix.plugin_api.PluginCommand.ShowEditor {
             plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
         },
         .RequestCapability { plugin, capability } => freemix.plugin_api.PluginCommand.RequestCapability {
@@ -1067,6 +1092,7 @@ fn handle_request(
     mut state: ChildHostState,
     message_id: u64,
     payload: Vec<u8>,
+    editor: () -> bool,
 ) -> HostReply {
     let request = decode_host_request(payload)
     match request {
@@ -1219,6 +1245,16 @@ fn handle_request(
         .AudioBlock { samples_bits } => {
             HostReply { message_id, payload: audio_render(mut state.audio, samples_bits, child_audio_process) }
         }
+        .Editor => {
+            if state.lifecycle.state != .Ready {
+                return HostReply { message_id, payload: encode_child_reply(HOST_MSG_EDITOR, false, "host is not ready") }
+            }
+            if editor() {
+                HostReply { message_id, payload: encode_child_reply(HOST_MSG_EDITOR, true, "editor-opened") }
+            } else {
+                HostReply { message_id, payload: encode_child_reply(HOST_MSG_EDITOR, false, "no editor") }
+            }
+        }
         .Malformed { detail } => {
             let reply = HostReply {
                 message_id,
@@ -1229,11 +1265,25 @@ fn handle_request(
     }
 }
 
+priv fn generic_no_editor() -> bool { false }
+
 /// Pure framed message loop: pushes bytes into the incremental decoder and
 /// returns one framed reply per complete request. Partial frames yield no
 /// reply until the remaining bytes arrive; malformed frames yield a fatal
-/// child signal without trapping.
+/// child signal without trapping. Editor requests are refused with
+/// `ok=false, "no editor"` because no editor hook is supplied.
 pub fn handle_host_message(mut state: ChildHostState, bytes: [u8]) -> Vec<HostReply> {
+    handle_host_message_with_editor(mut state, bytes, generic_no_editor)
+}
+
+/// Like `handle_host_message`, with `editor` called when the host asks for the
+/// plugin's own editor. True answers `ok=true, "editor-opened"`; false or no
+/// hook answers `ok=false, "no editor"`.
+pub fn handle_host_message_with_editor(
+    mut state: ChildHostState,
+    bytes: [u8],
+    editor: () -> bool,
+) -> Vec<HostReply> {
     let replies: Vec<HostReply> = Vec.new()
     IpcStream.push(mut state.decoder, bytes)
     loop {
@@ -1259,7 +1309,7 @@ pub fn handle_host_message(mut state: ChildHostState, bytes: [u8]) -> Vec<HostRe
         match next {
             .None => break,
             .Some(message) => {
-                let reply = handle_request(mut state, message.id, message.payload.clone())
+                let reply = handle_request(mut state, message.id, message.payload.clone(), editor)
                 replies.push(reply)
             }
         }

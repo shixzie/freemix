@@ -566,12 +566,12 @@ test "host lifecycle transitions and control lines match binary protocol" {
 
 priv fn child_state() -> ChildHostState fails { IpcError, SupervisorError, freemix.plugin_api.HostError } {
     let host = freemix.plugin_api.PluginHost.new(
-        freemix.plugin_api.ApiVersion.new(1, 2),
+        freemix.plugin_api.ApiVersion.new(1, 3),
         freemix.plugin_api.ProtocolLimits.default_limits(),
         freemix.plugin_api.StateEpoch.new(1),
     )?
     ChildHostState.new(
-        freemix.plugin_api.ApiVersion.new(1, 2),
+        freemix.plugin_api.ApiVersion.new(1, 3),
         host,
         IpcLimits.new(16, 4096),
     )?
@@ -581,10 +581,13 @@ priv fn reply_signal(reply: HostReply) -> ChildSignal {
     decode_child_signal(reply.payload.clone())
 }
 
+priv fn plugin_editor_opens() -> bool { true }
+priv fn plugin_editor_absent() -> bool { false }
+
 test "child host handles hello, control, shutdown and plugin commands over frames" {
     let limits = IpcLimits.new(16, 4096)
     let state = child_state()?
-    let hello = encode_frame(IpcMessage.new(1, encode_host_hello(1, 2)), limits)?
+    let hello = encode_frame(IpcMessage.new(1, encode_host_hello(1, 3)), limits)?
     let replies = handle_host_message(mut state, hello.view_of())
     assert replies.len() == 1
     assert reply_signal(replies[0].clone()) is .Ready
@@ -607,7 +610,7 @@ test "child host handles hello, control, shutdown and plugin commands over frame
 
     // Coalesced plugin commands in one stream chunk: discover, validate, load, start.
     let stream = std.bytes.Bytes.new()
-    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(10, encode_host_plugin_line("discover dev.mixer 1 2 3")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(10, encode_host_plugin_line("discover dev.mixer 1 3 3")), limits)?.view_of())
     std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(11, encode_host_plugin_line("validate dev.mixer")), limits)?.view_of())
     std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(12, encode_host_plugin_line("load dev.mixer")), limits)?.view_of())
     std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(13, encode_host_plugin_line("start dev.mixer")), limits)?.view_of())
@@ -660,7 +663,7 @@ test "child host handles hello, control, shutdown and plugin commands over frame
 test "child host reference DSP rack and malformed payload handling" {
     let limits = IpcLimits.new(16, 4096)
     let state = child_state()?
-    let hello = encode_frame(IpcMessage.new(1, encode_host_hello(1, 2)), limits)?
+    let hello = encode_frame(IpcMessage.new(1, encode_host_hello(1, 3)), limits)?
     let _ = handle_host_message(mut state, hello.view_of())
     let stages: Vec<RackStageSpec> = [
         RackStageSpec.Trim { gain_millidb: 0, bypassed: false },
@@ -696,6 +699,135 @@ test "child host reference DSP rack and malformed payload handling" {
         .Reply { text, .. } => assert text.contains("not valid UTF-8"),
         _ => assert false,
     }
+}
+
+test "child host editor request and editor command line account for lifecycle" {
+    let limits = IpcLimits.new(16, 4096)
+    let wire = encode_host_editor()
+    assert wire.len() == 1 && wire[0] == HOST_MSG_EDITOR && HOST_MSG_EDITOR == 8u8
+    assert decode_host_request(wire.clone()) == HostRequest.Editor
+    let extra = wire.clone()
+    extra.push(0)
+    match decode_host_request(extra) {
+        .Malformed { detail } => assert detail == "editor payload must be 1 byte",
+        _ => assert false,
+    }
+
+    let state = child_state()?
+    let early_editor = encode_frame(IpcMessage.new(1, encode_host_editor()), limits)?
+    let early_replies = handle_host_message(mut state, early_editor.view_of())
+    assert early_replies.len() == 1
+    match reply_signal(early_replies[0].clone()) {
+        .Reply { request_tag, ok, text } => {
+            assert request_tag == HOST_MSG_EDITOR.to_u32()
+            assert !ok && text == "host is not ready"
+        }
+        _ => assert false,
+    }
+    let hello = encode_frame(IpcMessage.new(2, encode_host_hello(1, 3)), limits)?
+    let hello_replies = handle_host_message(mut state, hello.view_of())
+    assert hello_replies.len() == 1 && reply_signal(hello_replies[0].clone()) is .Ready
+
+    let editor = encode_frame(IpcMessage.new(3, encode_host_editor()), limits)?
+    let plain_replies = handle_host_message(mut state, editor.view_of())
+    assert plain_replies.len() == 1
+    match reply_signal(plain_replies[0].clone()) {
+        .Reply { request_tag, ok, text } => {
+            assert request_tag == HOST_MSG_EDITOR.to_u32()
+            assert !ok && text == "no editor"
+        }
+        _ => assert false,
+    }
+    assert state.lifecycle.state is .Ready
+
+    let revision_before = freemix.plugin_api.PluginHost.revision(state.host.clone())
+    let opened_replies = handle_host_message_with_editor(mut state, editor.view_of(), plugin_editor_opens)
+    assert opened_replies.len() == 1
+    match reply_signal(opened_replies[0].clone()) {
+        .Reply { request_tag, ok, text } => {
+            assert request_tag == HOST_MSG_EDITOR.to_u32()
+            assert ok && text == "editor-opened"
+        }
+        _ => assert false,
+    }
+    assert freemix.plugin_api.PluginHost.revision(state.host.clone()) == revision_before
+    assert state.lifecycle.state is .Ready
+
+    let absent_replies = handle_host_message_with_editor(mut state, editor.view_of(), plugin_editor_absent)
+    assert absent_replies.len() == 1
+    match reply_signal(absent_replies[0].clone()) {
+        .Reply { ok, text, .. } => assert !ok && text == "no editor",
+        _ => assert false,
+    }
+
+    assert parse_plugin_command_line("editor dev.mixer")? == HostPluginCommandLine.Editor { plugin: "dev.mixer".clone() }
+    let bad_missing = try {
+        let _ = parse_plugin_command_line("editor")?
+        false
+    } catch {
+        HostProtocolError.BadCommand { detail } => detail == "editor needs one plugin id",
+        _ => false,
+    }
+    assert bad_missing
+    let bad_extra = try {
+        let _ = parse_plugin_command_line("editor dev.mixer extra")?
+        false
+    } catch {
+        HostProtocolError.BadCommand { detail } => detail == "editor needs one plugin id",
+        _ => false,
+    }
+    assert bad_extra
+
+    let stream = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(10, encode_host_plugin_line("discover dev.mixer 1 3 3")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(11, encode_host_plugin_line("validate dev.mixer")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(12, encode_host_plugin_line("load dev.mixer")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(13, encode_host_plugin_line("start dev.mixer")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(14, encode_host_plugin_line("editor dev.mixer")), limits)?.view_of())
+    let batch = handle_host_message(mut state, std.bytes.Bytes.into_vec(move stream).view_of())
+    assert batch.len() == 5
+    let texts: Vec<str> = Vec.new()
+    for reply in batch {
+        match reply_signal(reply.clone()) {
+            .Reply { request_tag, ok, text } => {
+                assert request_tag == HOST_MSG_PLUGIN_LINE.to_u32() && ok
+                texts.push(text.clone())
+            }
+            _ => assert false,
+        }
+    }
+    assert texts[0] == "ok discovered" && texts[1] == "ok validated" && texts[2] == "ok loaded" && texts[3] == "ok started"
+    assert texts[4] == "ok editor-requested"
+    let record = freemix.plugin_api.PluginHost.require_plugin(state.host.clone(), pid("dev.mixer"))?
+    assert freemix.plugin_api.PluginRecord.state(record) is .Started
+    let revision_after = freemix.plugin_api.PluginHost.revision(state.host.clone())
+
+    let stop = encode_frame(IpcMessage.new(15, encode_host_plugin_line("stop dev.mixer")), limits)?
+    let stop_replies = handle_host_message(mut state, stop.view_of())
+    match reply_signal(stop_replies[0].clone()) {
+        .Reply { text, .. } => assert text == "ok stopped",
+        _ => assert false,
+    }
+    let refused = encode_frame(IpcMessage.new(16, encode_host_plugin_line("editor dev.mixer")), limits)?
+    let refused_replies = handle_host_message(mut state, refused.view_of())
+    match reply_signal(refused_replies[0].clone()) {
+        .Reply { ok, text, .. } => {
+            assert ok
+            assert text == "rejected conflict invalid plugin lifecycle transition from stopped"
+        }
+        _ => assert false,
+    }
+    let unknown = encode_frame(IpcMessage.new(17, encode_host_plugin_line("editor dev.ghost")), limits)?
+    let unknown_replies = handle_host_message(mut state, unknown.view_of())
+    match reply_signal(unknown_replies[0].clone()) {
+        .Reply { ok, text, .. } => {
+            assert ok
+            assert text == "rejected not-found plugin was not discovered"
+        }
+        _ => assert false,
+    }
+    assert freemix.plugin_api.PluginHost.revision(state.host.clone()) == revision_after + 1
+    assert freemix.plugin_api.PluginHost.require_plugin(state.host.clone(), pid("dev.mixer"))?.state() is .Stopped
 }
 
 // ---------------------------------------------------------------------------
