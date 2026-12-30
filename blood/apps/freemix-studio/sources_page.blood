@@ -181,6 +181,14 @@ priv fn sources_mode(text: str) -> Option<(u32, u32, u32, u32)> {
     .Some((w.to_u32(), h.to_u32(), num.to_u32(), den.to_u32()))
 }
 
+/// The second detail of a display or window: nothing, or the part to show.
+priv fn sources_part(text: str) -> Result<Option<freemix.protocol.AdmissionCrop>, freemix.ui.GuideText> {
+    if text.trim().is_empty() { return .Ok(.None) }
+    let crop = freemix.protocol.admission_crop(text.trim())
+    if crop.is_none() { return .Err(freemix.ui.guide_text("Enter the part as 1280x720+100+50: its size, then where it begins from the left and from the top.", "Indica la parte como 1280x720+100+50: su tamaño y luego dónde empieza desde la izquierda y desde arriba.")) }
+    .Ok(crop)
+}
+
 priv fn sources_form(s: SourcesPageState) -> Result<freemix.protocol.AdmissionSource, freemix.ui.GuideText> {
     let target = s.target.trim().clone()
     let rate = freemix.ui.guide_text("Enter frames per second from 1 to 240.", "Indica fotogramas por segundo, de 1 a 240.")
@@ -215,11 +223,11 @@ priv fn sources_form(s: SourcesPageState) -> Result<freemix.protocol.AdmissionSo
         "screen" => {
             let .Some(screen) = sources_number(target, 1, 64) else { return .Err(freemix.ui.guide_text("Enter the number of a display, from 1.", "Indica el número de una pantalla, desde 1.")) }
             let .Some(fps) = sources_number(s.extra, 1, 240) else { return .Err(rate) }
-            .Screen { screen: screen.to_u32(), window: "", fps: fps.to_u32(), cursor: s.options & 1 != 0, audio: s.options & 2 != 0 }
+            .Screen { screen: screen.to_u32(), window: "", fps: fps.to_u32(), cursor: s.options & 1 != 0, audio: s.options & 2 != 0, crop: sources_part(s.second)? }
         }
         "window" => {
             let .Some(fps) = sources_number(s.extra, 1, 240) else { return .Err(rate) }
-            .Screen { screen: 0, window: target, fps: fps.to_u32(), cursor: s.options & 1 != 0, audio: s.options & 2 != 0 }
+            .Screen { screen: 0, window: target, fps: fps.to_u32(), cursor: s.options & 1 != 0, audio: s.options & 2 != 0, crop: sources_part(s.second)? }
         }
         _ => .Files { path: target }
     })
@@ -347,7 +355,7 @@ priv fn sources_detail(s: SourcesPageState, data: SourcesPageData) -> (str, free
             text
         }
         .Some(.Sound { key }) => key.clone()
-        .Some(.Screen { screen, window, fps, .. }) => if window.is_empty() { "${screen}  @${fps}" } else { "${window}  @${fps}" }
+        .Some(.Screen { screen, window, fps, crop, .. }) => "${if window.is_empty() { "${screen}" } else { window.clone() }}  @${fps}${if crop is .Some(c) { "  ${c.text()}" } else { "" }}"
         .Some(.Files { path }) => path.clone()
     }
     if !row.reason.is_empty() { return (what, sources_said(row.reason)) }
@@ -390,14 +398,14 @@ priv fn sources_extra_help(kind: str) -> freemix.ui.GuideText {
     match kind {
         "network" => freemix.ui.guide_text("Detail: the name of an admitted login, or empty. Second detail: retries, or empty.", "Detalle: el nombre de una credencial admitida, o vacío. Segundo detalle: reintentos, o vacío."),
         "camera" => freemix.ui.guide_text("Detail: size and rate, such as 1920x1080@30, or with a format, such as 1920x1080@30 mjpeg. Second detail: a microphone's key, or empty.", "Detalle: tamaño y tasa, como 1920x1080@30, o con un formato, como 1920x1080@30 mjpeg. Segundo detalle: la clave de un micrófono, o vacío."),
-        "screen" | "window" => freemix.ui.guide_text("Detail: frames per second.", "Detalle: fotogramas por segundo."),
+        "screen" | "window" => freemix.ui.guide_text("Detail: frames per second. Second detail: the part to show, such as 1280x720+100+50 (size, then its place from the left and the top), or empty for all of it.", "Detalle: fotogramas por segundo. Segundo detalle: la parte que se muestra, como 1280x720+100+50 (tamaño y luego su lugar desde la izquierda y desde arriba), o vacío para mostrarlo todo."),
         _ => sources_none(),
     }
 }
 
 /// Whether the kind uses the detail, the second detail and the switches.
 priv fn sources_uses(kind: str) -> (bool, bool, bool) {
-    match kind { "network" => (true, true, true), "camera" => (true, true, true), "screen" | "window" => (true, false, true), _ => (false, false, false) }
+    match kind { "network" => (true, true, true), "camera" => (true, true, true), "screen" | "window" => (true, true, true), _ => (false, false, false) }
 }
 
 priv fn sources_choices(kind: str) -> Vec<(u64, freemix.ui.GuideText)> {
@@ -436,7 +444,7 @@ priv fn sources_page_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "sources.name", .Open, "Name of the source", "Nombre de la fuente", "Shown to operators instead of the address or path.", "Los operadores lo ven en lugar de la dirección o la ruta.")
     guide_field(mut o, "sources.target", .Open, "The source itself", "La fuente misma", "An address, device key, number, title or path. Never a password.", "Una dirección, clave, número, título o ruta. Nunca una contraseña.")
     guide_field(mut o, "sources.detail", .Open, "Detail of the source", "Detalle de la fuente", "A login's name, a camera's format or a display's frames per second.", "El nombre de una credencial, el formato de una cámara o los fotogramas por segundo de una pantalla.")
-    guide_field(mut o, "sources.second", .Open, "Second detail of the source", "Segundo detalle de la fuente", "Retries of a stream, or a camera's microphone.", "Reintentos de una señal, o el micrófono de una cámara.")
+    guide_field(mut o, "sources.second", .Open, "Second detail of the source", "Segundo detalle de la fuente", "Retries of a stream, a camera's microphone, or the part of a display or window to show.", "Reintentos de una señal, el micrófono de una cámara o la parte de una pantalla o ventana que se muestra.")
     guide_field(mut o, "sources.options", .Open, "Options of the source", "Opciones de la fuente", "Who calls whom, whether a camera's pictures are interlaced, or whether a display brings its pointer and sound.", "Quién llama a quién, si las imágenes de una cámara son entrelazadas, o si una pantalla trae su puntero y su sonido.")
 }
 

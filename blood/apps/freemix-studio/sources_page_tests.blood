@@ -261,9 +261,12 @@ test "admitted sources: every kind makes the source that the command line makes,
     assert amt_form("sound", "mic-2", "", "", 0) == .Ok(.Sound { key: "mic-2" })
     assert amt_form("screen", "2", "30", "", 3) == .Ok(.Screen { screen: 2, window: "", fps: 30, cursor: true, audio: true })
     assert amt_form("window", "Slides", "25", "", 1) == .Ok(.Screen { screen: 0, window: "Slides", fps: 25, cursor: true, audio: false })
+    assert amt_form("window", "Slides", "25", " 640x360+10+20 ", 0) == .Ok(.Screen { screen: 0, window: "Slides", fps: 25, cursor: false, audio: false,
+        crop: .Some(freemix.protocol.AdmissionCrop { width: 640, height: 360, x: 10, y: 20 }) })
+    assert amt_form("screen", "2", "30", "640x360+0+0", 0) is .Ok(.Screen { screen: 2, crop: .Some(_), .. })
     assert amt_form("files", "/media/today", "", "", 0) == .Ok(.Files { path: "/media/today" })
     for (kind, target, extra, second, need) in [("camera", "cam-1", "1080p", "", "1920x1080@30"), ("camera", "cam-1", "0x1@30", "", "1920x1080@30"), ("camera", "cam-1", "1920x1080@30 jpeg", "", "yuyv422"), ("camera", "cam-1", "1920x1080@30 mjpeg tff", "", "1920x1080@30"), ("screen", "main", "30", "", "number of a display"),
-        ("window", "Slides", "0", "", "1 to 240"), ("network", "srt://a:1", "", "many", "0 to 10000")] {
+        ("window", "Slides", "0", "", "1 to 240"), ("window", "Slides", "30", "640x360", "1280x720+100+50"), ("screen", "1", "30", "half", "1280x720+100+50"), ("network", "srt://a:1", "", "many", "0 to 10000")] {
         assert amt_form(kind, target, extra, second, 0) is .Err(why) && why.en.contains(need) && why.es != why.en
     }
     // An address with a login in it is refused before it leaves, and not repeated.

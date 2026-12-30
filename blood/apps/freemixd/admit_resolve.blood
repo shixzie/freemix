@@ -65,9 +65,13 @@ priv fn admission_kind(source: freemix.protocol.AdmissionSource) -> Option<freem
             .Some(.Device { stable_key: key.clone(), capture })
         }
         .Sound { key } => .Some(.SystemAudio { config: freemix.model.SystemAudioConfig { device: key.clone() } })
-        .Screen { screen, window, fps, cursor, audio } => .Some(.ScreenCapture { config: freemix.model.ScreenCaptureConfig {
-            screen: screen.to_u64(), window: window.clone(), fps, cursor, audio,
-        } })
+        .Screen { screen, window, fps, cursor, audio, crop } => {
+            let part: Option<freemix.model.RectMask> = .None
+            if crop is .Some(c) { part = .Some(freemix.model.RectMask { x: c.x, y: c.y, width: c.width, height: c.height }) }
+            .Some(.ScreenCapture { config: freemix.model.ScreenCaptureConfig {
+                screen: screen.to_u64(), window: window.clone(), crop: part, fps, cursor, audio,
+            } })
+        }
         .Login { .. } | .Files { .. } => .None
     }
 }

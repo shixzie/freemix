@@ -6178,6 +6178,13 @@ implementation). Each part adds its sentence here when it lands.
   made. An input made from it saves both: `camera_format` in the project's
   capture settings, absent when nothing was chosen, and `scan`. An admission
   or a project without them asks the camera for what it always asked.
+- An admitted display or window may carry `crop`, left out when all of it is
+  shown: `width` and `height` from 2, `x` and `y` from its top left corner, all
+  in its own pixels and at most 65535. An input made from it saves the crop in
+  the project's screen settings. What lies outside the display or window is cut
+  off. One admission with a crop and one without are two sources, so the same
+  display can be admitted several times. The number is 2.202 since `crop`: a
+  daemon that does not know it would admit, and show, the whole display.
 
 - A live input whose source is on a capture node carries `link` in its
   `lifecycle`: `{ delay_ms, round_trip_ms }`, whole milliseconds, rounded up, at
