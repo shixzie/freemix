@@ -37,8 +37,9 @@ do that yourself.
 
 Fedora's own `ffmpeg-free` lacks H.264 encoding with x264, which every recording and
 stream needs. Install `ffmpeg` from RPM Fusion (`dnf swap ffmpeg-free ffmpeg
---allowerasing`). Ubuntu's Chromium is a snap, which FreeMix cannot use for web pages;
-install the `.deb` file of Google Chrome from google.com/chrome. The snap can stay.
+--allowerasing`). Ubuntu's Chromium is a snap, which FreeMix cannot use for web pages, not
+even when `--browser-engine` names it; install the `.deb` file of Google Chrome from
+google.com/chrome. FreeMix finds it by itself, and the snap can stay.
 
 Visual effects need `libegl1` (Fedora: `mesa-libEGL`), and FFGL plug-ins also `libglew2.2`
 (Fedora: `libGLEW`); the package recommends both, so `apt` and `dnf` install them with it.

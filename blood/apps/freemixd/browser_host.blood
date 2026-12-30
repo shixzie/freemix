@@ -507,7 +507,9 @@ priv fn browser_feed_status(s: freemix.browser.BrowserIsolateStatus, delay_fault
     else if s.sound_lost { fault = .Some("page_sound_lost") }
     FeedStatus {
         input: s.input, kind: "browser", state, fault, generation: s.generation, dropped: s.dropped,
-        offline: if s.state is .Restarting | .Quarantined | .Refused { .Some(.NetworkUnavailable) } else { .None },
+        // Without a browser on the server no network helps.
+        offline: if !(s.state is .Restarting | .Quarantined | .Refused) { .None }
+            else if s.fault is .Some(.Snap) | .Some(.NoEngine) { .Some(.ToolUnavailable) } else { .Some(.NetworkUnavailable) },
         underruns: s.underruns, reconnects: s.starts.saturating_sub(1),
     }
 }
