@@ -35,6 +35,8 @@ priv struct Player {
     expect_ns: i64 = 0
     /// Camera and time of the picture last read, or last tried.
     seen: Option<(u64, i64)> = .None
+    /// It came too late, and is asked for again from then on.
+    again_ns: Option<u64> = .None
 }
 
 priv fn cued(c: freemix.replay.ReplayChannel) -> Option<(freemix.replay.EventId, freemix.replay.TimelineRange)> {

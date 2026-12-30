@@ -155,6 +155,8 @@ priv struct DiskDesk {
     landed: Option<DiskDone> = .None
     /// What went wrong with a finished job here, for `take_trouble`.
     trouble: Vec<ReplayIoError> = []
+    /// The program's own words for those that have others, for `take_details`.
+    details: Vec<str> = []
     /// Files that are being removed.
     sweeps: Vec<u64> = []
     /// Exports that were asked for, and the save that has to keep them first.
@@ -300,8 +302,9 @@ priv fn note_failing(mut s: ReplayStore, folder: u64, e: ReplayIoError) {
     s.roots[folder].failing = true
     let camera = freemix.replay.CameraId { value: s.roots[folder].camera }
     s.disk.trouble.push(.State {
-        detail: "input ${camera.input()}: its replay disk does not save (${e}), so its media may not survive a power cut; the other inputs are not affected"
+        detail: "input ${camera.input()}: its replay disk does not save (${e.words()}), so its media may not survive a power cut; the other inputs are not affected"
     })
+    s.disk.details.push("${e}")
 }
 
 /// What failed on a camera's own disk. The store tells of it by itself, once for all its jobs.
@@ -476,6 +479,9 @@ priv fn seal_done(mut s: ReplayStore, d: DiskDone) -> bool {
 
 /// Faults of the store's own that `job_done` met. Each is given once, to be told.
 pub fn ReplayStore.take_trouble(mut s: ReplayStore) -> Vec<ReplayIoError> { std.mem.take(mut s.disk.trouble) }
+
+/// Which file it was, and what the system said, of what `take_trouble` gives in plain words.
+pub fn ReplayStore.take_details(mut s: ReplayStore) -> Vec<str> { std.mem.take(mut s.disk.details) }
 
 /// The number of the newest save that somebody asked for. `save_state` tells what became of it.
 pub fn ReplayStore.save_number(s: ReplayStore) -> u64 { s.disk.wanted }

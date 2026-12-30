@@ -107,7 +107,9 @@ def hang(daemon):
     daemon.until("the thawed disk is recorded again", lambda rows: not stopped(rows), 5)
     grows(daemon, CAMERAS, 5)
     told = [x for x in daemon.lines() if f"input {HUNG} " in x]
-    assert len(told) == 2 and "does not answer" in told[0] and "recorded for replay again" in told[1], told
+    # First the pictures wait in the queue, and nothing is said to be lost before it is.
+    assert len(told) == 3 and "waits for its replay disk" in told[0] and "Nothing is lost yet" in told[0], told
+    assert "is not recorded for replay: its replay disk does not answer" in told[1] and "recorded for replay again" in told[2], told
     say(f"a disk frozen for {thawed - began:.1f} s was named within {took:.1f} s, the seven others went on, their event was saved in {waited:.1f} s, and input {HUNG} is recorded again")
     return event
 
@@ -150,7 +152,15 @@ def fill(daemon):
 
 def stop_frozen(daemon):
     freeze(True)
+    before = len(daemon.lines())
     daemon.until("the frozen disk is named again", lambda rows: stopped(rows) == {HUNG: "disk_hangs"}, 5)
+    # The log follows the status by up to a second. A second hang has to be told as the first was.
+    end = time.monotonic() + 5
+    told = []
+    while not told and time.monotonic() < end:
+        time.sleep(0.1)
+        told = [x for x in daemon.lines()[before:] if f"input {HUNG} is not recorded for replay: its replay disk does not answer" in x]
+    assert len(told) == 1, daemon.lines()[before:]
     daemon.p.send_signal(signal.SIGTERM)
     began, closed = time.monotonic(), None
     while True:
