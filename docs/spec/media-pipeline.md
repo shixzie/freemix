@@ -300,8 +300,22 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   come later are shown in step, after a gap in the sound: less than a second, or one to two
   if an RTMP publisher had sent no key frame until then, because its decoder starts again.
   After such a wait pictures that stay more than two and a half seconds late are not shown. An RTMP publisher that announces no
-  pictures is heard after two seconds, without a fault; `--rtmp-record` keeps no file of
-  it, because a file begins with a key frame. A publisher that sends a picture
+  pictures is heard after two seconds, without a fault. `--rtmp-record` stores its sound in
+  a file of its own, from the first packet on; so it does when announced pictures have not
+  come for twelve seconds, or have stopped for that long. The next key frame begins a new
+  file, with both; so does the first key frame after more than two seconds without a picture.
+  Sound that waited two seconds or more between two files, because the pictures stopped and
+  came back, is stored in a file of its own first; less than that is in no file. Nor is the
+  sound before the first key frame of each connection, up to 12 s: a file begins with a picture.
+  Up to 12 s of sound that waits for the pictures are also in no file if in that time the sound
+  itself breaks off for more than two seconds, the encoder changes its sound settings, or the
+  recorder's queue overflows. All of it is counted in `publishers.recordings[].sound_left_out_ms`,
+  but for less than two seconds before a first key frame, and from two seconds on `note` says it.
+  Each input gets at most 99 files in one launch, and files of sound alone count among them:
+  after that nothing more of it is recorded, and its status says `storage`, as for a full disk. A file of sound alone plays anywhere, but replay and the recording
+  session go by pictures and cannot use it: the media status counts such files in
+  `publishers.recordings[].sound_only` and says so in `note`. A connection that left no file
+  says why in `reason`: `keyframe` or `no_media`. A publisher that sends a picture
   less often than every five seconds loses sound each time. An SRT sender may be heard only
   after about eight seconds if the daemon joins long before its next key frame, because
   FFmpeg looks at the stream first (8.0 s in one measurement). An SRT caller input that has

@@ -157,3 +157,54 @@ test "direct ingest: the gate refuses other codecs, broken clocks and fragments 
     let b = DirectGate {}
     assert (try direct_pass(mut b, mp3, 4096)) is .Err(.Codec)
 }
+
+priv fn direct_tone() -> DirectFormat {
+    DirectFormat { width: 0, height: 0, avcc: [], sound: .Some(DirectSound { rate: 48_000, channels: 2, config: [0x11, 0x90] }) }
+}
+
+test "direct ingest: sound alone is packed in pieces of two seconds, and only a gate made for it lets it pass" {
+    let (m, file) = DirectMuxer.start(direct_tone())?
+    assert (try m.video(5000, 0, true, [1])) is .Err(.Codec)
+    // 300 units are 6.4 s, from a clock that rounds to the millisecond.
+    for i in 0..300u64 {
+        m.audio(5000 + i * 1024 / 48, [(i % 64).to_u8(), 1])?
+        file.push_bytes(m.piece())
+    }
+    file.push_bytes(m.finish())
+    assert m.skipped == 0 && m.held_bytes == 0
+    let scan = scan_fmp4(file)
+    assert scan.error is .None && scan.tracks.len() == 1 && scan.tracks[0].handler == "soun" && scan.fragments.len() == 4
+    let (due, units) = (0u64, 0u64)
+    for f in scan.fragments {
+        assert f.tracks.len() == 1 && f.tracks[0].base_decode_time == due
+        for d in f.tracks[0].sample_durations { assert d == 1024; due += 1024; units += 1 }
+    }
+    assert units == 300 && scan.fragments[0].tracks[0].sample_count == 94
+    for piece in [1u64, 13, 100_000] {
+        let g = DirectGate { alone: true }
+        assert direct_pass(mut g, file, piece)? == file
+        assert g.complete() && g.fragments == 4 && g.pictures == 0 && g.gaps == 0 && g.length_ns == 6_400_000_000
+        assert g.codecs == .Some(DirectCodecs { sound: true })
+    }
+    let strict = DirectGate {}
+    assert (try direct_pass(mut strict, file, 4096)) is .Err(.Codec)
+    let silent = direct_tone()
+    silent.sound = .None
+    assert (try silent.check()) is .Err(.Codec)
+}
+
+test "direct ingest: when pictures stop, the file ends whole with the sound that came until then" {
+    let (m, file) = DirectMuxer.start(direct_format(true))?
+    let _ = m.video(0, 0, true, [0, 0, 0, 1, 5])?
+    let ended: Option<DirectBreak> = .None
+    let units = 0u64
+    while ended is .None && units < 2_000 {
+        if (try m.audio(units * 1024 / 48, [1])) is .Err(why) { ended = .Some(why) } else { units += 1 }
+    }
+    // 14 s: the longest piece that the gate takes.
+    assert ended == .Some(.TooLarge) && units == 656
+    file.push_bytes(m.finish())
+    let g = DirectGate {}
+    assert direct_pass(mut g, file, 65_536)? == file && g.complete() && g.fragments == 1
+    assert scan_fmp4(file).fragments[0].tracks[1].sample_count.to_u64() == units
+}

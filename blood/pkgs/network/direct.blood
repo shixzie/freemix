@@ -6,6 +6,16 @@ namespace freemix.network
 
 /// How long to look for sound before recording a stream without it.
 pub const RTMP_DIRECT_SOUND_WAIT_MS: u64 = 2_000
+/// How long sound waits for pictures that nobody announced. Then it gets a file of its own.
+priv const RTMP_DIRECT_ALONE_MS: u64 = 2_000
+/// The same for pictures that were announced. A stream whose pictures can be copied has a key frame at least this often, so its
+/// sound never goes alone.
+priv const RTMP_DIRECT_BLIND_MS: u64 = 12_000
+/// A longer hole in the sound that waits begins the wait again.
+priv const RTMP_DIRECT_HOLE_MS: u64 = 2_000
+/// Bounds of the sound that waits: more than 12 s of the shortest packets, and of loud ones.
+priv const RTMP_DIRECT_HELD: u64 = 1_024
+priv const RTMP_DIRECT_HELD_BYTES: u64 = 2 * 1024 * 1024
 priv const RTMP_DIRECT_WRAP: u64 = 4_294_967_296
 priv const RTMP_DIRECT_MAX_SPS: u64 = 1024
 
@@ -17,6 +27,7 @@ pub struct RtmpDirectSound {
     pub config: Vec<u8>
 }
 
+/// Without a size and an `avcc` it is sound alone.
 @derive(Eq, Show)
 pub struct RtmpDirectFormat {
     pub width: u64
@@ -28,8 +39,9 @@ pub struct RtmpDirectFormat {
 
 @derive(Eq, Show)
 pub enum RtmpDirectMedia {
-    /// Always followed by a key frame. A second one means the packets no
-    /// longer fit the earlier description and need a new file.
+    /// Always followed by a key frame, or by sound if that is alone. A second
+    /// one means the packets no longer fit the earlier description and need a
+    /// new file.
     Format { format: RtmpDirectFormat }
     Video { dts_ms: u64, composition_ms: i64, sync: bool, data: Vec<u8> }
     Audio { dts_ms: u64, data: Vec<u8> }
@@ -132,7 +144,7 @@ pub fn rtmp_avc_size(sps: [u8]) -> RtmpPictureSize fails { RtmpMediaError } {
     RtmpPictureSize { width, height }
 }
 
-/// One publishing session. It holds only the two decoder configurations.
+/// One publishing session. It holds the two decoder configurations, and sound until it is known whether pictures come.
 pub struct RtmpDirect {
     clock: Option<u64> = .None
     first: Option<u64> = .None
@@ -140,12 +152,86 @@ pub struct RtmpDirect {
     size: RtmpPictureSize = RtmpPictureSize { width: 0, height: 0 }
     sound: Option<RtmpAacConfig> = .None
     running: bool = false
-    /// Packets that came before a usable key frame.
+    /// Sound goes without pictures, until the next key frame.
+    alone: bool = false
+    /// This session has begun a file.
+    filed: bool = false
+    /// The sound that waits, and since when.
+    held: Vec<(u64, Vec<u8>)> = []
+    held_bytes: u64 = 0
+    since: u64 = 0
+    /// Whether pictures came at all.
+    pub pictured: bool = false
+    /// Packets that came before a usable key frame and are in no file.
     pub skipped: u64 = 0
+    /// Sound that waited for pictures and then was given up, in milliseconds. What still waits is not in it, nor are less than
+    /// two seconds before the first key frame.
+    pub left_ms: u64 = 0
 }
 
-/// Describes the stream again at the next key frame, for a new file.
-pub fn RtmpDirect.restart(mut d: RtmpDirect) { d.running = false }
+/// Describes the stream again at the next key frame, for a new file. Sound that is alone goes on at once.
+pub fn RtmpDirect.restart(mut d: RtmpDirect) {
+    d.running = false
+    rtmp_direct_forget(mut d)
+}
+
+/// After `restart`: what a file refused because its time does not follow. A key frame begins the next file, as if it came now.
+pub fn RtmpDirect.again(mut d: RtmpDirect, refused: RtmpDirectMedia) -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
+    let .Video { dts_ms, composition_ms, sync, data } = refused else { return [] }
+    if !sync { return [] }
+    rtmp_direct_picture(mut d, dts_ms, composition_ms, data)?
+}
+
+priv fn rtmp_direct_forget(mut d: RtmpDirect) {
+    if d.sound is .Some(c) {
+        let rate = rtmp_direct_rate(c.sample_rate_index)
+        if rate > 0 { d.left_ms += d.held.len() * 1024 * 1000 / rate }
+    }
+    d.drop_held()
+}
+
+priv fn RtmpDirect.drop_held(mut d: RtmpDirect) {
+    d.held = []
+    d.held_bytes = 0
+}
+
+/// Puts one packet behind the sound that waits. The recorder gives back the one that no longer fitted into a file.
+pub fn RtmpDirect.hold(mut d: RtmpDirect, dts_ms: u64, data: [u8]) {
+    if d.held.is_empty() { d.since = dts_ms }
+    // Until a file takes it.
+    d.skipped += 1
+    d.held_bytes += data.len()
+    d.held.push((dts_ms, data.to_vec()))
+}
+
+/// Keeps one packet of sound until it is known whether pictures come, or gives it with all before it as a file of sound alone.
+priv fn rtmp_direct_wait(mut d: RtmpDirect, now: u64, data: [u8]) -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
+    let n = d.held.len()
+    if n > 0 {
+        let last = d.held[n - 1].0
+        if now + RTMP_DIRECT_HOLE_MS < last || now > last + RTMP_DIRECT_HOLE_MS { rtmp_direct_forget(mut d) }
+    }
+    if d.held.len() >= RTMP_DIRECT_HELD || d.held_bytes + data.len() > RTMP_DIRECT_HELD_BYTES { rtmp_direct_forget(mut d) }
+    d.hold(now, data)
+    let patience = if d.picture is .Some(_) { RTMP_DIRECT_BLIND_MS } else { RTMP_DIRECT_ALONE_MS }
+    if !d.alone && now < d.since + patience { return [] }
+    d.rest()
+}
+
+/// The sound that still waits, as the start of a file of its own. For the end of a session too, so that a short one is not lost.
+pub fn RtmpDirect.rest(mut d: RtmpDirect) -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
+    let .Some(config) = d.sound else { return [] }
+    if d.running || d.held.is_empty() { return [] }
+    let sound = rtmp_direct_sound(config)?
+    let out: Vec<RtmpDirectMedia> = [.Format { format: RtmpDirectFormat { width: 0, height: 0, avcc: [], sound: .Some(sound) } }]
+    d.skipped = d.skipped.saturating_sub(d.held.len())
+    for (dts_ms, data) in std.mem.take(mut d.held) { out.push(.Audio { dts_ms, data: data.clone() }) }
+    d.held_bytes = 0
+    d.running = true
+    d.alone = true
+    d.filed = true
+    out
+}
 
 /// RTMP stamps wrap after 49 days. The nearest value to the last one is meant.
 priv fn rtmp_direct_time(mut d: RtmpDirect, stamp: u32) -> u64 {
@@ -199,6 +285,28 @@ priv fn rtmp_direct_format(d: RtmpDirect, config: RtmpAvcConfig) -> RtmpDirectFo
     out
 }
 
+priv fn rtmp_direct_audio(mut d: RtmpDirect, now: u64, packet: RtmpAudioPacket) -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
+    match packet {
+        .SequenceHeader { config } => {
+            if d.sound == .Some(config) { return [] }
+            let _ = rtmp_direct_sound(config)?
+            // What waits was coded another way.
+            rtmp_direct_forget(mut d)
+            d.sound = .Some(config)
+            d.running = false
+            []
+        }
+        .Raw { data } => {
+            if d.sound is .None {
+                d.skipped += 1
+                return []
+            }
+            if !d.running { return rtmp_direct_wait(mut d, now, data)? }
+            [.Audio { dts_ms: now, data: data.clone() }]
+        }
+    }
+}
+
 /// Packets of one session event, in order. An error means that this stream
 /// cannot be copied; the session itself can go on.
 pub fn RtmpDirect.accept(mut d: RtmpDirect, event: RtmpIngestEvent) -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
@@ -213,7 +321,8 @@ pub fn RtmpDirect.accept(mut d: RtmpDirect, event: RtmpIngestEvent) -> Vec<RtmpD
                     if profile != 66 && profile != 77 && profile != 100 { fail RtmpDirectError.Picture }
                     d.size = rtmp_avc_size(config.sps[0]) catch { _ => fail RtmpDirectError.Picture }
                     d.picture = .Some(config.clone())
-                    d.running = false
+                    // Sound that is alone goes on until there is a picture to show.
+                    if !d.alone { d.running = false }
                     []
                 }
                 .Nalus { composition_ms, data, .. } => rtmp_direct_picture(mut d, now, composition_ms, data)?,
@@ -222,26 +331,13 @@ pub fn RtmpDirect.accept(mut d: RtmpDirect, event: RtmpIngestEvent) -> Vec<RtmpD
         }
         .Audio { timestamp, packet } => {
             let now = rtmp_direct_time(mut d, timestamp)
-            match packet {
-                .SequenceHeader { config } => {
-                    if d.sound == .Some(config) { return [] }
-                    let _ = rtmp_direct_sound(config)?
-                    d.sound = .Some(config)
-                    d.running = false
-                    []
-                }
-                .Raw { data } => {
-                    if !d.running || d.sound is .None {
-                        d.skipped += 1
-                        return []
-                    }
-                    [.Audio { dts_ms: now, data: data.clone() }]
-                }
-            }
+            rtmp_direct_audio(mut d, now, packet)?
         }
         .Ended => {
+            let out = d.rest()?
             d.running = false
-            [.Ended]
+            out.push(.Ended)
+            out
         }
         _ => [],
     }
@@ -250,17 +346,28 @@ pub fn RtmpDirect.accept(mut d: RtmpDirect, event: RtmpIngestEvent) -> Vec<RtmpD
 priv fn rtmp_direct_picture(mut d: RtmpDirect, now: u64, composition_ms: i64, data: [u8])
     -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
     let out: Vec<RtmpDirectMedia> = []
+    d.pictured = true
     let .Some(config) = d.picture.clone() else {
         d.skipped += 1
         return out
     }
     let sync = rtmp_direct_idr(data, config)?
-    if !d.running {
+    if !d.running || d.alone {
         let waited = now.saturating_sub(d.first ?? now)
         if !sync || (d.sound is .None && waited < RTMP_DIRECT_SOUND_WAIT_MS) {
             d.skipped += 1
             return out
         }
+        // A file with pictures begins with this one, and sound from before it belongs to no picture. Between two files it gets one
+        // of its own: the pictures stopped and came back, and nothing else would say that it is missing.
+        let n = d.held.len()
+        let long = n > 0 && d.held[n - 1].0 >= d.since + RTMP_DIRECT_ALONE_MS
+        if d.filed && long { out = d.rest()? }
+        // Every connection begins with a little of it. That is no loss, and must not add up to one over many connections.
+        if !d.filed && !long { d.drop_held() }
+        rtmp_direct_forget(mut d)
+        d.alone = false
+        d.filed = true
         out.push(.Format { format: rtmp_direct_format(d, config)? })
         d.running = true
     }

@@ -11,6 +11,8 @@ priv const RTMP_TAPE_ITEMS: u64 = 8_192
 priv const RTMP_TAPE_ROOM: u64 = RTMP_TAPE_ITEMS - 2 * freemix.network.RTMP_DOOR_MAX_GRANTS
 priv const RTMP_TAPE_HEADER_BYTES: u64 = 262_144
 priv const RTMP_TAPE_IDLE_MS: i64 = 20
+/// After a loss: so many packets of sound without a picture, over 12 s, and the sound goes on without waiting for a key frame.
+priv const RTMP_TAPE_BLIND: u64 = 600
 
 @derive(Eq, Show)
 pub enum RtmpTapeItem {
@@ -36,6 +38,22 @@ pub struct RtmpRecordReport {
     pub lost: u64 = 0
     pub backup: bool = false
     pub complete: bool = true
+    /// Files that hold sound and no pictures, with the one being written. Replay cannot use those.
+    @std.Json(omit_empty: true) pub sound_only: Option<u64> = .None
+    /// Sound that came and is in no file, because it waited for pictures in vain, in all connections.
+    @std.Json(omit_empty: true) pub sound_left_out_ms: Option<u64> = .None
+    /// What an operator should know of these files, in words.
+    @std.Json(omit_empty: true) pub note: Option<str> = .None
+}
+
+priv const RTMP_NOTE_SOUND: str = "sound alone: the file is stored and plays, but replay cannot use it, because replay goes by pictures"
+priv const RTMP_NOTE_WAITING: str = "no file yet: it begins with the first key frame, or with the sound if no pictures come"
+
+/// Less of it belongs to every start: sound from before the first key frame.
+priv const RTMP_LEFT_TOLD_MS: u64 = 2_000
+
+priv fn rtmp_left_note(ms: u64) -> str {
+    "${(ms + 500) / 1000} s of sound are in no file: they waited for pictures, and then the sound broke off or changed, the disk was too slow, or the pictures came too soon after"
 }
 
 /// Every call holds one short lock and never waits for a disk.
@@ -67,8 +85,10 @@ priv struct RtmpTapeRow {
     input: u64
     running: bool = false
     revoked: bool = false
-    /// Waiting for room and a key frame. The newest headers are kept.
+    /// Waiting for room and a key frame, or for sound if there are no pictures. The newest headers are kept.
     behind: bool = false
+    /// Packets of sound since the last picture.
+    sounds: u64 = 0
     picture: Option<freemix.network.RtmpIngestEvent> = .None
     sound: Option<freemix.network.RtmpIngestEvent> = .None
     lost: u64 = 0
@@ -126,9 +146,13 @@ priv fn rtmp_reel_push(mut s: RtmpReel, i: u64, move event: freemix.network.Rtmp
         s.rows[i].picture = .Some(event.clone())
     }
     if event is .Audio { packet, .. } && packet is .SequenceHeader { .. } { s.rows[i].sound = .Some(event.clone()) }
+    let sound = event is .Audio { packet, .. } && packet is .Raw { .. }
+    if event is .Video { packet, .. } && packet is .Nalus { .. } { s.rows[i].sounds = 0 }
+    if sound { s.rows[i].sounds += 1 }
     if s.rows[i].behind {
         let key = event is .Video { packet, .. } && packet is .Nalus { keyframe, .. } && keyframe
-        if !key || s.bytes + size > RTMP_TAPE_BYTES / 2 || s.items.len() + 3 > RTMP_TAPE_ROOM {
+        let alone = sound && (s.rows[i].picture is .None || s.rows[i].sounds >= RTMP_TAPE_BLIND)
+        if !(key || alone) || s.bytes + size > RTMP_TAPE_BYTES / 2 || s.items.len() + 3 > RTMP_TAPE_ROOM {
             s.rows[i].lost += 1
             return
         }
@@ -181,6 +205,7 @@ pub layer RtmpTape.Live(inputs: Vec<u64>): RtmpTape {
                 }
                 s.rows[i].running = true
                 s.rows[i].behind = false
+                s.rows[i].sounds = 0
                 s.rows[i].picture = .None
                 s.rows[i].sound = .None
                 rtmp_reel_add(mut s, input, .Begin)
@@ -241,6 +266,8 @@ priv struct RtmpRecordRow {
     push: Option<DirectPush> = .None
     /// Files begun, across connections, so names keep counting.
     take: u64 = 0
+    /// The same when this connection came.
+    came: u64 = 0
     report: RtmpRecordReport
     sync: DirectSync = DirectSync {}
 }
@@ -254,6 +281,7 @@ priv fn rtmp_record_settle(mut row: RtmpRecordRow, mut d: DirectPush) needs { st
         write_sync(mut row.sync, true, 0)
     }
     row.report.files += s.outputs.len()
+    if s.outputs.len() > 0 && s.codecs is .Some(c) && c.sound_alone() { row.report.sound_only = .Some((row.report.sound_only ?? 0) + s.outputs.len()) }
     row.report.pictures += s.pictures
     row.report.bytes += s.bytes
     if s.backup { row.report.backup = true }
@@ -277,6 +305,11 @@ priv fn rtmp_record_event(mut row: RtmpRecordRow, mut d: DirectPush, event: free
             return
         }
     }
+    rtmp_record_media(mut row, mut d, items)
+}
+
+priv fn rtmp_record_media(mut row: RtmpRecordRow, mut d: DirectPush, items: Vec<freemix.network.RtmpDirectMedia>)
+    needs { std.sys.Fs, freemix.live_sink.Volume } {
     for item in items {
         // Closes the previous file itself, so its result is counted here.
         if item is .Format { .. } && d.file is .Some(_) {
@@ -293,6 +326,12 @@ priv fn rtmp_record_event(mut row: RtmpRecordRow, mut d: DirectPush, event: free
                 return
             }
             d.packets.restart()
+            // It was only too much for that file: the next one begins with it. A packet too large for any is dropped.
+            if end is .Media { why } && why is .TooLarge && item is .Audio { dts_ms, data } && data.len() <= freemix.record.DIRECT_MAX_SOUND {
+                d.packets.hold(dts_ms, data)
+            }
+            // The key frame after an outage begins the next file itself. The first picture of a file follows no other, so this ends.
+            if push_late(end) && (try d.packets.again(item)) is .Ok(more) { rtmp_record_media(mut row, mut d, more) }
         }
     }
 }
@@ -305,6 +344,7 @@ priv fn rtmp_record_item(mut row: RtmpRecordRow, item: RtmpTapeItem) needs { std
                 let d = move fresh
                 d.take = std.num.max<u64>(row.take, row.plan.used)
                 d.used = row.plan.used
+                row.came = d.take
                 row.push = .Some(move d)
                 row.report.state = "recording"
             }
@@ -329,10 +369,22 @@ priv fn rtmp_record_item(mut row: RtmpRecordRow, item: RtmpTapeItem) needs { std
             d.packets.restart()
         }
         .End { revoked } => {
+            if !d.ended && !revoked {
+                // Sound that still waited for pictures.
+                match (try d.packets.rest()) {
+                    .Ok(rest) => rtmp_record_media(mut row, mut d, rest),
+                    .Err(_) => d.finish(.Media { why: .Codec }),
+                }
+            }
             if !d.ended {
                 d.finish(if revoked { .Revoked } else { .SourceEnded })
                 rtmp_record_settle(mut row, mut d)
+                // No file came of this connection, and nothing else says why.
+                if d.take == row.came {
+                    row.report.reason = .Some(if revoked { "source_revoked" } else if d.packets.pictured { "keyframe" } else { "no_media" })
+                }
             }
+            rtmp_left_out(mut row.report, d.packets.left_ms)
             row.report.state = if revoked { "ended" } else { "waiting" }
             return
         }
@@ -341,18 +393,28 @@ priv fn rtmp_record_item(mut row: RtmpRecordRow, item: RtmpTapeItem) needs { std
     row.push = .Some(move d)
 }
 
-priv fn rtmp_record_reports(rows: Vec<RtmpRecordRow>) -> Vec<RtmpRecordReport> {
-    let out: Vec<RtmpRecordReport> = []
-    for row in rows {
-        let r = row.report.clone()
-        if row.push is .Some(d) && d.file is .Some(f) {
-            let s = f.status()
-            r.pictures += s.pictures
-            r.bytes += s.bytes
-        }
-        out.push(move r)
+priv fn rtmp_left_out(mut r: RtmpRecordReport, ms: u64) { if ms > 0 { r.sound_left_out_ms = .Some((r.sound_left_out_ms ?? 0) + ms) } }
+
+priv fn rtmp_record_reports(rows: Vec<RtmpRecordRow>) -> Vec<RtmpRecordReport> { rows.map { row => rtmp_record_told(row) } }
+
+/// With what is being written now.
+priv fn rtmp_record_told(row: RtmpRecordRow) -> RtmpRecordReport {
+    let r = row.report.clone()
+    if row.push is .Some(d) && d.file is .Some(f) {
+        let s = f.status()
+        r.pictures += s.pictures
+        r.bytes += s.bytes
+        // It is on the disk with its first piece.
+        if s.fragments > 0 && s.codecs is .Some(c) && c.sound_alone() { r.sound_only = .Some((r.sound_only ?? 0) + 1) }
     }
-    out
+    if r.sound_only is .Some(_) { r.note = .Some(RTMP_NOTE_SOUND.clone()) }
+    else if row.push is .Some(d) && d.file is .None && !d.ended { r.note = .Some(RTMP_NOTE_WAITING.clone()) }
+    if row.push is .Some(d) { rtmp_left_out(mut r, d.packets.left_ms) }
+    if r.sound_left_out_ms is .Some(ms) && ms >= RTMP_LEFT_TOLD_MS {
+        let more = rtmp_left_note(ms)
+        r.note = .Some(if r.note is .Some(words) { "${words}; ${more}" } else { more })
+    }
+    move r
 }
 
 /// Hands on when each stored part came, for the file's place in the recording session.

@@ -145,3 +145,59 @@ test "direct ingest: a copier's exit, stop and failure are told apart and whole 
         assert std.sys.Fs.read("/rec/c.mp4")?.len() > 0
     }
 }
+
+priv fn direct_tones(units: u64) -> Vec<u8> fails { freemix.record.DirectBreak } {
+    let sound = freemix.record.DirectSound { rate: 48_000, channels: 2, config: [0x11, 0x90] }
+    let (m, out) = freemix.record.DirectMuxer.start(freemix.record.DirectFormat { width: 0, height: 0, avcc: [], sound: .Some(sound) })?
+    for i in 0..units {
+        m.audio(i * 1024 / 48, [1, 2, 3])?
+        out.push_bytes(m.piece())
+    }
+    out.push_bytes(m.finish())
+    out
+}
+
+test "direct ingest: a file of sound alone is stored like others and never tells the session where it lies" {
+    provide { std.sys.MemFs, DirectSpace(8_000_000_000) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let movie = direct_tones(200)?
+        let strict = DirectFile.new("/rec/strict.mp4", RecordPlan {})?
+        assert !strict.append(movie) && strict.status().end == .Some(.Media { why: .Codec }) && !std.sys.Fs.exists("/rec/strict.mp4")?
+        let f = DirectFile.new("/rec/guest.mp4", RecordPlan {})?
+        f.allow_sound_alone()
+        assert f.append(movie)
+        assert f.take_arrivals(1) is .Some((path, got)) && path == "/rec/guest.mp4" && got.is_empty()
+        f.close(.SourceEnded)
+        let s = f.status()
+        assert s.complete && s.fragments == 3 && s.pictures == 0 && s.bytes == movie.len() && s.outputs == ["/rec/guest.mp4"]
+        assert s.codecs is .Some(c) && c.sound_alone()
+        let saved = std.sys.Fs.read("/rec/guest.mp4")?
+        assert saved[0..movie.len()] == movie[0..]
+        let scan = freemix.record.scan_fmp4(saved)
+        assert scan.error is .None && scan.boxes[scan.boxes.len() - 1].kind == "mfra"
+        // Nothing that goes by pictures finds one in it.
+        assert recorded_movie("/rec/guest.mp4", []) is .Some(found) && found.finished && found.pieces.is_empty()
+    }
+}
+
+test "direct ingest: a crash leaves a file of sound alone that recovery completes" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("sound-alone")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let movie = direct_tones(200)?
+        let spec = SinkSpec {
+            target: .File { path: "${dir}/guest.mp4", container: .Mp4, wav: .None }, recording: .Some(RecordPlan {}), width: 16, height: 16, fps_num: 1, fps_den: 1
+        }
+        let w = start_record(spec, RecordPlan {})?
+        assert consume_record(mut w, movie)
+        unlock_roots(mut w.roots)
+        // The last piece did not reach the disk whole.
+        tear_file("${dir}/guest.mp4", movie.len() - 2, false)?
+        let done = recover_recordings(dir, .None)
+        assert done.recovered == 1 && done.failed == 0 && done.indexed == 1 && done.truncated_bytes > 0
+        let scan = freemix.record.scan_fmp4(std.sys.Fs.read("${dir}/guest.mp4")?)
+        assert scan.error is .None && scan.fragments.len() == 2 && scan.boxes[scan.boxes.len() - 1].kind == "mfra"
+        assert recover_recordings(dir, .None) == (RecordRecovery {})
+    }
+}

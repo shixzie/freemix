@@ -65,6 +65,9 @@ pub fn DirectFile.new(path: str, plan: RecordPlan) -> DirectFile fails { SinkErr
     DirectFile { spec, plan: plan.clone() }
 }
 
+/// Lets this file hold sound alone. Such a file has no arrivals: the session and its replay go by pictures.
+pub fn DirectFile.allow_sound_alone(mut f: DirectFile) { f.gate.alone = true }
+
 pub fn DirectFile.status(f: DirectFile) -> DirectStatus { f.status.clone() }
 
 priv fn direct_open(mut f: DirectFile) needs { std.sys.Fs, Volume } fails { SinkError } {
@@ -99,7 +102,8 @@ priv fn direct_accept(mut f: DirectFile, bytes: [u8]) needs { std.sys.Fs, Volume
         f.status.codecs = f.gate.codecs
         f.status.fragments = f.gate.fragments
         f.status.gaps = f.gate.gaps
-        if f.marks.len() < DIRECT_MARKS && f.gate.length_ns > 0 { f.marks.push(f.gate.length_ns) }
+        let pictured = f.status.codecs is .Some(c) && !c.sound_alone()
+        if pictured && f.marks.len() < DIRECT_MARKS && f.gate.length_ns > 0 { f.marks.push(f.gate.length_ns) }
     }
 }
 

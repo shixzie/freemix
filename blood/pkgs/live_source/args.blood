@@ -98,6 +98,11 @@ priv const MAX_SHIFT_US: i64 = 500_000
 priv fn placed(span: Span, found: Streams, start_us: u64) -> Span {
     let out = span
     out.shift_us = found.shift_us
+    // Sought as if it had no delay, and that is cut off after decoding: the first packet after a seek is not whole either.
+    if found.primed_us > 0 {
+        out.shift_us = found.primed_us
+        out.audio_cut_us = found.primed_us
+    }
     // AVI audio packets can straddle the cut. Trim decoded samples instead
     // of starting at a rounded packet boundary.
     if found.avi { out.audio_cut_us = std.num.min<u64>(LEAD_US, start_us) }
@@ -119,6 +124,10 @@ priv fn placed(span: Span, found: Streams, start_us: u64) -> Span {
     }
     out
 }
+
+/// Sample frames that every AAC coder puts before the sound. MP4 says how many there are and FFmpeg cuts them; a raw `.aac` file
+/// has no place to say it. Coders that add more leave the rest of it in.
+priv const PRIMED: u64 = 1024
 
 /// How far back MPEG streams start decoding to find a key frame.
 priv const LEAD_US: u64 = 5_000_000
@@ -323,7 +332,7 @@ priv fn probe_args(clip: Clip, hardware: bool = false) -> Vec<str> {
     let extra = if hardware { ":stream=profile,codec_tag:stream_disposition=dependent,still_image,multilayer:stream_side_data=side_data_type:format=nb_stream_groups:format_tags=major_brand" } else { "" }
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries,chroma_location:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
+        "-show_entries", "stream=index,codec_name,codec_type,sample_rate,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries,chroma_location:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -338,7 +347,7 @@ priv const PROBE_END: str = "1000000000"
 priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
     if from_us > 0 { pair(mut args, "-read_intervals", "${seconds(from_us)}%${PROBE_END}") }
-    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries,chroma_location:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,size,format_name")
+    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_name,codec_type,sample_rate,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries,chroma_location:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,size,format_name")
     pair(mut args, "-of", "default=nw=1")
     args.push("file:${clip.path}")
     args
@@ -414,6 +423,8 @@ priv struct Streams {
     audio_end_us: Option<i64> = .None
     /// From the container's start to the first picture, if that is where the source starts.
     shift_us: u64 = 0
+    /// What the coder put before the sound of a raw `.aac` file. See `PRIMED`.
+    primed_us: u64 = 0
     /// Pictures may stand for different times.
     uneven: bool = false
     bytes: Option<u64> = .None
@@ -488,6 +499,8 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let began: Option<i64> = .None
     let container = true
     let sound_us: Option<i64> = .None
+    let sound_codec = ""
+    let sound_rate: u64 = 0
     for raw in text.split("\n") {
         let line = raw.trim()
         if line.starts_with("index=") {
@@ -516,7 +529,10 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.audio = true
                 out.audio_index = index
                 sounding = true
+                sound_codec = codec
             }
+        } else if sounding && line.starts_with("sample_rate=") {
+            sound_rate = std.num.parse_u64(line[12..]) ?? 0
         } else if sounding && line.starts_with("channels=") {
             let count = std.num.parse_u64(line[9..]) ?? 0
             if count > 0 { out.channels = .Some(count) }
@@ -576,6 +592,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
         } else if line.starts_with("format_name=") {
             container = true
             seek_rules(mut out, line)
+            if line == "format_name=aac" && sound_codec == "aac" && sound_rate > 0 { out.primed_us = PRIMED * 1_000_000 / sound_rate }
             if line.starts_with("format_name=mov") && sound_us is .Some(length) { out.audio_end_us = .Some((out.audio_start_us ?? 0) + length) }
         } else if line.starts_with("start_time=") {
             let at = micros(line[11..])

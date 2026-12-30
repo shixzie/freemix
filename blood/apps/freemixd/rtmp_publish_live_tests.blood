@@ -295,6 +295,218 @@ test "rtmp publisher: the worker stores each connection's packets in a file of i
     }
 }
 
+/// `units` packets of 48 kHz sound from `from` ms on.
+priv fn rtmp_live_tones(input: u64, from: u64, units: u64) needs { RtmpTape } fails { freemix.network.RtmpMediaError } {
+    RtmpTape.push(input, .Audio { timestamp: from.to_u32(), packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } })
+    for i in 0..units { RtmpTape.push(input, .Audio { timestamp: (from + i * 1024 / 48).to_u32(), packet: .Raw { data: [1, 2, 3] } }) }
+}
+
+test "rtmp publisher: sound without pictures is recorded, and the report says that replay cannot use it" {
+    let plan = RtmpRecordPlan { input: 3, path: "/rec/guest.mp4", recording: freemix.live_sink.RecordPlan {} }
+    let job = RtmpRecordJob { plans: [plan.clone()] }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)), RtmpTape.Live(rtmp_record_inputs(job)), std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Clock.Fixed, DirectPipe([], true), DirectControl.Off } {
+        std.sys.Fs.make_dir_all("/rec")?
+        // A radio guest of 6.4 s, one of a second, and then the same encoder with a camera.
+        RtmpTape.begin(3)
+        rtmp_live_tones(3, 0, 300)?
+        RtmpTape.end(3, false)
+        RtmpTape.begin(3)
+        rtmp_live_tones(3, 0, 47)?
+        RtmpTape.end(3, false)
+        RtmpTape.begin(3)
+        rtmp_live_stream(3, [0, 40, 80, 120])?
+        RtmpTape.close()
+        assert rtmp_record_worker(job)
+        let report = RtmpTape.look()[0].clone()
+        assert report.files == 3 && report.sound_only == .Some(2) && report.pictures == 4 && report.complete && report.state == "waiting"
+        assert report.reason == .Some("source_ended") && report.note is .Some(words) && words.contains("replay cannot use it")
+        for (name, units) in [("guest", 300u64), ("guest-002", 47)] {
+            let scan = freemix.record.scan_fmp4(std.sys.Fs.read("/rec/${name}.mp4")?)
+            let got = 0u64
+            for f in scan.fragments { got += f.tracks[0].sample_count.to_u64() }
+            assert scan.error is .None && scan.tracks.len() == 1 && got == units
+            assert !std.sys.Fs.exists(freemix.record.arrival_sheet_path("/rec/${name}.mp4"))?
+        }
+        assert freemix.record.scan_fmp4(std.sys.Fs.read("/rec/guest-003.mp4")?).tracks.len() == 2
+    }
+}
+
+/// Every sample of a recording that has pictures, sound or both.
+priv fn rtmp_live_units(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let units = 0u64
+    for f in freemix.record.scan_fmp4(std.sys.Fs.read(path)?).fragments { for run in f.tracks { units += run.sample_count.to_u64() } }
+    units
+}
+
+test "rtmp publisher: pictures that stay away for twenty seconds cost no sound" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/phone.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        rtmp_record_item(mut row, .Begin)
+        rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+        rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+        // Key frames at 0, 1 and 21 s, and sound all the time.
+        let keys: Vec<u32> = [0, 1_000, 21_000]
+        for i in 0..1_031u64 {
+            let at = (i * 1024 / 48).to_u32()
+            if !keys.is_empty() && at >= keys[0] {
+                rtmp_record_item(mut row, .Packet { event: rtmp_live_picture(keys[0], true) })
+                let _ = keys.try_remove(0)
+            }
+            rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: at, packet: .Raw { data: [1, 2, 3] } } })
+        }
+        rtmp_record_item(mut row, .End { revoked: false })
+        assert row.report.files == 3 && row.report.sound_only == .Some(1) && row.report.pictures == 3 && row.report.complete
+        let units: Vec<u64> = []
+        for name in ["phone", "phone-002", "phone-003"] { units.push(rtmp_live_units("/rec/${name}.mp4")?) }
+        // The second file holds the sound from second 15 to 21.
+        assert units[1] > 200 && units[0] + units[1] + units[2] == 1_031 + 3
+    }
+}
+
+test "rtmp publisher: a phone that connects again and again is not told that sound is missing" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/phone.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        // Twelve times 0.2 s of sound before the first picture are 2.4 s in all.
+        for turn in 1..=12u64 {
+            rtmp_record_item(mut row, .Begin)
+            rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+            rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+            for i in 0..60u64 {
+                let at = i * 1024 / 48
+                if i == 10 || i == 40 { rtmp_record_item(mut row, .Packet { event: rtmp_live_picture(at.to_u32(), true) }) }
+                rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: at.to_u32(), packet: .Raw { data: [1, 2, 3] } } })
+            }
+            rtmp_record_item(mut row, .End { revoked: false })
+            let told = rtmp_record_told(row)
+            assert told.files == turn && told.sound_left_out_ms is .None && told.note is .None
+        }
+    }
+}
+
+test "rtmp publisher: a camera that is away for two to fourteen seconds costs no picture that came, and no sound" {
+    for away in [2_100u64, 5_000, 13_000] {
+        let row = RtmpRecordRow {
+            plan: RtmpRecordPlan { input: 3, path: "/rec/away.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+        }
+        provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+            std.sys.Fs.make_dir_all("/rec")?
+            rtmp_record_item(mut row, .Begin)
+            rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+            rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+            // A key frame each second but for the outage, two before it and two after it, and sound all the time.
+            let keys: Vec<u64> = [0, 1_000, 1_000 + away, 2_000 + away]
+            let units = (3_000 + away) * 48 / 1024
+            let sent = 0u64
+            for i in 0..units {
+                let at = i * 1024 / 48
+                if sent < 4 && at >= keys[sent] {
+                    rtmp_record_item(mut row, .Packet { event: rtmp_live_picture(keys[sent].to_u32(), true) })
+                    sent += 1
+                }
+                rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: at.to_u32(), packet: .Raw { data: [1, 2, 3] } } })
+            }
+            rtmp_record_item(mut row, .End { revoked: false })
+            assert "${away}: ${row.report.files} files, ${row.report.pictures} pictures" == "${away}: 2 files, 4 pictures"
+            assert row.report.complete && row.report.sound_only is .None && row.report.sound_left_out_ms is .None
+            assert rtmp_live_units("/rec/away.mp4")? + rtmp_live_units("/rec/away-002.mp4")? == units + 4
+        }
+    }
+}
+
+test "rtmp publisher: a disk that refuses the first piece leaves no file, and the report claims none" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/none.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    // Room when the file is begun, and none any more when its first piece comes.
+    provide { std.sys.MemFs, StorageReadings([.Some(SPACE_FLOOR * 8)]) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        rtmp_record_item(mut row, .Begin)
+        rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+        for i in 0..200u64 { rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: (i * 1024 / 48).to_u32(), packet: .Raw { data: [1, 2, 3] } } }) }
+        let told = rtmp_record_told(row)
+        assert told.files == 0 && !told.complete && told.reason == .Some("storage") && told.sound_only is .None && told.note is .None
+        assert !std.sys.Fs.exists("/rec/none.mp4")?
+    }
+}
+
+test "rtmp publisher: sound that waited for pictures and then broke off is counted and told" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/left.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        for turn in 1..=2u64 {
+            rtmp_record_item(mut row, .Begin)
+            // Pictures are announced and none come. Five seconds of sound, three of nothing, and one of sound.
+            rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+            rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+            for i in 0..282u64 {
+                let at = if i < 235 { i * 1024 / 48 } else { 8_000 + (i - 235) * 1024 / 48 }
+                rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: at.to_u32(), packet: .Raw { data: [1, 2, 3] } } })
+                let told = rtmp_record_told(row)
+                assert told.sound_left_out_ms == (if i < 235 && turn == 1 { .None } else { .Some((if i < 235 { turn - 1 } else { turn }) * 5_013) })
+            }
+            assert (rtmp_record_told(row).note ?? "").contains("${turn * 5} s of sound are in no file")
+            rtmp_record_item(mut row, .End { revoked: false })
+            let told = rtmp_record_told(row)
+            assert told.files == turn && told.sound_left_out_ms == .Some(turn * 5_013) && (told.note ?? "").starts_with("${RTMP_NOTE_SOUND}; ")
+        }
+    }
+}
+
+test "rtmp publisher: a connection that leaves no file says why, and shows with pictures report what they did" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/none.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    assert !std.json.encode(row.report).contains("sound_only") && !std.json.encode(row.report).contains("note")
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        rtmp_record_item(mut row, .Begin)
+        rtmp_record_item(mut row, .End { revoked: false })
+        assert row.report.state == "waiting" && row.report.reason == .Some("no_media") && row.report.files == 0
+        rtmp_record_item(mut row, .Begin)
+        rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+        rtmp_record_item(mut row, .Packet { event: rtmp_live_picture(0, false) })
+        rtmp_record_item(mut row, .End { revoked: false })
+        assert row.report.reason == .Some("keyframe") && !std.sys.Fs.exists("/rec/none.mp4")?
+        // Sound that still waits is thrown away with the grant.
+        rtmp_record_item(mut row, .Begin)
+        rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+        rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .Raw { data: [1] } } })
+        rtmp_record_item(mut row, .End { revoked: true })
+        assert row.report.state == "ended" && row.report.reason == .Some("source_revoked") && !std.sys.Fs.exists("/rec/none.mp4")?
+    }
+}
+
+test "rtmp publisher: after a loss sound alone goes on by itself, and beside pictures it waits for them" {
+    provide { RtmpTape.Live([3u64, 4]) } {
+        let big = freemix.network.RtmpIngestEvent.Audio { timestamp: 0, packet: .Raw { data: Vec.filled(8_000_000, 0) } }
+        for input in [3u64, 4] {
+            RtmpTape.begin(input)
+            if input == 4 { RtmpTape.push(4, .Video { timestamp: 0, packet: rtmp_live_head()? }) }
+            for _ in 0..5 { RtmpTape.push(input, big.clone()) }
+            let last: Option<RtmpTapeItem> = .None
+            while RtmpTape.next() is .Some((_, item)) { last = .Some(item) }
+            assert last == .Some(.Lost)
+        }
+        let next = freemix.network.RtmpIngestEvent.Audio { timestamp: 100, packet: .Raw { data: [1] } }
+        RtmpTape.push(3, next.clone())
+        assert RtmpTape.next() == .Some((3, .Packet { event: next.clone() }))
+        // Input 4 announced pictures. After 600 packets without one it is taken for a camera that stopped.
+        for _ in 0..RTMP_TAPE_BLIND - 6 { RtmpTape.push(4, next.clone()) }
+        assert RtmpTape.next() is .None
+        RtmpTape.push(4, next.clone())
+        assert RtmpTape.next() is .Some((4, .Packet { event: .Video { packet: .SequenceHeader { .. }, .. } }))
+        assert RtmpTape.next() == .Some((4, .Packet { event: next }))
+    }
+}
+
 test "rtmp publisher: the recording queue is bounded, resumes at a key frame and forgets revoked packets" {
     provide { RtmpTape.Live([3u64, 4]) } {
         RtmpTape.begin(3)
