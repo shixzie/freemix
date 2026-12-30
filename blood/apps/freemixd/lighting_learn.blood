@@ -1,0 +1,98 @@
+namespace freemixd_main
+
+// Channels that a desk has taught are written into the grant file, in place of `learn`. A worker of its own does it, so
+// that a slow disk holds up neither the lights nor the blackout gate.
+
+/// The grant file, and what was last read from it or written to it.
+priv struct LightingSaved {
+    path: str
+    text: str
+}
+
+/// A learned channel, by the place of its control in the file. From zero on.
+@derive(Copy, Eq, Show)
+pub struct LightingLearned {
+    port: u64
+    row: u64
+    control: u64
+    universe: u64
+    coarse: u64
+}
+
+priv fn lighting_learns(doc: LightingFile) -> bool {
+    doc.ports.any { port => port.receive.any { row => row.controls.any { c => c.channel.learn } } }
+}
+
+/// The file with this channel in place of `learn`. Everything else in it stays as somebody wrote it. None when the
+/// result would not say exactly that.
+priv fn lighting_with(text: str, found: LightingLearned) -> Option<str> {
+    (try lighting_rewritten(text, found)).ok() ?? Option<str>.None
+}
+
+priv fn lighting_rewritten(text: str, found: LightingLearned) -> Option<str> fails { std.json.Bad } {
+    let doc = std.json.decode<LightingFile>(text)?
+    let wanted = doc.ports[found.port].receive[found.row].controls[found.control].channel
+    if !wanted.learn { return .None }
+    wanted.learn = false
+    wanted.coarse = .Some(found.coarse)
+    let owned = std.bytes.of_str(text)
+    let bytes = owned.view_of()
+    let whole = std.json.Cursor.new(bytes)
+    let row = whole.field("ports")?.index(found.port)?.field("receive")?.index(found.row)?
+    let channel = row.field("controls")?.index(found.control)?.field("channel")?
+    let raw = channel.raw()?
+    // Only white space can stand between the cursor and its value.
+    let from = std.bytes.find(bytes, channel.offset(), bytes.len, raw)
+    if from + raw.len > bytes.len { return .None }
+    let fine: str = if wanted.fine is .Some(slot) { ", \"fine\": ${slot}" } else { "" }
+    let head: view str = text[0..from]
+    let tail: view str = text[from + raw.len..text.len()]
+    let next = "${head}{\"coarse\": ${found.coarse}${fine}}${tail}"
+    let again = std.json.decode<LightingFile>(next)?
+    if again.ports[found.port].receive[found.row].controls[found.control].channel != wanted { return .None }
+    .Some(next)
+}
+
+/// Whether the file holds this text now.
+priv fn lighting_holds(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try freemix.persistence.read_text_bounded(path, text.len() + 1, "lighting file")) is .Ok(now) && now == text
+}
+
+/// Whether the channel is in the file now, and what the operator should know about it.
+priv fn lighting_store(mut saved: LightingSaved, one: LightingLearned) -> (bool, str) needs { std.sys.Fs } {
+    let .Some(next) = lighting_with(saved.text, one) else {
+        return (false, "the daemon does not find the \"learn\" of this control in the file")
+    }
+    let ended = freemix.persistence.replace_unchanged(saved.path, std.bytes.of_str(saved.text), std.bytes.of_str(next))
+    if ended == .Changed { return (false, "somebody changed or removed the file after the daemon had read it") }
+    // It also fails when the new file is in its place and only the disk has not confirmed that.
+    if ended == .Failed && !lighting_holds(saved.path, next) { return (false, "the file could not be written") }
+    saved.text = next.clone()
+    let note: str = if ended == .Done { "" } else { ", but the disk has not confirmed it: a power cut now may bring the old file back" }
+    (true, note)
+}
+
+/// Writes what was learned, and says for each channel whether it is saved. What is not saved still works until the
+/// daemon ends.
+priv fn lighting_save(mut saved: LightingSaved, found: [LightingLearned]) needs { std.sys.Fs, std.sys.Stdio } {
+    for one in found {
+        let start = "freemixd: lighting universe ${one.universe} control ${one.control + 1}: channel ${one.coarse}"
+        let (kept, note) = lighting_store(mut saved, one)
+        if kept {
+            std.sys.Stdio.eprintln("${start} is saved in the lighting file${note}")
+        } else {
+            std.sys.Stdio.eprintln("${start} is not saved in the lighting file, because ${note}. It works until the daemon ends. To keep it, write \"coarse\": ${one.coarse} in place of \"learn\": true")
+        }
+    }
+}
+
+/// Ends with the queue, after a last look at it.
+priv fn lighting_save_worker(learn: Option<LightingSaved>) needs { LightingQueue, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(given) = learn else { return }
+    let saved = given.clone()
+    while !LightingQueue.closed() {
+        let found = LightingQueue.to_save()
+        if found.is_empty() { std.sys.Clock.sleep(std.time.millis(100)) } else { lighting_save(mut saved, found) }
+    }
+    lighting_save(mut saved, LightingQueue.to_save())
+}

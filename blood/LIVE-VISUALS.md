@@ -331,6 +331,65 @@ a fresh low signal and returns to dark when that signal disappears.
 An sACN source is lost after 2.5 s without a packet. An Art-Net source is
 lost after 10 s, because Art-Net lets a desk at rest repeat its levels only
 about every 4 s. Until then the gate stays as the desk left it.
+
+A control with `"learn": true` in place of `"coarse"` takes the channel that
+you move at the desk. The daemon then writes the channel into the lighting
+file, and nothing else in that file changes. So the next start knows it, and
+learning needs no second visit. The daemon's standard error says that the
+channel is saved, or why not and what to write by hand: the daemon needs the
+right to write the file and its folder, and it never writes over a change that
+somebody made meanwhile. Several controls of a universe learn one after
+another, in the order of the file. A channel that another control has is never
+learned again. Stop running effects and fades at the desk first. Before each
+lesson no free channel of the universe may change for one second: leave the
+desk alone for that long, also between two controls. The daemon's standard
+error says when the control is ready, and also when a channel moved before
+that, which teaches nothing. Then move one fader alone. Do not take a group
+master: it moves several channels. The control takes its channel when nothing
+else has moved for a quarter of a second after it began. If something else
+moves the control learns nothing, the daemon's standard error says so, and the
+second begins again; the controls behind it wait too. A fader that has a
+control already may be used meanwhile. If the desk still moves after 3
+seconds, the daemon's standard error names the channel that moved last: stop
+what moves it.
+
+A 16-bit fader has two channels: name the second one with `"fine"`. Then both
+must move, in any order or together: move the fader far enough. If one of the
+two has not moved 3 seconds after the other, the daemon's standard error says
+once which one, and the control goes on waiting. On a control without `"fine"`
+such a fader teaches its fine channel when it is moved slowly. The daemon
+cannot notice when `"fine"` names the coarse channel by mistake: then the two
+are learned the wrong way round. So read the line about each control, which
+names both channels, before you teach the next one.
+
+Do not begin a show with `"learn"` in the file. The control is ready again
+after every still second, so a cue that moves one free channel alone teaches
+it in the middle of the show, and that is saved. Whoever or whatever moves a
+channel alone teaches it. So an effect that rests for longer than a second
+between its steps can teach a wrong channel, and until then it can give two
+lines at each step, up to about 6,900 an hour. A slow fade that changes a level
+less than once a second can teach too, and so can a very slow group master:
+if its second channel runs at half the level of the first and the whole way
+takes over a minute, the first is taken before the second has moved. That
+teaches one wrong channel at most, because the next control waits for a still
+desk. In two universes one control each can be ready at the same time, so a
+fader that is patched in both teaches both. To learn a control anew, write
+`"learn": true` again and start the daemon again. To teach it is to trust the
+network at that moment: whoever can send as the desk can teach a wrong channel,
+though never another target.
+
+The target `visual.SCENE.LAYER.KEY.CONTROL` lets a channel drive one control
+of an effect, from its lowest to its highest value. The name is the one that
+a surface button uses, without the value at its end. Such a channel can be
+learned too. Each movement is an edit of the layer: it is saved with the
+project, and what is moved without a rest of a second is one undo step. If
+the layer no longer has the effect or the control, the daemon's standard
+error says so once. While the project's disk is slow the value waits until
+nothing else does, and then the newest one is set. Which of two people was
+later is judged for faders and mutes only: if a person sets the same effect
+control while the desk's value waits, the desk's value comes last. T-bars,
+replay and cameras cannot be driven by a lighting desk.
+
 While a source is present, the last position of each granted fader and
 mute reaches the mixer, also when somebody else edits the show or its
 disk is slow. If a person sets the same fader or mute after the desk did,

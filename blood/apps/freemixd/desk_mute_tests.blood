@@ -30,7 +30,7 @@ test "desk mute: a desk's mute does not wait for the end of a vMix fade of the s
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
                 DaemonControlLayer(core, new_media()), LightingAlone, StaticTokens(options.keys), freemix.session_io.BearerRoles } {
-                provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(98),
+                provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(98, []),
                     freemix.session_io.SessionIo.Live(socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) })) } {
                     let disk = freemix.persistence.JournalWriter.new()
                     freemix.persistence.JournalLane.begin()
@@ -76,7 +76,7 @@ test "desk mute: a vMix fade whose first step has to wait leaves the fader to th
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
                 DaemonControlLayer(core, new_media()), LightingAlone, StaticTokens(options.keys), freemix.session_io.BearerRoles } {
-                provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(99),
+                provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(99, []),
                     freemix.session_io.SessionIo.Live(socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) })) } {
                     let disk = freemix.persistence.JournalWriter.new()
                     freemix.persistence.JournalLane.begin()

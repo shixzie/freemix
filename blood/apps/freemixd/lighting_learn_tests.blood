@@ -1,0 +1,180 @@
+namespace freemixd_main
+
+// Written by hand, with spaces and orders of its own.
+priv const LN_FILE: str = "{\n  \"version\": 1,\n  \"ports\": [\n    {\"protocol\": \"ArtNet\", \"bind\": \"127.0.0.1:6454\", \"peer\": \"127.0.0.1:6455\", \"receive\": [\n      {\"universe\": 20, \"controls\": [\n        {\"channel\": {\"coarse\": 1}, \"target\": \"blackout\"},\n        {\"channel\": { \"learn\": true, \"fine\": 9 }, \"target\": \"gain.master\"},\n        {\"target\": \"mute.master\", \"channel\":   {\"learn\": true}}]}]}]}\n"
+priv const LN_PATH: str = "/etc/fm/desk.json"
+
+priv fn ln_found(control: u64, coarse: u64) -> LightingLearned { LightingLearned { port: 0, row: 0, control, universe: 20, coarse } }
+
+priv fn ln_read() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(LN_PATH)? }
+
+test "lighting learn: a learned channel takes the place of learn, and nothing else in the file changes" {
+    let .Some(first) = lighting_with(LN_FILE, ln_found(1, 8)) else { assert false; return }
+    assert first == std.text.replace(LN_FILE, "{ \"learn\": true, \"fine\": 9 }", "{\"coarse\": 8, \"fine\": 9}")
+    let .Some(both) = lighting_with(first, ln_found(2, 3)) else { assert false; return }
+    assert both == std.text.replace(first, "{\"learn\": true}", "{\"coarse\": 3}")
+    let doc = std.json.decode<LightingFile>(both)?
+    assert !lighting_learns(doc) && lighting_learns(std.json.decode<LightingFile>(LN_FILE)?)
+    // One with a channel of its own is never written over.
+    assert lighting_with(both, ln_found(2, 4)).is_none() && lighting_with(LN_FILE, ln_found(0, 4)).is_none()
+    assert lighting_with("{", ln_found(1, 8)).is_none()
+}
+
+test "lighting learn: what was learned is in the file afterwards, but never over somebody's own change" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        std.sys.Fs.write_atomic(LN_PATH, std.bytes.of_str(LN_FILE))?
+        let saved = LightingSaved { path: LN_PATH, text: LN_FILE }
+        lighting_save(mut saved, [ln_found(1, 8), ln_found(2, 3)])
+        let kept = ln_read()?
+        assert kept == saved.text && !kept.contains("learn")
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 is saved in the lighting file\nfreemixd: lighting universe 20 control 3: channel 3 is saved in the lighting file\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let mine = "${LN_FILE} "
+        std.sys.Fs.write_atomic(LN_PATH, std.bytes.of_str(mine))?
+        let old = LightingSaved { path: LN_PATH, text: LN_FILE }
+        lighting_save(mut old, [ln_found(2, 3)])
+        assert ln_read()? == mine && old.text == LN_FILE
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 3: channel 3 is not saved in the lighting file, because somebody changed or removed the file after the daemon had read it. It works until the daemon ends. To keep it, write \"coarse\": 3 in place of \"learn\": true\n"
+    }
+}
+
+/// The new file is in its place, but the disk does not confirm the folder.
+priv layer LnUnsure: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no sync") }
+    ..
+}
+
+/// Nothing can take the place of a file.
+priv layer LnShut: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no exchange") }
+    fn rename(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no rename") }
+    ..
+}
+
+test "lighting learn: each reason is the one that was seen, and a file that is new only without the disk's word counts as saved" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        std.sys.Fs.write_atomic(LN_PATH, std.bytes.of_str(LN_FILE))?
+        let saved = LightingSaved { path: LN_PATH, text: LN_FILE }
+        let end = "It works until the daemon ends. To keep it, write \"coarse\": 8 in place of \"learn\": true\n"
+        provide { LnShut } { lighting_save(mut saved, [ln_found(1, 8)]) }
+        assert ln_read()? == LN_FILE && saved.text == LN_FILE
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 is not saved in the lighting file, because the file could not be written. ${end}"
+        std.sys.Stdio.Capture.clear_stderr()
+        provide { LnUnsure } { lighting_save(mut saved, [ln_found(1, 8), ln_found(2, 3)]) }
+        assert ln_read()? == saved.text && !saved.text.contains("learn")
+        let note = "is saved in the lighting file, but the disk has not confirmed it: a power cut now may bring the old file back"
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 ${note}\nfreemixd: lighting universe 20 control 3: channel 3 ${note}\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        lighting_save(mut saved, [ln_found(1, 8)])
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 is not saved in the lighting file, because the daemon does not find the \"learn\" of this control in the file. ${end}"
+    }
+}
+
+test "lighting learn: the desk's gesture reaches the writer with the control's place, also after the queue has closed" {
+    let doc = std.json.decode<LightingFile>(LN_FILE)?
+    doc.ports.push(doc.ports[0].clone())
+    doc.ports[1].bind = "127.0.0.1:6464"
+    doc.ports[1].peer = "127.0.0.1:6465"
+    doc.ports[1].receive[0].universe = 21
+    let plan = lighting_plan(doc, rend_project()?, [], .None)?
+    assert plan.ports[1].desks[0].row == (1u64, 0u64)
+    let peer = std.sys.SocketAddr.localhost(6_465)
+    provide { std.sys.Stdio.Capture, LightingQueue.Live } {
+        // A still second. Then the coarse channel 4 moves, then the fine one that the file names, and nothing else.
+        let i: u64 = 0
+        for at in [10u64, 1_010, 1_020, 1_030, 1_280] {
+            let slots: Vec<u8> = [0, 0, 0, if i > 1 { 5 } else { 0 }, 0, 0, 0, 0, if i > 2 { 6 } else { 0 }, 0]
+            let packet = freemix.network.ArtDmx { sequence: (i + 1).to_u8(), physical: 0, levels: freemix.network.DmxLevels { universe: 21, slots: move slots } }
+            assert lighting_datagram(mut plan.ports[1], peer, packet.encode()?, at)
+            let _ = lighting_controls(mut plan.ports, at)
+            i += 1
+        }
+        // Whether `fine` names the right one of the two only a person can see.
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("freemixd: lighting universe 21 control 2 learned channel 4, fine 9\n")
+        LightingQueue.close()
+        assert LightingQueue.to_save() == [LightingLearned { port: 1, row: 0, control: 1, universe: 21, coarse: 4 }].to_vec()
+        assert LightingQueue.to_save().is_empty()
+    }
+}
+
+priv fn le_order(row: u64, value: u16) -> freemix.automation.SurfaceOrder { lighting_order(.Effect(row), 1, 0, value, 255) ?? ll_press() }
+
+priv fn le_control(key: str) -> freemix.types.VisualParameter {
+    freemix.types.VisualParameter { scene: 1, layer: 1, key: key.clone(), index: 0, millionths: 0 }
+}
+
+/// What the last command left in the show, as the clients hear of it.
+priv fn le_last() -> str needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    let page = freemix.ingress.Authority.events_page(freemix.ingress.Authority.snapshot()?.revision - 1, 1)?
+    if page.batches.is_empty() || page.batches[0].events.is_empty() { return "" }
+    page.batches[0].events[0].payload.clone()
+}
+
+test "lighting effect: the file names a control without a value, and learning works for it as for a fader" {
+    assert lighting_effect("visual.1.2.glow.3") == .Some(freemix.types.VisualParameter { scene: 1, layer: 2, key: "glow", index: 3, millionths: 0 })
+    for name in ["visual.1.2.glow", "visual.0.2.glow.3", "visual.1.2.glow.3.500000", "gain.master"] { assert lighting_effect(name).is_none() }
+    let doc = std.json.decode<LightingFile>(std.text.replace(LN_FILE, "gain.master", "visual.1.2.glow.3"))?
+    let plan = lighting_plan(doc, rend_project()?, [], .None)?
+    assert plan.effects == [freemix.types.VisualParameter { scene: 1, layer: 2, key: "glow", index: 3, millionths: 0 }].to_vec()
+    assert plan.ports[0].desks[0].targets[1] == .Effect(0) && plan.ports[0].desks[0].targets[2] == .Mute(.Master)
+    assert le_order(0, 0).millionths == .Some(0) && le_order(0, 128).millionths == .Some(501_960) && le_order(0, 255).millionths == .Some(1_000_000)
+    doc.ports[0].receive[0].controls[1].target = "visual.1.2.glow.3.500000"
+    assert (try lighting_plan(doc, rend_project()?, [], .None)).is_err()
+}
+
+test "lighting effect: only the newest value waits, it is no press, and what is sent again is another command of the same ride" {
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        LightingQueue.offer([le_order(0, 10), le_order(1, 20)], 1)
+        LightingQueue.offer([le_order(0, 30)], 2)
+        // Another revision ends the presses only.
+        let .Some(first) = LightingQueue.exchange(3, 2, .None, false) else { assert false; return }
+        assert first.order == le_order(0, 30) && !first.is_press() && first.serial == 1 && first.ride == 1
+        LightingQueue.again(3)
+        let .Some(second) = LightingQueue.exchange(4, 2, .None, false) else { assert false; return }
+        assert second.order == le_order(1, 20) && second.serial == 2 && second.ride == 2
+        LightingQueue.answer(2, .Some(3))
+        let .Some(third) = LightingQueue.exchange(5, 3, .None, false) else { assert false; return }
+        assert third.order == le_order(0, 30) && third.serial == 3 && third.ride == 1
+        LightingQueue.answer(3, .Some(4))
+        // At rest for more than a second: a new ride.
+        LightingQueue.offer([le_order(0, 40)], 1_100)
+        assert LightingQueue.exchange(1_106, 4, .None, false) is .Some(item) && item.serial == 4 && item.ride == 4
+        assert LightingQueue.exchange(1_107, 5, .None, false).is_none()
+    }
+}
+
+test "lighting effect: a channel drives the control in the show, one ride is one undo step, and one that is gone is told once" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let show = visual_test_show()
+        visual_test_edit(mut show, true, true, 0, .Master)
+        let settings = freemix.control.ControlConfig.demo()
+        let core = freemix.control.ControlCore.new(show, settings.project_template.clone(), settings)
+        // `DetachedWorkers` has the queue off, so the live one goes inside.
+        provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(95, [le_control("wash"), le_control("old")]) } {
+            ControlSurface.poll_once(5)
+            let start = DaemonMaintenance.revision()
+            let steps = freemix.ingress.Authority.snapshot()?.edit_history.undo_depth
+            LightingQueue.offer([le_order(0, 64)], 6)
+            LightingQueue.offer([le_order(0, 128)], 7)
+            ControlSurface.poll_once(10)
+            assert DaemonMaintenance.revision() == start + 1 && le_last()?.contains("\"millionths\":501960")
+            LightingQueue.offer([le_order(0, 255)], 60)
+            ControlSurface.poll_once(65)
+            assert DaemonMaintenance.revision() == start + 2 && le_last()?.contains("\"millionths\":1000000")
+            assert freemix.ingress.Authority.snapshot()?.edit_history.undo_depth == steps + 1
+            LightingQueue.offer([le_order(0, 0)], 2_000)
+            ControlSurface.poll_once(2_005)
+            assert le_last()?.contains("\"millionths\":0") && freemix.ingress.Authority.snapshot()?.edit_history.undo_depth == steps + 2
+            for at in [2_100u64, 2_200] {
+                LightingQueue.offer([le_order(1, at.to_u16() / 10)], at)
+                ControlSurface.poll_once(at + 5)
+            }
+            assert DaemonMaintenance.revision() == start + 3
+            assert LightingQueue.troubles() == ["effect control refused: visual.1.1.old.0: that layer does not have this effect or control"]
+        } } } }
+    }
+}

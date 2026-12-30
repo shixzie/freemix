@@ -14,7 +14,12 @@ test "crew: every lane has a name for the watch and words of its own, and only t
     plan.lighting.run = 1
     let all = crew_lanes(plan)
     assert all.len() == 15 && all.contains(.Camera) && all.contains(.Imports) && !all.contains(.Phones)
-    assert all.contains(.Lighting) && crew_watch(.Lighting) == .Lighting
+    assert all.contains(.Lighting) && crew_watch(.Lighting) == .Lighting && !all.contains(.LightingFile)
+    // Only a grant that has a channel to learn needs somebody who writes it.
+    plan.lighting.learn = .Some(LightingSaved { path: "/etc/desk.json", text: "" })
+    let taught = crew_lanes(plan)
+    assert taught.len() == all.len() + 1 && taught.contains(.LightingFile) && !crew_problem(.LightingFile).0.is_empty()
+    plan.lighting.learn = .None
     for lane in all { assert !crew_problem(lane).0.is_empty() }
     plan.uvc.push(uv_test_permit(1))
     plan.uvc.push(uv_test_permit(2))

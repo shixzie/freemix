@@ -49,21 +49,41 @@ priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value
         .Gain(fader) => .Gain { target: fader, gain_millidb: freemix.automation.surface_gain(value, top, -60_000, 0) },
         .Mute(fader) if changed => .Mute { target: fader, muted: high },
         .Shortcut(id) if changed && high => .Shortcut { shortcut: id },
+        .Effect(row) => .Visual { button: row },
         _ => return .None,
     }
-    .Some(freemix.automation.SurfaceOrder { device, command, operator: target is .Shortcut(_) })
+    let millionths: Option<i64> = if target is .Effect(_) { .Some(value.to_i64() * freemix.types.MOD_UNIT / top.to_i64()) } else { .None }
+    .Some(freemix.automation.SurfaceOrder { device, command, operator: target is .Shortcut(_), millionths })
 }
 
 /// Tells what one desk's controls have learned, and adds the orders of those that have moved.
 priv fn lighting_events(mut desk: LightingDesk, place: u64, now_ms: u64, mut changes: Vec<freemix.automation.SurfaceOrder>)
-    needs { std.sys.Stdio } {
+    needs { std.sys.Stdio, LightingQueue } {
     let universe = desk.receiver.universe
     for event in desk.receiver.poll(now_ms) {
         match event {
-            .Learned { index, coarse } =>
-                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}"),
-            .Ambiguous { index } =>
-                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} ambiguous, disarmed"),
+            .Ready { index } =>
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} is ready to learn: move one fader alone"),
+            .TooEarly { index, channel } =>
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} has learned nothing, because channel ${channel} moved before the control was ready. Leave everything still until it is ready, then move it again"),
+            .Learned { index, coarse } => {
+                let fine: str = if desk.receiver.fine(index) is .Some(slot) { ", fine ${slot}" } else { "" }
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}${fine}")
+                let (port, row) = desk.row
+                LightingQueue.learned(LightingLearned { port, row, control: index, universe, coarse })
+            },
+            .Ambiguous { index } => {
+                let beside: str = if desk.receiver.fine(index) is .Some(slot) { " besides its fine channel ${slot}, if that is the right number" } else { "" }
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} has learned nothing, because more than one channel moved${beside}. Stop effects and fades at the desk, leave everything still for a second, then move one fader alone. Controls behind it that learn wait for it")
+            },
+            .KeepsMoving { index, channel } =>
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} cannot learn yet, because something on the desk keeps moving, channel ${channel} last. Stop it, leave everything still for a second, then move one fader alone"),
+            .HalfPair { index, coarse } => {
+                let fine = desk.receiver.fine(index) ?? 0
+                let seen: str = if coarse is .Some(slot) { "channel ${slot} has moved and its fine channel ${fine} has not" }
+                    else { "its fine channel ${fine} has moved and no other channel has" }
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} has learned nothing yet, because ${seen}. Move the fader further. If that does not help, look at \"fine\" in the lighting file: it must be the fader's second channel, and a fader with one channel has none. Controls behind it that learn wait for it")
+            },
             .Change { index, previous, value, top } => {
                 if lighting_order(desk.targets[index], place, previous, value, top) is .Some(order) { changes.push(order) }
             },
