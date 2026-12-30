@@ -58,7 +58,7 @@ fn script_action_input(show: ShowState, action: freemix.script.ScriptAction) -> 
     let named: Option<freemix.script.InputRef> = match action {
         .Take { input, .. } => input.clone(),
         .Preview(input) => .Some(input.clone()),
-        .TitleOff(input) => .Some(input.clone()),
+        .TitleOff { input, .. } => .Some(input.clone()),
         .OverlayOn { input, .. } => .Some(input.clone()),
         .TitleOn { input, .. } => .Some(input.clone()),
         .TitleText { input, .. } => .Some(input.clone()),

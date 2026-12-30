@@ -163,7 +163,7 @@ pub fn InputTriggerWatch.replace_rules(mut watch: InputTriggerWatch, rules: Vec<
         bound.push(was ?? true)
     }
     watch.signals.retain { signal => match signal {
-        .Hit { rule, .. } | .Ended { rule } => kept.contains(rule),
+        .Hit { rule, .. } | .Ended { rule } | .Missed { rule, .. } => kept.contains(rule),
         .Reset => true,
     } }
     watch.rules = rules.clone()

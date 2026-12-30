@@ -29,7 +29,7 @@ test "web room: a press that is sent again gets its first answer, though the sho
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         RmHeard, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))
@@ -79,7 +79,7 @@ test "web room: a press that is sent again while the first one waits for the dis
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), RmHeard,
         freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))

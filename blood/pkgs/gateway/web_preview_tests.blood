@@ -124,7 +124,7 @@ test "web title preview: an editor sees the draft and neither the title nor the 
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live, ScriptedPreviews } {
-        provide { PairedBrowser, BrowserPreviews } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, BrowserPreviews, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "editor"), COOKIE)
             let page = server.call(get("/titles?input=3", jar))
@@ -172,7 +172,7 @@ test "web title preview: roles, sites, stale pages, bad values and floods are re
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live, ScriptedPreviews } {
-        provide { PairedBrowser, BrowserPreviews } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, BrowserPreviews, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "editor"), COOKIE)
             let html = server.call(get("/titles?input=3", jar)).body_text()?

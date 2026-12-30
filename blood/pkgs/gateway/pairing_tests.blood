@@ -33,7 +33,7 @@ test "gateway: pairing link, device cookie, sign-out and revocation" {
             freemix.api.TokenAuthenticator.Memory(bindings()), freemix.web_access.DeviceTokens,
             freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
             provide { MonitorFixture } {
-                provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+                provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
                     provide { http.Exchange.FromApp } {
                         freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://localhost" }))?
                         let server = http.TestServer.new()?

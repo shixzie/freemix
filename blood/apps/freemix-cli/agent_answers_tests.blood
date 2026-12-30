@@ -64,7 +64,7 @@ priv fn aas_object(schema: std.json.Value, kind: AasKind) -> std.json.Value {
     let out = std.json.object()
     if schema.get_view("properties") is .Some(properties) && properties is .Object { keys, values } {
         for i in 0..keys.len() {
-            let name = keys.get(i)
+            let name = keys.get(i).clone()
             if kind != .Full && !aas_required(schema, name) { continue }
             out.push(name, aas_value(values.get(i), name, kind))
         }
@@ -76,7 +76,7 @@ priv fn aas_object(schema: std.json.Value, kind: AasKind) -> std.json.Value {
 priv fn aas_value(schema: std.json.Value, name: str, kind: AasKind) -> std.json.Value {
     let .Some(kinds) = schema.get_view("type") else { return aas_any(name) }
     if kind != .Full && kinds.is_array() { return .Null }
-    let first = if kinds is .List { items } { items.get(0).clone() } else { kinds.clone() }
+    let first = if kinds is .List { items } { items.get(0).clone() } else { kinds.to_owned() }
     let what = first.as_str() ?? ""
     match what {
         "object" => aas_object(schema, kind),

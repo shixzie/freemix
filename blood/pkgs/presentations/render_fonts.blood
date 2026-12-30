@@ -40,7 +40,8 @@ pub fn font_room(files: str, settings: str, home: str) -> FontRoom needs { std.s
     let named: Vec<str> = []
     for line in settings.split("\n") {
         if !line.starts_with("+ ") { continue }
-        if std.text.find(line, ": ") is .Some(end) { named.push(line[2..end].clone()) }
+        let end = std.text.find(line, ": ") ?? line.len()
+        if end < line.len() { named.push(line[2..end].clone()) }
     }
     for line in files.split("\n") { named.push(line.clone()) }
     let real = std.sys.Fs.resolve(home) catch { _ => home.clone() }
@@ -93,7 +94,7 @@ priv fn said_by(name: str, args: Vec<str>, env: Vec<str>) -> Option<str>
     }
     if closed && exit is .Some(e) {
         let _ = try freemix.process.Processes.release(id)
-        return if e == .Code { code: 0 } { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
+        return if e == (.Code { code: 0 }) { .Some(std.text.from_utf8_lossy(out.view_of())) } else { .None }
     }
     let _ = try freemix.process.Processes.abort(id)
     .None

@@ -15,7 +15,7 @@ priv struct OmtScript {
     closed: u64 = 0
 }
 
-priv service OmtBook {
+pub service OmtBook {
     fn picture(input: u64, picture: freemix.types.RawVideo)
     fn sound(input: u64, block: freemix.types.RawAudio)
     fn health(h: OmtInputHealth)
@@ -36,7 +36,7 @@ priv service OmtBook {
     fn current() -> OmtInputHealth
 }
 
-priv layer OmtBook.Memory: OmtBook {
+pub layer OmtBook.Memory: OmtBook {
     let state: std.sync.Mutex<OmtScript> = std.sync.Mutex.new(OmtScript {})
     fn picture(input: u64, picture: freemix.types.RawVideo) { state.with { mut s => s.pictures.push((input, picture.clone())) } }
     fn sound(input: u64, block: freemix.types.RawAudio) { state.with { mut s => s.sounds.push((input, block.clone())) } }
@@ -77,7 +77,7 @@ priv layer OmtBook.Memory: OmtBook {
     fn current() -> OmtInputHealth { state.with { s => s.health.clone() } }
 }
 
-priv layer OmtScripted: OmtPeers needs { OmtBook } {
+pub layer OmtScripted: OmtPeers needs { OmtBook } {
     fn start(_launch: OmtLaunch) fails { OmtStartError } { OmtBook.note_start() }
     fn pump_once(_now_ms: u64) {}
     fn picture(input: u64) -> Option<freemix.types.RawVideo> { OmtBook.take_picture(input) }

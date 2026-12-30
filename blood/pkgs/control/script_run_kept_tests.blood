@@ -164,7 +164,7 @@ test "kept runs: a script whose part the disk refuses for long is held at its wa
         for turn in 0..2u64 {
             let back = recover_control_core(sw_config(), SW_ROOT)?
             assert back.script_held.rows.len() == 1 && back.show().script_runs.is_empty()
-            assert sw_do(mut core, .Admin, "edit${turn}", .SelectPreview { input: tk_input(2) })? == "accepted"
+            assert sw_do(mut core, .Admin, "edit${turn}", .SelectPreview { input: freemix.protocol.WireInputId { value: 2 } })? == "accepted"
         }
         assert srk_resume(mut core)? == "accepted"
         assert sw_program(core) == 3 && core.script_held.rows.is_empty() && core.show().script_runs.len() == 1
@@ -217,7 +217,7 @@ test "kept runs: eight held runs and eight that run beside them are all kept ove
         std.test.assert_eq("held after the first restart", core.script_held.rows.len(), 8)
         srk_eight(mut core, 9, mut runs, mut log)?
         // An edit writes the project's rows anew, with those that nobody has resumed.
-        assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: tk_input(2) })? == "accepted"
+        assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: freemix.protocol.WireInputId { value: 2 } })? == "accepted"
         std.test.assert_eq("runs that the project names", core.project_template.script_run.runs.len(), 16)
         assert core.project_template.validate().errors.is_empty()
         sw_flush(mut core, mut runs, mut log)

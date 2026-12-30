@@ -18,7 +18,7 @@ test "browser title: a refusal names its own cause, and only one that can pass s
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture("refuse ${word}"),
             freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
             freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
                 provide { http.Exchange.FromApp } {
                     let server = http.TestServer.new()?
                     let jar = extract(authenticate(server, "director"), COOKIE)

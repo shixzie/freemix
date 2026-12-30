@@ -38,7 +38,8 @@ pub fn judges_name(url: str) -> bool { stream_server(url).is_some() }
 priv fn is_literal(host: str) -> bool {
     if host == "localhost" { return true }
     let bare = if host.len() > 2 && host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
-    if bare.contains(":") && std.text.find(bare, "%") is .Some(at) { bare = bare[..at].clone() }
+    let pct = std.text.find(bare, "%") ?? bare.len()
+    if bare.contains(":") && pct < bare.len() { bare = bare[..pct].clone() }
     (try std.sys.IpAddr.parse(bare)).is_ok()
 }
 
@@ -46,7 +47,7 @@ priv fn is_literal(host: str) -> bool {
 /// `localhost`, an address in numbers, and every other protocol. An odd spelling such as `127.1` counts as a name.
 pub fn stream_name(url: str) -> Option<str> {
     let .Some((from, to)) = stream_server(url) else { return .None }
-    let name = std.text.ascii_lower_str(url[from..to])
+    let name = std.text.ascii_lower_str(url[from..to].clone())
     if is_literal(name) { .None } else { .Some(name) }
 }
 
@@ -95,7 +96,8 @@ pub fn rtmp_target(url: str) -> str {
     let end = rest.len()
     for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
     let place = rest[..end].clone()
-    if std.text.find(place, "@") is .Some(at) { place = place[at + 1..].clone() }
+    let at = std.text.find(place, "@") ?? place.len()
+    if at < place.len() { place = place[at + 1..].clone() }
     if !place.contains(":") { place = "${place}:1935" }
     let path = text_between(rest[end..], 0, RTMP_WORDS)
     text_between("rtmp://${place}/${rtmp_application(path)}", 0, RTMP_WORDS)

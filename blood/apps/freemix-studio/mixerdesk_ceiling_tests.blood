@@ -1,6 +1,6 @@
 namespace freemix_studio_main
 
-test "mixer page: Master's sheet has a text field for every ceiling, the two sound devices last" {
+test "mixer page: Master's sheet has a text field for every ceiling, sound devices among them" {
     let slots = mixer_slots(.Master, .Level)
     let names: Vec<str> = []
     for slot in slots { names.push(slot.name.clone()) }

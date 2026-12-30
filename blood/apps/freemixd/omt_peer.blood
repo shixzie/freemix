@@ -256,7 +256,7 @@ priv struct OmtSend {
     sound: Vec<f32> = []
     channels: u64 = 0
     /// The show's true-peak ceiling and the block that comes out of it.
-    gate: freemix.true_peak.OutputGate = freemix.true_peak.OutputGate.new()
+    gate: freemix.true_peak.OutputGate = freemix.true_peak.empty_output_gate()
     limited: Vec<f32> = []
 }
 

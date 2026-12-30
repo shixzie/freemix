@@ -238,7 +238,7 @@ priv fn serve(port: u16, state_dir: str, locale_dir: str) -> u8 needs { std.sys.
             provide { ProbeEditors, freemix.gateway.BrowserPreviews, freemix.gateway.TallySource.Snapshot,
                 freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
                 provide { StillMonitors(still, guides), freemix.web_access.PairingApi } {
-                    provide { freemix.gateway.LocalizedBrowser(sessions), Driver, freemix.gateway.TallyTicker } {
+                    provide { freemix.gateway.LocalizedBrowser(sessions), Driver, freemix.gateway.TallyTicker, freemix.gateway.PageHand.None} {
                         provide { http.Exchange.FromApp, freemix.gateway.TallyPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                             scope {
                                 let painter = fork { draw_worker() }

@@ -2,7 +2,8 @@ namespace freemix.ui
 
 priv fn lou_lines(milli: i64, left_out: u32, more: u64 = 0) -> Vec<GuideText> {
     let data = sat_data(more)
-    if data.alerts is .Some(page) {
+    if data.alerts is .Some(q) {
+        let page = q.clone()
         page.health.alerts[0] = freemix.protocol.HealthAlert { rule: .OutputFailed, severity: .Critical, since_ms: 1, value_milli: .Some(milli),
             acknowledged_until_ms: .None, left_out }
         data.alerts = .Some(page)

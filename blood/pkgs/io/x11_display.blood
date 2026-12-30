@@ -174,6 +174,8 @@ priv struct X11Window {
     memory: X11Memory = .None
 }
 
+priv fn zero_span() -> (u64, u64) { (0, 0) }
+
 pub struct X11Display {
     pub stage: X11DisplayStage = .Setup
     pub inbox: Vec<u8> = []
@@ -214,7 +216,7 @@ pub struct X11Display {
     root: u32 = 0
     whole: X11Rect = X11Rect { x: 0, y: 0, width: 0, height: 0 }
     /// The sides of the desktop in millimetres, as large as `whole`.
-    span: (u64, u64) = (0, 0)
+    span: (u64, u64) = zero_span()
     /// The most bytes of one request.
     most: u64 = 0
     base: u32 = 0
@@ -254,18 +256,18 @@ priv fn X11Display.tell(mut c: X11Display, opcode: u8, detail: u8, body: [u8]) {
     c.outbox.push_bytes(body)
 }
 
-priv fn X11Display.tell_words(mut c: X11Display, opcode: u8, detail: u8, words: [u32]) {
+pub fn X11Display.tell_words(mut c: X11Display, opcode: u8, detail: u8, words: [u32]) {
     let body: Vec<u8> = []
     for word in words { body.push_u32_le(word) }
     c.tell(opcode, detail, body)
 }
 
-priv fn X11Display.ask_words(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, detail: u8, words: [u32]) {
+pub fn X11Display.ask_words(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, detail: u8, words: [u32]) {
     c.tell_words(opcode, detail, words)
     c.asked.push((c.sequence, ask))
 }
 
-priv fn X11Display.ask_name(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, name: str, detail: u8 = 0) {
+pub fn X11Display.ask_name(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, name: str, detail: u8 = 0) {
     let body: Vec<u8> = []
     body.push_u16_le(name.len().to_u16())
     body.push_u16_le(0)
@@ -275,7 +277,7 @@ priv fn X11Display.ask_name(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, n
     c.asked.push((c.sequence, ask))
 }
 
-priv fn X11Display.fresh_id(mut c: X11Display) -> u32 fails { X11Fault } {
+pub fn X11Display.fresh_id(mut c: X11Display) -> u32 fails { X11Fault } {
     c.used += 1
     if c.used > c.room { fail X11Fault.Unsupported }
     c.base | c.used
@@ -702,7 +704,7 @@ pub fn X11Display.turn(mut c: X11Display, id: DisplayId, mode: DisplayMode, code
     let next = X11Rect { width: mode.width, height: mode.height, ..old }
     let number = c.numbered(i, mode, code)
     // Not if another monitor stands in it by now.
-    let back = if room is .Some(r) && !(c.monitors.any { m => m.rect != old && !m.rect.within(r.from) }) && next.within(r.from) { room } else { .None }
+    let back = if room is .Some(r) && !(c.monitors.any { m => m.rect != old && !m.rect.within(r.from) }) && next.within(r.from) { room } else { Option<X11Room>.None }
     c.switch = .Some(X11Switch { id: id.clone(), crtc: c.monitors[i].crtc, output: c.monitors[i].output, x: old.x.to_u64(), y: old.y.to_u64(),
         mode, code: number, room: back })
     c.ask_words(.Size, 14, 0, [c.root])

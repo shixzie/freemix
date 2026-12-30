@@ -7,9 +7,9 @@ test "input camera: the snapshot and the report say the mode of a camera, also f
     }
     let .Some(seen) = wire_camera(.Some(told)) else { assert false; return }
     assert seen.opened.text() == "1280x720@29.97 mjpeg" && seen.saved is .Some(saved) && saved.text() == "1920x1080@60"
-    assert wire_camera(.None).is_none() && seen.nearer.is_none() && !seen.nearer_slow
+    assert wire_camera(.None).is_none() && seen.nearer.is_none() && seen.nearer_slow.is_none()
     told.nearer = .Some(freemix.devices.CameraNearer { mode: freemix.devices.VideoMode { width: 1280, height: 960, fps: 7, pixels: .Yuyv }, slow: true })
-    assert wire_camera(.Some(told)) is .Some(both) && both.valid() && both.nearer_slow && both.nearer is .Some(n) && n.text() == "1280x960@7 yuyv422"
+    assert wire_camera(.Some(told)) is .Some(both) && both.valid() && both.nearer_slow == .Some(true) && both.nearer is .Some(n) && n.text() == "1280x960@7 yuyv422"
     let still = freemix.live_source.CameraOpened { width: 640, height: 480 }
     assert wire_camera(.Some(still)) is .Some(plain) && plain.saved.is_none() && plain.opened.token() == "640x480:other"
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {

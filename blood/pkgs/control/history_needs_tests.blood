@@ -76,6 +76,6 @@ test "history needs: more than any launch holds is said in one word" {
     let actions: Vec<freemix.model.CueAction> = []
     for script in 1..=(freemix.protocol.MAX_HISTORY_GRANTS + 1) { actions.push(.Script { script }) }
     assert command_needs(hn_show(), .SetShortcut { shortcut: freemix.model.Shortcut { id: 6, name: "Six", action: .Actions { actions: actions.clone() } } }) == ["none"]
-    let _ = actions.pop()
+    let _ = actions.pop()?
     assert command_needs(hn_show(), .SetShortcut { shortcut: freemix.model.Shortcut { id: 6, name: "Six", action: .Actions { actions } } }).len() == freemix.protocol.MAX_HISTORY_GRANTS
 }

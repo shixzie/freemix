@@ -46,9 +46,9 @@ test "overlay steps that cut: they are the plain command on a channel that fades
                     let channel: u8 = if titled && on && (i == 0 || key) { 1 } else { 2 }
                     let want = osc_plain(show, titled, channel, on)
                     let after = if key { odr_by_key(show, [does.clone()]) } else { odr_by_cue(show, [does.clone()]) }
-                    assert (kind, titled, i, key, odr_same(after, want)) == (kind, titled, i, key, (true, true))
+                    assert odr_same(after, want) == (true, true)
                     let ch = after.switcher.overlays[(channel - 1).to_u64()].clone()
-                    assert (kind, titled, i, key, ch.active, ch.is_transitioning()) == (kind, titled, i, key, on, false)
+                    assert ch.active == on && !ch.is_transitioning()
                 }
             }
         }
@@ -99,10 +99,10 @@ test "overlay steps that cut: a script cuts with its own words, and what is off 
     let rest = odr_rest(.Fade)
     let input = freemix.script.InputRef.Number(4u32)
     let rows: Vec<(ShowState, freemix.script.ScriptAction, EngineCommand)> = [
-        (rest.clone(), .OverlayOn { channel: 2, input, cut: true }, .TakeOverlay { channel: 2, source: input4() }),
-        (rest.clone(), .TitleOn { input, channel: 2, cut: true }, .TitleTake { input: input4(), channel: 2 }),
+        (rest.clone(), .OverlayOn { channel: 2, input: input.clone(), cut: true }, .TakeOverlay { channel: 2, source: input4() }),
+        (rest.clone(), .TitleOn { input: input.clone(), channel: 2, cut: true }, .TitleTake { input: input4(), channel: 2 }),
         (show.clone(), .OverlayOff { channel: 2, cut: true }, .OverlayOff { channel: 2 }),
-        (show, .TitleOff { input, cut: true }, .TitleOffAir { input: input4() }),
+        (show, .TitleOff { input: input.clone(), cut: true }, .TitleOffAir { input: input4() }),
     ]
     for i in 0..rows.len() {
         let (from, line, plain) = rows[i].clone()

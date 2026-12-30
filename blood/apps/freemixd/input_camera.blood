@@ -22,7 +22,7 @@ priv fn wire_camera(opened: Option<freemix.live_source.CameraOpened>) -> Option<
         opened: freemix.protocol.WireCameraMode {
             width: o.width.to_u32(), height: o.height.to_u32(), rate_num: rate.num.to_u32(), rate_den: rate.den.to_u32(), format: o.pixels.name(),
         },
-        saved, nearer, nearer_slow: slow,
+        saved, nearer, nearer_slow: if slow { .Some(true) } else { .None },
     })
 }
 

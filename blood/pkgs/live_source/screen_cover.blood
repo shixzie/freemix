@@ -33,7 +33,7 @@ priv fn ask_cover(mut f: ScreenFeed, mut dead: Vec<u64>, tool: freemix.devices.S
     if f.asking.is_none() {
         if now < f.next_cover { return }
         f.next_cover = now + SCREEN_COVER_NS
-        f.asking = .Some(ScreenCheck { tasks: screen_tasks([tool], mut dead)?, began: now, covers: false })
+        f.asking = .Some(ScreenCheck { tasks: screen_tasks([tool.clone()], mut dead)?, began: now, covers: false })
     }
     let .Some(check) = f.asking.take() else { return }
     let ready = try pump_tasks(mut check, now)

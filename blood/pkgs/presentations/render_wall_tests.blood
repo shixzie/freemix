@@ -136,7 +136,7 @@ test "presentation input: a font is shown with its folder, but alone where that 
 }
 
 test "presentation input: the fonts and settings that fontconfig names are shown, through links and without the system's own" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.test.TempDir.with_prefix("fm-font")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?

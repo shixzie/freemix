@@ -237,7 +237,7 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         .Handshake(hello) => {
             s.role = freemix.server.clamp_role(hello.desired_role, s.max_role)
             s.hellos.push(hello.repeats_from.clone())
-            let known = if s.agent { freemix.protocol.agent_outdated(freemix.protocol.agent_principal(1), hello.grants_level) } else { .None }
+            let known: Option<freemix.protocol.StructuredError> = if s.agent { freemix.protocol.agent_outdated(freemix.protocol.agent_principal(1), hello.grants_level) } else { .None }
             let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
                 protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
                 capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },

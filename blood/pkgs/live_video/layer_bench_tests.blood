@@ -283,7 +283,7 @@ priv fn lb_passes(mut b: LayerClock, mut parts: Vec<u64>) needs { Raster, Bands 
 test "pass bench: scenes of many layers, when asked" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
         let .Some(path) = std.sys.Env.var_non_empty("FM_PASS_BENCH") else { return }
-        let (b, parts) = (LayerClock {}, Vec.new())
+        let (b, parts) = (LayerClock {}, Vec<u64>.new())
         provide { Raster.Cpu, Bands.Pooled } { lb_passes(mut b, mut parts)? }
         let text = "whole layers | best us | median us | worst us | allocations | MB allocated | passes beyond the first\n"
         for i in 0..b.rows.len() { text = "${text}${b.rows[i]} | ${parts[i]}\n" }

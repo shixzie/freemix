@@ -111,7 +111,6 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
                 later.push(freemix.protocol.InputLaterStatus { input, later: more })
             }
         }
-        }
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
         }
@@ -159,8 +158,6 @@ priv fn follow_source(mut status: FeedStatus, feeds: [FeedStatus], source: u64) 
         if feed.later.is_some() { status.later = feed.later }
         if status.hdr.is_none() { status.hdr = feed.hdr }
         if feed.cover_shown == .Some(true) { status.cover_shown = .Some(true) }
-        if feed.cover_shown == .Some(true) { status.cover_shown = .Some(true) }
-        if status.camera.is_none() { status.camera = feed.camera.clone() }
         if status.camera.is_none() { status.camera = feed.camera.clone() }
         if status.link.is_none() { status.link = feed.link }
         if feed.other_version == .Some(true) { status.other_version = .Some(true) }

@@ -529,7 +529,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.audio = true
                 out.audio_index = index
                 sounding = true
-                sound_codec = codec
+                sound_codec = codec.clone()
             }
         } else if sounding && line.starts_with("sample_rate=") {
             sound_rate = std.num.parse_u64(line[12..]) ?? 0

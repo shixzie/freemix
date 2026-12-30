@@ -21,7 +21,7 @@ test "web room: a T-bar mixes on air under the hand, ends only when somebody say
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let html = page_text(server, "/room", jar)
@@ -64,7 +64,7 @@ test "web room: a viewer sees a held T-bar and may neither begin, move, finish n
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))
@@ -96,7 +96,7 @@ test "web room: a movement from an older look moves nothing, also at the same pl
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))
@@ -138,7 +138,7 @@ test "web room: of two hands on a T-bar the one that saw less lets go, and whoev
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))
@@ -199,7 +199,7 @@ test "web room: while a T-bar is held each page that asks is there for itself, a
         provide { MixerFixture(mix_config(6, 2), "") } { provide { RbHere(said) } {
             provide { freemix.api.TokenAuthenticator.Memory(crew), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
                 freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
-                provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+                provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
                     let server = http.TestServer.new()?
                     let jar = extract(authenticate(server, "switch"), COOKIE)
                     let other = extract(authenticate(server, "second"), COOKIE)

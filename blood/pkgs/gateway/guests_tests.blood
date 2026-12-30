@@ -78,7 +78,7 @@ test "web guests: the page shows people, health and the number of links, in both
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
-        provide { MixerMeters, GuestsShow(true) } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, GuestsShow(true) } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             assert !server.get("/guests").body_text()?.contains("Ana")
             let jar = extract(authenticate(server, "switch"), COOKIE)
@@ -110,7 +110,7 @@ test "web guests: a press changes only what it names" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
-        provide { MixerMeters, GuestsShow(true) } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, GuestsShow(true) } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let key = rm_key(page_text(server, "/guests", jar))
@@ -163,7 +163,7 @@ test "web guests: a message that waits for the disk is not refused, and the same
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
-        provide { MixerMeters, GuestsSlowDisk } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, GuestsSlowDisk } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "switch"), COOKIE)
             let key = rm_key(page_text(server, "/clocks", jar))
@@ -189,7 +189,7 @@ test "web guests: other roles see no guest, and a closed lobby says who opens it
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off, GuestsLog } {
-        provide { MixerMeters, GuestsShow(false) } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, GuestsShow(false) } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let shut = page_text(server, "/guests", extract(authenticate(server, "switch"), COOKIE))
             assert shut.contains("The lobby is closed") && shut.contains("An administrator opens the lobby") && !shut.contains("id='links'")

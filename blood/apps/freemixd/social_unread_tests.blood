@@ -167,8 +167,8 @@ test "social list: a block that the file had lost comes back from the saved name
         // Cut in the last line and ended by hand: it blocks `a` now, and only the name still tells of `a-old`.
         let ended = good[0..good.len() - 9].to_vec()
         ended.push(10)
-        assert try_input(.Social, good.view_of()).note.is_empty()
-        freemix.vetting.vet_say(ended.len(), try_input(.Social, ended.view_of()))
+        assert try_input(.Social, good.view_of())?.note.is_empty()
+        freemix.vetting.vet_say(ended.len(), try_input(.Social, ended.view_of())?)
         assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("FREEMIX_NOTE\trestored_blocks=1\nFREEMIX_TRIED\t")
         let starts: u64 = 0
         // Once it is the list in use, once an older file beside none.

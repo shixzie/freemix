@@ -58,7 +58,7 @@ fn VmixCall.ends(call: VmixCall) -> bool {
         .Fader => vmix_sets(value, 0) || vmix_sets(value, 255),
         .Volume | .BusVolume(_) | .HeadphoneVolume => vmix_sets(value, 0),
         // These two may have the bus or the channel in front.
-        .SendVolume(_) | .ChannelVolume(_) => vmix_sets(if std.text.find(value, ",") is .Some(at) { value[at + 1..value.len()].clone() } else { value }, 0),
+        .SendVolume(_) | .ChannelVolume(_) => { let cut = std.text.find(value, ",") ?? value.len(); vmix_sets(if cut < value.len() { value[cut + 1..value.len()].clone() } else { value }, 0) },
         _ => false,
     }
 }

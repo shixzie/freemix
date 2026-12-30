@@ -674,6 +674,7 @@ priv fn lighting_effect_submit(item: LightingPending, effects: [freemix.types.Vi
         .Refused(why) => if DaemonMaintenance.revision() != item.revision { .Waits } else { .Refused("${name}: ${why}") },
         .Taken(revision) => .Taken(revision),
         .Sent => .Sent,
+        .Full => .Later,
         .Later => .Later,
     }
 }

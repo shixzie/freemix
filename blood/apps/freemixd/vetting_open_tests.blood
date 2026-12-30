@@ -214,8 +214,8 @@ priv layer VoAsked(book: VoBook): std.sys.Fs needs { std.sys.Fs } {
 }
 
 priv struct VoBook { rows: std.sync.Shared<std.sync.Mutex<Vec<str>>> }
-priv fn VoBook.add(book: VoBook, path: str) { book.rows.with { mut rows => if !rows.contains(path) { rows.push(path.clone()) } } }
-priv fn VoBook.all(book: VoBook) -> Vec<str> { book.rows.with { mut rows => rows.clone() } }
+priv fn VoBook.add(book: VoBook, path: str) { book.rows.with_mutex { mut rows => if !rows.contains(path) { rows.push(path.clone()) } } }
+priv fn VoBook.all(book: VoBook) -> Vec<str> { book.rows.with_mutex { mut rows => rows.clone() } }
 
 /// `vet_named` in freemix.vetting is kept by hand. This fails when opening a project begins to ask for another file.
 test "vetting open: a start asks for no file of a project that the child was not given" {
@@ -223,9 +223,11 @@ test "vetting open: a start asks for no file of a project that the child was not
         let _ = ensure_daemon_bundle(VO_ROOT)?
         std.sys.Fs.make_dir_all("${VO_ROOT}/journal")?
         let given = VoBook { rows: std.sync.Shared.new(std.sync.Mutex.new([])) }
+        defer std.sync.Shared.release_mutex(move given.rows)
         provide { VoAsked(given) } { assert freemix.vetting.vet_pack_modules(VO_ROOT)?.is_some() }
         assert given.all().len() >= 7
         let asked = VoBook { rows: std.sync.Shared.new(std.sync.Mutex.new([])) }
+        defer std.sync.Shared.release_mutex(move asked.rows)
         provide { VoAsked(asked) } {
             let ready = ensure_daemon_bundle(VO_ROOT)?
             let core = freemix.control.recover_control_core(control_config_for(daemon_options(VO_ROOT)?, ready.project.clone()), ready.root)?

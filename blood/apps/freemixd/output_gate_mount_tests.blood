@@ -4,19 +4,19 @@ namespace freemixd_main
 // each one hands its sound on. A steady 2.0 is +6 dBFS: without a ceiling the
 // cards and cameras cut it at 1.0, and OMT sends it as it is.
 
-priv service OgmEar {
+pub service OgmEar {
     fn hear(output: u64, samples: Vec<f32>, channels: u64, pts_ns: i64)
     /// What was played since the last call.
     fn take() -> Vec<(u64, Vec<f32>, u64, i64)>
 }
 
-priv layer OgmEar.Memory: OgmEar {
+pub layer OgmEar.Memory: OgmEar {
     let heard: std.sync.Mutex<Vec<(u64, Vec<f32>, u64, i64)>> = std.sync.Mutex.new([])
     fn hear(output: u64, samples: Vec<f32>, channels: u64, pts_ns: i64) { heard.with { mut h => h.push((output, samples.clone(), channels, pts_ns)) } }
     fn take() -> Vec<(u64, Vec<f32>, u64, i64)> { heard.with { mut h => std.mem.replace<Vec<(u64, Vec<f32>, u64, i64)>>(mut h, []) } }
 }
 
-priv layer OgmPeers: OmtPeers needs { OmtPeers, OgmEar } {
+pub layer OgmPeers: OmtPeers needs { OmtPeers, OgmEar } {
     fn play(output: u64, samples: [f32], pts_ns: i64) -> bool {
         OgmEar.hear(output, samples.to_vec(), 2, pts_ns)
         true

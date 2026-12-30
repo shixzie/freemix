@@ -76,7 +76,7 @@ pub fn X11Display.leftovers(c: X11Display) -> Vec<(DisplayId, X11Record)> {
 /// the record is of no use any more.
 pub fn X11Record.stands(r: X11Record, now: DisplayMode) -> bool { now != r.own && (r.set == now || r.held == .Some(now)) }
 
-priv fn X11Display.peeked(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, size: u64) fails { X11Fault } {
+pub fn X11Display.peeked(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, size: u64) fails { X11Fault } {
     match ask {
         .PeekName(k) => {
             let atom = if wrong { 0 } else { std.bytes.load_u32_le(c.inbox, 8) }
@@ -154,7 +154,7 @@ pub fn X11Display.release_record(mut c: X11Display, id: DisplayId) {
 
 priv fn X11Display.read_record(mut c: X11Display, k: u64) { c.ask_words(.Record(k), 20, 0, [c.root, c.papers[k].atom, 0, 0, 64]) }
 
-priv fn X11Display.recorded(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, size: u64) fails { X11Fault } {
+pub fn X11Display.recorded(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, size: u64) fails { X11Fault } {
     match ask {
         .Paper(k) => {
             c.papers[k].atom = if wrong { 0 } else { std.bytes.load_u32_le(c.inbox, 8) }
@@ -189,7 +189,7 @@ priv fn X11Display.recorded(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, 
     }
 }
 
-priv fn X11Record.words(r: X11Record) -> Vec<u32> {
+pub fn X11Record.words(r: X11Record) -> Vec<u32> {
     let out: Vec<u32> = [X11_RECORD_FORM]
     for m in [r.set, r.held ?? DisplayMode.new(0, 0, 0), r.own] {
         for v in [m.width, m.height, m.refresh_millihertz] { out.push(v.to_u32()) }

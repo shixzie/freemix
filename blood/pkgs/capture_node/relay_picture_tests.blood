@@ -46,10 +46,10 @@ priv fn pictures_error(shown: [u8], source: [u8]) -> u64 {
     sum * 100 / (shown.len / 4 * 3)
 }
 
-priv struct PicturesPair { node: RelayNode, desk: RelayDesk, stream: u64 = 0, now_ms: u64 = 0 }
+pub struct PicturesPair { node: RelayNode, desk: RelayDesk, stream: u64 = 0, now_ms: u64 = 0 }
 
 /// One millisecond: both ends run and compressed pictures are made and shown.
-priv fn PicturesPair.turn(mut p: PicturesPair) needs { RelayLink, RelayGate, std.tasks.Tasks } {
+pub fn PicturesPair.turn(mut p: PicturesPair) needs { RelayLink, RelayGate, std.tasks.Tasks } {
     let now = p.now_ms * 1_000_000
     let ahead = now + RELAY_TEST_AHEAD
     while p.node.next_encode(ahead) is .Some(job) { p.node.finish_encode(RelayEncode.run(move job), ahead) }

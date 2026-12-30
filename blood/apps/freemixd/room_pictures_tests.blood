@@ -101,6 +101,17 @@ priv layer GlanceBook(book: std.sync.Mutex<Vec<u64>>): DaemonMaintenance needs {
     ..
 }
 
+priv fn rmp_watch(shelf: std.sync.Mutex<RoomShelf>, book: std.sync.Mutex<Vec<u64>>, pace: str)
+    needs { DaemonMaintenance, std.sys.Clock, std.test.Asserts } {
+    provide { GlanceBook(book), CountedSheets(shelf) } {
+        for n in 0..40u64 {
+            let answer = room_image("after=0")
+            if n == 0 { assert answer.status == 200 && answer.headers.contains("X-FreeMix-Every: ${pace}") }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+}
+
 test "web room: a show that is short of time draws its picture as much less often as a MultiView, and says so" {
     let project = default_demo_project()?
     let config = control_config_for(daemon_options("late.freemix")?, project)
@@ -108,18 +119,13 @@ test "web room: a show that is short of time draws its picture as much less ofte
     for (step, drawings, pace) in [(0u64, 40u64, "200"), (2, 10, "800"), (4, 5, "1600")] {
         let shelf = std.sync.Mutex.new(RoomShelf {})
         let book: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+        defer { let _ = std.sync.Mutex.into_inner(move shelf); let _ = std.sync.Mutex.into_inner(move book) }
         let live = new_media()
         live.shed.step = step
         provide { std.sys.MemFs, std.sys.Random.Live, DearClock, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.ControlCore.from_project(config, project)?
             provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
-                provide { GlanceBook(book), CountedSheets(shelf) } {
-                    for n in 0..40u64 {
-                        let answer = room_image("after=0")
-                        if n == 0 { assert answer.status == 200 && answer.headers.contains("X-FreeMix-Every: ${pace}") }
-                        std.sys.Clock.sleep(std.time.millis(200))
-                    }
-                }
+                rmp_watch(shelf, book, pace)
             }
         }
         assert shelf.with({ s => s.sequence }) == drawings

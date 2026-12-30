@@ -38,7 +38,7 @@ test "web room: on a slow disk a press that is sent again waits with the first o
             provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
                 freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared,
                 freemix.gateway.TallyDesk.Off, freemix.gateway.WebPreviews.Off } {
-                provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } { provide { freemix.gateway.PairedBrowser } { provide { http.Exchange.FromApp } {
+                provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } { provide { freemix.gateway.PairedBrowser, freemix.gateway.PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
                     std.sys.Clock.sleep(std.time.millis(100_000))
                     let server = http.TestServer.new()?
                     let jar = wtl_sign_in(server)

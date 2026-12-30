@@ -656,7 +656,7 @@ test "paper lanes: a disk that stops and goes on again and again is told as that
             // Longer than the minute for which an end counts, so that the ends in between must count too.
             for n in 0u64..20 {
                 paper_pause(mut w, 433_000_000, 4_000)
-                for x in ReplayDesk.take_faults() { told.push(x) }
+                for x in ReplayDesk.take_faults() { told.push(x.clone()) }
                 // The first two ends are told at once.
                 assert stop_words(mut w) == (if n < 2 { no_words() } else { second_word(.DiskSlow) })
             }
@@ -695,44 +695,56 @@ priv layer PaperBadDisk: std.sys.Fs needs { std.sys.Fs, PaperTime } {
 }
 
 /// One write of the second disk stands still and then fails. The pictures come `gap_ns` apart.
-priv fn paper_bad_pause(ns: u64, gap_ns: u64) -> Vec<str> fails { LiveReplayError, std.sys.IoError } {
-    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock } {
-        provide { PaperBadDisk } { provide { PaperLanes(2), PaperWriter.Live } {
-            for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
-            provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
-                let w = open_show(two_disks())?
-                ReplayFeed.disk_writer(true)
-                PaperShow.send(w.host_ns, 0, 200, gap_ns)
-                paper_rounds(mut w, 1_000)
-                let _ = ReplayDesk.take_faults()
-                PaperTime.refuse(true)
-                w.own[1].looked_ns = std.sys.Clock.now()
-                PaperTime.slow(2, ns)
-                paper_rounds(mut w, 500)
-                PaperTime.slow(2, 3_000_000)
-                PaperTime.refuse(false)
-                paper_rounds(mut w, 7_000)
-                // The writer may have failed to end a segment there.
-                let told = ReplayDesk.take_faults().filter { x => x.contains("input 2") && !x.contains("does not save") }
-                ReplayFeed.disk_writer(false)
-                stop_worker_beside(mut w)?
-                told
-            }
-        } }
-    }
+priv fn paper_bad_pause(ns: u64, gap_ns: u64) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Fs, CameraLanes, ReplayFeed, PaperShow, PaperTime, PaperWriter, ReplayDesk, freemix.live_sink.Volume, freemix.live_sink.Sinks } fails { LiveReplayError, std.sys.IoError } {
+    let w = open_show(two_disks())?
+    ReplayFeed.disk_writer(true)
+    PaperShow.send(w.host_ns, 0, 200, gap_ns)
+    paper_rounds(mut w, 1_000)
+    let _ = ReplayDesk.take_faults()
+    PaperTime.refuse(true)
+    w.own[1].looked_ns = std.sys.Clock.now()
+    PaperTime.slow(2, ns)
+    paper_rounds(mut w, 500)
+    PaperTime.slow(2, 3_000_000)
+    PaperTime.refuse(false)
+    paper_rounds(mut w, 7_000)
+    // The writer may have failed to end a segment there.
+    let told = ReplayDesk.take_faults().filter { x => x.contains("input 2") && !x.contains("does not save") }
+    ReplayFeed.disk_writer(false)
+    stop_worker_beside(mut w)?
+    told
 }
 
 test "paper lanes: a disk that stood still and then fails is not told to go on with nothing lost" {
-    let told = paper_bad_pause(200_000_000, FRAME / 2)?
-    assert told.len() == 3 && told[0].contains("waits for its replay disk") && told[1].contains("its replay disk fails")
-    assert told[2].contains("is recorded for replay again") && told_with(told, "nothing was lost") == 0
+    provide { std.sys.MemFs } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock } {
+            provide { PaperBadDisk } { provide { PaperLanes(2), PaperWriter.Live } {
+                provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+                    let told = paper_bad_pause(200_000_000, FRAME / 2)?
+                    assert told.len() == 3 && told[0].contains("waits for its replay disk") && told[1].contains("its replay disk fails")
+                    assert told[2].contains("is recorded for replay again") && told_with(told, "nothing was lost") == 0
+                }
+            } }
+        }
+    }
 }
 
 /// Five pictures a second, so that the queue is not half full after three seconds, and the write fails after five.
 test "paper lanes: the first loss is told at once, also right after nothing was lost yet" {
-    let told = paper_bad_pause(833_000_000, FRAME * 2)?
-    assert told.len() == 3 && told[0].contains("does not answer. Nothing is lost yet") && told[1].contains("its replay disk fails")
-    assert told[2].contains("is recorded for replay again")
+    provide { std.sys.MemFs } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock } {
+            provide { PaperBadDisk } { provide { PaperLanes(2), PaperWriter.Live } {
+                provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+                    let told = paper_bad_pause(833_000_000, FRAME * 2)?
+                    assert told.len() == 3 && told[0].contains("does not answer. Nothing is lost yet") && told[1].contains("its replay disk fails")
+                    assert told[2].contains("is recorded for replay again")
+                }
+            } }
+        }
+    }
 }
 
 test "paper lanes: a disk that stands still again and again and loses nothing is not told to lose pictures" {

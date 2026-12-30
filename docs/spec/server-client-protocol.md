@@ -4627,7 +4627,7 @@ Protocol 2.117 adds a deinterlace layer effect (schema 89).
   (both lines become `(a + b + 1) / 2` per channel, alpha included), 1
   keeps the top field and 2 the bottom field (each line shows the even or
   odd line of its pair); a last unpaired line stays. 3 is the adaptive
-  mode, which vMix's Deinterlace switch selects too; "Protocol 2.201" says
+  mode, which vMix's Deinterlace switch selects too; "Protocol 2.202" says
   what it does. The native compositor matches the CPU reference as closely
   as the other effects.
 - Durability (schema 89): a layer effect may be `deinterlace`; schema 88
@@ -5628,8 +5628,9 @@ implementation).
   of earlier runs, when the station has an alert file.
 - 2.199 is refused.
 
-Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
-implementation). Each part adds its sentence here when it lands.
+Protocol 2.202 collects the parts that missed 2.200 (Blood implementation).
+The code accepts only this exact version; 2.201 is refused, as the end of this
+section says.
 
 - Parameter 3 of the layer effect `deinterlace` keeps its name and number
   and changes its picture. It keeps the top field on its lines. A line of
@@ -6312,11 +6313,10 @@ implementation). Each part adds its sentence here when it lands.
   lists these inputs. Both fields are left out where there is nothing to say,
   come from the media side alone, and are refused in a change of an input.
 
-Protocol 2.202 adds one word:
+More of protocol 2.202:
 
 - A row of `recorded` in `replay_status` may have `stopped` `clock_jumped`
-  (OR-016). A client of 2.201 refuses a word that it does not know, so 2.201 is
-  refused.
+  (OR-016).
 
 - A title's keyframes have four more properties: `CropLeft`, `CropTop`,
   `CropRight` and `CropBottom`, in `AnimationTrack.property` and in saved
@@ -6343,7 +6343,7 @@ Protocol 2.202 adds one word:
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 
-Protocol 2.202 adds to 2.201 (Blood implementation):
+The added ceilings of 2.202 (Blood implementation):
 
 - `Ceiling` has five more kinds, after `Patch` (AU-005): `Omt` (`omt`), every OMT
   source that the show mixes; `Cards` (`cards`), every video card and named video

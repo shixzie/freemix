@@ -42,7 +42,7 @@ test "system sound: a block of the cycle before keeps its length when the cycles
 test "system sound: links are added up, a side without one is silent, and so is a broken value" {
     let tap = SinkTap {}
     let two = tap_block(0.5, 2)
-    for b in tap_block(0.25, 2) { two.push(b) }
+    for b in tap_block(0.25, 2) { two.push(b.clone()) }
     assert tap.cycle(two, [], 2) == wide_bytes([0.75, 0.0, 0.75, 0.0])
     let broken: Vec<u8> = []
     for word in [0x7fc0_0000u32, 0x3f00_0000] { broken.push_u32_le(word) }

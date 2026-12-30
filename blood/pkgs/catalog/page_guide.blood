@@ -260,7 +260,7 @@ pub fn page_frame(before: str, after: str, rows: Vec<PageGuide>, tag: str, surfa
     let last = if scripted { "<script>${PAGE_GUIDE_SCRIPT}</script>" } else { "" }
     // The table of a loaded language has the texts of all scripts and stands before the first one.
     let scripts = catalog_page_scripts("${guide_walk(mut work, catalog_page(after, tag, surface))}${last}", tag, surface)
-    let foot = scripts[0..scripts.len() - last.len()].to_owned()
+    let foot = scripts[0..scripts.len() - last.len()].clone()
     let help = head.contains(" id='help-link'")
     let own = (work.used.len(), work.keys.len(), work.acts.len())
     PageFrame { head, foot, last, tag: tag.clone(), surface: surface.clone(), help, work, own, tails: [] }

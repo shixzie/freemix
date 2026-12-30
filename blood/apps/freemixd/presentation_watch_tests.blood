@@ -58,7 +58,7 @@ test "presentation input: shuffled photos without thumbnails name the manual Nex
 /// As the worker does it, when the file has come to rest.
 priv fn dw_stage(name: str) -> freemix.presentations.StagedPresentation
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes } fails { freemix.presentations.PlayoutError } {
-    provide { freemix.presentations.RenderStop.Never } {
+    provide { freemix.presentations.RenderStop.Never, freemix.presentations.DrawnTrial.Off } {
         freemix.presentations.stage_drawn_presentation(DECK_ROOT, freemix.presentations.grant_deck("/private/${name}")?, [],
             freemix.presentations.PlayoutSettings {}, freemix.persistence.ImportBudget { available: DECK_FREE, reserve: IMPORT_RESERVE_BYTES }, "/tmp")?
     }

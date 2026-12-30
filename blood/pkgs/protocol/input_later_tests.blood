@@ -24,7 +24,7 @@ test "input availability: an input that plays later than at its start says by ho
     row.row.lifecycle.later = .Some(later)
     validate_catalogue([row.row.clone()], [])?
     // Only the media side says so, never an edit.
-    assert (try InputChange.Added { rows: [row], refused: [] }.validate()).is_err()
+    assert (try InputChange.Added { rows: [row.clone()], refused: [] }.validate()).is_err()
     row.row.lifecycle.preparing = true
     assert (try validate_catalogue([row.row.clone()], [])).is_err()
 }

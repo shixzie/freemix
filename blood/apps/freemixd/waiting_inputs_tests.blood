@@ -1,9 +1,11 @@
 namespace freemixd_main
 
-priv fn wait_look(came: u64, run: (u64, u64) = (1, 0)) -> WaitLook { WaitLook { input: 3, run, held: 8, came, wait: .Pictures { need: 10, have: 8 } } }
+priv fn one_run() -> (u64, u64) { (1, 0) }
+
+priv fn wait_look(came: u64, run: (u64, u64) = one_run()) -> WaitLook { WaitLook { input: 3, run, held: 8, came, wait: .Pictures { need: 10, have: 8 } } }
 
 /// `seconds` seconds of 30 ticks from `from` on, with `pictures` pictures in each: how often it was said.
-priv fn wait_said(mut seen: Vec<WaitSeen>, from: u64, seconds: u64, pictures: u64, run: (u64, u64) = (1, 0)) -> u64 {
+priv fn wait_said(mut seen: Vec<WaitSeen>, from: u64, seconds: u64, pictures: u64, run: (u64, u64) = one_run()) -> u64 {
     let said = 0u64
     for t in from * 30..(from + seconds) * 30 { said += follow_waits(mut seen, [wait_look(8 + t * pictures / 30, run)], t * 1_000 / 30).len() }
     said

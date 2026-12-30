@@ -215,7 +215,7 @@ priv fn rtmp_direct_wait(mut d: RtmpDirect, now: u64, data: [u8]) -> Vec<RtmpDir
     d.hold(now, data)
     let patience = if d.picture is .Some(_) { RTMP_DIRECT_BLIND_MS } else { RTMP_DIRECT_ALONE_MS }
     if !d.alone && now < d.since + patience { return [] }
-    d.rest()
+    d.rest()?
 }
 
 /// The sound that still waits, as the start of a file of its own. For the end of a session too, so that a short one is not lost.

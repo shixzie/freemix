@@ -39,7 +39,7 @@ priv enum X11Gift {
 priv struct X11Given { own: freemix.io.DisplayMode, left: freemix.io.DisplayMode, at: u64 }
 
 /// One display that an output wants, or has changed, or that an earlier show has left changed.
-priv struct X11Hold {
+pub struct X11Hold {
     id: freemix.io.DisplayId
     name: str
     /// The wish that has its answer: a mode, or a reason in `note`.
@@ -167,7 +167,7 @@ priv fn x11_modes(mut c: freemix.io.X11Display, mut holds: Vec<X11Hold>, targets
     fresh
 }
 
-priv fn X11Hold.done(h: X11Hold) -> bool {
+pub fn X11Hold.done(h: X11Hold) -> bool {
     !h.wished && h.asked.is_none() && h.before.is_none() && h.trying.is_none() && (h.gift == .No || h.gift == .Kept)
 }
 

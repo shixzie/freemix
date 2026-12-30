@@ -215,7 +215,7 @@ test "agent compose: a control of a surface needs the grant of what it moves" {
     acm_needs("media", "surfaces.profile", layout.replace("PROFILE", "x-touch"), "audio")
     acm_needs("media", "surfaces.profile", layout.replace("PROFILE", "shuttle"), "replay")
     let wide = "${layout.replace("PROFILE", "x-touch")},\"operator\":true"
-    for less in [["media", "audio", "replay"], ["media", "audio", "automation"], ["media", "replay", "automation"]] { assert acm_guard(less.clone(), "surfaces.profile", wide) == "grant_required" }
+    for less in [["media", "audio", "replay"], ["media", "audio", "automation"], ["media", "replay", "automation"]] { assert acm_guard(less.to_vec(), "surfaces.profile", wide) == "grant_required" }
     assert acm_guard(["media", "audio", "replay", "automation"], "surfaces.profile", wide) == "ok"
 
     // The rights of a device are those of every control that it has already.
@@ -339,7 +339,7 @@ test "agent compose: a shortcut goes on a button, a rule or a surface only if th
 test "agent compose: the session itself refuses a rule, a button and a control whose shortcut starts a script that the launch does not name" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(asg_show()) } {
         let rule = r#","input":"2","generation":"4","fingerprint":"9","rule":"1","event":"completed","shortcut":"12","enabled":true"#
-        for (path, more) in [("triggers.add", rule), ("triggers.replace", rule), ("telestrator.setButton", r#","input":"3","slot":1,"action":"shortcut","shortcut":"12""#)] {
+        for (path, more) in [("triggers.add", rule.clone()), ("triggers.replace", rule.clone()), ("telestrator.setButton", r#","input":"3","slot":1,"action":"shortcut","shortcut":"12""#)] {
             let no = agt_err(aot_call(path, more, 5, "edit,automation,script:1")?, "grant_required")?
             let message = agent_text(no, "message")?
             std.r#test.assert_eq("${path}: ${message}", message.contains("Step 3 of shortcut 12 starts script 3,"), true)

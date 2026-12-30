@@ -1,11 +1,11 @@
 namespace freemix.control
 
-priv service AssetReads {
+pub service AssetReads {
     fn next() -> u64
     fn seen() -> u64
 }
 
-priv layer AssetReads.Live: AssetReads {
+pub layer AssetReads.Live: AssetReads {
     let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
     fn next() -> u64 { reads.with { mut n => n += 1; n } }
     fn seen() -> u64 { reads.with { n => n } }

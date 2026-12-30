@@ -78,7 +78,7 @@ priv struct BridgeLane {
     carry: Vec<f32> = []
     silent: u64 = 0
     /// The show's true-peak ceiling, before `lane_mix` cuts at full scale.
-    gate: freemix.true_peak.OutputGate = freemix.true_peak.OutputGate.new()
+    gate: freemix.true_peak.OutputGate = freemix.true_peak.empty_output_gate()
     // Capture: one clock corrector per embedded channel.
     pictures: Vec<LanePicture> = []
     /// A loss and recovery can both arrive between two show ticks.

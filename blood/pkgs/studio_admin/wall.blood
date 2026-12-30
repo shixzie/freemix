@@ -43,13 +43,15 @@ priv struct Asked {
     reader: freemix.protocol.MultiviewAssembler = freemix.protocol.MultiviewAssembler.new()
 }
 
+priv fn zero_lit() -> (u64, u64) { (0, 0) }
+
 priv struct WallFeed {
     watch: Vec<WallTarget> = []
     turn: u64 = 0
     serial: u64 = 0
     next_at: u64 = 0
     /// Program and Preview when a picture was last asked for or due, and whether one is due for their change.
-    lit: (u64, u64) = (0, 0)
+    lit: (u64, u64) = zero_lit()
     changed: bool = false
     /// Until when the requests so far use the daemon's rate.
     owed_until: u64 = 0
@@ -101,7 +103,8 @@ pub fn OutputSession.picture(mut s: OutputSession) -> Option<WallPicture> {
     if s.wall.ready.is_empty() { return .None }
     let at = 0u64
     for i in 0..s.wall.ready.len() { if !s.wall.watch.is_empty() && s.wall.ready[i].target == s.wall.watch[0] { at = i } }
-    .Some(std.Vec.take(mut s.wall.ready, at))
+    let picked = std.Vec.remove(mut s.wall.ready, at) catch { _ => return .None }
+    .Some(picked)
 }
 
 /// Places in `watch` of the views that have a picture. The daemon has none of a view without a grid.

@@ -41,7 +41,7 @@ priv fn was_shell(ctx: Context, content: str, status: u16 = 200) -> http.Respons
 
 priv fn was_desk_shell(ctx: Context, content: str) -> http.Response {
     let es = ctx.es
-    let out = "<style>${DESK_STYLE}</style><p class='row'><span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p>"
+    let out = "<style>${DESK_STYLE}</style><p class='row'><span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span>${sign_in_link(es, url(ctx.path, es, false), " id='again' hidden")}</p>"
     out.push("<noscript><p class='note'>${tr(es, "This page needs scripts.", "Esta página necesita scripts.")}</p></noscript><p id='say' role='status'></p>")
     out.push("<div id='desk' data-page='${ctx.path}' data-key='${ctx.csrf}'${if ctx.path == CLOCKS { " data-every='500'" } else { "" }}>${content}</div><script>${DESK_SCRIPT}</script>")
     was_shell(ctx, out)

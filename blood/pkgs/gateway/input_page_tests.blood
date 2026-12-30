@@ -284,7 +284,7 @@ test "web inputs: the camera position of a virtual input is set, kept out of oth
     assert look_of_form(sent, .Some(freemix.protocol.WireInputLook { camera: .Some(at) }))? == freemix.protocol.WireInputLook { opacity: .Some(9) }
     assert look_of_form("camera-pan=1&camera-tilt=2&camera-zoom=", .Some(none.clone()))?.camera == .Some(.At { pan: 1, tilt: 2, zoom: .None })
     assert look_of_form("opacity=9&camera-pan=&camera-tilt=&camera-zoom=", .Some(freemix.protocol.WireInputLook { camera: .Some(at) }))?.camera == .Some(.None)
-    let html = look_camera_fields(false, at)
+    let html = look_camera_fields(false, ["-5", "6", "700"])
     assert html.contains("name='camera-pan' type='number' min='-32768' max='32767' value='-5'") && html.contains("name='camera-zoom' type='number' min='0' max='65535' value='700'")
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {

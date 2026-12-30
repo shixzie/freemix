@@ -64,7 +64,7 @@ priv fn agent_compose_guard(access: AgentAccess, spec: AgentSpec, args: std.json
             if wide { agent_need(access, "automation", "A layout with shortcuts")? }
         },
         "outputs.group" => {
-            if output_group_args(args)?.outputs.any { output => output.token().starts_with("recorder:") } { agent_need(access, "record", "A recorder in the group")? }
+            if (output_group_args(args)?.outputs.any { output => output.token().starts_with("recorder:") }) { agent_need(access, "record", "A recorder in the group")? }
         },
         // What the bindings that are there already may reach from now on.
         "surfaces.device" => {

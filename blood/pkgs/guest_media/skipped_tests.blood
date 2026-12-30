@@ -23,7 +23,7 @@ test "guest media: of several pictures in one turn the newest goes on, and the o
 }
 
 test "guest rtc: a seat adds up what its decoder and its turn left out, until the show is told" {
-    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live }
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
         let room = RtcRoom.new()

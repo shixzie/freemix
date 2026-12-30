@@ -147,7 +147,7 @@ test "guidance web: every control of every served page has a name, a description
         let seed = freemix.web_access.open_web_access(.Some("state"))?
         provide { freemix.control.ControlMemoryRig, TitleFixture(""), freemix.web_access.WebAccess.Live(seed), freemix.web_access.ClientAddress.Shared, DeskFixture,
             freemix.api.TokenAuthenticator.Memory(staff()), freemix.web_access.DeviceTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App, TallyDesk.Live, WebPreviews.Live } {
-            provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
                 freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://localhost" }))?
                 let server = http.TestServer.new()?
                 for lang in ["en", "es"] {
@@ -294,7 +294,7 @@ test "guidance web: what stops, blackens or deletes asks first and acts once con
         freemix.ingress.Authority.ControlLive(freemix.control.ControlConfig.demo().with_initial_show(ready.show)),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
             let csrf = csrf_value(server.call(get("/operator", jar)))
@@ -372,7 +372,7 @@ test "guidance web: the help lists exactly the keys that the scripts handle" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Live, WebPreviews.Live } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
             let html = page_text(server, "/tally/3", jar)

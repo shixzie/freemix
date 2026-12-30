@@ -14,7 +14,7 @@ test "web: a change that may still be carried out is not called refused, and nob
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
         freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { UnsureShow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "boss"), COOKIE)
             let key = csrf_value(server.call(get("/operator", jar)))

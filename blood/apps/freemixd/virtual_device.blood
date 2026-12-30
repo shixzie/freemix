@@ -47,7 +47,7 @@ priv struct VirtualLane {
     /// Black is being sent because the source cannot be drawn.
     dark: bool = false
     /// The show's true-peak ceiling, before the bridge cuts at full scale.
-    gate: freemix.true_peak.OutputGate = freemix.true_peak.OutputGate.new()
+    gate: freemix.true_peak.OutputGate = freemix.true_peak.empty_output_gate()
 }
 
 priv struct VirtualDesk {

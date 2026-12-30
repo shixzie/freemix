@@ -22,7 +22,7 @@ priv fn follow_default(mut s: freemix.devices.PipewireStream) {
 }
 
 /// The cycles of one output, put together in the order in which they come.
-priv struct SinkTap {
+pub struct SinkTap {
     /// Samples of the cycle before.
     last: u64 = 0
 }
@@ -42,7 +42,7 @@ priv fn mix_port(blocks: Vec<freemix.devices.PipewireChunk>, mut out: Vec<f32>, 
 /// buffer as silence, 8,192 samples with PipeWire's own settings, and does not mark it as empty: only the length of the
 /// cycle tells how much of it is time. A node that is not waited for gets the block of the cycle before, which may have
 /// been longer.
-priv fn SinkTap.cycle(mut t: SinkTap, left: Vec<freemix.devices.PipewireChunk>, right: Vec<freemix.devices.PipewireChunk>, count: u64)
+pub fn SinkTap.cycle(mut t: SinkTap, left: Vec<freemix.devices.PipewireChunk>, right: Vec<freemix.devices.PipewireChunk>, count: u64)
     -> Vec<u8> {
     let most = std.num.max<u64>(t.last, count)
     t.last = count

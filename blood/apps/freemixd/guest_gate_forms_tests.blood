@@ -44,7 +44,7 @@ test "guest gate: a large form is asked for only from a browser that is signed i
     provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.guest.MediaLinks.Off, GgfOne } {
         provide { freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared,
             freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.catalog.Catalogs.BuiltIn, freemix.gateway.TallyDesk.Off, freemix.gateway.WebPreviews.Off } {
-            provide { freemix.gateway.LocalizedBrowser(sessions) } {
+            provide { freemix.gateway.LocalizedBrowser(sessions), freemix.gateway.PageHand.None} {
                 provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, PushDoors {}) } {
                     let server = http.TestServer.new()?
                     let jar = wtl_sign_in(server)
@@ -88,7 +88,7 @@ test "guest gate: a large form of a sign-in that has ended is not asked for" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.guest.MediaLinks.Off, GgfOne } {
         provide { freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared,
             freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.catalog.Catalogs.BuiltIn, freemix.gateway.TallyDesk.Off, freemix.gateway.WebPreviews.Off } {
-            provide { freemix.gateway.LocalizedBrowser(sessions) } {
+            provide { freemix.gateway.LocalizedBrowser(sessions), freemix.gateway.PageHand.None} {
                 provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, PushDoors {}) } {
                     let server = http.TestServer.new()?
                     let jar = wtl_sign_in(server)

@@ -23,7 +23,7 @@ test "web words: every order with a typed field gives it back when its sign-in h
         ("/mixer/action", "/mixer/buses", "mixer-group-create", "group-name=Choir", "Group name: ${tkt_typed("Choir")}", "Nombre del grupo: ${tkt_typed("Choir")}"),
         ("/mixer/action", "/mixer", "mixer-ceiling-set", "output-number=2&ceiling=-3", "Ceiling (dBTP): ${tkt_typed("-3")}", "Techo (dBTP): ${tkt_typed("-3")}"),
     ] {
-        for (spanish, words) in [(false, en), (true, es)] {
+        for (spanish, words) in [(false, en.clone()), (true, es.clone())] {
             // No secret comes back, whatever a form carries: only the fields that are named for the order do.
             let secrets = "token=hush1&code=hush2&password=hush3&pin=hush4&csrf=hush5"
             let res = ended_form(path, "", "page=${page.replace("/", "%2F")}&op=${op}&${typed}&${secrets}", spanish, true)
@@ -49,7 +49,7 @@ test "web words: a title outlasts its sign-in, and only a later press of Save se
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let changes: Vec<(u64, str)> = [(1, TKT_SENT.clone()), (4, "%2300ff00&a4=7")]
             let jar = extract(authenticate(server, "director"), COOKIE)
@@ -176,6 +176,6 @@ test "web words: a page with a script waits beside its words instead of loading 
     assert DESK_SCRIPT.contains("lapsed=true;root.hidden=true;") && DESK_SCRIPT.contains("fit(root,next);") && DESK_SCRIPT.contains("if(lapsed){lapsed=root.hidden=false;")
     assert DESK_SCRIPT.contains("if(lapsed){ended();return;}\n  if(root.dataset.link==='wait')") && DESK_SCRIPT.contains(":lapsed?t('Signed out',")
     let ctx = Context { path: CLOCKS.clone(), es: false, live: false, csrf: "k", paired: true, deck: true, focus: 0, offset: 0, done: false }
-    let html = mix_read(desk_shell(ctx, ""))
+    let html = desk_body(ctx, "")
     assert html.contains(" id='again' hidden") && html.contains("href='/clocks?lang=en&amp;live=0'") && std.text.count(html, "rel='noopener'") == 1
 }

@@ -38,7 +38,8 @@ priv fn dw_status(mode: str) -> freemix.protocol.GuestLobbyStatus {
         if i >= 3 {
             p.slot = .Some((i - 2).to_u8())
             p.video = if i == 4 { .Program } else { .Input { input: freemix.protocol.WireInputId { value: i * 9 } } }
-            if p.report.clone() is .Some(report) {
+            if p.report is .Some(r) {
+                let report = r.clone()
                 report.echo_loss_db10 = .Some((i * 50).to_u32())
                 report.round_trip_ms = .Some(i.to_u32())
                 p.report = .Some(move report)
@@ -77,7 +78,7 @@ priv fn dw_same(server: http.TestServer, jar: str, token: str, path: str, wanted
     let tag = freemix.catalog.Catalogs.resolve(wanted) ?? "en"
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { wg_say(path, "no such token", false); return }
     let web = freemix.ingress.CallerContext { web: true, ..caller }
-    let state = freemix.api.ControlApi.status(.Some("Bearer ${token}"))?
+    let state = freemix.api.page_status(.Some("Bearer ${token}"))?
     let ctx = Context { path: path.clone(), es: freemix.catalog.catalog_language(wanted) == "es", live: false, csrf: rm_key(html), paired: false, deck: true,
         focus: if path == CLOCKS { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1" }
     let was = localized(if path == CLOCKS { was_clocks_page(ctx, web, state) } else { was_guests_page(ctx, web, state) }, tag, "web")
@@ -101,7 +102,7 @@ test "desk pages: the Guests page has the bytes that it had, for each role, lang
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
             MixerFixture(freemix.control.ControlConfig.demo().with_initial_show(show), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
             freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.catalog.Catalogs.Loaded(german()) } {
-            provide { DwLobby(mode) } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
+            provide { DwLobby(mode) } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions), PageHand.None} { provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 for token in ["switch", "watch"] {
                     let jar = extract(authenticate(server, token), COOKIE)
@@ -124,7 +125,7 @@ test "desk pages: the Clocks page has the bytes that it had, for each role, lang
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
             MixerFixture(config, ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
             freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.catalog.Catalogs.Loaded(german()) } {
-            provide { ClocksShow } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
+            provide { ClocksShow } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions), PageHand.None} { provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 for token in ["boss", "switch", "watch"] {
                     let jar = extract(authenticate(server, token), COOKIE)
@@ -205,7 +206,7 @@ test "desk pages: readers of the Guests page share a copy for 250 ms, and anothe
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.catalog.Catalogs.BuiltIn } {
-        provide { DwLobby("eight") } { provide { DwCount } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
+        provide { DwLobby("eight") } { provide { DwCount } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions), PageHand.None} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let one = extract(authenticate(server, "switch"), COOKIE)
             let two = extract(authenticate(server, "switch"), COOKIE)
@@ -213,13 +214,13 @@ test "desk pages: readers of the Guests page share a copy for 250 ms, and anothe
             // The viewer asks first, in between and last.
             for round in 0..3u64 {
                 assert page_text(server, "/guests", viewer).contains("Guests need an operator.") && !page_text(server, "/guests", viewer).contains("Zoë")
-                for jar in [one, two] {
+                for jar in [one.clone(), two.clone()] {
                     assert page_text(server, "/guests", jar).contains("Zoë") && page_text(server, "/guests?lang=es&offset=${round}", jar).contains("Mensajes")
                 }
                 assert ClockReads.total() == 1
             }
             std.sys.Clock.Test.advance(std.time.millis(250))
-            for jar in [one, two, one] { assert page_text(server, "/guests", jar).contains("Zoë") }
+            for jar in [one.clone(), two.clone(), one.clone()] { assert page_text(server, "/guests", jar).contains("Zoë") }
             assert ClockReads.total() == 2
         } } } }
     }
@@ -261,8 +262,8 @@ test "desk pages: one text serves the readers of the same page, each with their 
         provide { DwLobby("eight"), freemix.catalog.Catalogs.BuiltIn } {
             let w = desk_writer()
             let .Guests(look) = guests_look(mix_caller(.Operator))? else { assert false; return }
-            let first = desk_written(mut w, dw_look("first-key", .Guests(look)))
-            let second = desk_written(mut w, dw_look("second-key", .Guests(look)))
+            let first = desk_written(mut w, dw_look("first-key", .Guests(look.clone())))
+            let second = desk_written(mut w, dw_look("second-key", .Guests(look.clone())))
             assert w.texts.len() == 1 && w.frames.len() == 1
             assert first.contains("data-key='first-key'") && !second.contains("first-key") && second.replace("second-key", "first-key") == first
             for t in w.texts { assert !t.rest.contains("-key") && !t.rest.contains(KEY_HOLE) }
@@ -286,15 +287,15 @@ test "desk pages: one text serves the readers of the same page, each with their 
 priv service DwHands { fn looks() -> Vec<DeskLook>
     fn parts() -> Vec<PagePart> }
 priv layer DwHand: PageHand, DwHands {
-    let looks: std.sync.Mutex<Vec<DeskLook>> = std.sync.Mutex.new<Vec<DeskLook>>([])
-    let parts: std.sync.Mutex<Vec<PagePart>> = std.sync.Mutex.new<Vec<PagePart>>([])
+    let kept_looks: std.sync.Mutex<Vec<DeskLook>> = std.sync.Mutex.new<Vec<DeskLook>>([])
+    let kept_parts: std.sync.Mutex<Vec<PagePart>> = std.sync.Mutex.new<Vec<PagePart>>([])
     fn take(look: DeskLook) -> bool {
-        looks.with { mut l => l.push(look.clone()) }
+        kept_looks.with { mut l => l.push(look.clone()) }
         true
     }
-    fn spent(part: PagePart, ns: u64) { parts.with { mut p => p.push(part) } }
-    fn looks() -> Vec<DeskLook> { looks.with { l => l.clone() } }
-    fn parts() -> Vec<PagePart> { parts.with { p => p.clone() } }
+    fn spent(part: PagePart, ns: u64) { kept_parts.with { mut p => p.push(part) } }
+    fn looks() -> Vec<DeskLook> { kept_looks.with { l => l.clone() } }
+    fn parts() -> Vec<PagePart> { kept_parts.with { p => p.clone() } }
 }
 
 test "desk pages: whoever takes the look gets an answer without text, and makes the page that would have been sent" {

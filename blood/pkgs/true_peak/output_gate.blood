@@ -39,6 +39,9 @@ pub struct OutputGate {
 
 pub fn OutputGate.new(channels: u64 = 2) -> OutputGate { OutputGate { channels } }
 
+/// An open gate for a field default, where calling a function with a default argument is not closed.
+pub fn empty_output_gate() -> OutputGate { OutputGate { channels: 2 } }
+
 priv fn gate_level(millidb: Option<i64>) -> Option<f64> { if millidb is .Some(v) { .Some(v.to_f64() / 1000.0) } else { .None } }
 
 /// The ceiling that the show wants now. Cheap when nothing changed.

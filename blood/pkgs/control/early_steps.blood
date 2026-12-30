@@ -47,7 +47,7 @@ priv const KEPT_CUE_STEPS: u64 = 1_024
 
 /// What a cue step has changed of all that a press can depend on.
 @derive(Eq, Show)
-priv struct StepChanges {
+pub struct StepChanges {
     /// The Preview of a mix.
     preview: bool = false
     /// The Program of a mix.
@@ -176,7 +176,7 @@ priv fn press_holds(core: ControlCore, changes: StepChanges, payload: freemix.pr
     changes.leave(needs, from)
 }
 
-priv fn StepChanges.leave(changes: StepChanges, needs: PressNeeds, selected: Option<freemix.types.InputId>) -> bool {
+pub fn StepChanges.leave(changes: StepChanges, needs: PressNeeds, selected: Option<freemix.types.InputId>) -> bool {
     if needs.all || (needs.preview && changes.preview) || (needs.program && changes.program) { return false }
     if needs.lists.any({ list => changes.lists.contains(list) }) { return false }
     if needs.media && !changes.clips.is_empty() { return false }

@@ -33,7 +33,7 @@ test "UVC PTZ: operator, capture, project, platform and bridge identity must all
 }
 
 test "UVC PTZ: a denied, relabelled, redirected or disabled device never gets a motor write" {
-    provide { UvcMemory } {
+    provide { UvcMemory, freemix.ptz.PtzDesk.Off } {
         let permit = uv_test_permit(1)
         UvcLab.fault(.Denied)
         assert (try uv_open(permit)) is .Err(.Unavailable)
@@ -52,7 +52,7 @@ test "UVC PTZ: a denied, relabelled, redirected or disabled device never gets a 
 }
 
 test "UVC PTZ: a camera opens with the flags of the kernel driver before and since Linux 6.17" {
-    provide { UvcMemory } {
+    provide { UvcMemory, freemix.ptz.PtzDesk.Off } {
         for kernel in [UvcFault.Before617, .None] {
             UvcLab.fault(kernel)
             let device = uv_open(uv_test_permit(1))?

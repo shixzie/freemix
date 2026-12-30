@@ -86,7 +86,7 @@ test "web room: a press on a slow disk is asked for until it has its one answer,
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
         freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "boss"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))
@@ -128,7 +128,7 @@ test "web room: presses of one page go out in the order they were made, and the 
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
         freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "boss"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))

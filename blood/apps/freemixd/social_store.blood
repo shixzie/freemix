@@ -93,7 +93,7 @@ priv fn social_store_guilty(fault: freemix.vetting.VetFault, base: freemix.socia
 /// again, and takes its blocks as soon as it passes.
 priv fn social_store_unjudged(folder: str, base: freemix.social.ModerationDesk, why: SocialUnread) -> SocialStoreError needs { std.sys.Fs, Vetting } {
     if why is .Check(fault) && social_store_guilty(fault, base) { return social_store_aside(folder, why) }
-    SocialStoreError.Unjudged { why }
+    SocialStoreError.Unjudged { why: why.clone() }
 }
 
 /// The last run's desk, or `None` if there is none. A bad one is set aside.
@@ -197,9 +197,9 @@ priv fn social_store_rename(folder: str, from: str, stem: str) -> Option<str> ne
 }
 
 priv fn social_store_aside(folder: str, why: SocialUnread) -> SocialStoreError needs { std.sys.Fs } {
-    if social_store_rename(folder, SOCIAL_STORE_DESK, SOCIAL_STORE_BAD_DESK) is .Some(name) { return .SetAside { name, why } }
+    if social_store_rename(folder, SOCIAL_STORE_DESK, SOCIAL_STORE_BAD_DESK) is .Some(name) { return .SetAside { name, why: why.clone() } }
     // A checker's fault stays what it is. It does not make the file a damaged one.
-    .Unjudged { why: if why == SocialUnread.SetAside { SocialUnread.Stuck } else { why } }
+    .Unjudged { why: if why == SocialUnread.SetAside { SocialUnread.Stuck } else { why.clone() } }
 }
 
 /// Pictures first, then the desk that names them, then the files that no

@@ -5,7 +5,7 @@ test "web room: a cut that was held for the disk goes on air only with the Previ
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
         freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "boss"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))
@@ -54,7 +54,7 @@ test "web room: a T-bar whose start was held for the disk is not begun with a Pr
         MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
         freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
         provide { RmSlow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
-        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "boss"), COOKIE)
             let key = rm_key(page_text(server, "/room", jar))

@@ -200,7 +200,7 @@ priv fn serve(port: u16, state_dir: str) -> u8 needs { std.sys.Host, std.tasks.T
         provide { ProbeShow(core), freemix.web_access.DeviceTokens } {
             provide { freemix.gateway.TallySource.Snapshot, freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
                 provide { LiveMonitors, freemix.web_access.PairingApi } {
-                    provide { freemix.gateway.PairedBrowser, Driver, freemix.gateway.TallyTicker } {
+                    provide { freemix.gateway.PairedBrowser, Driver, freemix.gateway.TallyTicker, freemix.gateway.PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
                         provide { DrawRoutes } {
                             provide { http.Exchange.FromApp, freemix.telestrator_web.InkPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                                 scope {

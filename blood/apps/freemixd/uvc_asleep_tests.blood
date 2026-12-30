@@ -193,7 +193,7 @@ test "UVC PTZ: a camera that falls asleep between the two questions for its auto
 }
 
 test "UVC PTZ: a control that the kernel marks as disabled is used if it tells its range, and the log says so once" {
-    provide { UvcMemory } {
+    provide { UvcMemory, freemix.ptz.PtzDesk.Off } {
         // Pan and tilt, by another program.
         UvcLab.flag(0, false)
         UvcLab.flag(1, false)

@@ -10,7 +10,7 @@ priv fn pair_offer(fingerprint: str) -> str {
     "${session}${video}${transport}a=rtpmap:108 H264/90000\r\na=fmtp:108 ${VT_FMTP}\r\na=rtcp-fb:108 goog-remb\r\na=rtcp-fb:108 nack pli\r\n"
 }
 
-priv struct PairReceiver {
+pub struct PairReceiver {
     send: freemix.network.SrtpContext
     receive: freemix.network.SrtpContext
     assembler: freemix.network.RtpFrameAssembler
@@ -183,7 +183,7 @@ priv fn pair_run(mut room: RtcRoom, mut peer: PairReceiver, desk: ReturnDesk, vi
 }
 
 test "RTC pair: what a connected seat left out reaches the producer, once" {
-    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live }
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live } {
         let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
         let (_, token) = gd_join(lobby, "Pair")?
         GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))

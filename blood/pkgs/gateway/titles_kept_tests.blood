@@ -19,7 +19,7 @@ test "browser title: a closed title says so, and what was typed waits in the for
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "director"), COOKIE)
@@ -83,7 +83,7 @@ test "browser title: what was typed is shown whatever keeps the editor away" {
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(mode),
             freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
             freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
                 provide { http.Exchange.FromApp } {
                     let server = http.TestServer.new()?
                     let jar = extract(authenticate(server, token), COOKIE)
@@ -106,7 +106,7 @@ test "browser title: a field that is gone gives its text back beside the rest of
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "director"), COOKIE)
@@ -126,7 +126,7 @@ test "browser title: a form is carried out though the status of the show cannot 
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "director"), COOKIE)

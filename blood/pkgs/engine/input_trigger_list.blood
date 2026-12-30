@@ -61,7 +61,7 @@ priv const TRIGGER_MISSED_ROOM: u64 = 128
 
 /// Tells which rules waited in vain for a time in the item that is over at `last`. An operator who leaves an item early
 /// knows why its times did not come, so only its own end counts.
-priv fn InputTriggerWatch.item_over(mut watch: InputTriggerWatch, show: ShowState, last: TriggerClip) {
+pub fn InputTriggerWatch.item_over(mut watch: InputTriggerWatch, show: ShowState, last: TriggerClip) {
     for i in 0..watch.rules.len() {
         let rule = watch.rules[i].clone()
         if !watch.bound[i] || rule.input != last.input || watch.signals.len() >= TRIGGER_MISSED_ROOM { continue }

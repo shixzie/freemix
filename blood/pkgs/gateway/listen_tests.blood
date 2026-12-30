@@ -20,7 +20,7 @@ test "web listen: every role gets the marked channels and their packets, and not
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(2, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
-        provide { MixerMeters, ListenDaemon } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { MixerMeters, ListenDaemon } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             assert server.call(get("/listen/sound?channel=3&after=0", "")).status == 401
             for token in ["watch", "switch", "mixer", "boss"] {

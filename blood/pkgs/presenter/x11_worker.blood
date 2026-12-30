@@ -204,7 +204,7 @@ priv fn x11_hear(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Displa
             if c.vast is .Some(r) { std.sys.Stdio.eprintln("freemixd: a monitor of ${r.width}x${r.height} is larger than a display output can be") }
         }
         x11_say_kept(mut tale, c)
-        X11Desk.report(.Up(x11_told(c.displays, tale.holds, if tale.start == .Wait { c.leftovers() } else { [] })))
+        X11Desk.report(.Up(x11_told(c.displays, tale.holds, if tale.start == .Wait { c.leftovers() } else { Vec<(freemix.io.DisplayId, freemix.io.X11Record)>.new() })))
         tale.up = true
         tale.ever = true
         x11_say_back(mut tale, now)

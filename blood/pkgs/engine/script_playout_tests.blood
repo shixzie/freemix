@@ -84,7 +84,7 @@ test "script inputs: every verb that takes an input names it" {
     show = ok(show, .ReorderInputs { inputs: [input1(), input4(), input3(), input2()] }).show
     let at: freemix.script.InputRef = .Number(2u32)
     let named: Vec<freemix.script.ScriptAction> = [
-        .Preview(at.clone()), .TitleOff(at.clone()),
+        .Preview(at.clone()), .TitleOff { input: at.clone() },
         .Take { input: .Some(at.clone()), effect: .Cut, frames: 0 }, .Take { input: .Some(at.clone()), effect: .Transition(.Fade), frames: 9 },
         .Take { input: .Some(at.clone()), effect: .Stinger(1), frames: 9 }, .OverlayOn { channel: 1, input: at.clone() }, .TitleOn { input: at.clone(), channel: 1 },
         .TitleText { input: at.clone(), field: 1, text: "a" }, .TitleNumber { input: at.clone(), field: 1, add: false, value: 1 },

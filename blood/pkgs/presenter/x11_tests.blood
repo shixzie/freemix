@@ -270,6 +270,32 @@ priv struct XwServer {
     /// It keeps nothing that is written.
     mute: bool = false
 }
+
+priv fn XwServer.number(mut s: XwServer, name: str) -> u32 {
+    for i in 0..s.names.len() { if s.names[i] == name { return 1_000 + i.to_u32() } }
+    s.names.push(name.clone())
+    999 + s.names.len().to_u32()
+}
+
+/// What is written down about the display LEFT.
+priv fn XwServer.note(s: XwServer) -> Option<Vec<u8>> {
+    for row in s.notes { if s.names[(row.0 - 1_000).to_u64()] == "_FREEMIX_MODE:x11:LEFT" { return .Some(row.1.clone()) } }
+    .None
+}
+
+/// As a show leaves it that is killed: it had set 64x48, and the display's own mode is 80x60.
+priv fn XwServer.crashed(mut s: XwServer) {
+    let data: Vec<u8> = []
+    for word in [1u32, 64, 48, 50_000, 0, 0, 0, 80, 60, 60_000, 1, 0, 0] { data.push_u32_le(word) }
+    let atom = s.number("_FREEMIX_MODE:x11:LEFT")
+    s.notes.push((atom, data))
+}
+
+/// Another mode, by the daemon or by the desktop. The place stays.
+priv fn XwServer.switch(mut s: XwServer, row: u64, mode: u32) {
+    s.monitors[row].mode = mode
+    for (code, w, h, _) in XW_MODES { if code == mode { s.monitors[row].width = w; s.monitors[row].height = h } }
+    s.changed()
 }
 
 /// One of a maker that numbers its monitors, with a model name.
@@ -833,8 +859,355 @@ priv fn xt_refuse(mut s: XwServer) -> str
     ""
 }
 
-priv enum XtStory { Follow, Cable, Mirror, Stall, Cover, Steady, Refuse, Modes, Found, Left(bool), Stale, Alien, Mute, Drop, Home(u64), Untouched(bool), Stays(bool), Outdated }
+/// Serves until the first monitor has that mode and the outputs say so. Each look of the presenter is half a second.
+priv fn xt_turned(mut s: XwServer, mode: u32, note: Option<freemix.io.DisplayModeNote>, mut now: u64) -> bool
+    needs { Presenter, freemix.devices.PipewireSys, std.sys.Clock } {
+    for _ in 0..2_000 {
+        s.step()
+        now += RECONCILE_MS
+        let _ = Presenter.poll(now)
+        if s.monitors[0].mode == mode && Presenter.status().outputs[0].state is .Active(a) && a.mode_note == note &&
+            a.mode.width == s.monitors[0].width { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
 
+/// The worker has seen what the presenter wants now, and done what it does about it.
+priv fn xt_rest(mut s: XwServer) needs { freemix.devices.PipewireSys, std.sys.Clock } {
+    for _ in 0..200 { s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+priv fn xt_wish(output: u64, mode: freemix.io.ModeRequest) -> freemix.io.DisplayOutputConfig {
+    let config = program_on(output)
+    config.mode = mode
+    config
+}
+
+/// The first display runs 80x60 at 60 Hz and offers 64x48 at 50 Hz and 160x60, for which the second one stands in the way.
+priv fn xt_modes(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let (own, small, wide) = (freemix.io.DisplayMode.new(80, 60, 60_000), freemix.io.DisplayMode.new(64, 48, 50_000), freemix.io.DisplayMode.new(160, 60, 60_000))
+    let black = Option.Some((0u8, 0u8, 0u8))
+    let now = 0u64
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    let .Up(list) = X11Desk.link() else { return "no list" }
+    if list[0].modes != [own, small, wide].to_vec() { return "the modes that are offered" }
+    // The mode that is there already: nobody asks for it.
+    Presenter.start([xt_wish(0, .Exact { mode: own }), program_on(1)])?
+    if !xt_turned(mut s, 1, .Some(.Found), mut now) || !s.turns.is_empty() { return "the mode that is there" }
+    Presenter.configure(0, xt_wish(0, .Exact { mode: small }))?
+    if !xt_turned(mut s, 2, .Some(.Set), mut now) || s.turns != [2u32].to_vec() { return "the first mode" }
+    let first = Presenter.status().outputs[0]
+    if !(first.state is .Active(a) && a.mode == small && a.mode_before == .Some(own) && a.mode_left.is_none() && !a.mode_fallback) { return "its state" }
+    if s.note().is_none() { return "the note on the server" }
+    if !s.until(0, black) || !s.until(80, black) { return "black windows" }
+    Presenter.present(0, .Program, xt_colour(64, 48, 200, 10, 20))?
+    if !s.until(0, .Some((200u8, 10u8, 20u8))) { return "a picture in the new mode" }
+    // It would cover the second display. The first one goes back to its own mode, and the reason stays.
+    Presenter.configure(0, xt_wish(0, .Exact { mode: wide }))?
+    if !xt_turned(mut s, 1, .Some(.Beside), mut now) || s.turns != [2u32, 1].to_vec() { return "a mode over the display beside it" }
+    if !(Presenter.status().outputs[0].state is .Active(b) && b.mode_fallback && b.mode == own) { return "the state without the wide mode" }
+    // The server refuses.
+    s.refuses = true
+    Presenter.configure(0, xt_wish(0, .Exact { mode: small }))?
+    if !xt_turned(mut s, 1, .Some(.Refused), mut now) || s.turns.len() != 3 { return "a refused mode" }
+    s.refuses = false
+    Presenter.configure(0, xt_wish(0, .Current))?
+    if !xt_turned(mut s, 1, .None, mut now) || s.turns.len() != 3 { return "the current mode" }
+    xt_rest(mut s)
+    // The desktop puts its own mode back: it keeps it, for as long as the wish is the same.
+    Presenter.configure(0, xt_wish(0, .Exact { mode: small }))?
+    if !xt_turned(mut s, 2, .Some(.Set), mut now) { return "the mode again" }
+    s.switch(0, 1)
+    if !xt_turned(mut s, 1, .Some(.Changed), mut now) { return "a mode that the desktop changed" }
+    xt_rest(mut s)
+    if s.turns.len() != 4 || s.note().is_some() { return "the daemon fights over the mode" }
+    // Neither after a new connection.
+    s.hang_up()
+    s.accept()?
+    if !s.until(0, black) || !xt_turned(mut s, 1, .Some(.Changed), mut now) { return "a changed mode over a new connection" }
+    xt_rest(mut s)
+    if s.turns.len() != 4 { return "the daemon fights over the mode after a new connection" }
+    // Set once more, and then this one connection ends. The old mode is still known, and nothing is asked again.
+    Presenter.configure(0, xt_wish(0, .Current))?
+    if !xt_turned(mut s, 1, .None, mut now) { return "the current mode again" }
+    xt_rest(mut s)
+    Presenter.configure(0, xt_wish(0, .Exact { mode: small }))?
+    if !xt_turned(mut s, 2, .Some(.Set), mut now) || s.turns.len() != 5 { return "the last mode" }
+    s.hang_up()
+    s.accept()?
+    if !s.until(0, black) || !xt_turned(mut s, 2, .Some(.Set), mut now) || s.turns.len() != 5 { return "the mode over a new connection" }
+    if !(Presenter.status().outputs[0].state is .Active(c) && c.mode_before == .Some(own)) { return "the old mode over a new connection" }
+    // The show ends.
+    Presenter.shutdown()
+    X11Desk.finish()
+    for _ in 0..1_000 { if s.turns.len() == 6 { break }; s.step(); std.sys.Clock.sleep(std.time.millis(2)) }
+    xt_rest(mut s)
+    if s.monitors[0].mode != 1 || s.turns.len() != 6 { return "the display does not get its mode back" }
+    if s.note().is_some() { return "the note outlives the mode" }
+    ""
+}
+
+/// A show was killed and has left 64x48 on the display whose own mode is 80x60. The next one wants the same, and is then edited
+/// to 40x30, or wants 40x30 at once.
+priv fn xt_left(mut s: XwServer, other: bool) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let (own, small, tiny) = (freemix.io.DisplayMode.new(80, 60, 60_000), freemix.io.DisplayMode.new(64, 48, 50_000), freemix.io.DisplayMode.new(40, 30, 25_000))
+    let now = 0u64
+    s.crashed()
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Exact { mode: if other { tiny } else { small } })])?
+    if !other {
+        if !xt_turned(mut s, 2, .Some(.Set), mut now) || !s.turns.is_empty() { return "the mode that was left" }
+        let same = Presenter.status().outputs[0]
+        if !(same.state is .Active(a) && a.mode_before == .Some(own) && a.mode_left == .Some(small)) { return "its own mode in the row" }
+        Presenter.configure(0, xt_wish(0, .Exact { mode: tiny }))?
+    }
+    if !xt_turned(mut s, 4, .Some(.Set), mut now) || s.turns != [4u32].to_vec() { return "another mode" }
+    let next = Presenter.status().outputs[0]
+    if !(next.state is .Active(b) && b.mode_before == .Some(own) && b.mode_left == .Some(small)) { return "its own mode in the row of another mode" }
+    Presenter.shutdown()
+    X11Desk.finish()
+    xt_rest(mut s)
+    if s.turns != [4u32, 1].to_vec() || s.monitors[0].mode != 1 || s.note().is_some() { return "the display does not get its own mode back" }
+    ""
+}
+
+/// The same show was killed, and somebody has chosen 40x30 since.
+priv fn xt_stale(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let now = 0u64
+    s.crashed()
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Exact { mode: freemix.io.DisplayMode.new(64, 48, 50_000) })])?
+    if !xt_turned(mut s, 2, .Some(.Set), mut now) { return "the mode of the show" }
+    let first = Presenter.status().outputs[0]
+    if !(first.state is .Active(a) && a.mode_before == .Some(freemix.io.DisplayMode.new(40, 30, 25_000)) && a.mode_left.is_none()) { return "the mode that somebody chose" }
+    Presenter.shutdown()
+    X11Desk.finish()
+    xt_rest(mut s)
+    if s.turns != [2u32, 4].to_vec() || s.note().is_some() { return "the chosen mode does not come back" }
+    ""
+}
+
+/// Another program looks after the display. Later it is gone, and the operator asks again.
+priv fn xt_alien(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let small = freemix.io.DisplayMode.new(64, 48, 50_000)
+    let now = 0u64
+    s.alien = true
+    s.crashed()
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Exact { mode: small })])?
+    if !xt_turned(mut s, 1, .Some(.Held), mut now) || !s.turns.is_empty() { return "a display of another program" }
+    s.alien = false
+    xt_rest(mut s)
+    if !s.turns.is_empty() || s.note().is_none() { return "nobody has asked again" }
+    Presenter.configure(0, xt_wish(0, .Current))?
+    if !xt_turned(mut s, 1, .None, mut now) { return "the current mode" }
+    xt_rest(mut s)
+    Presenter.configure(0, xt_wish(0, .Exact { mode: small }))?
+    if !xt_turned(mut s, 2, .Some(.Set), mut now) || s.turns != [2u32].to_vec() { return "asked again" }
+    ""
+}
+
+/// What the row of the first output says once the display LEFT was given its own mode, or was not.
+priv fn xt_gift(note: freemix.io.DisplayModeNote) -> bool needs { Presenter } {
+    let (own, small) = (freemix.io.DisplayMode.new(80, 60, 60_000), freemix.io.DisplayMode.new(64, 48, 50_000))
+    let kept = note == .Leftover
+    Presenter.status().outputs[0].state is .Active(a) && a.mode_note == .Some(note) && a.mode_left == .Some(small) && !a.mode_fallback &&
+        a.mode == (if kept { small } else { own }) && a.mode_before == (if kept { .Some(own) } else { .None })
+}
+
+/// A show was killed on LEFT, and nothing in the next one wants an exact mode there: its output takes the display as it is (0),
+/// is on the other display (1), or there is none (2).
+priv fn xt_home(mut s: XwServer, place: u64) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let (own, small) = (freemix.io.DisplayMode.new(80, 60, 60_000), freemix.io.DisplayMode.new(64, 48, 50_000))
+    let black: Option<(u8, u8, u8)> = .Some((0, 0, 0))
+    let now = 0u64
+    s.crashed()
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    // The outputs of this show are not known yet. The list says what there is.
+    xt_rest(mut s)
+    let told = if X11Desk.link() is .Up(list) { list.any({ d => d.left == .Some(small) && d.before == .Some(own) && d.note.is_none() }) } else { false }
+    if !told || !s.turns.is_empty() || !s.owners.is_empty() { return "before the outputs are known" }
+    match place {
+        0 => Presenter.start([xt_wish(0, .Current)])?,
+        1 => Presenter.start([xt_wish(1, .Current)])?,
+        _ => Presenter.enable()?,
+    }
+    for _ in 0..2_000 {
+        s.step()
+        now += RECONCILE_MS
+        let _ = Presenter.poll(now)
+        if !s.turns.is_empty() && s.note().is_none() { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    if s.turns != [1u32].to_vec() || s.monitors[0].mode != 1 || s.note().is_some() { return "the display does not get its own mode back" }
+    if s.open != [0u64].to_vec() { return "an output was open before that" }
+    let turns: Vec<u32> = [1]
+    if place == 0 {
+        if !xt_turned(mut s, 1, .Some(.Returned), mut now) || !xt_gift(.Returned) || !s.until(0, black) { return "the row of the output" }
+        // From here on it is a display like any other.
+        Presenter.configure(0, xt_wish(0, .Exact { mode: small }))?
+        if !xt_turned(mut s, 2, .Some(.Set), mut now) { return "a mode of this show" }
+        if !(Presenter.status().outputs[0].state is .Active(a) && a.mode_before == .Some(own) && a.mode_left.is_none()) { return "the row of a mode of this show" }
+        turns = [1, 2, 1]
+    }
+    if place == 1 {
+        if !s.until(100, black) { return "the output on the other display" }
+        if !(Presenter.status().outputs[0].state is .Active(b) && b.mode_note.is_none()) { return "the row of the other display" }
+    }
+    Presenter.shutdown()
+    X11Desk.finish()
+    xt_rest(mut s)
+    if s.turns != turns || s.note().is_some() { return "the end of the show" }
+    ""
+}
+
+/// Nothing is given back: another program lives and looks after the display, or the daemon ends before its outputs are known, as
+/// `--check-launch` does.
+priv fn xt_untouched(mut s: XwServer, alien: bool) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let now = 0u64
+    s.alien = alien
+    s.crashed()
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    if alien {
+        Presenter.start([xt_wish(0, .Current)])?
+        if !xt_turned(mut s, 2, .None, mut now) || !s.until(0, .Some((0, 0, 0))) { return "the output" }
+    }
+    xt_rest(mut s)
+    Presenter.shutdown()
+    X11Desk.finish()
+    xt_rest(mut s)
+    if !s.turns.is_empty() || !s.owners.is_empty() || s.note().is_none() { return "something was touched" }
+    ""
+}
+
+/// The server refuses to give the display its own mode, or the desktop takes it away again.
+priv fn xt_stays(mut s: XwServer, refused: bool) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let now = 0u64
+    s.refuses = refused
+    s.crashed()
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Current)])?
+    if !refused {
+        if !xt_turned(mut s, 1, .Some(.Returned), mut now) { return "the mode that is given back" }
+        s.switch(0, 2)
+    }
+    if !xt_turned(mut s, 2, .Some(.Leftover), mut now) || !xt_gift(.Leftover) { return "the row of the output" }
+    if !s.until(0, .Some((0, 0, 0))) { return "the output opens all the same" }
+    xt_rest(mut s)
+    if s.turns != [1u32].to_vec() { return "a second try" }
+    // Nor at the end. The next start finds the record.
+    Presenter.shutdown()
+    X11Desk.finish()
+    xt_rest(mut s)
+    let .Some(note) = s.note() else { return "the record is gone" }
+    if s.turns != [1u32].to_vec() || std.bytes.load_u32_le(note, 4) != 64 || std.bytes.load_u32_le(note, 28) != 80 { return "the end of the show" }
+    ""
+}
+
+/// Somebody has chosen 40x30 since the crash: that stays, and the record goes, so that no later start undoes a choice.
+priv fn xt_outdated(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let now = 0u64
+    s.crashed()
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Current)])?
+    if !xt_turned(mut s, 4, .None, mut now) { return "the output" }
+    xt_rest(mut s)
+    if !s.turns.is_empty() || s.note().is_some() { return "the record of a mode that is gone" }
+    ""
+}
+
+/// The server keeps no note.
+priv fn xt_mute(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let now = 0u64
+    s.mute = true
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Exact { mode: freemix.io.DisplayMode.new(64, 48, 50_000) })])?
+    if !xt_turned(mut s, 1, .Some(.Unrecorded), mut now) { return "a mode that nobody could give back" }
+    xt_rest(mut s)
+    if !s.turns.is_empty() { return "a mode was set" }
+    ""
+}
+
+/// A television goes for a moment when its mode is set, and the desktop gives it its own mode when it is back.
+priv fn xt_drop(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let small = freemix.io.DisplayMode.new(64, 48, 50_000)
+    let now = 0u64
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Exact { mode: small })])?
+    if !xt_turned(mut s, 2, .Some(.Set), mut now) { return "the mode" }
+    s.monitors[0].cable = .Some(1)
+    s.changed()
+    if !s.until(0, .None) { return "the display that went" }
+    now += RECONCILE_MS
+    let _ = Presenter.poll(now)
+    if !(Presenter.status().outputs[0].state is .Waiting(.DisplayAbsent)) { return "the output without its display" }
+    s.monitors[0].cable = .Some(0)
+    s.switch(0, 1)
+    if !xt_turned(mut s, 1, .Some(.Changed), mut now) { return "the display that is back" }
+    xt_rest(mut s)
+    if s.turns != [2u32].to_vec() || s.note().is_some() { return "the mode is set again and again" }
+    // Until the operator asks.
+    Presenter.configure(0, xt_wish(0, .Current))?
+    if !xt_turned(mut s, 1, .None, mut now) { return "the current mode" }
+    xt_rest(mut s)
+    Presenter.configure(0, xt_wish(0, .Exact { mode: small }))?
+    if !xt_turned(mut s, 2, .Some(.Set), mut now) || s.turns != [2u32, 2].to_vec() { return "asked again" }
+    ""
+}
+
+/// The display had the wish already, and nothing is written down about it: not from FreeMix, so nothing is put back.
+priv fn xt_found(mut s: XwServer) -> str
+    needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
+    fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
+    let now = 0u64
+    s.accept()?
+    if !s.connected() { return "no connection" }
+    Presenter.start([xt_wish(0, .Exact { mode: freemix.io.DisplayMode.new(64, 48, 50_000) })])?
+    if !xt_turned(mut s, 2, .Some(.Found), mut now) { return "the mode that was there" }
+    // Changed by somebody, though not by this daemon first.
+    s.switch(0, 1)
+    if !xt_turned(mut s, 1, .Some(.Changed), mut now) { return "the mode that somebody changed" }
+    s.switch(0, 2)
+    if !xt_turned(mut s, 2, .None, mut now) { return "the mode that came back" }
+    Presenter.shutdown()
+    X11Desk.finish()
+    xt_rest(mut s)
+    if s.monitors[0].mode != 2 || !s.turns.is_empty() || s.note().is_some() { return "a mode was set" }
+    ""
+}
+
+priv enum XtStory { Follow, Cable, Mirror, Stall, Cover, Steady, Refuse, Modes, Found, Left(bool), Stale, Alien, Mute, Drop, Home(u64), Untouched(bool), Stays(bool), Outdated }
 
 priv fn xt_tell(story: XtStory, mut s: XwServer) -> str
     needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
@@ -1031,10 +1404,10 @@ test "x11 modes: the row says for a minute that a display was given back its mod
         hold_set(mut done, a, .None, at)
         assert done.gift == .Given && done.before.is_none() && !done.done()
         hold_gift(mut done, a, at + 59_000_000_000)
-        let row = x11_told([shown], [done], [])[0].clone()
+        let row = x11_told([shown.clone()], [done.clone()], [])[0].clone()
         assert row.note == .Some(.Returned) && row.left == .Some(b) && row.before.is_none()
         hold_gift(mut done, a, at + 60_000_000_000)
-        assert done.gift == .No && done.done() && x11_told([shown], [done], [])[0].note.is_none()
+        assert done.gift == .No && done.done() && x11_told([shown.clone()], [done.clone()], [])[0].note.is_none()
         // Later the same mode is somebody's choice.
         hold_gift(mut done, b, at + 61_000_000_000)
         assert done.gift == .No && done.mode.is_none()

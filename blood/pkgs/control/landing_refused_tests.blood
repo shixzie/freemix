@@ -4,7 +4,7 @@ namespace freemix.control
 // a twin that never got the command and had the same pictures. `jf_`, `tk_`, `cw_`, `sq_`, `sp_` and `pc_` are in other tests.
 
 /// The title of `tk_show` (input 2) is on channel 1 and plays its outro of `out_ms`; input 4 is fading out of channel 2.
-priv fn lrf_show(lists: Vec<Vec<freemix.model.Cue>> = [], out_ms: u64 = 100) -> freemix.engine.ShowState {
+priv fn lrf_show(lists: Vec<Vec<freemix.model.Cue>> = [], out_ms: u64 = 100) -> freemix.engine.ShowState needs { std.test.Asserts } {
     let show = tk_show()
     let saved: Vec<freemix.model.CueList> = []
     for i in 0..lists.len() { saved.push(freemix.model.CueList { id: i + 1, name: "List ${i + 1}", cues: lists[i].clone() }) }
@@ -372,7 +372,7 @@ test "landing refused: commands that went to the writer together land in order w
         assert core.begin_together()
         for (key, command) in [("off", lrf_off()), ("one", lrf_mute(1)), ("three", lrf_mute(3))] {
             core.ahead_turn()
-            assert lrf_send(mut core, key, [command]) is .Err(.Pending)
+            assert lrf_send(mut core, key, [command.clone()]) is .Err(.Pending)
             core.ahead_turn()
         }
         core.end_together()
@@ -420,14 +420,14 @@ test "landing refused: undo and redo land as they were pressed while everything 
                 freemix.persistence.JournalLane.begin()
                 let at: u64 = 0
                 for (key, back) in [("undo", freemix.engine.EngineCommand.Undo { expected_edit: .None }), ("redo", .Redo { expected_edit: .None })] {
-                    let sent = lrf_send(mut core, key, [back])
+                    let sent = lrf_send(mut core, key, [back.clone()])
                     std.test.assert_eq_str("${key} of ${name} at the press", lrf_code(sent), "still waiting")
                     lrf_ticks(mut core, at + 1, at + 14)
                     lrf_ticks(mut twin, at + 1, at + 14)
                     jf_disk(mut disk, 1)
                     core.land_journal(0)
                     // The twin gets it now.
-                    assert lrf_send(mut twin, key, [back]) is .Ok(.Accepted { .. })
+                    assert lrf_send(mut twin, key, [back.clone()]) is .Ok(.Accepted { .. })
                     std.test.assert_eq_str("${key} of ${name}", lrf_differs(core.show(), twin.show()), "")
                     at += 14
                 }

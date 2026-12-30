@@ -39,7 +39,7 @@ test "modules apart: in a running show no call touches the file of a module, and
 
                 // An edit brings a script back whose module has been let go.
                 core.script_modules.loaded = []
-                assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: tk_input(3) })? == "accepted"
+                assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: freemix.protocol.WireInputId { value: 3 } })? == "accepted"
                 assert sw_issue(mut core, 1)? == if apart { "script_module_unread" } else { "" }
                 assert sma_serve(mut core) == if apart { 1u64 } else { 0u64 }
                 assert sw_issue(mut core, 1)? == "" && core.script_modules.index(digest).is_some() && sma_serve(mut core) == 0
@@ -97,7 +97,7 @@ test "modules apart: a file that the host has not read yet is asked for once, an
         let digest = sw_digest(sw_bytes(WASM_CUTTER))
         core.leave_modules_to_host()
         core.script_modules.loaded = []
-        assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: tk_input(3) })? == "accepted"
+        assert sw_do(mut core, .Admin, "edit", .SelectPreview { input: freemix.protocol.WireInputId { value: 3 } })? == "accepted"
         assert core.script_disk_work() is .Some(work) && work.modules == [digest.clone()]
         // The disk stands still. Whoever looks, runs or tries the script is told why, and nothing is asked for again.
         for second in 1..=100u64 {

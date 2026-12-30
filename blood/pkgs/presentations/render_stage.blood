@@ -145,7 +145,7 @@ priv fn deck_of_drawn(count: u64, title: str) -> DeckPages {
 
 /// The reason that helps, if a converter failed.
 priv fn not_drawn(fault: RenderFault, tools: RenderTools) -> PlayoutError needs { std.sys.Fs } {
-    if fault == .Failed { step: .Office } && tools.files != .Open {
+    if fault == (.Failed { step: .Office }) && tools.files != .Open {
         if tools.office is .Some(program) && leads_elsewhere(program) { return .OfficeElsewhere { program: program.clone() } }
     }
     .Render { fault }

@@ -377,6 +377,6 @@ test "project command: every reason why an append is refused has Spanish" {
 
 test "foreign files: the list of recent projects has a reader that counts them" {
     let good = "{\"contract\":\"freemix.recent-projects\",\"entries\":[{\"path\":\"/a.freemix\",\"name\":\"A\",\"opened_at_unix_ms\":1}]}"
-    assert trial_unit(TRIAL_RECENT) == "projects" && trial_read(TRIAL_RECENT, std.bytes.of_str(good).view_of()) == .Some(1)
-    for bad in ["", "{}", "[]", good[0..40].clone()] { assert trial_read(TRIAL_RECENT, std.bytes.of_str(bad).view_of()) == .None }
+    assert trial_unit(TRIAL_RECENT) == "projects" && trial_read(TRIAL_RECENT, std.bytes.of_str(good).view_of())? == .Some(1)
+    for bad in ["", "{}", "[]", good[0..40].clone()] { assert trial_read(TRIAL_RECENT, std.bytes.of_str(bad).view_of())? == .None }
 }

@@ -31,7 +31,7 @@ priv fn step_to(least: u64, most: u64, step: u64, wanted: u64) -> u64 {
 /// The nearest to `target` in width that has its shape. Each side of `nearest` keeps to its own end of the range, so
 /// 3840x2160 becomes 3280x2160 in a range that ends at 3280x2464, and here 3280x1844. None: no such size, or it is the
 /// nearest one anyway.
-priv fn ModeRange.shaped(r: ModeRange, target: VideoMode) -> Option<VideoMode> {
+pub fn ModeRange.shaped(r: ModeRange, target: VideoMode) -> Option<VideoMode> {
     if target.width == 0 || target.height == 0 { return .None }
     let least = std.num.max<u64>(r.width, (r.height * target.width + target.height - 1) / target.height)
     let most = std.num.min<u64>(r.most_width, r.most_height * target.width / target.height)
@@ -45,7 +45,7 @@ priv fn ModeRange.shaped(r: ModeRange, target: VideoMode) -> Option<VideoMode> {
 
 /// The mode in a range that is nearest to `target`. A rate that the camera does not say is taken for the asked one:
 /// the driver then gives what it can.
-priv fn ModeRange.nearest(r: ModeRange, target: VideoMode) -> VideoMode {
+pub fn ModeRange.nearest(r: ModeRange, target: VideoMode) -> VideoMode {
     VideoMode {
         width: step_to(r.width, r.most_width, r.step_width, target.width),
         height: step_to(r.height, r.most_height, r.step_height, target.height),
@@ -55,7 +55,7 @@ priv fn ModeRange.nearest(r: ModeRange, target: VideoMode) -> VideoMode {
 }
 
 /// Whether this very size can be had.
-priv fn ModeRange.holds(r: ModeRange, width: u64, height: u64) -> bool {
+pub fn ModeRange.holds(r: ModeRange, width: u64, height: u64) -> bool {
     step_to(r.width, r.most_width, r.step_width, width) == width && step_to(r.height, r.most_height, r.step_height, height) == height
 }
 

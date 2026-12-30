@@ -70,7 +70,7 @@ priv fn card_line(name: str, start: u64, status: freemix.live_source.ScreenStatu
     let ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
     say(std.json.encode(StateLine {
         kind: name.clone(), ms, state: std.text.show(status.state), width: status.width, height: status.height,
-        generation: status.generation, reopens: status.reopens,
+        generation: status.generation, reopens: status.reopens, cover: std.text.show(status.cover),
     }))
 }
 

@@ -319,7 +319,7 @@ priv fn tls_judge(ways: [str])
 // Five tests and not one, as Blood gives each 30 s: none starts more than 16 servers with a child each.
 test "tls checks: no input tells an impostor a word that may be a key, and its address only where the show says that nobody checks" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown, std.sys.Stdio.Null } {
             tls_judge(["input rtsps", "input rtmps", "input https", "input https list"])?
         }
     } }
@@ -327,7 +327,7 @@ test "tls checks: no input tells an impostor a word that may be a key, and its a
 
 test "tls checks: no input tells an impostor a login" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown, std.sys.Stdio.Null } {
             tls_judge(["input rtmps login", "input https login", "input rtsps login"])?
         }
     } }
@@ -335,7 +335,7 @@ test "tls checks: no input tells an impostor a login" {
 
 test "tls checks: no stream and no copied camera talks to an impostor" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown, std.sys.Stdio.Null } {
             tls_judge(["direct rtsps", "direct rtmps", "stream rtmps"])?
         }
     } }
@@ -346,7 +346,7 @@ test "tls checks: no stream and no copied camera talks to an impostor" {
 // rtmps only the greeting before the login is seen: that the right server gets it, and no other.
 test "tls checks: a login for a server that is given by name reaches that server and no other" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown, std.sys.Stdio.Null } {
             tls_judge(["input rtmps login by name", "input https login by name", "input rtsps login by name"])?
         }
     } }
@@ -354,7 +354,7 @@ test "tls checks: a login for a server that is given by name reaches that server
 
 test "tls checks: a stream and a copied camera reach a server that is given by name, and no other" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
-        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown, std.sys.Stdio.Null } {
             tls_judge(["direct rtsps by name", "direct rtmps by name", "stream rtmps by name"])?
         }
     } }

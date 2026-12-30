@@ -17,7 +17,7 @@ test "input camera: the list says another mode than the saved one, in the row an
     let shape = camera_sentences([row.clone()])
     assert shape == "${said}Input 7: 1280x960 is nearer to the saved size, but has another shape.\n"
     camera.nearer = .Some(freemix.protocol.WireCameraMode { width: 1280, height: 960, rate_num: 15, rate_den: 2, format: "yuyv422" })
-    camera.nearer_slow = true
+    camera.nearer_slow = .Some(true)
     row.lifecycle.camera = .Some(camera)
     let slow = camera_sentences([row])
     assert slow == "${said}Input 7: 1280x960 is nearer to the saved size, but gives only 7.5 pictures a second.\n"

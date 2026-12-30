@@ -64,11 +64,13 @@ priv enum LightingTarget {
     Effect(u64)
 }
 
+priv fn zero_row() -> (u64, u64) { (0, 0) }
+
 priv struct LightingDesk {
     receiver: freemix.network.LightingReceiver
     targets: Vec<LightingTarget>
     /// Its port in the file, and its row there. From zero on.
-    row: (u64, u64) = (0, 0)
+    row: (u64, u64) = zero_row()
     /// Empty: only the port's `peer`, address and port.
     peers: Vec<std.sys.Ipv4Addr> = []
     group: Option<std.sys.SocketAddr> = .None

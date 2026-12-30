@@ -122,7 +122,7 @@ test "source sync: the straight line between samples costs level and adds a rest
     }
 }
 
-test "source sync: a source at 96 kHz keeps its tones, and those above 24 kHz fold back in full" {
+test "source sync: a source at 96 kHz keeps its tones, and those from 28 kHz on do not fold back" {
     for hz in [1_000u64, 10_000, 20_000] {
         let r = read_tone(synced(hz, 96_000, 0)?, hz, 48_000)
         assert near(r.gain_db, 0.0, 0.001) && r.rest_db <= -110.0

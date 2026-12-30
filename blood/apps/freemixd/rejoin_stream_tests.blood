@@ -112,7 +112,7 @@ priv fn rst_story(state: std.sync.Mutex<RejoinState>)
         freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.api.TokenAuthenticator, freemix.api.ControlApi, http.App,
         freemix.server.ShowHost, freemix.server.SessionServer, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, freemix.gateway.TallyDesk, freemix.gateway.TallySource, freemix.gateway.WebPreviews } fails { std.sys.IoError, http.RouteConflict, freemix.web_access.InvalidReach, freemix.web_access.PairRefusal } {
     let device = rst_pair(.Operator)?
-    provide { freemix.gateway.PairedBrowser } {
+    provide { freemix.gateway.PairedBrowser, freemix.gateway.PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
         provide { http.Exchange.FromApp, freemix.gateway.TallyPush, ControlUpgrade(["example.test"].to_vec(), 8443, true),
             http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
             let page = http.TestServer.new()?

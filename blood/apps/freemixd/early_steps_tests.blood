@@ -118,7 +118,7 @@ test "early cue steps: a press is carried out after the step unless the step cha
                     let _ = freemix.control.save_control_project(mut core)?
                     // `DetachedWorkers` has the queue off, so the live one goes inside.
                     provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                        DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(81) } {
+                        DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(81, []) } {
                         let _ = DaemonMaintenance.tick(1, 33)
                         assert (try freemix.ingress.Authority.submit(pdt_admin(), est_go())) is .Ok(.Accepted { revision: 1, .. })
                         let disk = freemix.persistence.JournalWriter.new()
@@ -441,7 +441,7 @@ test "refused presses: a button that a lighting desk loses before the show has i
             let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
             // `DetachedWorkers` has both desks off, so the live ones go inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live, StatisticsDesk.Live(AlertLaunch {}, 7, []) } { provide { freemix.live_replay.ReplayDesk.Off,
-                MediaDriver.Generated, DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingDisk } { provide { LightingSurface(81) } {
+                MediaDriver.Generated, DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingDisk } { provide { LightingSurface(81, []) } {
                 let _ = DaemonMaintenance.tick(1, 33)
                 ControlSurface.poll_once(33)
                 LightingQueue.offer([ll_press()], 34)

@@ -295,7 +295,7 @@ fn check_preview_target_open(show: ShowState) -> Result<(), freemix.command.Reje
 priv fn stays_on_program(show: ShowState, input: freemix.types.InputId) -> Result<bool, freemix.command.Rejection> {
     match freemix.switcher.take_is_done(show.switcher, 1, .Input(input)) {
         .Ok(done) => .Ok(done),
-        .Err(reason) => .Err(reject_switcher_refusal(reason)),
+        .Err(reason) => .Err(reject_switcher_refusal(reason, refused_by_tbar(show, reason))),
     }
 }
 

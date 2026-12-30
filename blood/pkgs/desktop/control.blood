@@ -251,7 +251,7 @@ priv fn issue_seen(endpoint: Endpoint, command: Command, seen: Option<Sight>, pr
             let .Some(before) = seen else { fail refused }
             let Probe { status: found, .. } = poll(endpoint, false)
             let .Some(status) = found else { fail refused }
-            let again = if std.sys.Clock.now() - pressed > RESEND_WITHIN_NS { .None } else { resend(command, before, status) }
+            let again: Option<Command> = if std.sys.Clock.now() - pressed > RESEND_WITHIN_NS { .None } else { resend(command, before, status) }
             if again is .Some(take) { return issue(endpoint, take)? }
             // A Stinger's own words for 409 do not name this reason.
             if moved_on(command, status) { fail Notice { message: if command is .Cut(_) { CUT_CHANGED } else { AUTO_CHANGED }, fate: .Refused, status: 409 } }

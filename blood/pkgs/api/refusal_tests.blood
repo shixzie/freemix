@@ -31,14 +31,14 @@ priv fn rf_wrong(path: str, got: Result<(u16, ApiRefusal), str>, status: u16, co
 test "http refusal: every typed route says why in words and by code, and that nothing was done" {
     let wrong: Vec<str> = []
     provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
-        for path in TYPED_READS { wrong.push(rf_wrong(path, rf_ask(.Get, path, key: "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false)) }
+        for path in TYPED_READS { wrong.push(rf_wrong(path, rf_ask(.Get, path, "", "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false)) }
         for (path, body) in TYPED_COMMANDS { wrong.push(rf_wrong(path, rf_ask(.Post, path, body, "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false)) }
         // The show itself refuses.
         for (code, status) in [("permission_denied", 403u16), ("conflict", 409), ("revision_conflict", 409), ("invalid_command", 422), ("unavailable", 503)] {
-            AuthorityProbe.set_reject(.Some(code))
+            AuthorityProbe.set_reject(.Some(code.clone()))
             for (path, body) in TYPED_COMMANDS { wrong.push(rf_wrong("${path} ${code}", rf_ask(.Post, path, body), status, code, "rejected", "not_done", false)) }
         }
-        let revision = match rf_ask(.Post, "/api/switch/cut", "{}") { .Ok((_, said)) => said.current_revision, .Err(_) => .None }
+        let revision: Option<u64> = match rf_ask(.Post, "/api/switch/cut", "{}") { .Ok((_, said)) => said.current_revision.clone(), .Err(_) => .None }
         std.test.assert_eq("the revision that the show named", revision, .Some(7))
         AuthorityProbe.set_reject(.None)
         // The daemon has no show to ask.
@@ -72,7 +72,7 @@ test "http refusal: no typed route is missing from these tests, and none answers
                 continue
             }
             reads += 1
-            wrong.push(rf_wrong(path, rf_ask(.Get, path, key: "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false))
+            wrong.push(rf_wrong(path, rf_ask(.Get, path, "", "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false))
         }
         std.test.assert_eq("reads found: at least ${TYPED_READS.len()}, not ${reads}", reads >= TYPED_READS.len(), true)
     }
@@ -92,7 +92,7 @@ test "http refusal: a client can tell a command that was not taken from one that
     // The show answers a request for an old command so.
     let gone = ApiError.CommandRejected { code: "outcome_unknown", message: "m", current_revision: 0, retryable: true }.refusal()
     if gone.outcome != "unknown" || gone.current_revision.is_some() { wrong.push("gone: ${std.json.encode(gone)}") }
-    if ApiError.Internal { detail: "d" }.refusal().outcome != "unknown" { wrong.push("internal") }
+    if (ApiError.Internal { detail: "d" }).refusal().outcome != "unknown" { wrong.push("internal") }
     wrong.retain { text => !text.is_empty() }
     std.test.assert_eq_str("answers that are not as they should be", std.text.join(wrong, "\n"), "")
 }
@@ -144,7 +144,8 @@ test "http refusal: a take during a transition says that one runs, to a program 
         for (path, body) in TYPED_COMMANDS {
             let got = rf_ask(.Post, path, body)
             std.test.assert_eq_str("the answer", rf_wrong(path, got, 409, "conflict", "a transition is in progress; wait for it to finish", "not_done", true), "")
-            std.test.assert_eq("the reason of ${path}", match got { .Ok((_, said)) => said.reason, .Err(_) => .None }, .Some("transition_in_progress"))
+            let reason: Option<str> = match got { .Ok((_, said)) => said.reason.clone(), .Err(_) => .None }
+            std.test.assert_eq("the reason of ${path}", reason, .Some("transition_in_progress"))
         }
         for path in ["/api", "/vmix"] {
             let said = response_body(http.call(http.Method.Get, "${path}?Function=Cut", "Authorization: Bearer test-token"))

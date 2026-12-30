@@ -122,7 +122,7 @@ test "recordings: giving up renames one manifest and nothing else, taking back u
         assert recover_recordings(own, .Some(spare.clone())) == (RecordRecovery {})
         assert refusal((try give_up_recording(spare, "primary.mp4"))) == .Some(.AlreadyGivenUp)
         // Its name stays taken: the lost disk may come back with its files.
-        assert (try start_small(own, .Some(spare.clone()))) is .Err(_) && (std.sys.Fs.list(own)?.all { f => f.name.ends_with(".lock") })
+        assert (try { let _ = start_small(own, .Some(spare.clone()))?; false } catch { _ => true }) && (std.sys.Fs.list(own)?.all { f => f.name.ends_with(".lock") })
 
         take_back_recording(spare, "primary.mp4")?
         assert open_recordings(given) == 1 && std.sys.Fs.read("${spare}/${leaf}")? == bytes && absent("${spare}/${leaf}.given-up")

@@ -24,7 +24,7 @@ test "recordings: the list has the files of a take in its order, what is missing
     let rows = [recording_row(found)].to_vec()
     assert recordings_text(rows) == "recording cut.mov state=open pictures=40 missing=10\n  1. /a/cut.mov pictures=20\n  left out: 3 pictures\n  2. missing pictures=10\n  3. /a/cut-part002.mov pictures=10\n  manifest /a state=open\n  manifest /b?c state=given_up\n"
     assert recordings_text([]) == "no recordings\n"
-    let json = std.json.encode(RecordingList { recordings: rows })
+    let json = std.json.encode(RecordingList { recordings: rows.clone() })
     assert std.json.decode<RecordingList>(json)? == (RecordingList { recordings: rows }) && json.contains("\"state\":\"given_up\"")
 }
 
@@ -48,7 +48,7 @@ test "recordings: every refusal is the sentence that was agreed, in Spanish too,
 }
 
 test "recordings: an empty folder has none, and what is no folder is refused" {
-    provide { std.sys.SystemFs, std.os.Libc, freemix.vetting.FileTrial.Off } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, freemix.vetting.FileTrial.Off } {
         let tmp = std.test.TempDir.with_prefix("recordings cli")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.path(tmp)

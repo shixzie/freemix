@@ -29,7 +29,7 @@ test "script inputs: an ID means the same input after the list and the names cha
     assert sip_found(fewer, .Id(20)) == "there is no input with the ID 20" && sip_found(fewer, .Id(21)) == "ID 21"
     for none in [0u64, 6, std.u64.MAX] { assert sip_found(fewer, .Id(none)) == "there is no input with the ID ${none}" }
     // What a trial tells of it.
-    assert script_action_input(fewer, .TitleOff(.Id(21))) == .Some(tee_in(21)) && script_action_input(fewer, .TitleOff(.Id(20))).is_none()
+    assert script_action_input(fewer, .TitleOff { input: .Id(21) }) == .Some(tee_in(21)) && script_action_input(fewer, .TitleOff { input: .Id(20) }).is_none()
 }
 
 test "script inputs: places move when the list changes, and names do not" {

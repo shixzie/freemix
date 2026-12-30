@@ -147,8 +147,8 @@ priv fn office_name(profile: str) -> str {
     let link = std.bytes.Bytes.with_capacity(256)
     // Only plain letters, for the rest is written as `%20`.
     for b in std.bytes.of_str(file_url(profile)).view_of() {
-        link.push(b)
-        link.push(0)
+        link.push_byte(b)
+        link.push_byte(0)
     }
     let digits = std.enc.hex_str(std.crypto.md5(link.view_of())[..])
     let out = ""

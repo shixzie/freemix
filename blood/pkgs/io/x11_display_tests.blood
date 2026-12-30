@@ -315,6 +315,15 @@ test "x11 display: a monitor keeps its id when its twin comes and goes, also ove
 /// Each stands to the right of the one before it, if `x` does not say where.
 priv struct XdtCable { name: str, cables: Vec<u8>, edid: Vec<u8>, x: Option<u32> = .None, width: u32 = 1920 }
 
+priv fn xdt_mirrored_cables(one: u8, two: u8, width: u32) -> Vec<XdtCable> {
+    [XdtCable { name: "A", cables: [one], edid: [], x: .Some(0) }, XdtCable { name: "B", cables: [two], edid: [], x: .Some(0), width },
+        XdtCable { name: "C", cables: [0], edid: [], x: .Some(1920) }]
+}
+
+priv fn xdt_two_cable_wall(own: Vec<u8>, one: u8, two: u8) -> Vec<XdtCable> {
+    [XdtCable { name: "A", cables: [one, two], edid: if one == 0 { own.clone() } else { [] } }]
+}
+
 /// The server tells of a change and is asked. The ids that are listed then.
 priv fn xdt_cables(mut c: X11Display, rows: [XdtCable]) -> Vec<str> fails { X11Fault } {
     let event: Vec<u8> = Vec.filled(32, 0u8)
@@ -394,27 +403,23 @@ test "x11 display: only a cable that is surely out at every socket of a monitor 
 
 test "x11 display: of two mirrored monitors neither leaves the list while one has its cable" {
     let c = xdt_ready(true)?
-    let pair = |one: u8, two: u8, width: u32| -> Vec<XdtCable> {
-        [XdtCable { name: "A", cables: [one], edid: [], x: .Some(0) }, XdtCable { name: "B", cables: [two], edid: [], x: .Some(0), width },
-            XdtCable { name: "C", cables: [0], edid: [], x: .Some(1920) }]
-    }
     let (all, last) = (["x11:A", "x11:B", "x11:C"].to_vec(), ["x11:C"].to_vec())
     // The second one may also be smaller, and show a part of the first.
     for width in [1920u32, 1280] {
         for (one, two, listed) in [(0u8, 0u8, all.clone()), (1, 0, all.clone()), (0, 1, all.clone()), (1, 2, all.clone()), (1, 1, last.clone())] {
-            assert xdt_cables(mut c, pair(one, two, width))? == listed
+            assert xdt_cables(mut c, xdt_mirrored_cables(one, two, width))? == listed
         }
     }
     // A monitor beside it is no mirror.
-    let beside = pair(1, 0, 1920)
+    let beside = xdt_mirrored_cables(1, 0, 1920)
     beside[1].x = .Some(3840)
     assert xdt_cables(mut c, beside)? == ["x11:B", "x11:C"].to_vec()
 }
 
 /// Three sockets: A and B show the same area, C stands beside them. A cable is out where the EDID is None.
 priv fn xdt_mirror(mut c: X11Display, a: Option<Vec<u8>>, b: Option<Vec<u8>>, beside: Vec<u8>) -> Vec<str> fails { X11Fault } {
-    xdt_cables(mut c, [XdtCable { name: "A", cables: [if a.is_some() { 0u8 } else { 1 }], edid: a ?? [], x: .Some(0) },
-        XdtCable { name: "B", cables: [if b.is_some() { 0u8 } else { 1 }], edid: b ?? [], x: .Some(0) },
+    xdt_cables(mut c, [XdtCable { name: "A", cables: [if a.is_some() { 0u8 } else { 1 }], edid: (a ?? []).clone(), x: .Some(0) },
+        XdtCable { name: "B", cables: [if b.is_some() { 0u8 } else { 1 }], edid: (b ?? []).clone(), x: .Some(0) },
         XdtCable { name: "C", cables: [0], edid: beside.clone(), x: .Some(1920) }])?
 }
 
@@ -459,7 +464,7 @@ test "x11 display: mirrored monitors that cannot be told apart keep their ids wi
         let (here, none) = (Option.Some(edid.clone()), Option<Vec<u8>>.None)
         let listed = xdt_mirror(mut c, here, none, [])?
         assert listed[0] == first
-        let ids = [first, second, "x11:C"].to_vec()
+        let ids = [first.clone(), second.clone(), "x11:C"].to_vec()
         for (a, b) in [(here.clone(), here.clone()), (none.clone(), here.clone()), (here.clone(), here.clone()), (here.clone(), none.clone()), (here.clone(), here.clone())] {
             assert xdt_mirror(mut c, a, b, [])? == ids
         }
@@ -475,12 +480,11 @@ test "x11 display: a monitor on two cables keeps its id and its name with either
     let own = xdt_edid(4711, "DELL U2720Q", "")
     let id = "edid:DEL-41114-4711"
     // The EDID is that of the first socket.
-    let wall = |one: u8, two: u8| -> Vec<XdtCable> { [XdtCable { name: "A", cables: [one, two], edid: if one == 0 { own.clone() } else { [] } }] }
     for (one, two) in [(0u8, 0u8), (1, 0), (0, 0), (0, 1), (1, 0), (0, 0)] {
-        assert xdt_cables(mut c, wall(one, two))? == [id.clone()].to_vec() && c.displays[0].name == "DELL U2720Q (A)" && c.kept.is_empty()
+        assert xdt_cables(mut c, xdt_two_cable_wall(own, one, two))? == [id.clone()].to_vec() && c.displays[0].name == "DELL U2720Q (A)" && c.kept.is_empty()
     }
-    assert xdt_cables(mut c, wall(1, 1))?.is_empty()
-    assert xdt_cables(mut c, wall(1, 0))? == [id.clone()].to_vec()
+    assert xdt_cables(mut c, xdt_two_cable_wall(own, 1, 1))?.is_empty()
+    assert xdt_cables(mut c, xdt_two_cable_wall(own, 1, 0))? == [id.clone()].to_vec()
     // Another monitor in the first socket says nothing about itself. The cable that is out is the second one's.
     assert xdt_cables(mut c, [XdtCable { name: "A", cables: [0, 1], edid: [] }])? == ["x11:A"].to_vec()
 }
@@ -701,7 +705,7 @@ priv fn xdt_table() -> Vec<u8> {
     let data: Vec<u8> = []
     for (code, w, h, clock, flags) in [(1u32, 1920u32, 1080u32, 148_500_000u32, 0u32), (2, 1920, 1080, 148_351_648, 0), (3, 1280, 720, 74_250_000, 0),
         (4, 3840, 2160, 297_000_000, 0), (5, 1920, 1080, 74_250_000, 0x10), (6, 1280, 720, 148_500_000, 0x20), (7, 800, 600, 0, 0)] {
-        let (across, down) = match code { 3 | 6 => (1980u32, 750u32), 4 => (4400, 2250), _ => (2200, 1125) }
+        let (across, down): (u32, u32) = match code { 3 | 6 => (1980u32, 750u32), 4 => (4400, 2250), _ => (2200, 1125) }
         for word in [code, h << 16 | w, clock, 0, across, 0, down, flags] { data.push_u32_le(word) }
     }
     data
@@ -717,7 +721,7 @@ priv fn xdt_screens(mut c: X11Display, rows: [XdtScreen]) fails { X11Fault } {
 }
 
 /// `tiles` are the places of those whose output is one part of a monitor.
-priv fn xdt_answer_screens(mut c: X11Display, rows: [XdtScreen], tiles: [u64]) fails { X11Fault } {
+priv fn xdt_answer_screens(mut c: X11Display, rows: [XdtScreen], tiles: Vec<u64>) fails { X11Fault } {
     let data: Vec<u8> = []
     for i in 0..rows.len() {
         for word in [300 + i.to_u32(), 1u32 << 16, rows[i].x, rows[i].height << 16 | rows[i].width, 600, 340, 0x60 + i.to_u32()] { data.push_u32_le(word) }
@@ -773,7 +777,7 @@ test "x11 modes: a display that is turned, scaled, shared or without a CRTC offe
     let one = xdt_first()
     for (screen, why) in [(XdtScreen { turned: 2, ..one.clone() }, DisplayModeNote.Rotated), (XdtScreen { turned: 17, ..one.clone() }, .Rotated),
         (XdtScreen { scaled: 1536, ..one.clone() }, .Scaled), (XdtScreen { outputs: 2, ..one.clone() }, .Shared), (XdtScreen { own: 960, ..one.clone() }, .Shared)] {
-        xdt_screens(mut c, [screen])?
+        xdt_screens(mut c, [screen.clone()])?
         assert c.displays[0].fixed() == .Some(why) && c.displays[0].modes.len() == 1
         assert c.turn(xdt_dp(0), DisplayMode.new(1280, 720, 50_000), 0, .None) == .Some(.Fixed) && c.settled()
     }

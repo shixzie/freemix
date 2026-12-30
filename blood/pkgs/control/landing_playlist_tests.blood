@@ -161,7 +161,7 @@ test "landing playlist: a start at a time of day comes with the first landing, a
             }
             freemix.persistence.JournalLane.close()
             let playlist = core.show().playlist.clone()
-            if playlist.state != .Playing { entry: 10, take: 1, cycle: 0, started_frame: due + held } { std.test.fail_msg("held ${held}: ${playlist.state}, due on ${due}") }
+            if playlist.state != (.Playing { entry: 10, take: 1, cycle: 0, started_frame: due + held }) { std.test.fail_msg("held ${held}: ${playlist.state}, due on ${due}") }
             std.test.assert_eq("held ${held}: revisions", core.revision() - base, 1)
             let .Some(times) = playlist.times else { assert false; return }
             assert times.starts[0].after_ms == pt_ten()

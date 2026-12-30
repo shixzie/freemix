@@ -468,7 +468,7 @@ priv fn scene_frame(
         }
     }
     // A draw is known by the device pictures of a whole scene, never by a part of one.
-    let known = if parts { .None } else { matching_draw(program, id, p.frames.len()) }
+    let known: Option<ProgramDraw> = if parts { .None } else { matching_draw(program, id, p.frames.len()) }
     let result = draw_layers(mut cache, mut p, c, known)?
     // The compositor returns premultiplied pixels. Sources and grades
     // consume straight RGBA, including when this is another scene's layer.

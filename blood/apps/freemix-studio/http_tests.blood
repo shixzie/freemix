@@ -23,6 +23,10 @@ priv fn t_status_view(json: str) -> freemix.api.ApiStatusView fails { TStatusErr
     }
 }
 
+priv fn http_said(error: freemix.api.ApiError) -> StudioRejection {
+    studio_rejection(StudioHttpResponse { status: http.status_of(error.clone()), body: std.json.encode(error.refusal()) })
+}
+
 test "http mapping: preview cut fade transition overlay record stream and FTB paths/bodies" {
     let rate = freemix.types.FPS_25
     let preview = studio_command_for_http(
@@ -321,15 +325,12 @@ test "http rejection status mapping covers auth permission conflict validation a
 }
 
 test "http rejection: the console takes the daemon's own code and words, and does not offer to repeat what may have been done" {
-    let said = |error: freemix.api.ApiError| -> StudioRejection {
-        studio_rejection(StudioHttpResponse { status: http.status_of(error.clone()), body: std.json.encode(error.refusal()) })
-    }
-    let busy = said(.CommandRejected { code: "conflict", message: "a transition is in progress", current_revision: 7, retryable: true })
+    let busy = http_said(.CommandRejected { code: "conflict", message: "a transition is in progress", current_revision: 7, retryable: true })
     assert busy.code == "conflict" && busy.message == "a transition is in progress" && busy.retryable && busy.reason == .Some(.Conflict)
     // Both come with 503.
-    let unsure = said(.OutcomeUnknown { detail: "slow disk" })
+    let unsure = http_said(.OutcomeUnknown { detail: "slow disk" })
     assert unsure.code == "outcome_unknown" && unsure.message == "outcome unknown: slow disk" && !unsure.retryable
-    let down = said(.Unavailable { detail: "no show" })
+    let down = http_said(.Unavailable { detail: "no show" })
     assert down.code == "unavailable" && down.message == "no show" && down.retryable
     // From a proxy.
     let plain = studio_rejection(StudioHttpResponse { status: 503, body: "" })

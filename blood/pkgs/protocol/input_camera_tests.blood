@@ -43,13 +43,17 @@ test "input camera: a nearer size stands beside the saved mode only, and its rea
     let camera = camera_seen()
     camera.nearer = .Some(WireCameraMode { width: 1280, height: 960, rate_num: 30, rate_den: 1, format: "mjpeg" })
     assert camera.valid() && !std.json.encode(camera).contains("nearer_slow")
-    camera.nearer_slow = true
+    camera.nearer_slow = .Some(true)
     assert camera.valid() && std.json.decode<InputCamera>(std.json.encode(camera))? == camera
     let alone = camera.clone()
     alone.saved = .None
     assert !alone.valid()
     let reason = camera_seen()
-    reason.nearer_slow = true
+    reason.nearer_slow = .Some(true)
+    assert !reason.valid()
+    reason.nearer_slow = .Some(false)
+    reason.nearer = .Some(WireCameraMode { width: 1280, height: 960, rate_num: 30, rate_den: 1, format: "mjpeg" })
+    reason.saved = .Some(camera.opened.clone())
     assert !reason.valid()
 }
 

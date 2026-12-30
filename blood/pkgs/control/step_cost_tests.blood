@@ -50,7 +50,7 @@ test "cue step cost: what a step has changed is found quickly on the largest sho
         for n in 0..SCO_ROUNDS {
             let start = std.perf.now_ns()
             for i in 0..SCO_LISTS { note_cue_step(mut core, KEPT_CUE_STEPS + n * SCO_LISTS + i, step_changes(before, after)) }
-            best = best.min(std.perf.now_ns() - start)
+            best = std.num.min(best, std.perf.now_ns() - start)
         }
         assert core.cue_steps.len() == KEPT_CUE_STEPS
         assert core.cue_steps[KEPT_CUE_STEPS - 1].changes == StepChanges { lists: [8], clips: [cw_in(164)] }
@@ -88,18 +88,18 @@ priv fn sco_times(project: freemix.model.Project, early: bool, lists: u64) -> Sc
         let _ = tick_control(mut core, frame, frame * 17)
         let made = std.perf.now_ns() - (freemix.persistence.ProjectPersistence.waited_ns() - waited).to_u64()
         if !due {
-            out.idle = out.idle.min(made - begun)
+            out.idle = std.num.min(out.idle, made - begun)
             continue
         }
         steps += 1
         let cost = made - begun
-        if early { ahead = ahead.min(given - start) } else {
+        if early { ahead = std.num.min(ahead, given - start) } else {
             jf_disk(mut disk, 1)
             let landing = std.perf.now_ns()
             core.land_journal(0)
             cost += std.perf.now_ns() - landing
         }
-        out.step = out.step.min(cost)
+        out.step = std.num.min(out.step, cost)
     }
     freemix.persistence.JournalLane.close()
     // `cc_cue` sends a GO as an automatic step, and the record has it.

@@ -14,7 +14,7 @@ test "alerts: the browser's status and operator pages name what is wrong, in bot
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live, FiringSource } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp, QuietTicker } { provide { TallyTicker } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp, QuietTicker } { provide { TallyTicker } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "read-only"), COOKIE)
             assert !server.call(get("/status", jar)).body_text()?.contains("id='alerts'")

@@ -16,7 +16,7 @@ pub fn script_call_grant(call: freemix.script.Call) -> str {
     match call {
         .Read(_) | .Pause => "edit",
         .Act(verb) => match verb {
-            .Preview | .Cut | .Transition | .Stinger | .Ftb | .FtbOff | .Overlay | .OverlayOff | .TitleOn | .TitleOff => "switch",
+            .Preview | .Cut | .Transition | .Stinger | .Ftb | .FtbOff | .Overlay | .OverlayOff | .TitleOn | .TitleOff | .OverlayCut | .OverlayOffCut | .TitleOnCut | .TitleOffCut => "switch",
             .TitleText | .TitleNumber | .TitleAdd => "edit",
             .Gain | .Mute | .Unmute => "audio",
             .PlaylistStart | .PlaylistStop => "automation",

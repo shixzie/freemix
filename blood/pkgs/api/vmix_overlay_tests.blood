@@ -81,10 +81,13 @@ test "vmix overlay: on another mix a channel that is set to fade fades over its 
                 (false, "OverlayInput2Out", []), (false, "OverlayInput2Off", [vot_mix(2, .None, 1)]), (false, "OverlayInput5Off", []),
             ]
             for c in cases {
-                AuthorityProbe.set_snapshot(vot_mix_show(kind, c.0))
-                let answer = response_body(http.call(http.Method.Get, "/api?Function=${c.1}&Mix=1", "Authorization: Bearer test-token"))
-                assert (kind, c.0, c.1, answer) == (kind, c.0, c.1, "OK")
-                assert (kind, c.0, c.1, vot_sent()) == (kind, c.0, c.1, c.2)
+                let mix = c.0
+                let func = c.1.clone()
+                let sent = c.2.clone()
+                AuthorityProbe.set_snapshot(vot_mix_show(kind, mix))
+                let answer = response_body(http.call(http.Method.Get, "/api?Function=${func}&Mix=1", "Authorization: Bearer test-token"))
+                assert (kind, mix, func.clone(), answer) == (kind, mix, func.clone(), "OK")
+                assert (kind, mix, func.clone(), vot_sent()) == (kind, mix, func.clone(), sent)
             }
         }
     }

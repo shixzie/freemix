@@ -354,6 +354,7 @@ pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { 
     }
     validate_soundless(msg.silent, msg.issues)?
     validate_soundless(msg.without_sound, msg.issues)?
+    check_later(msg.later, msg.issues)?
 }
 
 /// A list of live inputs that are not heard, each once. Without a picture there is nothing to be without sound.
@@ -364,7 +365,6 @@ priv fn validate_soundless(list: Vec<WireInputId>, issues: Vec<InputIssue>) fail
         if id.value == 0 || (issues.any { issue => issue.input == id }) { fail catalogue_error("input_availability") }
         for j in 0..i { if list[j] == id { fail catalogue_error("input_availability") } }
     }
-    check_later(msg.later, msg.issues)?
 }
 
 pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision: u64, frame: u64,

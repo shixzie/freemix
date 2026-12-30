@@ -152,7 +152,7 @@ test "a slow disk is told, told again while it stays slow, and its end is told s
                 judge_disk(mut w, from + 2 * s - 1)
                 assert ReplayDesk.take_faults().is_empty()
                 for t in 2u64..10 { judge_disk(mut w, from + t * s) }
-                assert ReplayDesk.take_faults() == [told].to_vec()
+                assert ReplayDesk.take_faults() == [told.clone()].to_vec()
                 // Flushes a little above and below the limit are one stretch.
                 note_flown(mut w, freemix.replay_io.DiskDone { id: 1, steps: 1 }, from + 9 * s)
                 judge_disk(mut w, from + 19 * s - 1)

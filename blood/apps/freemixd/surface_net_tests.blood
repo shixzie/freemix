@@ -338,7 +338,7 @@ test "net tally: a bind alone does not make an address this computer's own, and 
     let fine = freemix.automation.parse_surface_plan(SN_AWAY)?
     let gone = freemix.automation.parse_surface_plan(std.text.replace(SN_AWAY, "192.0.2.5", "192.0.2.6"))?
     let cast = freemix.automation.parse_surface_plan(std.text.replace(SN_AWAY, "192.0.2.5", "192.0.2.255"))?
-    provide { SuWire, OscNet, std.sys.MemFs, SurfaceBook.Off } { provide { SnEasyNet } {
+    provide { SuWire, OscNet, std.sys.MemFs, std.os.Libc, SurfaceBook.Off } { provide { SnEasyNet } {
         // Neither has a socket, so nothing leaves by another way. The start with a missing address goes on.
         assert surface_waits(surface_sockets(fine)?).is_empty()
         for plan in [gone.clone(), cast.clone()] { assert surface_waits(surface_sockets(plan)?).len() == 1 }

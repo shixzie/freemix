@@ -150,11 +150,15 @@ priv fn run_recordings(call: RecordingsCli) -> CliOutcome needs { std.sys.Fs } f
             CliOutcome.success(if json { "${std.json.encode(RecordingList { recordings: rows })}\n" } else { recordings_text(rows) })
         },
         .GiveUp { folder, name } => {
-            freemix.live_sink.give_up_recording(recordings_folder(folder)?, name) catch { e => fail recordings_refusal(e, folder, name) }
+            let dir = recordings_folder(folder)?
+            let done = try freemix.live_sink.give_up_recording(dir, name)
+            if done is .Err(why) { fail recordings_refusal(why, folder, name) }
             CliOutcome.success("given up: ${remote_clean(name)} in ${remote_clean(folder)}\nto undo it: freemix-cli recordings take-back ${shell_word(folder)} ${shell_word(name)}\n")
         },
         .TakeBack { folder, name } => {
-            freemix.live_sink.take_back_recording(recordings_folder(folder)?, name) catch { e => fail recordings_refusal(e, folder, name) }
+            let dir = recordings_folder(folder)?
+            let done = try freemix.live_sink.take_back_recording(dir, name)
+            if done is .Err(why) { fail recordings_refusal(why, folder, name) }
             CliOutcome.success("taken back: ${remote_clean(name)} in ${remote_clean(folder)}; the next launch tries to repair it\n")
         },
     }

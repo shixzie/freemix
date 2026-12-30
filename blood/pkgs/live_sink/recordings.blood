@@ -74,8 +74,8 @@ priv fn table_holds(table: str, id: Stamp) -> Option<bool> {
         let place = words[5].split(":")
         if place.len() != 3 || place[2] != "${id.inode}" { continue }
         let (at, next) = (0u64, 0u64)
-        let .Ok(major) = (try std.bytes.parse_u64(std.bytes.of_str(place[0]), 16, mut at)) else { continue }
-        let .Ok(minor) = (try std.bytes.parse_u64(std.bytes.of_str(place[1]), 16, mut next)) else { continue }
+        let major = std.bytes.parse_u64(std.bytes.of_str(place[0]), 16, mut at) catch { _ => continue }
+        let minor = std.bytes.parse_u64(std.bytes.of_str(place[1]), 16, mut next) catch { _ => continue }
         if major > 0xffffffff || minor > 0xffffffff { continue }
         if std.os.linux_makedev(major.to_u32(), minor.to_u32()) == id.dev { return .Some(true) }
         near = true
@@ -166,11 +166,11 @@ priv fn describe_recording(seen: [SeenManifest], own: [u64], folders: [(str, Sta
     if live && !held { r.state = if book.finished { .Finished } else { .Open } }
     let first = 0u64
     for part in book.parts {
-        if part.frames == 0 { continue }
+        if part.frames == 0 && part.video_bytes == 0 { continue }
         let end = first + part.frames
         let (before, _) = gaps_around(book, first, end)
         first = end
-        let path = match part_file(folders, book, part) { .Some((at, _)) => .Some(at.clone()), .None => .None }
+        let path: Option<str> = match part_file(folders, book, part) { .Some((at, _)) => .Some(at.clone()), .None => .None }
         r.pictures += part.frames
         if path is .None { r.missing += part.frames }
         r.files.push(FoundFile { path, pictures: part.frames, before })

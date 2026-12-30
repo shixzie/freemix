@@ -207,7 +207,7 @@ priv fn typed_switch_transition(body: ApiTransitionRequest, auth: Option<str>) -
         } else {
             freemix.protocol.CommandPayload.Transition { kind, duration_frames }
         },
-        .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames)?,
+        .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames, named)?,
     }
     let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
     submit_api_command(caller, payload, cmd_id, body.expected_revision)?

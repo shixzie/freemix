@@ -292,7 +292,7 @@ test "browser title: pages list titles and show only exposed fields in both lang
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 // Signing in keeps the title that was asked for.
@@ -345,7 +345,7 @@ test "browser title: an edit sends only changed fields and a conflict keeps the 
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "editor"), COOKIE)
@@ -403,7 +403,7 @@ test "browser title: invalid values, hidden fields and other projects send nothi
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "editor"), COOKIE)
@@ -453,7 +453,7 @@ test "browser title: take, live update and off air follow role and show state" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let mixer = extract(authenticate(server, "secret%2Bkey"), COOKIE)
@@ -518,7 +518,7 @@ test "browser title: sessions, origins and unsafe authorities are refused" {
         provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(mode),
             freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
             freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
-            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} {
                 provide { http.Exchange.FromApp } {
                     let server = http.TestServer.new()?
                     let jar = extract(authenticate(server, "director"), COOKIE)

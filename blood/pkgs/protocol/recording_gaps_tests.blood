@@ -34,7 +34,7 @@ test "recording gaps: a take tells every other reason for a cut once, and only b
     assert decode_server_line(line)? == .RecorderStatus(message.clone())
     // The newest is not among them, none comes twice, and there are at most four.
     let many: Vec<OutputFailure> = []
-    for code in 1..=5 { many.push(OutputFailure { code: .FfmpegExited, exit_status: .Some(code) }) }
+    for code in 1..=5 { many.push(OutputFailure { code: .FfmpegExited, exit_status: .Some(code.to_i32()) }) }
     for bad in [[OutputFailure.new(.FellBehind)].to_vec(), [ended, ended].to_vec(), many] {
         message.samples[0].earlier_cuts = bad.clone()
         assert (try encode_server_line(.RecorderStatus(message.clone()))) is .Err(.InvalidField { .. })

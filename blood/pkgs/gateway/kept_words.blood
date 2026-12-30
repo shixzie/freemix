@@ -121,7 +121,7 @@ priv fn sign_in_link(es: bool, there: str, more: str = "") -> str {
 priv fn strange_form(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, path: str, form: str) -> http.Response
     needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } {
     let es = ctx.es
-    let role = match (try freemix.api.ControlApi.whoami(auth)) { .Ok(who) => role_words(es, who.role), .Err(error) => return problem(http.status_of(error), es, "/", false, "", typed_words(es, form)) }
+    let role = match (try freemix.api.page_whoami(auth)) { .Ok(who) => role_words(es, who.role), .Err(error) => return problem(http.status_of(error), es, "/", false, "", typed_words(es, form)) }
     let note = tr(es, "Nothing was sent. You are signed in as ${role} now, and this was typed under another sign-in, perhaps by somebody else. Check it first.",
         "No se envió nada. Ahora la sesión es de ${role} y esto se escribió en otra sesión, quizá por otra persona. Compruébalo antes.")
     if path == "/titles/action" {

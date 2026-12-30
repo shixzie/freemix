@@ -20,7 +20,7 @@ namespace freemix.audio
 /// Kaiser's window for 80 dB.
 priv const BAND_BETA: f64 = 7.857
 
-priv struct BandFilter {
+pub struct BandFilter {
     /// Taps on each side of the middle one. 0 is no filter.
     half: u64 = 0
     /// From the outermost to the middle one; the other side is its mirror.
@@ -53,17 +53,17 @@ priv fn band_filter(input_hz: u64, output_hz: u64) -> BandFilter {
 }
 
 /// After a jump in the source's time: what came before is no neighbour of what comes.
-priv fn BandFilter.forget(mut b: BandFilter) {
+pub fn BandFilter.forget(mut b: BandFilter) {
     for i in 0..b.line.len() { b.line[i] = 0.0 }
     b.lead = b.half
 }
 
 /// Samples that went in and have not come out.
-priv fn BandFilter.held(b: BandFilter) -> u64 { b.half - b.lead }
+pub fn BandFilter.held(b: BandFilter) -> u64 { b.half - b.lead }
 
 /// `silent` frames of silence, then `samples`. What comes out is in `out` afterwards. What is no number is silence: it
 /// would take a millisecond of sound with it. A frame gets the same bits wherever a block begins.
-priv fn BandFilter.run(mut b: BandFilter, silent: u64, samples: [f32]) {
+pub fn BandFilter.run(mut b: BandFilter, silent: u64, samples: [f32]) {
     let count = silent + samples.len()
     for _ in 0..silent { b.line.push(0.0f32) }
     for v in samples { b.line.push(if freemix.types.f32_is_finite(v) { v } else { 0.0f32 }) }

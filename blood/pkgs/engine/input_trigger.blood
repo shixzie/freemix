@@ -204,7 +204,7 @@ priv fn InputTriggerWatch.settle_controls(mut watch: InputTriggerWatch, show: Sh
     watch.placed = watch.rules.map { rule => trigger_in_place(show, rule) }
 }
 
-priv fn InputTriggerWatch.push(mut watch: InputTriggerWatch, signal: InputTriggerSignal) {
+pub fn InputTriggerWatch.push(mut watch: InputTriggerWatch, signal: InputTriggerSignal) {
     if watch.overflow {
         watch.dropped = watch.dropped.saturating_add(1)
         return

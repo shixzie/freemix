@@ -211,7 +211,7 @@ priv fn sources_form(s: SourcesPageState) -> Result<freemix.protocol.AdmissionSo
                 format = freemix.types.camera_format_from_word(parts[1])
                 if format.is_none() { return .Err(freemix.ui.guide_text("After the size and rate comes nothing, or one of yuyv422, uyvy422, nv12, yuv420p, mjpeg and h264.", "Tras el tamaño y la tasa no va nada, o bien yuyv422, uyvy422, nv12, yuv420p, mjpeg o h264.")) }
             }
-            let mode = if parts.len() == 1 || parts.len() == 2 { sources_mode(parts[0]) } else { .None }
+            let mode: Option<(u32, u32, u32, u32)> = if parts.len() == 1 || parts.len() == 2 { sources_mode(parts[0]) } else { .None }
             let .Some((width, height, rate_num, rate_den)) = mode else {
                 return .Err(freemix.ui.guide_text("Enter the format as 1920x1080@30 or 1920x1080@30000/1001.", "Indica el formato como 1920x1080@30 o 1920x1080@30000/1001."))
             }

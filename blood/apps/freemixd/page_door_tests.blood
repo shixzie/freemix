@@ -29,7 +29,7 @@ priv layer DoorClock: http.Ticker needs { DoorSeen } {
 }
 
 test "page door: the show thread answers pages between ticks, with the request's own body, and stops the server" {
-    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, DataFeeds.Off, PageDoor.Live } { provide { DoorSite, DoorClock } {
+    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, DataFeeds.Off, PageDoor.Live, StatisticsDesk.Off } { provide { DoorSite, DoorClock } {
         let routes = http.RouterBuilder.new()
         http.App.routes(mut routes)?
         let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
@@ -83,7 +83,7 @@ test "page door: a closed door answers 503 and nobody waits" {
 priv layer DoorIdle: http.Ticker { fn on_tick(now_ms: u64) -> http.TickAction { .Continue } }
 
 test "page door: a signal stops the server, and ticks go on until it has ended" {
-    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, DataFeeds.Off, PageDoor.Live } { provide { DoorSite, DoorIdle } {
+    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, DataFeeds.Off, PageDoor.Live, StatisticsDesk.Off } { provide { DoorSite, DoorIdle } {
         let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
         std.sys.Signals.Test.inject(std.sys.Signal.Term)
         scope {
@@ -165,8 +165,8 @@ test "page door: the server's worker writes a desk page out of its look, and no 
                     serve_door(watcher)
                     assert std.tasks.Task.join(move web).is_ok()
                 }
-                watcher.close()?
                 let pages = std.sync.Mutex.into_inner(move said)
+                watcher.close()?
                 assert pages.len() == 5
                 assert pages[0].starts_with("/guests 200 <!doctype html><html lang='en'") && pages[0].contains("Guests are off, or the server has no TLS.") && pages[0].ends_with("</body></html>")
                 assert pages[1].starts_with("/whoami 200 <!doctype html>") && !pages[1].contains("Guests are off")

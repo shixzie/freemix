@@ -239,7 +239,8 @@ test "producer panel: a missing or very late voice is a warning at the start of 
     line.phone_silent_s = .Some(5)
     let call = producer_panel_line_text(line, [], true, true)
     assert !call.contains("WARNING") && call.contains("no sound from the telephone for 5 s / 5 s sin sonido del teléfono")
-    assert freemix.catalog.catalog_pairs_speech("de", "studio", [("no sound from the telephone for {seconds} s", "seit {seconds} s kein Ton vom Telefon")]).say(call).contains("seit 5 s kein Ton vom Telefon")
+    let phone = freemix.catalog.catalog_pairs_speech("de", "studio", [("no sound from the telephone for {seconds} s", "seit {seconds} s kein Ton vom Telefon")])
+    assert phone.say(call).contains("seit 5 s kein Ton vom Telefon")
     line.phone_silent_s = .Some(30)
     let silent = producer_panel_line_text(line, [], true, true)
     assert silent.starts_with("WARNING: no sound from the telephone for 30 s / AVISO: 30 s sin sonido del teléfono   ·   ") && std.text.count(silent, "30 s sin sonido") == 1

@@ -145,7 +145,7 @@ priv struct ReturnLine {
     samples: Vec<f32>
     /// After it, while there is one. See `line_block`.
     heard: Vec<f32> = []
-    gate: freemix.true_peak.OutputGate = freemix.true_peak.OutputGate.new()
+    gate: freemix.true_peak.OutputGate = freemix.true_peak.empty_output_gate()
     length: u64 = 0
     fault: Option<ReturnFault> = .None
     talking: bool = false

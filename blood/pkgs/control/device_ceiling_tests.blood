@@ -1,6 +1,6 @@
 namespace freemix.control
 
-test "device ceilings: a command sets, lifts and saves the ceiling of the headphones and of the output patch" {
+test "device ceilings: a command sets, lifts and saves the ceiling of the headphones, the output patch and the new outputs" {
     let show = freemix.engine.ShowState.demo()
     for word in ["headphones", "patch", "omt", "cards", "virtual", "intercom", "returns"] {
         let .Some(target) = freemix.protocol.output_ceiling_target(word) else { return assert false }

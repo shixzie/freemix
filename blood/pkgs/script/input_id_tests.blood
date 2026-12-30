@@ -69,7 +69,7 @@ test "script input ids: in a module an ID is the number with a length of -1, for
     let .Ok(wrong) = load_wasm_script(wm_module([wm_verb(.TitleText)], text)) else { assert false; return }
     provide { ScriptHost.Memory } {
         assert wm_run(script).pause == .Done
-        assert ScriptHostControl.actions() == [.Take { input: .Some(.Id(50)), effect: .Cut, frames: 0 }, .TitleOff(.Id(4_294_967_295)), .Preview(.Number(50))]
+        assert ScriptHostControl.actions() == [.Take { input: .Some(.Id(50)), effect: .Cut, frames: 0 }, .TitleOff { input: .Id(4_294_967_295) }, .Preview(.Number(50))]
         ScriptHostControl.reset()
         assert wm_run(wrong).pause is .Failed { kind: .Budget(.StringBytes), .. } && ScriptHostControl.actions().is_empty()
     }

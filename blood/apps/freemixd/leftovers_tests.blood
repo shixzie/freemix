@@ -164,7 +164,7 @@ test "recording notes: files that are slow only together are read, and none gets
 }
 
 test "recording notes: a folder that is there and cannot be listed stops the start, and is named with what to do" {
-    provide { VtRig } {
+    provide { VtRig, Vetting.Off } {
         let dir = std.test.TempDir.with_prefix("fmleft")?
         defer std.test.TempDir.close_quiet(move dir)
         let shut = "${std.test.TempDir.path(dir)}/shut"

@@ -306,7 +306,7 @@ test "managed MP4: equal names on independent volumes do not authorize merging o
     }
 }
 
-priv layer Volume.Cycling: Volume {
+pub layer Volume.Cycling: Volume {
     let call: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn available(directory: str) -> Option<u64> {
         if directory.ends_with("/reserve") { return .Some(1_000_000_000) }

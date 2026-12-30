@@ -185,7 +185,7 @@ priv fn vet_leftovers(bytes: [u8]) -> Option<u64> fails { freemix.vetting.VetUnr
             }
             for file in files {
                 if !file.name.ends_with(freemix.record.ARRIVAL_SUFFIX) { continue }
-                let _ = sheet_of(std.path.join(dir, file.name[0..file.name.len() - freemix.record.ARRIVAL_SUFFIX.len()]))
+                let _ = sheet_of(std.path.join(dir, file.name[0..file.name.len() - freemix.record.ARRIVAL_SUFFIX.len()].clone()))
             }
             for id in freemix.record.list_sessions(dir) {
                 if freemix.record.load_session(dir, id) is .Loaded { manifest } { let _ = try freemix.record.program_edl(manifest, id) }

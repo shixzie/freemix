@@ -245,7 +245,7 @@ test "web tally: the page is self-contained, scripted under its own hash and nee
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let door = server.get("/tally/3")
             assert door.status == 200 && !door.body_text()?.contains("id='tally'")
@@ -279,7 +279,7 @@ test "web tally: the stream refuses strangers, other sites, wrong methods and a 
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "read-only"), COOKIE)
             assert server.get("/tally/events").status == 401 && server.call(get("/tally/events", "${COOKIE}=forged")).status == 401
@@ -377,7 +377,7 @@ test "web tally: every page has its icon, and the light comes before the menus" 
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             // Browsers ask for it without a sign-in, and log an error if it is missing.
             let icon = server.get("/favicon.ico")
@@ -394,7 +394,7 @@ test "web tally: someone whose sign-in was revoked gets the sign-in form where t
         OneToken, freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
             assert server.call(get("/tally/3", jar)).body_text()?.contains("id='tally'")
@@ -415,7 +415,7 @@ test "web tally: Preview and Cut are offered to those who may switch and refused
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let before = freemix.api.api_status_view(freemix.ingress.Authority.snapshot()?)
             for name in ["read-only", "editor"] {
@@ -460,7 +460,7 @@ test "web tally: a pairing link for one input keeps that input when the browser 
         freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable,
         TallyDesk.Live, WebPreviews.Live } {
-        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+        provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn} { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "read-only"), COOKIE)
             let form = server.call(get("/pair?page=%2Ftally%2F3&lang=en", jar)).body_text()?

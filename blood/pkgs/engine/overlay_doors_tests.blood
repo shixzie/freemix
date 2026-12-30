@@ -34,7 +34,7 @@ priv fn odr_by_cue(show: ShowState, actions: Vec<freemix.model.CueAction>) -> Sh
 }
 
 priv fn odr_by_key(show: ShowState, actions: Vec<freemix.model.CueAction>) -> ShowState {
-    let out = step(cs_shortcut(show, .Actions { actions }), .FireShortcut { shortcut: 1, frame: 10 })
+    let out = step(cs_shortcut(show, .Actions { actions: actions.clone() }), .FireShortcut { shortcut: 1, frame: 10 })
     assert cs_refused(out) == "" && out.accepted()
     out.show
 }
@@ -103,7 +103,7 @@ test "overlay doors: a step for what is so already changes nothing, while it mov
                 let done = odr_do(if on { odr_rest(kind) } else { odr_show(kind) }, door, on)
                 for frames in [0u64, 3, 30] {
                     let later = oot_ticks(done, frames)
-                    assert (kind, door, on, frames, odr_same(odr_do(later, door, on), later)) == (kind, door, on, frames, (true, true))
+                    assert odr_same(odr_do(later, door, on), later) == (true, true)
                 }
             }
         }
@@ -189,7 +189,7 @@ test "overlay doors: what the overlay desk refuses is still the plain step, with
     // A closed input is refused where it is on, too.
     show.inputs[3].lifecycle.closed = true
     for edit in [freemix.model.CueAction.Overlay { channel: 1, input: cs_fix(4), cut: false }, .Overlay { channel: 2, input: cs_fix(4), cut: false }] {
-        let out = step(cs_shortcut(show, .Actions { actions: [edit] }), .FireShortcut { shortcut: 1, frame: 10 })
+        let out = step(cs_shortcut(show, .Actions { actions: [edit.clone()] }), .FireShortcut { shortcut: 1, frame: 10 })
         assert cs_refused(out) == "input_closed"
     }
     let script = run_script_actions(ShowState.demo(), [freemix.script.ScriptAction.OverlayOff { channel: 9 }], 10)
