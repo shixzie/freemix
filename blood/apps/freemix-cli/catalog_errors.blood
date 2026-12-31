@@ -613,6 +613,8 @@ priv fn cli_error_phrases() -> Vec<(str, str)> {
             "el grupo ya no existe, así que este cambio no se puede repetir; no se envió nada"),
         ("the guest lobby changed while it was read; look again",
             "la sala de invitados cambió mientras se leía; mira otra vez"),
+        ("the message was not sent: the show's disk did not answer in time. Say it by talkback, or send it again",
+            "no se envió el mensaje: el disco del proyecto no respondió a tiempo. Dilo por intercomunicación o envíalo otra vez"),
         ("the level must be {a} to {b} dB, with at most three decimals",
             "el nivel debe estar entre {a} y {b} dB, con tres decimales como máximo"),
         ("the map of input {a} has {b} channels, not {c}; nothing was changed",

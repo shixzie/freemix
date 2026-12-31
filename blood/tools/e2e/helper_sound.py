@@ -18,6 +18,7 @@ import time
 import wave
 
 from data_daemon import BIN, Daemon, Run, need, read
+from program_film import whole_film
 from real_time import CannotJudge, kept, status, told
 
 ROOT = Path(os.environ["FM_WORK"]).resolve()
@@ -337,7 +338,7 @@ def exercise(name, rate, w, h, load=False):
     need(after.get(("show.modulation_faults", ""), 0) == 0, "the analysis failed")
     sound, = root.glob("*.wav")
     pcm = array.array("f", read("ffmpeg", "-v", "error", "-i", sound, "-ac", "2", "-ar", str(RATE), "-f", "f32le", "-"))
-    sides = stripes_of(video, w, h)
+    sides = stripes_of(whole_film(video), w, h)
     heard = Heard(pcm, rate, first, len(sides[0]))
     frames, told_of = range(begin - first, end - first + 1), []
     for i, ((key, _, gain), rows) in enumerate(zip(TAPS, sides)):
