@@ -331,7 +331,7 @@ priv layer SayShow: ShowHost {
 priv fn pds_said(answer: freemix.protocol.ServerMessage, words: str) -> bool {
     match answer {
         .GuestLobby(m) => m.request_id == words && (m.reply == .Done) == (words != "refused"),
-        .Error(e) => e.request_id == .Some(words) && (words == "leak" || (e.error.code == "journal_busy" && e.error.retryable && e.error.message.contains("not sent"))),
+        .Error(e) => e.request_id == .Some(words.clone()) && (words == "leak" || (e.error.code == "journal_busy" && e.error.retryable && e.error.message.contains("not sent"))),
         _ => false,
     }
 }
