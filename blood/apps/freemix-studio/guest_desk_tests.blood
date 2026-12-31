@@ -357,6 +357,10 @@ test "guest studio: chat goes only to a chosen address and keeps text that was n
     assert command == .Some(.Say { to: .Guest { guest: 3 }, body: "Stand by" })
     assert guest_desk_answer(mut s, token, gdt_reply(.Refused { refusal: .RateLimited })) && s.draft == "Stand by"
     gdt_read(mut s, data, 10_100, gdt_status(9))
+    // The show's journal did not take it. The text waits for the next press.
+    let (unkept, _) = gdt_sent(mut s, data, GD_SEND)
+    assert guest_desk_answer(mut s, unkept, .Unkept) && s.draft == "Stand by" && s.flight.is_none()
+    assert s.warn && s.note.contains("Not sent") && s.note.contains("talkback") && s.note.contains("intercomunicador")
     let (second, _) = gdt_sent(mut s, data, GD_SEND)
     s.draft = "Stand by, Ana"
     assert guest_desk_answer(mut s, second, gdt_reply(.Done)) && s.draft == "Stand by, Ana"

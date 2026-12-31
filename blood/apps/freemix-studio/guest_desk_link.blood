@@ -244,6 +244,7 @@ priv fn guest_link_accept(mut s: GuestLink, line: str, now_ms: u64) needs { free
                 "permission_denied" => guest_link_refusal(.PermissionDenied),
                 "unavailable" => guest_link_refusal(.Unavailable),
                 "resource_exhausted" => guest_link_refusal(.RateLimited),
+                "journal_busy" => .Unkept,
                 _ => .Lost,
             }
             guest_link_report(mut s, sent.token, outcome, now_ms)
@@ -379,7 +380,7 @@ priv fn guest_mount_uncertain(m: GuestMount) -> bool {
 priv fn guest_mount_settle(mut m: GuestMount, token: u64, outcome: GuestDeskOutcome, create: bool) {
     match outcome {
         .Lost => {}
-        .Unsent => { let _ = media_settle(mut m.tally, token, true) }
+        .Unsent | .Unkept => { let _ = media_settle(mut m.tally, token, true) }
         .Reply { reply } => match reply {
             .Refused { .. } => { let _ = media_settle(mut m.tally, token, true) }
             // Too late, the link was shown to nobody. The invitation is there

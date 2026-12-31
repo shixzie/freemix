@@ -1,7 +1,8 @@
 namespace freemix.control
 
-// A browser operator's message to guests goes out of the building, so the
-// journal says who sent one and to whom: reserve, send, record the outcome.
+// A message that an operator or an agent writes to guests goes out of the building, so the
+// journal says who sent one and to whom: reserve, send, record the outcome. What guests
+// write themselves is not in it.
 // The project's revision stays. The text is not in the journal, which travels
 // with the project: a digest tells a repeated press from another message. When the
 // journal is folded only receipts stay, so whom it went to stands before that digest.
@@ -22,9 +23,38 @@ pub fn guest_say_word(to: freemix.protocol.GuestAddress) -> str {
 
 /// `key` is the page's own for this press.
 pub fn check_guest_say(core: ControlCore, caller: freemix.ingress.CallerContext, key: str, lobby: u64, to: freemix.protocol.GuestAddress, body: str) -> GuestSayCheck {
+    check_say_as(core, caller, key, key, lobby, to, body)
+}
+
+/// How often one key may be tried after a message that was not sent.
+priv const SAY_TRIES: u64 = 16
+
+/// The same for Studio, the command line and agents, with the name under which the host keeps the message while it
+/// waits. A request without a `retry_key` is a new message. One with it goes out once: a repeat is told how it ended,
+/// or that nobody knows. Only if the journal has it as not sent is a repeat another try, with records of its own.
+pub fn check_session_say(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest, lobby: u64,
+    to: freemix.protocol.GuestAddress, body: str) -> (str, GuestSayCheck) {
+    // No key of a page or of a client has a space.
+    let .Some(name) = request.retry_key else {
+        let once = "once ${lobby} ${core.server.log_id} ${caller.request}"
+        return (caller.scoped_key(once), check_say_as(core, caller, request.request_id, once, lobby, to, body))
+    }
+    let tried: u64 = 0
+    loop {
+        let key = "try ${tried} ${name}"
+        let found = check_say_as(core, caller, request.request_id, key, lobby, to, body)
+        let unsent = match found { .Known(.Rejected { code, .. }) => code == "invalid_command", _ => false }
+        tried += 1
+        if unsent && tried < SAY_TRIES { continue }
+        if found is .New(_) && project_receipt_gone(core, caller, request.request_id) is .Some(open) { return (caller.scoped_key(key), .Known(open)) }
+        return (caller.scoped_key(key), move found)
+    }
+}
+
+priv fn check_say_as(core: ControlCore, caller: freemix.ingress.CallerContext, id: str, key: str, lobby: u64, to: freemix.protocol.GuestAddress, body: str) -> GuestSayCheck {
     let word = guest_say_word(to)
     let permit = ReplayPermit {
-        id: key.clone(), fingerprint: "${word}-${freemix.persistence.sha256_text("guest-say:${lobby}:${word}:${body}")}",
+        id: id.clone(), fingerprint: "${word}-${freemix.persistence.sha256_text("guest-say:${lobby}:${word}:${body}")}",
         digest: caller.scoped_key(key), operation: word, server: core.server.clone(),
     }
     for stage in ["result", "pending"] {

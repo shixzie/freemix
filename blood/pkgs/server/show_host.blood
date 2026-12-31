@@ -16,6 +16,12 @@ pub service ShowHost default ShowHost.Unavailable {
     fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
         -> ReplaySubmission { .Unavailable }
     fn completed(now_ms: u64) -> Vec<ReplayReply> { [] }
+    /// A native session's message to guests, which this host writes in the project's journal first. The caller may write
+    /// to guests. It never waits for the disk.
+    fn say_guests(_caller: freemix.ingress.CallerContext, _request: freemix.protocol.GuestLobbyRequest, _now_ms: u64)
+        -> GuestSayStart { .Direct }
+    /// What became of those that were `Later`, each once. Ask it after `completed`.
+    fn finished_says() -> Vec<GuestSayReply> { [] }
     fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> { .None }
     /// `None` where no replay desk takes such orders.
     fn deck_order(_caller: freemix.ingress.CallerContext, _order: ReplayDeckOrder) -> Option<ReplayDeckStart> { .None }

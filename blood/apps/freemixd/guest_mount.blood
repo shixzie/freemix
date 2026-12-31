@@ -28,7 +28,7 @@ priv struct GuestMount {
     authority: u64
     /// This tick got as far as the returns.
     rendered: bool = false
-    /// How often each browser operator wrote to guests just now.
+    /// How often each operator and agent wrote to guests just now, from whatever program.
     said: Vec<GuestSayPace> = []
 }
 

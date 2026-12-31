@@ -312,3 +312,65 @@ test "private desks: a guest order with a key acts once, and an invitation is ne
         }
     }
 }
+
+/// A show that writes messages to guests in its journal. The words of the message say how it goes.
+priv layer SayShow: ShowHost {
+    fn say_guests(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest, _now_ms: u64) -> GuestSayStart {
+        assert !caller.web && caller.role.allows_transition() && caller.request != 0
+        let .Run { command: .Say { body, .. }, .. } = request.action else { assert false; return .Direct }
+        match body {
+            "later" => .Later, "direct" => .Direct, "unsent" => .Answer(.Unsent), "unknown" => .Answer(.Unknown),
+            "refused" => .Answer(.Reply(.Refused { refusal: .Unknown })),
+            "leak" => .Answer(.Reply(.Invited { secret: freemix.protocol.GuestInviteSecret { invite: 2, code: PDS_CODE, pin: .None, expires_in_ms: 60_000 } })),
+            _ => .Answer(.Reply(.Done)),
+        }
+    }
+}
+
+/// Whether this answers the message with these words as `SayShow` meant it.
+priv fn pds_said(answer: freemix.protocol.ServerMessage, words: str) -> bool {
+    match answer {
+        .GuestLobby(m) => m.request_id == words && (m.reply == .Done) == (words != "refused"),
+        .Error(e) => e.request_id == .Some(words) && (words == "leak" || (e.error.code == "journal_busy" && e.error.retryable && e.error.message.contains("not sent"))),
+        _ => false,
+    }
+}
+
+test "private desks: a message to guests is answered by the show's journal, at once or later, and only to the session that wrote it" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PrivateDesks } { provide { SayShow } {
+            let core = ready_core(test_config())?
+            let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+            let _ = take_outbound(mut core, id)
+            for (words, report) in [("sent", SubmitOutcome.Handled), ("direct", .Handled), ("refused", .Handled), ("unknown", .Handled), ("later", .Handled),
+                ("unsent", .Refused { code: "journal_busy" }), ("leak", .Refused { code: "internal" })] {
+                let ask = encode_client_or_fail(pds_guest(words, .Say { to: .Guest { guest: 3 }, body: words.clone() }))
+                assert dispatch_managed_line(mut core, id, ask, 1).outcome == report
+                let lines = take_outbound(mut core, id).lines
+                if words == "later" { assert lines.is_empty() } else {
+                    assert lines.len() == 1 && !lines[0].contains(PDS_CODE)
+                    // Every client knows the words "outcome unknown".
+                    let good = if words == "unknown" { decode_command_result_line(lines[0]) is .Rejected { id: "unknown", code: "outcome_unknown", message, .. } && message.contains("outcome unknown") }
+                        else { pds_said(freemix.protocol.decode_server_line(lines[0])?, words) }
+                    assert good
+                }
+            }
+            // Nothing of these is kept in memory: the journal has the receipts.
+            assert core.desk_receipts.is_empty()
+
+            let .Some(caller) = core.sessions[0].caller else { assert false; return }
+            let late = GuestSayReply { caller, request_id: "later", answer: .Reply(.Done) }
+            let other = late.clone()
+            other.caller.principal_id += 1
+            deliver_guest_says(mut core, [other], 3)
+            assert take_outbound(mut core, id).lines.is_empty()
+            deliver_guest_says(mut core, [late.clone(), GuestSayReply { answer: .Unsent, ..late.clone() }], 3)
+            let lines = take_outbound(mut core, id).lines
+            assert lines.len() == 2 && freemix.protocol.decode_server_line(lines[0])? is .GuestLobby(m) && m.request_id == "later" && m.reply == .Done
+            assert freemix.protocol.decode_server_line(lines[1])? is .Error(e) && e.error.code == "journal_busy"
+            core.sessions[0].state = .Draining
+            deliver_guest_says(mut core, [late], 4)
+            assert core.sessions[0].outbound.count == 0
+        } }
+    }
+}

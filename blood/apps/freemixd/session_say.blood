@@ -1,0 +1,111 @@
+namespace freemixd_main
+
+// A message to guests from Studio, the command line or an agent. It goes the way of one from the Guests page
+// (`action_desk`): reserved in the journal, sent, and its outcome recorded. A page asks again until it hears how it
+// ended. These ask once, so the desk remembers who waits and answers them in the tick in which it is known.
+
+/// A message that has waited this long for its reservation is never sent. An agent gives up after three seconds, the
+/// command line after five and Studio after eight, so each of them hears it from the show and does not guess.
+priv const SESSION_SAY_MS: u64 = 2_000
+/// How many of one operator or agent may wait. The desk goes in order and each needs two records, so these stand before
+/// everybody else's.
+priv const SESSION_SAYS: u64 = 4
+/// Sessions that wait for the same message. More than one only if a request is repeated before its answer.
+priv const SAY_ASKS: u64 = 4
+
+priv struct SayAsk { caller: freemix.ingress.CallerContext, request_id: str }
+
+/// Call with exclusive access to the authority. The server has checked that the caller may write to guests.
+priv fn say_from_session(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, desk: std.sync.Mutex<ActionDesk>,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.GuestLobbyRequest, now_ms: u64) -> freemix.server.GuestSayStart
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, freemix.playback.LiveClips, GuestStudio } {
+    let .Run { lobby, command: .Say { to, body } } = request.action else { return .Direct }
+    if core.bundle_root.is_none() { return .Direct }
+    let (own, found) = freemix.control.check_session_say(core, caller, request, lobby, to, body)
+    let key = "say ${own}"
+    let ticket = match move found {
+        .New(ticket) => move ticket,
+        .Known(result) => {
+            if result is .Accepted { .. } { return .Answer(.Reply(.Done)) }
+            if result is .Rejected { code, message, .. } {
+                if code == "invalid_command" {
+                    if (try std.json.decode<freemix.protocol.GuestRefusal>(message)) is .Ok(refusal) { return .Answer(.Reply(.Refused { refusal })) }
+                    return .Answer(.Unsent)
+                }
+                // Reserved. While it is in the desk, what became of it is known or will be.
+                if code == "unavailable" { return say_where(desk, key, caller, request.request_id, now_ms) ?? freemix.server.GuestSayStart.Answer(.Unknown) }
+            }
+            return .Answer(.Refused(result))
+        }
+    }
+    // The same key while the first message still waits, or was given up. The journal cannot compare them yet.
+    if desk.with({ d => waits_for_another(d, key, request) }) {
+        return .Answer(.Refused(.Rejected { id: request.request_id.clone(), code: "conflict", message: "this retry key belongs to another change",
+            fields: [], current_revision: core.revision(), retryable: false, reason: .Some(.Conflict) }))
+    }
+    if say_where(desk, key, caller, request.request_id, now_ms) is .Some(known) { return known }
+    if !action_room(desk, key) || desk.with({ d => says_of(d, caller.principal_id) }) >= SESSION_SAYS { return .Answer(.Unsent) }
+    // A daemon without guests: the server says so itself.
+    if media.with({ live => live.guests.is_none() }) { return .Direct }
+    // As often as the Guests page, and counted together with it. Nothing is written for one too many.
+    if !(media.with { mut live => guest_say_allowed(mut live, caller.principal_id, now_ms) }) { return .Answer(.Reply(.Refused { refusal: .RateLimited })) }
+    let action = DeskAction.SayStart { ticket, request: request.clone(), until_ms: now_ms + SESSION_SAY_MS }
+    match begin_action(media, mut core, desk, receipts, ActionRow { caller, key: key.clone(), action }, now_ms) {
+        .Some(.Said(reply)) => return .Answer(.Reply(reply)),
+        .Some(_) => return .Answer(.Unsent),
+        .None => (),
+    }
+    say_where(desk, key, caller, request.request_id, now_ms) ?? freemix.server.GuestSayStart.Answer(.Unknown)
+}
+
+/// The answer for a message that is in the desk. If that is not known yet, this session gets it later.
+priv fn say_where(desk: std.sync.Mutex<ActionDesk>, key: str, caller: freemix.ingress.CallerContext, request_id: str, now_ms: u64)
+    -> Option<freemix.server.GuestSayStart> {
+    desk.with { mut d => say_in_desk(mut d, key, SayAsk { caller, request_id: request_id.clone() }, now_ms) }
+}
+
+priv fn say_in_desk(mut d: ActionDesk, key: str, ask: SayAsk, now_ms: u64) -> Option<freemix.server.GuestSayStart> {
+    let now = say_now(mut d, key, now_ms)?
+    match now {
+        .Went(reply) => .Some(.Answer(.Reply(reply.clone()))),
+        .Dropped => .Some(.Answer(.Unsent)),
+        .Waits => {
+            let at = d.find(key)?
+            if d.rows[at].asks.len() >= SAY_ASKS { let _ = d.rows[at].asks.try_remove(0) }
+            d.rows[at].asks.push(SayAsk { caller: ask.caller, request_id: ask.request_id.clone() })
+            .Some(.Later)
+        }
+    }
+}
+
+priv fn waits_for_another(desk: ActionDesk, key: str, request: freemix.protocol.GuestLobbyRequest) -> bool {
+    let .Some(at) = desk.find(key) else { return false }
+    match desk.rows[at].action { .SayStart { request: first, .. } => first.action != request.action, _ => false }
+}
+
+priv fn says_of(desk: ActionDesk, principal: u64) -> u64 {
+    let count: u64 = 0
+    for row in desk.rows { if row.caller.principal_id == principal && row.key.starts_with("say ") { count += 1 } }
+    count
+}
+
+/// Answers those who wait for this message as soon as it was sent or given up. The record of that may still be under way.
+priv fn tell_sessions(desk: std.sync.Mutex<ActionDesk>, mut row: ActionRow, ended: Option<ActionEnd>) {
+    if row.asks.is_empty() { return }
+    let reply: Option<freemix.protocol.GuestLobbyReply> = match ended {
+        .Some(.Said(said)) => .Some(said.clone()),
+        .Some(.Unrecorded(said)) => said.clone(),
+        .Some(_) => .None,
+        .None => match row.action {
+            .SayEnd { reply: said, .. } => said.clone(),
+            // Its reservation still waits for the disk.
+            _ => return,
+        },
+    }
+    let answer: freemix.server.GuestSayAnswer = match reply { .Some(said) => .Reply(said.clone()), .None => .Unsent }
+    let asks = std.mem.take(mut row.asks)
+    desk.with { mut d =>
+        for ask in asks { d.said.push(freemix.server.GuestSayReply { caller: ask.caller, request_id: ask.request_id.clone(), answer: answer.clone() }) }
+    }
+}

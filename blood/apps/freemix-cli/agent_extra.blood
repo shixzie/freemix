@@ -89,7 +89,7 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_run_spec("guests.admit", "Lets a waiting guest in. Do it only for somebody the operator expects.", .Operator, "station", admit))
     out.push(agent_run_spec("guests.allow", "Replaces the rights of a guest.", .Operator, "station", admit))
     out.push(agent_run_spec("guests.remove", "Sends a guest away, or declines one who waits.", .Operator, "station", [lobby.clone(), guest.clone()]))
-    out.push(agent_run_spec("guests.say", "Writes a message to one guest.", .Operator, "station", [lobby, guest, agent_param("text", .Text { bytes: 500 }, "The message.")]))
+    out.push(agent_run_spec("guests.say", "Writes a message to one guest. The show's journal keeps who wrote to whom, not the words. journal_busy: the show's disk did not answer in time, so it was not sent and is not sent later. resource_exhausted: five in ten seconds are the most; this one was not sent.", .Operator, "station", [lobby, guest, agent_param("text", .Text { bytes: 500 }, "The message.")]))
 
     out.push(agent_spec("titles.preview", "Draws a still of a title with its present values as a PNG. warnings names missing pictures, fonts and letters by element.", .Graphics, "graphics-read", false, [
         agent_param("title", .Id, "Title ID from titles.list."), agent_param("titleRevision", .Counter, "titleRevision from titles.list."),
@@ -495,6 +495,8 @@ priv fn agent_extra_reply(path: str, id: str, server: freemix.protocol.ServerIde
         .GuestLobby(m) if m.request_id == id => match m.reply {
             .Status { status } if path == "guests.list" => agent_value(agent_guests(status))?,
             .Done if path != "guests.list" => agent_value(AgentGuestDone { done: true })?,
+            .Refused { refusal: .RateLimited } => fail AgentError { code: "resource_exhausted", retryable: true,
+                message: "Too much for the guests in a short time. This one was not done. Wait ten seconds, then repeat it with the same retryKey." },
             .Refused { refusal } => fail agent_error("refused", "The daemon refused: ${freemix.routing.guest_board_words(refusal).0}"),
             _ => fail agent_foreign(),
         },
