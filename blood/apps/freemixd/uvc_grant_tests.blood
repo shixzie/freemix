@@ -21,6 +21,12 @@ test "UVC PTZ: operator, capture, project, platform and bridge identity must all
         options.device_ports = port_args([("--device-input", "1=sim/${key},16x8@30:nv12")])?
         assert (try uvc_permits(options, p, true)).is_err()
     }
+    assert local[0].serial == ""
+    for (named, kept) in [("7F2A", "7F2A"), ("0000", ""), ("SN0001", "")] {
+        p.inputs[0].kind = .Device { stable_key: "v4l2:usb-22#Test camera", capture: freemix.model.CaptureConfig { serial: named.clone() } }
+        assert uvc_permits(options, p, true)?[0].serial == kept
+    }
+    p.inputs[0].kind = .Device { stable_key: "v4l2:usb-22#Test camera", capture: freemix.model.CaptureConfig {} }
     options.device_ports = port_args([("--device-input", "1=sim/usb-22/0,16x8@30:nv12")])?
     assert uvc_permits(options, p, true)?[0].card == .Some("Test camera")
     p.inputs[0].kind = .Device { stable_key: "", capture: freemix.model.CaptureConfig {} }
@@ -48,6 +54,24 @@ test "UVC PTZ: a denied, relabelled, redirected or disabled device never gets a 
         UvcLab.fault(.Disabled)
         assert (try uv_open(permit)).is_err()
         assert UvcLab.counts().0 == 6 && UvcLab.counts().1 == 6 && UvcLab.writes().is_empty()
+    }
+}
+
+test "UVC PTZ: another unit of the model in the camera's place is not moved" {
+    provide { std.sys.MemFs, UvcMemory } {
+        let named = UvcPermit { serial: "7F2A", ..uv_test_permit(1) }
+        // The system says nothing about the unit: it may be the wrong one.
+        assert (try uvc_begin_unit(named)) is .Err(.Unit)
+        std.sys.Fs.make_dir_all("/sys/class/video4linux/video7/device/..")?
+        std.sys.Fs.write(uvc_serial_path(7), std.bytes.of_str("9C01\n"))?
+        assert (try uvc_begin_unit(named)) is .Err(.Unit)
+        assert UvcLab.counts().0 == 2 && UvcLab.counts().1 == 2 && UvcLab.writes().is_empty()
+        assert uvc_loss_text(1, .Unit).contains("serial number")
+        // An input without a number is held to the place and the model, as before.
+        freemix.devices.V4l2Door.close(uvc_begin_unit(uv_test_permit(1))?.fd)
+        std.sys.Fs.write(uvc_serial_path(7), std.bytes.of_str("7F2A\n"))?
+        freemix.devices.V4l2Door.close(uvc_begin_unit(named)?.fd)
+        assert UvcLab.counts().1 == 4 && UvcLab.writes().is_empty()
     }
 }
 

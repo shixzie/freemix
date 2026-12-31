@@ -1,0 +1,40 @@
+namespace freemix.devices
+
+priv fn cam(place: str, serial: str = "", model: str = "Cam") -> Device {
+    Device { backend: .V4l2, kind: .Camera, key: "v4l2:usb-0000:00:14.0-${place}#${model}", label: model.clone(), source: "/dev/video0", serial: serial.clone() }
+}
+
+priv fn saved(place: str, serial: str = "") -> SavedCamera { SavedCamera { key: cam(place).key, serial: serial.clone() } }
+
+test "camera identity: a number that every unit has tells nothing" {
+    for number in ["", "0", "00000000", "SN0001", "${"x".repeat(38)}y"] {
+        assert !camera_serial_tells(number)
+    }
+    for number in ["7F2A", "00000001", "SN0002", "${"x".repeat(37)}y"] { assert camera_serial_tells(number) }
+}
+
+test "camera identity: the unit that a project names is opened wherever it is, and no other in its place" {
+    let ours = cam("2.4", "7F2A")
+    let wanted = saved("1", "7F2A")
+    assert camera_pick(wanted, [cam("1", "7F2A"), cam("2")])?.key == cam("1").key
+    // Behind a hub now, and a spare in its place.
+    assert camera_pick(wanted, [cam("1", "9C01"), ours.clone()])?.key == ours.key
+    assert (try camera_pick(wanted, [cam("1", "9C01")])) == .Err(.Another { serial: "9C01" })
+    assert (try camera_pick(wanted, [cam("1")])) == .Err(.Another { serial: "" })
+    assert (try camera_pick(wanted, [cam("3", "9C01"), cam("1", "7F2A", "Bigcam")])) == .Err(.Device(.Lost))
+    // Two with one number: the place decides where it can.
+    assert camera_pick(wanted, [ours.clone(), cam("1", "7F2A")])?.key == cam("1").key
+    assert (try camera_pick(wanted, [ours.clone(), cam("3", "7F2A")])) == .Err(.Several)
+    assert (try camera_pick(wanted, [ours.clone(), ours.clone()])) == .Err(.Device(.Ambiguous))
+    let said = CameraMiss.Another { serial: "9C01" }.words("7F2A")
+    assert said.contains("9C01") && said.contains("expects serial number 7F2A")
+}
+
+test "camera identity: a project keeps a number only from the one camera that has it" {
+    let ours = cam("1", "7F2A")
+    assert camera_own_serial(ours.key, [cam("2", "9C01"), ours.clone()]) == "7F2A"
+    assert camera_own_serial(ours.key, [ours.clone(), cam("2", "7F2A")]) == ""
+    assert camera_own_serial(ours.key, [cam("1"), cam("2", "7F2A")]) == ""
+    assert camera_own_serial(ours.key, [cam("1", "00000000")]) == ""
+    assert camera_own_serial(ours.key, [cam("2", "7F2A")]) == ""
+}

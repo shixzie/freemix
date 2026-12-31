@@ -93,6 +93,18 @@ pub struct CaptureConfig {
     pub loss_slate: bool = true
     /// The packing that somebody chose for this camera. It wins over `pixel_format`, which has no word for most of them.
     @std.Json(omit_empty: true) pub camera_format: Option<freemix.types.CameraFormat> = Option.None
+    /// The serial number of the one unit that is meant. Empty: whichever camera of this name is in this place, as in
+    /// every project from before FreeMix kept it.
+    @std.Json(omit_empty: true) pub serial: str = ""
+}
+
+/// The kernel gives no more than 39 bytes of one.
+pub const MAX_CAMERA_SERIAL_BYTES: u64 = 39
+
+pub fn camera_serial_is_valid(serial: str) -> bool {
+    if serial.len() > MAX_CAMERA_SERIAL_BYTES || serial != serial.trim() { return false }
+    for i in 0..serial.len() { if serial.byte(i) < 32 || serial.byte(i) == 127 { return false } }
+    true
 }
 
 pub fn validate_alsa_device_name(device: str) -> bool {
@@ -120,6 +132,7 @@ pub fn CaptureConfig.validate(capture: CaptureConfig) -> () fails { ModelError }
     if fps < 1.0 || fps > 240.0 {
         fail ModelError.OutOfRange { field: "kind.device.capture.format" }
     }
+    if !camera_serial_is_valid(capture.serial) { fail ModelError.OutOfRange { field: "kind.device.capture.serial" } }
     if capture.audio_device is .Some(device) {
         if !validate_alsa_device_name(device) {
             fail ModelError.OutOfRange { field: "kind.device.capture.audio" }
@@ -650,6 +663,16 @@ pub struct TitleInput {
 /// Most bytes all title designs of a project may take together. The rest of
 /// the 4 MiB project file is left to everything else.
 pub const MAX_PROJECT_DESIGN_BYTES: u64 = 2 * 1024 * 1024
+
+/// Whether a permission for one source is one for the other as well. They are the same, or the same camera of which only
+/// one of the two names the unit: an input keeps its permission when its unit becomes known, and two units never share one.
+pub fn InputKind.grants(granted: InputKind, wanted: InputKind) -> bool {
+    if granted == wanted { return true }
+    let .Device { stable_key, capture } = granted else { return false }
+    let .Device { stable_key: key, capture: other } = wanted else { return false }
+    if stable_key != key || (!capture.serial.is_empty() && !other.serial.is_empty()) { return false }
+    CaptureConfig { serial: "", ..capture.clone() } == CaptureConfig { serial: "", ..other.clone() }
+}
 
 /// Encoded size of the design in `kind`; 0 without one.
 pub fn InputKind.design_bytes(kind: InputKind) -> u64 {

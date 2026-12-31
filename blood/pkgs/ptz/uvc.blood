@@ -19,7 +19,7 @@ pub struct UvcOrder {
 }
 
 @derive(Copy, Eq, Show)
-pub enum UvcLoss { Identity, Controls, Unavailable, Unknown }
+pub enum UvcLoss { Identity, Unit, Controls, Unavailable, Unknown }
 
 /// The driver's latest answer in whole steps, relative to zero for pan and
 /// tilt. Of many cameras it is the last order, which the kernel or the
@@ -214,7 +214,8 @@ priv fn uvc_observed(
 priv fn uvc_status(u: UvcChannel, mut row: freemix.protocol.PtzDeskCamera) {
     if u.loss is .Some(why) {
         row.last = .Some(match why {
-            .Identity => "uvc_identity"
+            // Which of the two it is, is in the daemon's log.
+            .Identity | .Unit => "uvc_identity"
             .Controls => "uvc_controls"
             .Unavailable => "uvc_unavailable"
             .Unknown => "uvc_outcome_unknown"

@@ -13,6 +13,11 @@ test "camera wishes: an admission without them is the text it always was, and on
     assert std.json.encode(some) == both && std.json.decode<AdmissionSource>(both)? == some
     some.validate()?
     assert std.json.encode(wished(.Some(CameraWishes { format: .Some(.Nv12) }))).contains(r#""wishes":{"format":"Nv12"}}"#)
+    let unit = wished(.Some(CameraWishes { serial: "7F2A" }))
+    unit.validate()?
+    assert std.json.encode(unit).contains(r#""wishes":{"serial":"7F2A"}}"#)
+    assert std.json.decode<AdmissionSource>(std.json.encode(unit))? == unit
+    for wrong in ["7F\n2A", " 7F2A", "x".repeat(40)] { assert (try wished(.Some(CameraWishes { serial: wrong.clone() })).validate()).is_err() }
     // A format that nobody knows is no admission at all.
     assert (try std.json.decode<AdmissionSource>(both.replace("Mjpeg", "Av1"))).is_err()
 }

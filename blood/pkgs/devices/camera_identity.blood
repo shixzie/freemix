@@ -1,0 +1,91 @@
+namespace freemix.devices
+
+// Whether a connected camera is the one that a project means. Nothing here touches a device: it compares what the
+// project saved with what is connected.
+//
+// A project names its camera by the place where it is plugged in and its model. Another connector, or a hub in
+// between, is another place, and two units of one model that change places are each taken for the other. Only a serial
+// number tells units apart, and only one that a single connected camera of its model has.
+
+/// What a project knows of its camera. No serial number: the camera has none, or nobody has saved it yet.
+pub struct SavedCamera {
+    pub key: str
+    pub serial: str = ""
+}
+
+/// The kernel keeps 39 bytes of a serial number. One of that length may be cut, and the rest is what differs.
+priv const KERNEL_SERIAL_BYTES: u64 = 39
+/// Some makers put one number into every unit.
+priv const SHARED_SERIALS: [str; 7] = ["SN0001", "200901010001", "01.00.00", "12345678", "123456789", "1234567890", "0123456789ABCDEF"]
+
+/// Whether a serial number can tell one unit from another. An empty one cannot, nor one character over and over.
+pub fn camera_serial_tells(serial: str) -> bool {
+    if serial.len() < 2 || serial.len() >= KERNEL_SERIAL_BYTES { return false }
+    for known in SHARED_SERIALS { if known == serial { return false } }
+    for i in 1..serial.len() { if serial.byte(i) != serial.byte(0) { return true } }
+    false
+}
+
+/// Where a key says that its camera is, and its model. Empty where the key does not say it: Apple's ID is the
+/// system's own, and without one the key holds the name alone.
+priv fn camera_place(key: str) -> (str, str) {
+    if freemix.io.v4l2_key_parse(key) is .Some(k) { return (k.bus.clone(), k.card.clone()) }
+    if key.starts_with("av:video:") && !key.starts_with("av:video:uid:") { return ("", key[9..].clone()) }
+    ("", "")
+}
+
+/// Another connected camera of the same model. Two nodes of one camera have one key.
+priv fn camera_sibling(a: Device, b: Device) -> bool { b.kind == .Camera && a.label == b.label && a.key != b.key }
+
+/// The serial number of the one camera with this key, for a project to keep. Empty if there is no such camera, or if
+/// its number does not tell it from the others.
+pub fn camera_own_serial(key: str, connected: Vec<Device>) -> str {
+    for d in connected {
+        if d.kind != .Camera || d.key != key { continue }
+        if !camera_serial_tells(d.serial) || (connected.any { other => camera_sibling(d, other) && other.serial == d.serial }) { return "" }
+        return d.serial.clone()
+    }
+    ""
+}
+
+/// Why the unit that a project names is not opened.
+@derive(Eq, Show)
+pub enum CameraMiss {
+    Device(DeviceError)
+    /// One of its model is in its place, with this serial number or with none.
+    Another { serial: str }
+    /// Several of its model have its number, and none of them is in its place.
+    Several
+}
+
+pub fn CameraMiss.words(miss: CameraMiss, wanted: str) -> str {
+    let there = if miss is .Another { serial } && !serial.is_empty() { "serial number ${serial}" } else { "without a serial number" }
+    match miss {
+        .Device(.Lost) => "the camera with serial number ${wanted} is not connected"
+        .Device(_) => "device unavailable"
+        .Another { .. } => "another unit of this model is in its place, ${there}; the project expects serial number ${wanted}"
+        .Several => "two or more cameras of this model have serial number ${wanted}, and none of them is in its place"
+    }
+}
+
+/// The unit with this serial number: in its own place, or in any other if it is the only one. `saved.serial` must tell.
+pub fn camera_pick(saved: SavedCamera, connected: Vec<Device>) -> Device fails { CameraMiss } {
+    let here: Option<Device> = .None
+    let found: Option<Device> = .None
+    let keys: Vec<str> = []
+    let model = camera_place(saved.key).1
+    for d in connected {
+        if d.kind != .Camera || d.label != model { continue }
+        if d.key == saved.key { here = .Some(d.clone()) }
+        if d.serial != saved.serial { continue }
+        if !keys.contains(d.key) { keys.push(d.key.clone()) }
+        if d.key == saved.key || found.is_none() { found = .Some(d.clone()) }
+    }
+    let .Some(ours) = found else {
+        if here is .Some(other) { fail CameraMiss.Another { serial: other.serial.clone() } }
+        fail CameraMiss.Device(.Lost)
+    }
+    if keys.len() > 1 && ours.key != saved.key { fail CameraMiss.Several }
+    // Two nodes with pictures under one key: nobody said which.
+    resolve(connected, .Camera, ours.key) catch { e => fail CameraMiss.Device(e) }
+}

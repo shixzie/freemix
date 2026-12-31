@@ -47,6 +47,7 @@ pub struct VideoMode {
 
 /// Keys and labels contain local metadata. Show only to the local operator.
 /// Without modes and ranges the native modes are unknown.
+@derive(Eq)
 pub struct Device {
     pub backend: Backend
     pub kind: Kind

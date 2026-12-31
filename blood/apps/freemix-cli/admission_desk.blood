@@ -15,7 +15,7 @@ pub enum SourceCall {
     Batch { path: str, rows: Vec<freemix.routing.InputListRow> }
 }
 
-pub const SOURCE_DESK_USAGE: str = "source [list] | source files ID | source admit NAME network URL [login=NAME] [listen] [retries=N] | source admit NAME login FILE | source admit NAME omt IP:PORT|sender=NAME | source admit NAME camera KEY WIDTHxHEIGHT@FPS [mic=KEY] [format=yuyv422|uyvy422|nv12|yuv420p|mjpeg|h264] [scan=p|tff|bff] | source admit NAME sound KEY | source admit NAME screen NUMBER FPS [cursor] [audio] [crop=WIDTHxHEIGHT+X+Y] | source admit NAME window TITLE FPS [cursor] [audio] [crop=WIDTHxHEIGHT+X+Y] | source admit NAME files PATH | source revoke ID | source check ID"
+pub const SOURCE_DESK_USAGE: str = "source [list] | source files ID | source admit NAME network URL [login=NAME] [listen] [retries=N] | source admit NAME login FILE | source admit NAME omt IP:PORT|sender=NAME | source admit NAME camera KEY WIDTHxHEIGHT@FPS [mic=KEY] [format=yuyv422|uyvy422|nv12|yuv420p|mjpeg|h264] [scan=p|tff|bff] [serial=NUMBER] | source admit NAME sound KEY | source admit NAME screen NUMBER FPS [cursor] [audio] [crop=WIDTHxHEIGHT+X+Y] | source admit NAME window TITLE FPS [cursor] [audio] [crop=WIDTHxHEIGHT+X+Y] | source admit NAME files PATH | source revoke ID | source check ID"
 pub const INPUT_BATCH_USAGE: str = "input batch FILE"
 
 priv fn source_usage() -> CliUsageError { remote_usage(SOURCE_DESK_USAGE) }
@@ -30,6 +30,7 @@ priv fn source_mode(text: str) -> (u32, u32, u32, u32) fails { CliUsageError } {
 }
 
 /// `words` begin with the kind.
+// bandage-ignore-next-line high-complexity -- one arm for each kind of admitted source and its options
 priv fn admission_words(words: [str]) -> freemix.protocol.AdmissionSource fails { CliUsageError } {
     if words.len() < 2 { fail source_usage() }
     let target = words[1].clone()
@@ -61,11 +62,15 @@ priv fn admission_words(words: [str]) -> freemix.protocol.AdmissionSource fails 
                 } else if surface_value(word, "scan") is .Some(text) {
                     wishes.scan = freemix.types.scan_from_word(text)
                     if wishes.scan.is_some() { continue }
+                } else if surface_value(word, "serial") is .Some(text) {
+                    if text.is_empty() { fail source_usage() }
+                    wishes.serial = text
+                    continue
                 }
                 fail source_usage()
             }
             let (width, height, rate_num, rate_den) = source_mode(words[2])?
-            let some = wishes.format.is_some() || wishes.scan.is_some()
+            let some = wishes.format.is_some() || wishes.scan.is_some() || !wishes.serial.is_empty()
             .Camera { key: target, width, height, rate_num, rate_den, microphone, wishes: if some { .Some(wishes) } else { .None } }
         }
         "screen" | "window" if words.len() >= 3 => {
@@ -217,6 +222,7 @@ priv fn admission_text(source: freemix.protocol.AdmissionSource) -> str {
             if wishes is .Some(w) {
                 if w.format is .Some(format) { out.push(" format=${format.word()}") }
                 if w.scan is .Some(scan) { out.push(" scan=${scan.word()}") }
+                if !w.serial.is_empty() { out.push(" serial=${w.serial}") }
             }
             out
         }

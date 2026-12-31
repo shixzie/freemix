@@ -237,7 +237,7 @@ priv fn note_admission(mut b: AdmissionBook, ask: AdmissionAsk, action: str, row
 priv fn admission_uses(e: AdmissionEntry, ask: AdmissionAsk) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(kind) = admission_kind(e.row.source) else { return out }
-    for (input, used) in ask.uses { if used == kind { out.push(input) } }
+    for (input, used) in ask.uses { if kind.grants(used) { out.push(input) } }
     out
 }
 
@@ -256,7 +256,7 @@ priv fn change_admissions(mut b: AdmissionBook, action: freemix.protocol.Admissi
             let kind = admission_kind(source)
             for e in b.entries {
                 if e.row.name == name { fail AdmissionRefusal { code: "conflict", message: "admission ${e.row.id} already has this name" } }
-                if e.row.source == source || (kind.is_some() && admission_kind(e.row.source) == kind) { fail AdmissionRefusal { code: "conflict", message: "this source is admission ${e.row.id} already" } }
+                if e.row.source == source || (kind is .Some(new) && admission_kind(e.row.source) is .Some(old) && old.grants(new)) { fail AdmissionRefusal { code: "conflict", message: "this source is admission ${e.row.id} already" } }
             }
             let row = AdmissionSaved { id: b.next, project: b.project.clone(), name: name.clone(), source: source.clone() }
             b.next += 1
@@ -340,7 +340,7 @@ fn AdmissionSet.sources(s: AdmissionSet) -> Vec<freemix.control.AdmittedSource> 
     s.feeds.map { f => freemix.control.AdmittedSource { id: f.id, kind: f.kind.clone() } }
 }
 
-priv struct AdmissionLook { id: u64, turn: u64, name: str, source: freemix.protocol.AdmissionSource, secrets: Vec<NetworkSecret> }
+priv struct AdmissionLook { id: u64, turn: u64, name: str, source: freemix.protocol.AdmissionSource, secrets: Vec<NetworkSecret>, fresh: bool = false }
 
 /// Shorter than an operator's command waits, so that it hears the reason.
 priv const MAX_ADMISSION_SEEK_MS: u64 = 3_500
@@ -387,7 +387,7 @@ priv fn next_look(b: AdmissionBook) -> Option<AdmissionLook> {
     for logins in [true, false] {
         for e in b.entries {
             if e.stage is .Looking && !unplaced(e) && (e.row.source is .Login { .. }) == logins {
-                return .Some(AdmissionLook { id: e.row.id, turn: e.turn, name: e.row.name.clone(), source: e.row.source.clone(), secrets: admission_secrets(b) })
+                return .Some(AdmissionLook { id: e.row.id, turn: e.turn, name: e.row.name.clone(), source: e.row.source.clone(), secrets: admission_secrets(b), fresh: !e.kept })
             }
         }
     }
@@ -399,7 +399,12 @@ priv fn end_look(mut b: AdmissionBook, look: AdmissionLook, move result: Result<
     let .Some(i) = admission_index(b, look.id) else { return false }
     if b.entries[i].turn != look.turn || !(b.entries[i].stage is .Looking) { return false }
     match result {
-        .Ok(found) => {
+        .Ok(answer) => {
+            let found = move answer
+            if !b.entries[i].kept && !found.serial.is_empty() {
+                b.entries[i].row.source = admission_with_serial(look.source, found.serial)
+                found.kind = admission_kind(b.entries[i].row.source)
+            }
             b.entries[i].found = move found
             b.entries[i].stage = if b.entries[i].kept { .Ready } else if b.conflict { .Failed(.Store) } else { .Writing }
             if b.entries[i].kept { b.generation += 1 } else { b.edits += 1 }
@@ -510,7 +515,7 @@ priv struct AdmissionPlace { folders: Vec<str>, bundle: str, mac: bool, tls: fre
 /// One look or one write. `false` when nothing was due.
 priv fn work_admissions(place: AdmissionPlace) -> bool needs { Admissions, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let .Some(look) = Admissions.look() else { return Admissions.save() }
-    let result = try resolve_admission(look.name, look.source, place.folders, look.secrets, place.bundle, place.mac, place.tls)
+    let result = try resolve_admission(look.name, look.source, place.folders, look.secrets, place.bundle, place.mac, place.tls, look.fresh)
     Admissions.found(look, move result)
     true
 }

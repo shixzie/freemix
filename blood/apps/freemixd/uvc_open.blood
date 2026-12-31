@@ -100,6 +100,26 @@ priv fn uvc_begin(permit: UvcPermit) -> UvcOpening needs { freemix.devices.V4l2D
     UvcOpening { input: permit.input, fd }
 }
 
+/// The camera that a node belongs to: `device` is its interface, and the folder above that is the camera itself.
+priv fn uvc_serial_path(node: u64) -> str { "/sys/class/video4linux/video${node}/device/../serial" }
+
+/// As `uvc_begin`, and it is the unit that the input names. Its number is read while the node is open: until it is closed
+/// the system gives the same node to no other camera. The kernel keeps the number, so a camera that is asleep is not
+/// asked. One that cannot be read is not the one that is named.
+priv fn uvc_begin_unit(permit: UvcPermit) -> UvcOpening
+    needs { freemix.devices.V4l2Door, std.sys.Fs } fails { freemix.ptz.UvcLoss } {
+    let opening = uvc_begin(permit)?
+    if !permit.serial.is_empty() {
+        // lint-ignore empty_catch_swallow -- an unreadable serial is not the one that is named, so the unit stays closed
+        let said = std.sys.Fs.read_text(uvc_serial_path(permit.node)) catch { _ => "" }
+        if said.trim() != permit.serial {
+            freemix.devices.V4l2Door.close(opening.fd)
+            fail .Unit
+        }
+    }
+    opening
+}
+
 priv fn uvc_granted(permit: UvcPermit, fd: i32) -> bool needs { freemix.devices.V4l2Door } {
     let caps = freemix.io.v4l2_body(freemix.io.V4L2_QUERYCAP)
     if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCAP, mut caps)).is_err() { return false }
