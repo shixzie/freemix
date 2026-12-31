@@ -4,7 +4,7 @@ namespace freemix.confine
 priv fn profile_filters(arm: bool) -> Vec<(str, u64, std.bytes.Bytes)> {
     let out: Vec<(str, u64, std.bytes.Bytes)> = []
     for (name, answer, want) in [("Program", 0u64, Confinement { profile: .Program }), ("Effects", 1, Confinement { profile: .Effects }), ("Tool", 2, Confinement { profile: .Tool }),
-        ("Tool with the network", 2, Confinement { profile: .Tool, network: true }), ("Converter", 3, Confinement { profile: .Converter })] { out.push((name, answer, confine_filter(want, arm, 77))) }
+        ("Tool with the network", 2, Confinement { profile: .Tool, network: true }), ("Converter", 3, Confinement { profile: .Converter })] { out.push((name.clone(), answer, confine_filter(want, arm, 77))) }
     out
 }
 
