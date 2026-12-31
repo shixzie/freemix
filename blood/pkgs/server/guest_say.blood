@@ -12,7 +12,7 @@ pub enum GuestSayStart {
     Answer(GuestSayAnswer)
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub enum GuestSayAnswer {
     /// What the lobby said.
     Reply(freemix.protocol.GuestLobbyReply)
@@ -23,7 +23,7 @@ pub enum GuestSayAnswer {
     Refused(freemix.protocol.CommandResult)
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct GuestSayReply {
     pub caller: freemix.ingress.CallerContext
     pub request_id: str
