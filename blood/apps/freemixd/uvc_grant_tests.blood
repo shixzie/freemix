@@ -21,13 +21,13 @@ test "UVC PTZ: operator, capture, project, platform and bridge identity must all
         options.device_ports = port_args([("--device-input", "1=sim/${key},16x8@30:nv12")])?
         assert (try uvc_permits(options, p, true)).is_err()
     }
+    options.device_ports = port_args([("--device-input", "1=sim/usb-22/0,16x8@30:nv12")])?
     assert local[0].serial == ""
     for (named, kept) in [("7F2A", "7F2A"), ("0000", ""), ("SN0001", "")] {
         p.inputs[0].kind = .Device { stable_key: "v4l2:usb-22#Test camera", capture: freemix.model.CaptureConfig { serial: named.clone() } }
         assert uvc_permits(options, p, true)?[0].serial == kept
     }
     p.inputs[0].kind = .Device { stable_key: "v4l2:usb-22#Test camera", capture: freemix.model.CaptureConfig {} }
-    options.device_ports = port_args([("--device-input", "1=sim/usb-22/0,16x8@30:nv12")])?
     assert uvc_permits(options, p, true)?[0].card == .Some("Test camera")
     p.inputs[0].kind = .Device { stable_key: "", capture: freemix.model.CaptureConfig {} }
     assert uvc_permits(options, p, true)?[0].card.is_none()
