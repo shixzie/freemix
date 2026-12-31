@@ -327,6 +327,10 @@ priv const RECORDED_LAST: u64 = 4_294_967_295
 /// The latest start of a session of which it keeps anything, for the same reason: in the year 2065.
 priv const RECORDED_START_MOST_MS: u64 = 3_000_000_000_000
 
+/// Whether `RecordingRef.validate` takes the rate. Its times are worked out before it is asked, and with a larger divisor they
+/// have no room. A project may have one, so the session itself is good.
+priv fn replay_takes(num: u64, den: u64) -> bool { den > 0 && den <= 1001 && num <= den * freemix.replay.MAX_REEL_FPS }
+
 /// The label `from` comes back every `day`. The newest one is meant whose `length` frames are there, if `reach` were recorded.
 priv fn newest_label(from: u64, length: u64, day: u64, reach: u64) -> u64 {
     let at = from
@@ -351,6 +355,7 @@ priv fn capture_recorded(mut w: Worker, ask: RecordedEvent) -> ReplayDone needs 
         refuse("timecode_invalid", "the out timecode must be 1 to ${freemix.replay.MAX_RECORDED_EVENT_FRAMES} frames after the in timecode")?
     }
     if (m.start_unix_ms ?? std.u64.MAX) > RECORDED_START_MOST_MS { refuse("session_unusable", "the session's start time is not known")? }
+    if !replay_takes(m.fps_num, m.fps_den) { refuse("session_unusable", "replay cannot use the session's frame rate, ${m.fps_num}/${m.fps_den}")? }
     let reach: u64 = 0
     let inputs = ask.inputs.clone()
     for f in m.files {
