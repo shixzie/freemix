@@ -63,7 +63,7 @@ priv const AGENT_WAT_BYTES: u64 = 32 * 1024
 /// All that somebody without a compiler has to know. The functions come from
 /// the runtime's own table.
 priv fn agent_wat_about() -> str {
-    "Module: export run () -> (). Import: (import \"${freemix.script.WASM_SCRIPT_NAMESPACE}\" \"NAME\" (func ...)), rights in brackets. TEXT: 2 i32 UTF-8 addr, len, max ${freemix.script.DEFAULT_STRING_BYTES} bytes (${freemix.script.MAX_WASM_LOG_BYTES} log). INPUT: TEXT name, the place in the input list from 1 and 0, or the ID and -1. Places move when an input is removed or moved, names and IDs do not. program_input and preview_input give places. INPUT? allows 0,0. EFFECT: TEXT (fade). Gain: 0.001 dB. Wait 1+ frames. Refusals stop. Every try_ adds (result i32): 1 on draft acceptance, 0 on handled conflict/unavailable. Wait before retrying; retry try_ after 0. ${freemix.script.wasm_script_reference()}. Limits: ${freemix.script.MAX_WASM_SCRIPT_PAGES} pages, ${freemix.script.WASM_SLICE_FUEL} instructions/frame, ${freemix.script.WASM_IDLE_FUEL} idle, ${freemix.script.DEFAULT_ACTIONS} actions."
+    "Export run () -> (). (import \"${freemix.script.WASM_SCRIPT_NAMESPACE}\" \"NAME\" (func ...)). Rights in brackets. TEXT: i32 UTF-8 address, i32 length up to ${freemix.script.DEFAULT_STRING_BYTES} bytes (${freemix.script.MAX_WASM_LOG_BYTES} log). INPUT: TEXT name, the place in the input list from 1 and 0, or the ID and -1. Places move when an input is removed or moved, names and IDs do not. Use ID32,-1 or addr(ID64),-2. INPUT? allows 0,0. program_input and preview_input give places like all _input (0 empty). _id gives a stable i64, fails if empty. Mix 1-16 (1 Main), overlay 1-8. EFFECT: TEXT (fade). Gain: 0.001 dB. Wait 1+ frames. Refusals stop. try_ adds (result i32) with same right: 1 on draft acceptance, 0 on conflict/unavailable. Wait before retrying. ${freemix.script.wasm_script_reference(true)}. Limits: ${freemix.script.MAX_WASM_SCRIPT_PAGES} pages, ${freemix.script.WASM_SLICE_FUEL} instructions/frame, ${freemix.script.WASM_IDLE_FUEL} idle, ${freemix.script.DEFAULT_ACTIONS} actions."
 }
 
 /// A whole module that somebody can start from: it counts down on a title.
@@ -90,15 +90,10 @@ priv fn agent_wat_example() -> str {
     out.finish().encode()
 }
 
-priv struct AgentModule { sha256: str, manifest: str, bytes: Vec<u8> }
-
-priv fn agent_wat_module(wat: str) -> AgentModule fails { AgentError } {
-    let bytes = freemix.script.load_wat_script(wat) catch { e => fail agent_error("invalid_module", e.describe()) }
-    if bytes.len() > freemix.protocol.MAX_SCRIPT_MODULE_PIECE { fail agent_error("too_large", "The module has ${bytes.len()} bytes; scripts.put takes ${freemix.protocol.MAX_SCRIPT_MODULE_PIECE}. Send it with scripts.send.") }
-    match freemix.script.load_wasm_script(bytes) {
-        .Ok(script) => AgentModule { sha256: script.sha256.clone(), manifest: script.manifest.clone(), bytes },
-        .Err(why) => fail agent_error("invalid_module", why),
-    }
+priv fn agent_wat_module(wat: str) -> freemix.script.WasmScriptUpload fails { AgentError } {
+    let made = freemix.script.assemble_wat_script(wat) catch { e => fail agent_error("invalid_module", e.describe()) }
+    if made.bytes.len() > freemix.protocol.MAX_SCRIPT_MODULE_PIECE { fail agent_error("too_large", "The module has ${made.bytes.len()} bytes; scripts.put takes ${freemix.protocol.MAX_SCRIPT_MODULE_PIECE}. Send it with scripts.send.") }
+    made
 }
 
 /// Stores the module, which changes no show, before the script that names it.

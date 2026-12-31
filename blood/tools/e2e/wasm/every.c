@@ -1,6 +1,5 @@
-/* Calls every function of freemix_v1.h once. It is never run: a test of
- * pkgs/script holds its imports against the functions that a module may call.
- * Add a new function here too. */
+/* Calls every action of freemix_v1.h and the original reads once. A test of
+ * pkgs/script checks its imports. The other reads run live in state.c. */
 #include "freemix_v1.h"
 
 static fm_i64 number;

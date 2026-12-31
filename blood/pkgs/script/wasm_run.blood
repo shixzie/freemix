@@ -70,7 +70,7 @@ pub fn WasmScript.restore(script: WasmScript, bytes: [u8]) -> Option<WasmRun> {
     if bytes.len() < 32 || bytes.len() > MAX_WASM_SAVED_BYTES { return .None }
     let (entered, idle, waits) = (std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8), std.bytes.load_u64_le(bytes, 16))
     if entered > 1 || idle > WASM_IDLE_FUEL || waits == 0 || waits > std.u32.MAX.to_u64() { return .None }
-    let .Some(instance) = freemix.wasm.wasm_restore(script.program, wasm_script_imports(), bytes[32..bytes.len()]) else { return .None }
+    let .Some(instance) = freemix.wasm.wasm_restore(script.program, script.imports, bytes[32..bytes.len()]) else { return .None }
     .Some(WasmRun { instance, entered: entered == 1, idle, waits: waits.to_u32(), fuel: std.bytes.load_u64_le(bytes, 24) & 0xffff_ffff_ffff })
 }
 
@@ -94,7 +94,7 @@ priv fn WasmScript.metered_part(script: WasmScript, before: Option<WasmRun>, gra
     let p = script.program
     let run = match before {
         .Some(waiting) => waiting.clone(),
-        .None => match (try freemix.wasm.wasm_instantiate(p, wasm_script_imports())) {
+        .None => match (try freemix.wasm.wasm_instantiate(p, script.imports)) {
             .Ok(.Ok(instance)) => WasmRun { instance: instance.clone(), entered: false, idle: 0 },
             .Ok(.Err(trap)) => return wasm_failed(.Runtime, trap.describe(), logs),
             .Err(why) => return wasm_failed(.Runtime, why.describe(), logs),
@@ -127,20 +127,18 @@ priv fn WasmScript.metered_part(script: WasmScript, before: Option<WasmRun>, gra
             .Host { func } => {
                 let call = script.calls[func.to_u64()]
                 let cost = WASM_CALL_FUEL
-                let answer: Vec<u64> = []
-                let wait: Option<u32> = .None
-                match run.perform(call, granted, longest, mut logs, mut cost, mut actions) {
-                    .Ok(.Value(value)) => answer.push(value),
-                    .Ok(.Nothing) => {},
-                    .Ok(.Wait(frames)) => wait = .Some(frames),
+                let answer = match run.perform(call, granted, longest, mut logs, mut cost, mut actions) {
+                    .Ok(value) => value,
                     .Err(failure) => return wasm_failed(failure.kind, failure.message, logs),
                 }
-                if (try run.instance.answer(p, answer)) is .Err(why) { return wasm_failed(.Runtime, why.describe(), logs) }
+                // No allocation for a host call's zero or one result.
+                let replied = if answer is .Value(value) { try run.instance.answer(p, [value]) } else { try run.instance.answer(p, []) }
+                if replied is .Err(why) { return wasm_failed(.Runtime, why.describe(), logs) }
                 run.idle += cost
                 run.fuel += cost
                 total = run.fuel
                 fuel = fuel.saturating_sub(cost)
-                if wait is .Some(frames) {
+                if answer is .Wait(frames) {
                     run.idle = 0
                     run.waits = run.waits.saturating_add(1)
                     return WasmPart { run: .Some(run), pause: .Wait { frames }, logs }
@@ -151,9 +149,38 @@ priv fn WasmScript.metered_part(script: WasmScript, before: Option<WasmRun>, gra
     wasm_failed(.Runtime, "", logs)
 }
 
+@derive(Copy)
 priv enum WasmAnswer { Nothing, Value(u64), Wait(u32) }
 
 priv fn wasm_refused(kind: FailureKind, message: str) -> ScriptFailure { ScriptFailure.new(kind, Span.new(1, 1), message) }
+
+/// In a module the mix or channel may be computed. Check the entire i64
+/// before narrowing, just as the text parser checks a written number.
+priv fn WasmRun.bus(run: WasmRun, which: Builtin) -> Result<Builtin, ScriptFailure> {
+    if which is .Program | .Preview { return .Ok(which) }
+    let n = run.instance.argument(0)
+    let most = if which is .Overlay(_) { MAX_SCRIPT_OVERLAY } else { MAX_SCRIPT_MIX }
+    if n < 1 || n > most.to_u64() {
+        let what = if which is .Overlay(_) { "an overlay channel" } else { "a mix" }
+        return .Err(wasm_refused(.Runtime, "${what} has a number from 1 to ${most}"))
+    }
+    if which is .Mix { preview, .. } { return .Ok(.Mix { number: n.to_u8(), preview }) }
+    .Ok(.Overlay(n.to_u8()))
+}
+
+/// A length of -1 puts a short ID directly in the first i32. With -2 it
+/// points into module memory, so any ID returned by a read can round-trip.
+priv fn WasmRun.input_id(run: WasmRun, low: u64, len: u64, mut cost: u64) -> Result<u64, ScriptFailure> {
+    let id = low
+    if len == 0xffff_fffe {
+        let memory: [u8] = run.instance.memory
+        if low + 8 > memory.len() { return .Err(wasm_refused(.Runtime, "the input ID is outside the memory")) }
+        id = std.bytes.load_u64_le(memory, low)
+        cost += 8
+    }
+    if id == 0 { return .Err(wasm_refused(.Runtime, "no input has the ID 0")) }
+    .Ok(id)
+}
 
 /// Decode the same arguments for a guarded action and its ordinary form.
 priv fn WasmRun.arguments(run: WasmRun, call: WasmCall, mut cost: u64) -> Result<(Vec<(ScriptValue, Span)>, Option<Effect>), ScriptFailure> {
@@ -178,8 +205,8 @@ priv fn WasmRun.arguments(run: WasmRun, call: WasmCall, mut cost: u64) -> Result
             values.push((ScriptValue.Int(low.to_i64()), place))
             continue
         }
-        if arg is .Input | .MaybeInput && len == 0xffff_ffff {
-            values.push((ScriptValue.InputId(low), place))
+        if arg is .Input | .MaybeInput && len >= 0xffff_fffe {
+            values.push((ScriptValue.InputId(run.input_id(low, len, mut cost)?), place))
             continue
         }
         let most = if call is .Log { MAX_WASM_LOG_BYTES } else { DEFAULT_STRING_BYTES.to_u64() }
@@ -201,32 +228,34 @@ priv fn WasmRun.arguments(run: WasmRun, call: WasmCall, mut cost: u64) -> Result
 /// `submit_action` apply the same rules as in the text interpreter.
 priv fn WasmRun.perform(run: WasmRun, call: WasmCall, granted: CapabilitySet, longest: u32, mut logs: Vec<str>,
     mut cost: u64, mut actions: PartActions) -> Result<WasmAnswer, ScriptFailure> needs { ScriptHost } {
-    let word = call.name()
     if call.request() is .Some(wanted) && !granted.contains(wanted.capability()) {
-        return .Err(wasm_refused(.Denied(wanted.capability()), "this run may not use ${word}, which needs ${wanted.capability().word()}"))
+        return .Err(wasm_refused(.Denied(wanted.capability()), "this run may not use ${call.name()}, which needs ${wanted.capability().word()}"))
     }
-    let (values, effect) = run.arguments(call, mut cost)?
     match call {
         .Log => {
+            let (values, _) = run.arguments(call, mut cost)?
             if logs.len() < MAX_WASM_LOG_LINES && values[0].0 is .Str(text) { logs.push(wasm_log_line(text)) }
             .Ok(.Nothing)
         },
-        .Script(.Read(.Program)) => .Ok(.Value(ScriptHost.program().to_u64())),
-        .Script(.Read(.Preview)) => .Ok(.Value(ScriptHost.preview().to_u64())),
-        .Script(.Read(_)) => .Err(wasm_refused(.Runtime, "a module cannot read ${word}")),
+        .Script(.Read(which)) => {
+            let found = read_place(run.bus(which)?, Span.new(1, 1))?
+            .Ok(.Value(found.0.to_u64()))
+        },
+        .IdOf(which) => .Ok(.Value(read_input_id(run.bus(which)?, Span.new(1, 1))?)),
         .Script(.Pause) => {
-            let .Int(frames) = values[0].0 else { return .Err(wasm_refused(.Runtime, "wait needs a number")) }
+            let frames = run.instance.argument(0).cast_signed()
             if frames < 1 { return .Err(wasm_refused(.Runtime, "wait needs 1 or more frames, not ${frames}")) }
             if frames > longest.to_i64() { return .Err(wasm_refused(.Budget(.WaitFrames), "wait got ${frames} frames; the most is ${longest}")) }
             .Ok(.Wait(frames.to_u32()))
         },
         .Script(.Act(verb)) | .Try(verb) => {
+            let (values, effect) = run.arguments(call, mut cost)?
             let place = Span.new(1, 1)
             // Only `set` and `adjust` of a clock take the number.
             if verb is .Clock && values[1].0 is .Str(operation) && !(operation is "set" | "adjust") { values.truncate(2) }
             let action = build_action(verb, effect, values, place)?
             let guarded = call is .Try(_)
-            let accepted = submit_action(mut actions, action, guarded, place, word)?
+            let accepted = submit_action(mut actions, action, guarded, place, call.name())?
             if guarded { .Ok(.Value(if accepted { 1 } else { 0 })) } else { .Ok(.Nothing) }
         },
     }

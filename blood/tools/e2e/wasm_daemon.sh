@@ -10,7 +10,7 @@ wasm_packages python3 procps
 need_binary freemixd
 need_binary freemix-cli
 wasm_clang 19 "$CLANG_19"
-wasm_modules cutter title spin bomb laps
+wasm_modules cutter title spin bomb laps state
 runs="${FM_WASM_RUNS:-1}"
 n=1
 while [ "$n" -le "$runs" ]; do

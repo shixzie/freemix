@@ -784,7 +784,8 @@ MCP client entry (the token comes from the client's environment, never from a to
   refusal: with the inputs 1, 2, 4 and 5, `cut 4` puts input 5 on air and `cut id 4` puts input 4 there. An ID is not
   given to another input later. `id` has this meaning only before a number written out and before `of`;
   a variable may still be called `id`. The largest number that a script can write is 9223372036854775808; an input
-  with a larger ID goes by its name. In a WebAssembly module an ID is the number with a length of -1.
+  with a larger ID goes by its name. A WebAssembly command accepts an unsigned 32-bit ID with length -1.
+  To pass any 64-bit ID, use `i64.store` and pass the address with length -2.
 
   `program` and `preview` as values are places too, and 0 when there is none. They hold for the list as it is in that
   moment: a script that keeps the value over a `wait`, or compares it with a number, can mean another input after the
@@ -805,7 +806,7 @@ MCP client entry (the token comes from the client's environment, never from a to
   takes an input, and `==` and `!=` compare it with another ID. It is no number, so there are no sums with it. The
   variable means the same input after the list has changed and after a restart, and a command with it is refused once
   the input is removed. With no input there the script fails; `program` and `preview` are 0 then, so ask first where
-  that can be. A WebAssembly module has only the places.
+  that can be. WebAssembly uses `program_id` and `preview_id` for stable IDs.
 
   `program 2` and `preview 2` read another mix, 1 to 16 (1 is the main one), and `overlay 1` reads an overlay channel,
   1 to 8. Each is a place, `id of` before it gives the ID, and all need the right `state`:
@@ -823,9 +824,9 @@ MCP client entry (the token comes from the client's environment, never from a to
   and `preview N` what was selected before; both change when the transition ends, with a Stinger at its cut. An overlay
   on its way out already counts as gone, and one on its way in as there.
 
-  A mix that the show does not have stops the run: "the show has no mix 2". A FreeMix from before these
-  words opens a show whose scripts have them, and refuses to run those scripts with a syntax error and its line. A
-  WebAssembly module cannot read them yet.
+  Asking for a mix missing from the show stops the run. WebAssembly modules can read the same places and
+  IDs through the [state imports](../docs/spec/sdk.md#webassembly-scripts). On the Scripts page,
+  open a `.wat` or `.wasm` file, check the declared rights and rehearse the script before running it.
 
   **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 ("Camera 5")`.
   A refused command names none. When a script fails they also say why. A second blank in a name is written `\u{32}`, so

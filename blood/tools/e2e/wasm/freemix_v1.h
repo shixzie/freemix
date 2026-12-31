@@ -2,14 +2,20 @@
  *
  * Declare only what you call: every import is a right the script asks for.
  * Text is an address and a length in bytes, without a final zero. An input is
- * a name, its place in the input list, from 1: FM_INPUT(3), or its ID:
- * FM_ID(50). Places move when an input is removed or moved, names and IDs do
- * not. fm_program_input and fm_preview_input give places. FM_ANY leaves an
- * input out, where that is allowed.
+ * a name, its place in the input list from 1 (FM_INPUT(3)), or its ID.
+ * Places move when an input is removed or moved. To keep the same input
+ * across a wait, keep its whole ID and pass its address, for example
  *
- * For an input a length of -1 means an ID. If your search for a name gives -1
- * for "not found" and you pass that on as the length, the address is taken as
- * an ID and can reach an input. Check it first.
+ *     fm_input_id back = fm_program_id();
+ *     fm_wait(30);
+ *     fm_cut(FM_ID_AT(&back));
+ *
+ * FM_ID(50) is the short form for IDs that fit in 32 bits. FM_ANY leaves
+ * an input out, where that is allowed.
+ *
+ * For an input a length of -1 means a 32-bit ID. With -2 the address
+ * points to an eight-byte ID in module memory. Check the result of any
+ * search before passing it as a length. Negative values can name an input.
  *
  * Every action has two forms. fm_cut ends the script when the show refuses
  * it. fm_try_cut returns 1 when the show accepted it and 0 when the show is
@@ -21,6 +27,7 @@
 #define FREEMIX_V1_H
 
 typedef long long fm_i64;
+typedef unsigned long long fm_input_id;
 typedef struct { int at; int len; } fm_text;
 
 #define FM_IMPORT(name) __attribute__((import_module("freemix_v1"), import_name(#name))) extern
@@ -30,13 +37,26 @@ typedef struct { int at; int len; } fm_text;
     __attribute__((import_module("freemix_v1"), import_name("try_" #name))) extern int fm_try_##name(__VA_ARGS__)
 #define FM_INPUT(n) (n), 0
 #define FM_ID(n) (int)(n), -1
+static inline int fm_id_address(const fm_input_id *id) { return (int)id; }
+#define FM_ID_AT(p) fm_id_address(p), -2
 #define FM_ANY 0, 0
 #define FM_TEXT(s) (int)(s), (int)(sizeof(s) - 1)
 #define FM_RUN __attribute__((export_name("run"))) void run(void)
 
-/* state */
+/* state. The _input functions give a place, or 0 if there is no input.
+ * The _id functions give the same input's ID and fail if there is none.
+ * Mix 1 is Main. Mixes run from 1 to 16 and overlay channels from 1 to 8.
+ * Asking for a mix the show does not have ends the run. */
 FM_IMPORT(program_input) int fm_program_input(void);
 FM_IMPORT(preview_input) int fm_preview_input(void);
+FM_IMPORT(mix_program_input) int fm_mix_program_input(fm_i64 mix);
+FM_IMPORT(mix_preview_input) int fm_mix_preview_input(fm_i64 mix);
+FM_IMPORT(overlay_input) int fm_overlay_input(fm_i64 channel);
+FM_IMPORT(program_id) fm_input_id fm_program_id(void);
+FM_IMPORT(preview_id) fm_input_id fm_preview_id(void);
+FM_IMPORT(mix_program_id) fm_input_id fm_mix_program_id(fm_i64 mix);
+FM_IMPORT(mix_preview_id) fm_input_id fm_mix_preview_id(fm_i64 mix);
+FM_IMPORT(overlay_id) fm_input_id fm_overlay_id(fm_i64 channel);
 /* wait: 1 frame or more */
 FM_IMPORT(wait) void fm_wait(fm_i64 frames);
 /* no right needed; at most 200 bytes */

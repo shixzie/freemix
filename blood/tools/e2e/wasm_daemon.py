@@ -252,10 +252,12 @@ def from_catalogue(show):
     about, example = schema["properties"]["wat"]["description"], schema["examples"][0]
     # "(INPUT, i64, TEXT): title_text[edit]; ..." gives the type of each host function.
     types = {}
-    for shape, answer, names in re.findall(r"\(([^()]*)\)( \(result i32\))?: ([a-z_\[\] ]+)", about.split(". Limits")[0]):
+    for shape, answer, names in re.findall(r"\(([^()]*)\)( \(result i(?:32|64)\))?: ([a-z_\[\] ]+)", about.split(". Limits")[0]):
         words = [w for part in shape.split(", ") if part for w in (["i64"] if part == "i64" else ["i32", "i32"])]
         for name in names.split(): types[name.split("[")[0]] = (" (param %s)" % " ".join(words) if words else "") + answer
     expect({"title_text", "program_input", "log"} <= set(types), "the catalogue gives no types for these functions: %s" % about)
+    expect(types.get("mix_program_id") == " (param i64) (result i64)" and types.get("overlay_input") == " (param i64) (result i32)",
+           "the module's state reads have the wrong types: %s" % about)
     space = re.search(r'\(import "(\w+)"', about).group(1)
     use = lambda *names: "".join('  (import "%s" "%s" (func $%s%s))\n' % (space, n, n, types[n]) for n in names)
     says = "On air: input "
@@ -352,6 +354,15 @@ def main():
     expect("switch" in said, "the refusal names the right that is missing: " + said)
     expect(show.status()["revision"] == before and show.asked("scripts")["rows"] == [], "a refused module changes the show")
     passed("an Operator cannot upload a module, and a Graphics session cannot save one that switches")
+
+    # Compare the C imports with the live switcher, including a suspended run.
+    before = show.status()["realized_program"]
+    show.script("script", "create", "--wasm", module("state"), "16", "State", "--as-admin")
+    show.script("script", "run", "16")
+    log = show.ended_log(16)
+    expect(("said", "buses restored") in log and log[-1][0] == "done" and show.status()["realized_program"] == before,
+           "the state module could not restore the buses: %s" % log)
+    passed("a module read Program, Preview, a numbered mix and channel 8 and cut by an ID kept over a wait")
 
     # A title from text that the module computed, seen by another client.
     show.script("script", "create", "--wasm", module("title"), str(TITLE), "Lap time")

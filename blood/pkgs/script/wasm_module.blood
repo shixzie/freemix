@@ -30,7 +30,7 @@ priv const WASM_MANIFEST_HEAD: str = "# freemix-wasm 1 sha256="
 pub enum WasmArg {
     /// Two i32: the address and length of a UTF-8 name. With length 0 the
     /// first one is the input's place in the list instead, with length -1 its
-    /// ID.
+    /// 32-bit ID, with length -2 the address of the entire 64-bit ID.
     Input
     /// The same. Both 0 leave it out.
     MaybeInput
@@ -45,23 +45,33 @@ pub enum WasmArg {
 @derive(Copy, Eq, Show)
 pub enum WasmCall {
     Script(Call)
+    IdOf(Builtin)
     Log
     Try(Verb)
 }
 
 pub fn WasmCall.all() -> Vec<WasmCall> {
     let out: Vec<WasmCall> = [WasmCall.Log]
-    for call in Call.all() { out.push(WasmCall.Script(call)) }
+    for call in Call.all() {
+        out.push(WasmCall.Script(call))
+        if call is .Read(which) { out.push(.IdOf(which)) }
+    }
     for verb in Verb.all() { out.push(WasmCall.Try(verb)) }
     out
 }
 
 /// Use the very same call for the manifest, the catalogue and execution.
 pub fn WasmCall.request(call: WasmCall) -> Option<Call> {
-    match call { .Script(c) => .Some(c), .Try(verb) => .Some(.Act(verb)), .Log => .None }
+    match call { .Script(c) => .Some(c), .IdOf(which) => .Some(.Read(which)), .Try(verb) => .Some(.Act(verb)), .Log => .None }
 }
 
-priv fn WasmCall.answers(call: WasmCall) -> bool { call is .Script(.Read(_)) | .Try(_) }
+priv fn WasmCall.read_result(call: WasmCall) -> Option<u8> {
+    match call {
+        .Script(.Read(_)) => .Some(freemix.wasm.WASM_I32),
+        .IdOf(_) => .Some(freemix.wasm.WASM_I64),
+        _ => .None,
+    }
+}
 
 /// The name a module imports. `preview` and `pause` are verbs, so the reads
 /// and the wait have names of their own.
@@ -70,10 +80,15 @@ pub fn WasmCall.name(call: WasmCall) -> str {
         .Log => "log",
         .Try(verb) => "try_${verb.word()}",
         .Script(.Act(verb)) => verb.word(),
-        .Script(.Read(.Program)) => "program_input",
-        .Script(.Read(.Preview)) => "preview_input",
-        // Not in `all`, so no module can import it.
-        .Script(.Read(which)) => which.word(),
+        .Script(.Read(which)) | .IdOf(which) => {
+            let bus = match which {
+                .Program => "program",
+                .Preview => "preview",
+                .Mix { preview, .. } => if preview { "mix_preview" } else { "mix_program" },
+                .Overlay(_) => "overlay",
+            }
+            if call is .IdOf(_) { "${bus}_id" } else { "${bus}_input" }
+        },
         .Script(.Pause) => "wait",
     }
 }
@@ -82,7 +97,7 @@ pub fn WasmCall.name(call: WasmCall) -> str {
 pub fn WasmCall.args(call: WasmCall) -> Vec<WasmArg> {
     match call {
         .Log => [.Text],
-        .Script(.Read(_)) => [],
+        .Script(.Read(which)) | .IdOf(which) => if which is .Mix { .. } | .Overlay(_) { [.Number] } else { [] },
         .Script(.Pause) => [.Number],
         .Script(.Act(verb)) | .Try(verb) => match verb {
             .PlaylistStart | .PlaylistStop => [],
@@ -102,15 +117,16 @@ pub fn WasmCall.args(call: WasmCall) -> Vec<WasmArg> {
 }
 
 /// Every function by its type, for whoever writes a module: what each
-/// argument is, then the right it needs and its name.
-pub fn wasm_script_reference() -> str {
-    let shapes: Vec<(Vec<WasmArg>, bool)> = []
+/// argument is, then the right it needs and its name. The compact form for
+/// the agent schema states once that try_ needs its action's right.
+pub fn wasm_script_reference(compact: bool = false) -> str {
+    let shapes: Vec<(Vec<WasmArg>, Option<u8>)> = []
     let lines: Vec<str> = []
     for call in WasmCall.all() {
-        let word = if call.request() is .Some(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
+        let word = if !(compact && call is .Try(_)) && call.request() is .Some(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
         // Guarded and ordinary actions share a parameter list. The prefix
         // identifies the extra result on every guarded action.
-        let read = call is .Script(.Read(_))
+        let read = call.read_result()
         let shape = call.args()
         let at = lines.len()
         for i in 0..shapes.len() { if shapes[i].0 == shape && shapes[i].1 == read { at = i } }
@@ -122,7 +138,10 @@ pub fn wasm_script_reference() -> str {
         for arg in shape {
             names.push(match arg { .Input => "INPUT", .MaybeInput => "INPUT?", .Number => "i64", .Text => "TEXT", .Effect => "EFFECT" })
         }
-        let answer = if read { " (result i32)" } else { "" }
+        let answer = match read {
+            .Some(kind) => if kind == freemix.wasm.WASM_I64 { " (result i64)" } else { " (result i32)" },
+            .None => "",
+        }
         shapes.push((shape, read))
         lines.push("(${std.text.join(names, ", ")})${answer}: ${word}")
     }
@@ -138,13 +157,17 @@ pub fn WasmCall.type_of(call: WasmCall) -> freemix.wasm.WasmFuncType {
             params.push(freemix.wasm.WASM_I32)
         }
     }
-    let results: Vec<u8> = if call.answers() { [freemix.wasm.WASM_I32] } else { [] }
+    let results: Vec<u8> = if call.read_result() is .Some(kind) { [kind] }
+        else if call is .Try(_) { [freemix.wasm.WASM_I32] } else { [] }
     freemix.wasm.WasmFuncType { params, results }
 }
 
-priv fn wasm_script_imports() -> freemix.wasm.WasmImports {
+/// Keep only what this module may call. Repeated imports share a single
+/// signature. Starting and restoring a run never rebuild the catalogue.
+priv fn wasm_script_imports(calls: Vec<WasmCall>) -> freemix.wasm.WasmImports {
     let funcs: Vec<freemix.wasm.WasmHostFunc> = []
     for call in WasmCall.all() {
+        if !calls.contains(call) { continue }
         funcs.push(freemix.wasm.WasmHostFunc { module: WASM_SCRIPT_NAMESPACE, name: call.name(), ty: call.type_of() })
     }
     freemix.wasm.WasmImports { funcs }
@@ -180,6 +203,7 @@ pub struct WasmScript {
     priv program: freemix.wasm.WasmProgram
     /// What import `i` is.
     priv calls: Vec<WasmCall>
+    priv imports: freemix.wasm.WasmImports
     priv entry: u32
 }
 
@@ -197,31 +221,69 @@ pub fn wasm_script_limits() -> freemix.wasm.WasmLimits {
 /// A script's module from the WebAssembly text format. A failure names the
 /// line, the column and what belongs there.
 pub fn load_wat_script(text: str) -> Vec<u8> fails { freemix.wasm.WatError } {
+    let (bytes, _) = checked_wat_script(text)?
+    bytes
+}
+
+/// The checked bytes to send, and the only manifest a client can accept for
+/// them. The agent and Studio both use the assembler's validated imports.
+pub struct WasmScriptUpload { pub bytes: Vec<u8>, pub sha256: str, pub manifest: str }
+
+pub fn assemble_wat_script(text: str) -> WasmScriptUpload fails { freemix.wasm.WatError } {
+    let (bytes, calls) = checked_wat_script(text)?
+    let raw: [u8] = bytes
+    let sha256 = std.enc.hex_32(std.crypto.sha256(raw))
+    WasmScriptUpload { manifest: wasm_manifest(sha256, bytes.len(), calls), sha256, bytes }
+}
+
+priv fn checked_wat_script(text: str) -> (Vec<u8>, Vec<WasmCall>) fails { freemix.wasm.WatError } {
     let made = freemix.wasm.wat_load(text, wasm_script_limits())?
+    let table = wasm_call_table()
+    let calls: Vec<WasmCall> = []
     for i in 0..made.program.imports.len() {
         let wanted = made.program.imports[i]
-        let why = wat_import_problem(wanted, made.program)
-        if !why.is_empty() { fail freemix.wasm.wat_error_at(text, made.imports[i], why) }
+        match wasm_script_call(table, wanted, made.program) {
+            .Ok(call) => calls.push(call),
+            .Err(why) => fail freemix.wasm.wat_error_at(text, made.imports[i], why),
+        }
     }
-    if load_wasm_script(made.bytes) is .Err(why) {
+    if wasm_script_entry(made.program) is .Err(why) {
         let hint = if why.contains(" run") { "; it needs (func (export \"run\") ...)" } else { "" }
         fail freemix.wasm.wat_error_at(text, text.find("(") ?? 0, "${why}${hint}")
     }
-    made.bytes
+    (made.bytes, calls)
 }
 
-priv fn wat_import_problem(wanted: freemix.wasm.WasmImport, program: freemix.wasm.WasmProgram) -> str {
-    let name = wasm_word(wanted.name)
-    if wanted.module != WASM_SCRIPT_NAMESPACE { return "a script imports only from \"${WASM_SCRIPT_NAMESPACE}\", not from \"${wasm_word(wanted.module)}\"" }
-    let .Func(ty) = wanted.kind else { return "${WASM_SCRIPT_NAMESPACE} has only functions; declare memory and globals in the module itself" }
-    let names = ""
-    for call in WasmCall.all() {
-        names.push(if names.is_empty() { call.name() } else { ", ${call.name()}" })
-        if call.name() != wanted.name { continue }
-        if call.type_of() == program.types[ty.to_u64()] { return "" }
-        return "${name} must be declared as (func${call.type_of().wat()})"
+priv fn wasm_call_table() -> Map<str, WasmCall> {
+    let table: Map<str, WasmCall> = Map.new()
+    for call in WasmCall.all() { table.insert(call.name(), call) }
+    table
+}
+
+/// Both formats use the same checked import table, built once per module.
+priv fn wasm_script_call(table: Map<str, WasmCall>, wanted: freemix.wasm.WasmImport, program: freemix.wasm.WasmProgram)
+    -> Result<WasmCall, str> {
+    if wanted.module != WASM_SCRIPT_NAMESPACE {
+        return .Err("a script imports only from \"${WASM_SCRIPT_NAMESPACE}\", not from \"${wasm_word(wanted.module)}\"")
     }
-    "${WASM_SCRIPT_NAMESPACE} has no function ${name}; it has ${names}"
+    let .Func(ty) = wanted.kind else { return .Err("${WASM_SCRIPT_NAMESPACE} has only functions; declare memory and globals in the module itself") }
+    let .Some(call) = table.lookup(wanted.name) else {
+        let names = WasmCall.all().map { c => c.name() }
+        return .Err("${WASM_SCRIPT_NAMESPACE} has no function ${wasm_word(wanted.name)}; it has ${std.text.join(names, ", ")}")
+    }
+    let signature = call.type_of()
+    if signature != program.types[ty.to_u64()] {
+        return .Err("${wasm_word(wanted.name)} must be declared as (func${signature.wat()})")
+    }
+    .Ok(call)
+}
+
+priv fn wasm_script_entry(program: freemix.wasm.WasmProgram) -> Result<u32, str> {
+    let .Some(entry) = program.export_func("run") else { return .Err("the module exports no function run") }
+    if program.func_type(entry) != .Some(freemix.wasm.WasmFuncType { params: [], results: [] }) {
+        return .Err("the exported function run must take and return nothing")
+    }
+    .Ok(entry)
 }
 
 /// Refuses anything but a module that exports `run`, takes nothing except
@@ -232,25 +294,18 @@ pub fn load_wasm_script(bytes: Vec<u8>) -> Result<WasmScript, str> {
         .Err(why) => return .Err(why.describe()),
     }
     let calls: Vec<WasmCall> = []
+    let table = wasm_call_table()
     for wanted in program.imports {
-        let found: Option<WasmCall> = .None
-        if wanted.module == WASM_SCRIPT_NAMESPACE && wanted.kind is .Func(ty) {
-            for call in WasmCall.all() {
-                if call.name() == wanted.name && call.type_of() == program.types[ty.to_u64()] { found = .Some(call) }
-            }
-        }
-        let .Some(call) = found else {
+        let .Ok(call) = wasm_script_call(table, wanted, program) else {
             return .Err("${WASM_SCRIPT_NAMESPACE} does not provide the import ${wasm_word(wanted.module)}.${wasm_word(wanted.name)} as the module declares it")
         }
         calls.push(call)
     }
-    let .Some(entry) = program.export_func("run") else { return .Err("the module exports no function run") }
-    if program.func_type(entry) != .Some(freemix.wasm.WasmFuncType { params: [], results: [] }) {
-        return .Err("the exported function run must take and return nothing")
-    }
+    let entry = wasm_script_entry(program)?
     let raw: [u8] = bytes
     let sha256 = std.enc.hex_32(std.crypto.sha256(raw))
-    .Ok(WasmScript { manifest: wasm_manifest(sha256, bytes.len(), calls), sha256, bytes: bytes.len(), code: program.fingerprint(), program, calls, entry })
+    .Ok(WasmScript { manifest: wasm_manifest(sha256, bytes.len(), calls), sha256, bytes: bytes.len(), code: program.fingerprint(),
+        program, imports: wasm_script_imports(calls), calls, entry })
 }
 
 /// A name from a module, made safe to show.

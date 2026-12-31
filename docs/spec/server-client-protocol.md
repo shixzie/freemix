@@ -2016,13 +2016,16 @@ stored in the project and run on the authority.
   has is refused with `unknown_input`. `id` is no reserved word: it has this
   meaning only before a number written out and before `of`. In a
   WebAssembly module a name is an address and a length, a place is the number
-  and a length of 0, and an ID is the number and a length of -1. `program` and
+  and a length of 0, and an unsigned 32-bit ID is the number and a length of -1.
+  A length of -2 takes the address of an eight-byte little-endian ID in the
+  module's memory. An invalid address or a zero ID stops the run. `program` and
   `preview` as values are places. `id of program` and `id of preview` give the
   ID of the input that is there, and fail the run when there is none. An ID can
   be kept in a variable, compared with `==` and `!=` to another ID, and used by
   every command that takes an input. A run that waits saves it as `Input` with
-  `id`, beside `Number`, `Flag` and `Text`, and the script desk shows it so. A
-  module has no such function.
+  `id`, beside `Number`, `Flag` and `Text`, and the script desk shows it so.
+  Modules import `program_input` and `preview_input` for places or `program_id`
+  and `preview_id` for IDs. A module can keep its IDs in its own memory.
 - `program N` and `preview N` (`N` from 1 to 16) are what mix `N` shows, and
   `overlay N` (1 to 8) what an overlay channel shows, as places; `id of` before
   each gives the ID. `N` is a number written out, and one out of range is a
@@ -2032,7 +2035,10 @@ stored in the project and run on the authority.
   the other way: during a transition `program N` is still the scene that leaves
   and `preview N` what was selected before, and both change when the transition
   ends, with a Stinger at its cut. A mix that the show does not have fails the
-  run. A module has no such function.
+  run. The [WebAssembly imports](sdk.md#webassembly-scripts) take the mix or
+  channel as an `i64` and enforce the same ranges when called. These are
+  functions inside the script runtime. The script desk and project use their
+  existing manifest, permissions and module records.
 - `event=script_changed` carries `script`, `name`, and `source`;
   `event=script_removed` carries `script`; `event=script_ran` carries
   `script`, `frame`, `actions`, `instructions`, and the desired show state

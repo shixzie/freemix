@@ -45,7 +45,7 @@ test "script reads: a number out of range is refused when the script is saved, a
     }
 }
 
-test "script reads: the text reads the same again, the right is state, and a module's list of functions is as it was" {
+test "script reads: the text reads the same again and every kind of read needs state" {
     let source = "let back = id of overlay 1\nif (program 2 == overlay 1)\n  cut id of preview 2\nend\nif (not (back != id of program 16))\n  cut preview 1\nend"
     assert must_parse(source).format() == source
     assert must_parse(source).capabilities().words() == ["state", "switch"]
@@ -63,7 +63,7 @@ test "script reads: the text reads the same again, the right is state, and a mod
     }
     let reads: Vec<str> = []
     for call in Call.all() { if call is .Read(_) { reads.push(call.word()) } }
-    assert reads == ["program", "preview"]
+    assert reads == ["program", "preview", "program 1", "preview 1", "overlay 1"]
 }
 
 test "script reads: a run that waits keeps what it read, and reads anew after the wait" {

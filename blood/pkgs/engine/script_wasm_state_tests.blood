@@ -1,0 +1,59 @@
+namespace freemix.engine
+
+test "wasm state: a module reads a secondary mix and its own overlay, then cuts by ID after a reorder" {
+    let wat = r#"(module
+      (import "freemix_v1" "mix_program_input" (func $place (param i64) (result i32)))
+      (import "freemix_v1" "mix_preview_id" (func $id (param i64) (result i64)))
+      (import "freemix_v1" "overlay_cut" (func $on (param i64 i32 i32)))
+      (import "freemix_v1" "overlay_off_cut" (func $off (param i64)))
+      (import "freemix_v1" "overlay_input" (func $channel (param i64) (result i32)))
+      (import "freemix_v1" "overlay_id" (func $keep (param i64) (result i64)))
+      (import "freemix_v1" "mute" (func $mute (param i32 i32)))
+      (import "freemix_v1" "wait" (func $wait (param i64)))
+      (import "freemix_v1" "cut" (func $cut (param i32 i32)))
+      (memory 1)
+      (func (export "run")
+        (call $mute (call $place (i64.const 2)) (i32.const 0))
+        (i64.store (i32.const 0) (call $id (i64.const 2)))
+        (call $on (i64.const 8) (i32.const 0) (i32.const -2))
+        (call $mute (call $channel (i64.const 8)) (i32.const 0))
+        (i64.store (i32.const 8) (call $keep (i64.const 8)))
+        (call $off (i64.const 8))
+        (if (call $channel (i64.const 8)) (then unreachable))
+        (call $wait (i64.const 5))
+        (call $cut (i32.const 8) (i32.const -2))))"#
+    let .Ok(bytes) = (try freemix.script.load_wat_script(wat)) else { assert false; return }
+    let .Ok(script) = freemix.script.load_wasm_script(bytes) else { assert false; return }
+    let (show, grants) = sp_show([script.manifest.clone()])
+    let modules = ScriptModules { loaded: [script] }
+    show = ok(show, .ReorderInputs { inputs: [input4(), input3(), input2(), input1()] }).show
+    show = ok(show, .SetSecondaryMix { number: 2, config: .Some(freemix.model.SecondaryMixConfig {
+        number: freemix.model.MixBankIndex(2), name: "Stage", program: .Input { input: input1() }, preview: .Some(.Input { input: input4() }) }) }).show
+    let .Part(first) = plan_script_part(show, grants, 1, 11, 0, modules) else { assert false; return }
+    assert first.next is .Wait { due_frame: 16, .. } && first.module.is_some()
+    assert first.actions.map { a => a.source() } == ["mute 4", "overlay_cut 8, id 4", "mute 1", "overlay_off_cut 8"]
+    modules.settle(1, first.module)
+    show = sp_commit(show, first)
+    show = ok(show, .ReorderInputs { inputs: [input1(), input2(), input3(), input4()] }).show
+    let due = tick_frame(show, EngineRuntime.new(), 16, 533)
+    let .Part(second) = plan_script_part(due.show, grants, 1, 16, 0, modules) else { assert false; return }
+    assert second.next == .Done && second.actions.len() == 1 && second.actions[0].source() == "cut id 4"
+    assert sp_commit(due.show, second).current_program() == .Some(input4())
+}
+
+test "wasm state: a missing mix drops the entire draft before any switch reaches the show" {
+    let wat = r#"(module
+      (import "freemix_v1" "cut" (func $cut (param i32 i32)))
+      (import "freemix_v1" "mix_program_input" (func $read (param i64) (result i32)))
+      (func (export "run")
+        (call $cut (i32.const 3) (i32.const 0))
+        (drop (call $read (i64.const 4)))))"#
+    let .Ok(bytes) = (try freemix.script.load_wat_script(wat)) else { assert false; return }
+    let .Ok(script) = freemix.script.load_wasm_script(bytes) else { assert false; return }
+    let (show, grants) = sp_show([script.manifest.clone()])
+    let modules = ScriptModules { loaded: [script] }
+    let .Part(part) = plan_script_part(show, grants, 1, 11, 0, modules) else { assert false; return }
+    assert part.next is .Fault { .. } && part.problem == "the show has no mix 4"
+    assert part.actions.is_empty() && part.dropped.len() == 1 && part.dropped[0].source() == "cut 3"
+    assert sp_commit(show, part).current_program() == .Some(input1())
+}

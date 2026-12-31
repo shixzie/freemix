@@ -1,0 +1,193 @@
+namespace freemix_studio_main
+
+// Script authoring over the in-memory transport. Only the worker receives
+// the file's contents. No path is read and no window is needed.
+priv const SRT_WAT: str = r#"(module
+  (import "freemix_v1" "mix_program_id" (func $get (param i64) (result i64)))
+  (import "freemix_v1" "cut" (func $cut (param i32 i32)))
+  (memory 1)
+  (func (export "run")
+    (i64.store (i32.const 0) (call $get (i64.const 2)))
+    (call $cut (i32.const 0) (i32.const -2))))"#
+
+test "script page: assemble WAT, check its manifest and save once without running it" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Admin, [])?
+        r.page.state.path = "/shows/Stage.WAT"
+        r.page.state.name = "Stage"
+        assert srt_press(mut r, SR_NEW, .Some(std.bytes.of_str(SRT_WAT)))
+        let sent = srt_serve(mut r)?
+        let .Ok(checked) = (try freemix.script.assemble_wat_script(SRT_WAT)) else { assert false; return }
+        assert r.module == checked.bytes && sent.len() == 1
+        let .SetScript { script, spec, .. } = sent[0].payload else { assert false; return }
+        assert script == 1 && spec.name == "Stage" && spec.source == checked.manifest && spec.source.contains("needs state, switch")
+        srt_accept(sent[0], 6)?
+        r.rows = [srt_row(1, "Stage")]
+        assert srt_serve(mut r)?.is_empty() && r.page.state.path.is_empty() && r.page.state.script == 1
+        assert guide_fields().any { e => e.id == "scripts.file" && e.what.en.contains(".wat") && e.what.es.contains("id of program 2") }
+    }
+}
+
+test "script page: WAT mistakes stay local with their line and column, leaving the chosen file for retry" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Admin, [srt_row(1, "Opening")])?
+        r.page.state.path = "/shows/Stage.WAT"
+        let wrong = SRT_WAT.replace("mix_program_id", "no_bus")
+        assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str(wrong)))
+        assert srt_serve(mut r)?.is_empty() && r.module.is_empty()
+        assert r.page.state.note.en.starts_with("WAT line 2, column 3.") && r.page.state.note.es.contains("línea 2, columna 3")
+        assert r.page.state.note.en.contains("no_bus") && r.page.state.path == "/shows/Stage.WAT"
+        // A typo in the module header must never save a text script instead.
+        assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str("cut\n")))
+        assert srt_serve(mut r)?.is_empty() && r.module.is_empty() && r.page.state.note.en.starts_with("WAT line 1")
+        assert srt_press(mut r, SR_SAVE, .Some([0xff, 0xfe]))
+        assert srt_serve(mut r)?.is_empty() && r.module.is_empty() && r.page.state.note.es.contains("UTF-8")
+    }
+}
+
+test "script page: a different manifest, short acknowledgement or another digest cannot install a module" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Admin, [srt_row(1, "Stage")])?
+        r.page.state.path = "/shows/Stage.wat"
+        assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str(SRT_WAT)))
+        let .Some(work) = r.link.work else { assert false; return }
+        let valid = freemix.protocol.ScriptModuleState { sha256: work.sha256.clone(), received: work.module.len(), source: work.source.clone() }
+        assert scripts_module_matches(work, valid)
+        assert !scripts_module_matches(work, freemix.protocol.ScriptModuleState { sha256: SRT_SHA, ..valid.clone() })
+        assert !scripts_module_matches(work, freemix.protocol.ScriptModuleState { received: valid.received - 1, ..valid.clone() })
+        let .Some(manifest) = work.source else { assert false; return }
+        let changed = freemix.protocol.ScriptModuleState { source: .Some(manifest.replace("state, switch", "switch")), ..valid.clone() }
+        let _ = td_sent()?
+        td_inject(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: work.id.clone(), server: td_server(), revision: 5, frame: 120,
+            reply: .Module { module: changed } }))?
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("does not describe its module")
+        assert r.page.state.path == "/shows/Stage.wat" && !scripts_page_open(r.page.state)
+    }
+}
+
+test "script page: stop never targets a replacement run, before the first command or after a revision conflict" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let row = srt_row(1, "Opening")
+        row.run = srt_waiting(11, 150)
+        let r = srt_open(.Operator, [row])?
+        assert srt_press(mut r, SR_STOP)
+        r.rows[0].run = srt_waiting(12, 160)
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("No other run was stopped")
+        assert srt_press(mut r, SR_STOP)
+        let sent = srt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].payload == .StopScript { runs: [12] }
+        r.rows[0].run = srt_waiting(13, 170)
+        r.revision += 1
+        srt_reject(sent[0], "revision_conflict", "")?
+        assert srt_serve(mut r)?.is_empty() && r.page.state.note.es.contains("No se detuvo ninguna otra")
+    }
+}
+
+test "script page: another trial or a repeated detail page cannot stand in for the one requested" {
+    let work = ScriptsWork { token: 1, wish: .Try { script: 1 }, stage: .Trial, trial: 4 }
+    let trial = srt_trial("done", [])
+    assert scripts_work_matches(work, .Trial { trial: trial.clone() })
+    trial.trial = 5
+    assert !scripts_work_matches(work, .Trial { trial: trial.clone() })
+    work.trial = 0
+    trial.script = 2
+    assert !scripts_work_matches(work, .Trial { trial: trial.clone() })
+    work.wish = .Run { script: 1 }
+    work.stage = .Read
+    let detail = freemix.protocol.ScriptDeskDetail { row: srt_row(1, "Stage"), page: 0, pages: 2, ticket: .None,
+        text: .Some(freemix.protocol.ScriptDeskText { source: "cut 1", variables: [] }) }
+    assert scripts_work_matches(work, .Detail { detail: detail.clone() })
+    work.parts.push(freemix.protocol.ScriptDeskMessage { request_id: "first", server: td_server(), revision: 5, frame: 120, reply: .Detail { detail: detail.clone() } })
+    assert !scripts_work_matches(work, .Detail { detail: detail.clone() })
+    detail.page = 1
+    assert scripts_work_matches(work, .Detail { detail: detail.clone() })
+    assert !scripts_work_matches(work, .Unknown { script: 2 })
+}
+
+test "script page: repeated and unrelated log pages cannot duplicate a line or keep polling forever" {
+    let link = new_scripts_link("log")
+    link.look = 1
+    link.next = .Log
+    let page = freemix.protocol.ScriptLogPage { lines: [srt_line(1, 1, "said", "one")], more: true }
+    assert !scripts_read_matches(link, .List { rows: [] }) && scripts_read_matches(link, .Log { log: page.clone() })
+    assert scripts_link_log(mut link, page)
+    assert !scripts_link_log(mut link, page) && link.log.len() == 1
+    page.lines.push(srt_line(2, 2, "said", "other"))
+    assert !scripts_link_log(mut link, page) && link.log.len() == 1
+    page.lines.push(srt_line(3, 1, "said", "three"))
+    assert scripts_link_log(mut link, page) && link.log.len() == 2 && link.log[1].line == 3
+    let state = ScriptsPageState { script: 1, epoch: 1, trial: .Some(srt_trial("done", [])), note: freemix.ui.guide_text("old", "anterior") }
+    scripts_page_sync(mut state, ScriptsPageData { epoch: 2 }, 500)
+    assert state.trial.is_none() && state.note.en.is_empty()
+}
+
+test "script page: editors can replace a long retained source only after joining a consistent set of pages" {
+    let link = new_scripts_link("editor")
+    link.look = 1
+    link.next = .Detail
+    link.rows = [srt_row(1, "Opening")]
+    let detail = freemix.protocol.ScriptDeskDetail { row: link.rows[0].clone(), page: 0, pages: 2, ticket: .None,
+        text: .Some(freemix.protocol.ScriptDeskText { source: "a".repeat(freemix.protocol.SCRIPT_DESK_SOURCE_PAGE), variables: [] }) }
+    let first = freemix.protocol.ScriptDeskMessage { request_id: "first", server: td_server(), revision: 5, frame: 120,
+        reply: .Detail { detail: detail.clone() } }
+    detail.page = 1
+    detail.text = .Some(freemix.protocol.ScriptDeskText { source: "cut 3", variables: [] })
+    let last = freemix.protocol.ScriptDeskMessage { request_id: "last", server: td_server(), revision: 6, frame: 121,
+        reply: .Detail { detail } }
+    scripts_link_read(mut link, first, 100)
+    assert link.next == .Detail && link.detail_pages.len() == 1 && link.detail.is_none()
+    scripts_link_read(mut link, last, 101)
+    assert link.next == .List && link.detail_pages.is_empty() && link.detail.is_none()
+    link.next = .Detail
+    last.revision = first.revision
+    scripts_link_read(mut link, first, 110)
+    scripts_link_read(mut link, last, 111)
+    let .Some(joined) = link.detail else { assert false; return }
+    assert link.next == .Log && link.detail_pages.is_empty() && joined.pages == 1
+    assert joined.text is .Some(text) && text.source.len() == freemix.protocol.SCRIPT_DESK_SOURCE_PAGE + 5 && text.source.ends_with("cut 3")
+    let d = ScriptsPageData { online: true, current: true, role: .Some(.Admin), rows: link.rows.clone(), detail: link.detail.clone() }
+    let state = ScriptsPageState { script: 1, path: "/shows/short.wat", name: "Opening" }
+    assert scripts_page_off(state, d, SR_SAVE).en.is_empty() && scripts_page_off(state, d, SR_REMOVE).en.is_empty()
+}
+
+test "script page: only an editor can remove a script and only after confirming the same saved text" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let row = srt_row(2, "Opening")
+        let op = srt_open(.Operator, [row.clone()])?
+        assert !srt_press(mut op, SR_REMOVE) && op.page.state.note.es.contains("gráficos")
+        freemix.client.ClientTransport.reset()
+        let r = srt_open(.Graphics, [row])?
+        assert !srt_press(mut r, SR_REMOVE) && r.page.state.note.en.contains("remove script 2")
+        // A different script now has the same number and name.
+        r.source = "needs switch\ncut 3\n"
+        r.revision += 1
+        assert srt_serve(mut r)?.is_empty() && !srt_press(mut r, SR_REMOVE)
+        // The replacement must be confirmed again, within the time allowed.
+        r.now += SCRIPTS_CONFIRM_MS
+        assert !srt_press(mut r, SR_REMOVE) && srt_press(mut r, SR_REMOVE)
+        let sent = srt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].payload == .RemoveScript { script: 2 } && sent[0].expected_revision == .Some(6)
+        r.rows = []
+        srt_accept(sent[0], 7)?
+        assert srt_serve(mut r)?.is_empty() && r.page.state.script == 0 && !scripts_page_open(r.page.state)
+    }
+}
+
+test "script page: remove, replace and run refuse a script changed after the press but before the first read" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Admin, [srt_row(1, "Opening")])?
+        for tag in [SR_REMOVE, SR_SAVE, SR_RUN] {
+            if tag == SR_REMOVE { assert !srt_press(mut r, SR_REMOVE) }
+            if tag == SR_SAVE { r.page.state.name = "Rename" }
+            assert srt_press(mut r, tag)
+            r.source.push("cut 2\n")
+            r.revision += 1
+            assert srt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("changed the script first")
+        }
+        r.rows[0].run = srt_waiting(17, 155)
+        assert srt_serve(mut r)?.is_empty() && !srt_press(mut r, SR_REMOVE) && r.page.state.note.en.contains("Stop it first")
+        r.rows[0].run = .Idle
+        r.rows[0].held = .Some(freemix.protocol.ScriptDeskHeld { line: 2, waits: 1, wait_frames: 50, frames_left: 20, actions_used: 3, public_only: false })
+        assert srt_serve(mut r)?.is_empty() && !srt_press(mut r, SR_REMOVE) && r.page.state.note.en.contains("Resume or discard")
+    }
+}

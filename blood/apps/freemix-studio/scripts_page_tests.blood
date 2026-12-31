@@ -45,8 +45,10 @@ priv fn srt_serve(mut r: SrtRig, passes: u64 = 16) -> Vec<freemix.protocol.Comma
             if ask.module is .Some(piece) {
                 if piece.offset == r.module.len() { for b in std.enc.base64_decode_vec(piece.data, .Standard) ?? [] { r.module.push(b) } }
                 let done = r.module.len() == piece.bytes
+                let source: Option<str> = .None
+                if done && r.problem.is_none() && freemix.script.load_wasm_script(r.module) is .Ok(module) { source = .Some(module.manifest.clone()) }
                 reply = .Module { module: freemix.protocol.ScriptModuleState { sha256: piece.sha256.clone(), received: r.module.len(),
-                    source: if done && r.problem.is_none() { .Some("# freemix-wasm 1 sha256=${piece.sha256} bytes=${piece.bytes}\nneeds switch\ncut\n") } else { .None }, problem: if done { r.problem.clone() } else { .None } } }
+                    source, problem: if done { r.problem.clone() } else { .None } } }
             } else if ask.trial is .Some(wanted) {
                 // The first answer is `running`, whoever asks.
                 reply = .Unknown { script: ask.script ?? 0 }
@@ -196,8 +198,8 @@ test "script page: keys that the CLI would refuse are refused before anything is
 test "script page: a module goes in pieces and is saved with one command, text with one too" {
     provide { freemix.client.ClientTransport.Memory } {
         let r = srt_open(.Admin, [srt_row(1, "Opening"), srt_row(2, "Two")])?
-        let bytes: Vec<u8> = [0, 'a', 's', 'm']
-        while bytes.len() < 70_000 { bytes.push((bytes.len() % 251).to_u8()) }
+        let wat = r#"(module (memory 2) (data (i32.const 0) "FILL") (func (export "run")))"#
+        let .Ok(bytes) = (try freemix.script.load_wat_script(wat.replace("FILL", "a".repeat(70_000)))) else { assert false; return }
         assert !srt_press(mut r, SR_NEW, .Some(bytes.clone())) && r.page.state.note.en.contains("path")
         r.page.state.path = "/shows/cutter.wasm"
         r.page.state.name = "Cutter"

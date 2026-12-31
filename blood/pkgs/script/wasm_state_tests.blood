@@ -1,0 +1,128 @@
+namespace freemix.script
+
+test "wasm state: main, mixes and overlays give the same places and stable IDs as text" {
+    let wat = r#"(module
+      (import "freemix_v1" "program_id" (func $pgm (result i64)))
+      (import "freemix_v1" "preview_id" (func $pvw (result i64)))
+      (import "freemix_v1" "mix_program_input" (func $a (param i64) (result i32)))
+      (import "freemix_v1" "mix_preview_input" (func $b (param i64) (result i32)))
+      (import "freemix_v1" "overlay_input" (func $c (param i64) (result i32)))
+      (import "freemix_v1" "mix_program_id" (func $aid (param i64) (result i64)))
+      (import "freemix_v1" "mix_preview_id" (func $bid (param i64) (result i64)))
+      (import "freemix_v1" "overlay_id" (func $cid (param i64) (result i64)))
+      (import "freemix_v1" "preview" (func $preview (param i32 i32)))
+      (memory 1)
+      (func $take (param i64)
+        (i64.store (i32.const 1) (local.get 0))
+        (call $preview (i32.const 1) (i32.const -2)))
+      (func (export "run")
+        (call $take (call $pgm))
+        (call $take (call $pvw))
+        (call $preview (call $a (i64.const 16)) (i32.const 0))
+        (call $take (call $aid (i64.const 16)))
+        (call $preview (call $b (i64.const 16)) (i32.const 0))
+        (call $take (call $bid (i64.const 16)))
+        (call $preview (call $c (i64.const 8)) (i32.const 0))
+        (call $take (call $cid (i64.const 8)))
+        (if (call $c (i64.const 1)) (then unreachable))))"#
+    let upload = assemble_wat_script(wat)?
+    let .Ok(script) = load_wasm_script(upload.bytes) else { assert false; return }
+    assert upload.manifest == script.manifest && upload.sha256 == script.sha256
+    assert must_parse(script.manifest).capabilities().words() == ["state", "switch"]
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(3, 4)
+        ScriptHostControl.set_bus(.Mix { number: 16, preview: false }, 5)
+        ScriptHostControl.set_bus(.Mix { number: 16, preview: true }, 6)
+        ScriptHostControl.set_bus(.Overlay(8), 7)
+        assert wm_run(script).pause == .Done
+        let done = ScriptHostControl.actions()
+        assert done.len() == 8
+        ScriptHostControl.clear_actions()
+        let _ = mt_expect_ok("preview id of program\npreview id of preview\npreview program 16\npreview id of program 16\npreview preview 16\npreview id of preview 16\npreview overlay 8\npreview id of overlay 8", Limits.default())
+        assert done == ScriptHostControl.actions()
+    }
+}
+
+test "wasm state: a saved wait keeps all 64 bits, checks rights again and reads the new overlay" {
+    let wat = r#"(module
+      (import "freemix_v1" "overlay_id" (func $id (param i64) (result i64)))
+      (import "freemix_v1" "wait" (func $wait (param i64)))
+      (import "freemix_v1" "cut" (func $cut (param i32 i32)))
+      (memory 1)
+      (func (export "run")
+        (i64.store (i32.const 65528) (call $id (i64.const 1)))
+        (call $wait (i64.const 2))
+        (i64.store (i32.const 0) (call $id (i64.const 1)))
+        (call $cut (i32.const 65528) (i32.const -2))
+        (call $cut (i32.const 0) (i32.const -2))
+        (i64.store (i32.const 0) (i64.const -1))
+        (call $cut (i32.const 0) (i32.const -2))))"#
+    let .Ok(script) = load_wasm_script(load_wat_script(wat)?) else { assert false; return }
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.set_bus(.Overlay(1), std.u32.MAX)
+        let first = wm_run(script)
+        let .Some(run) = first.run else { assert false; return }
+        assert first.pause == .Wait { frames: 2 }
+        let .Some(bytes) = script.save(run) else { assert false; return }
+        let saved = script.restore(bytes)
+        assert saved.is_some()
+        ScriptHostControl.set_bus(.Overlay(1), 3)
+        let denied = wm_run(script, saved, CapabilitySet.of([.Wait, .Switch]))
+        assert denied.pause is .Failed { kind: .Denied(.State), .. } && ScriptHostControl.actions().is_empty()
+        assert wm_run(script, saved).pause == .Done
+        assert ScriptHostControl.actions() == [pi_cut(std.u32.MAX.to_u64() * 10), pi_cut(30), pi_cut(std.u64.MAX)]
+    }
+}
+
+test "wasm state: each read requires state before looking at arguments, even with repeated imports" {
+    provide { ScriptHost.Memory } {
+        for call in WasmCall.all() {
+            if !(call.request() is .Some(.Read(_))) { continue }
+            let code: Vec<u8> = if call.args().is_empty() { [] } else { [0x42, 0] }
+            // Call the second copy and discard the result.
+            code.push(0x10)
+            code.push(1)
+            code.push(0x1a)
+            let .Ok(script) = load_wasm_script(wm_module([call, call], code)) else { assert false; return }
+            assert script.imports.funcs.len() == 1 && script.calls.len() == 2
+            let manifest = must_parse(script.manifest)
+            assert manifest.calls().len() == 1 && manifest.capabilities().words() == ["state"]
+            let denied = wm_run(script, .None, CapabilitySet.none())
+            assert denied.pause is .Failed { kind: .Denied(.State), message } && message.contains(call.name())
+        }
+        assert ScriptHostControl.actions().is_empty()
+    }
+}
+
+test "wasm state: wrong signatures, missing mixes, empty IDs and out of range numbers fail explicitly" {
+    let blank = r#"(module (import "freemix_v1" "overlay_id" (func (param i64) (result i32))) (func (export "run")))"#
+    assert (try load_wat_script(blank)) is .Err(why) && why.what.contains("overlay_id must be declared as (func (param i64) (result i64))")
+    let base = r#"(module (import "freemix_v1" "BUS" (func $read (param i64) (result i64)))
+      (func (export "run") (drop (call $read (i64.const N)))))"#
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.set_bus(.Mix { number: 1, preview: true }, 2)
+        ScriptHostControl.set_bus(.Overlay(1), 3)
+        for (name, n, why) in [("mix_program_id", "2", "the show has no mix 2"), ("overlay_id", "8", "there is no input on overlay 8"),
+            ("mix_preview_id", "0", "a mix has a number from 1 to 16"), ("mix_preview_id", "17", "a mix has a number from 1 to 16"),
+            ("mix_preview_id", "4294967297", "a mix has a number from 1 to 16"), ("overlay_id", "257", "an overlay channel has a number from 1 to 8"),
+            ("overlay_id", "9", "an overlay channel has a number from 1 to 8"), ("overlay_id", "-1", "an overlay channel has a number from 1 to 8")] {
+            let wat = base.replace("BUS", name).replace("N", n)
+            let .Ok(script) = load_wasm_script(load_wat_script(wat)?) else { assert false; return }
+            assert wm_run(script).pause is .Failed { kind: .Runtime, message } && message.starts_with(why)
+        }
+        assert ScriptHostControl.actions().is_empty()
+    }
+}
+
+test "wasm state: a bad ID pointer or zero ID never falls through to a place or an omitted input" {
+    let base = r#"(module (import "freemix_v1" "try_cut" (func $cut (param i32 i32) (result i32)))
+      (memory 1) (func (export "run") (drop (call $cut (i32.const ADDR) (i32.const LEN)))))"#
+    provide { ScriptHost.Memory } {
+        for (address, len) in [("0", "-1"), ("0", "-2"), ("65529", "-2"), ("-1", "-2")] {
+            let wat = base.replace("ADDR", address).replace("LEN", len)
+            let .Ok(script) = load_wasm_script(load_wat_script(wat)?) else { assert false; return }
+            assert wm_run(script).pause is .Failed { kind: .Runtime, .. }
+        }
+        assert ScriptHostControl.actions().is_empty()
+    }
+}

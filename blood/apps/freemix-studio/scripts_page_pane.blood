@@ -31,10 +31,8 @@ priv fn build_scripts_pane(root: Ref, picks: Ref) -> ScriptsPane needs { OutputK
     for at in [(SR_RUN, 15.0f64), (SR_STOP, 175.0), (SR_RESUME, 335.0), (SR_DISCARD, 495.0)] { plugin_desk_button(mut b, root, picks, at.0, at.1, 180.0, 164.0) }
     let held = text_line(root, 20.0, 214.0, 640.0)
     let name = input_field(root, "Name", "Name of the script. / Nombre del guion.", 20.0, 240.0, 200.0)
-    let path = input_field(root, "File", "Full path of a text script or .wasm module. / Ruta completa de un guion de texto o módulo .wasm.", 230.0, 240.0, 430.0)
-    plugin_desk_button(mut b, root, picks, SR_SAVE, 15.0, 270.0, 190.0)
-    plugin_desk_button(mut b, root, picks, SR_NEW, 205.0, 270.0, 190.0)
-    plugin_desk_button(mut b, root, picks, SR_TRY, 395.0, 270.0, 190.0)
+    let path = input_field(root, "File", "Full path to a script, .wat or .wasm file. / Ruta completa de un guion o archivo .wat o .wasm.", 230.0, 240.0, 430.0)
+    for at in [(SR_SAVE, 15.0f64), (SR_NEW, 175.0), (SR_TRY, 335.0), (SR_REMOVE, 495.0)] { plugin_desk_button(mut b, root, picks, at.0, at.1, 270.0, 164.0) }
     let note = text_line(root, 20.0, 304.0, 640.0)
     let log: Vec<TextLine> = []
     for i in 0..SCRIPTS_LOG_SHOWN { log.push(text_line(root, 20.0, 334.0 + i.to_f64() * 18.0, 640.0)) }

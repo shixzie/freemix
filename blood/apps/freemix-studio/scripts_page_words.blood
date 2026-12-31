@@ -8,11 +8,11 @@ priv fn scripts_page_issue(token: str) -> freemix.ui.GuideText {
     match token {
         "permission_denied" | "forbidden" | "role_denied" => freemix.ui.guide_text("This key may not do that.", "Esta clave no puede hacer eso."),
         "script_missing" | "script_removed" | "not_found" => freemix.ui.guide_text("The project no longer has this script.", "El proyecto ya no tiene este guion."),
-        "script_module_missing" => freemix.ui.guide_text("The project folder no longer has the module of this script. Save the .wasm file again.", "La carpeta del proyecto ya no tiene el módulo de este guion. Guarda otra vez el archivo .wasm."),
-        "script_module_damaged" => freemix.ui.guide_text("The module of this script is damaged in the project folder. Save the .wasm file again.", "El módulo de este guion está dañado en la carpeta del proyecto. Guarda otra vez el archivo .wasm."),
-        "script_module_unread" => freemix.ui.guide_text("The server cannot read the module of this script from the project folder at the moment. If this stays, save the .wasm file again.", "El servidor no puede leer ahora el módulo de este guion en la carpeta del proyecto. Si esto sigue, guarda otra vez el archivo .wasm."),
-        "script_module_mismatch" => freemix.ui.guide_text("The script does not describe its module. Save the .wasm file again.", "El guion no describe su módulo. Guarda otra vez el archivo .wasm."),
-        "script_run_kept" => freemix.ui.guide_text("A run of this script is kept until its module is back, so the script was not started. Save the same .wasm file again; then resume the run or discard it.", "Se conserva una ejecución de este guion hasta que vuelva su módulo, así que el guion no se inició. Guarda otra vez el mismo archivo .wasm; después reanuda la ejecución o descártala."),
+        "script_module_missing" => freemix.ui.guide_text("The project folder no longer has the module of this script. Save the original .wasm or .wat file again.", "La carpeta del proyecto ya no tiene el módulo de este guion. Guarda otra vez el archivo .wasm o .wat original."),
+        "script_module_damaged" => freemix.ui.guide_text("The module of this script is damaged in the project folder. Save the original .wasm or .wat file again.", "El módulo de este guion está dañado en la carpeta del proyecto. Guarda otra vez el archivo .wasm o .wat original."),
+        "script_module_unread" => freemix.ui.guide_text("The server cannot read the module of this script from the project folder at the moment. If this stays, save the original .wasm or .wat file again.", "El servidor no puede leer ahora el módulo de este guion en la carpeta del proyecto. Si esto sigue, guarda otra vez el archivo .wasm o .wat original."),
+        "script_module_mismatch" => freemix.ui.guide_text("The script does not describe its module. Save the original .wasm or .wat file again.", "El guion no describe su módulo. Guarda otra vez el archivo .wasm o .wat original."),
+        "script_run_kept" => freemix.ui.guide_text("A run of this script is kept until its module is back, so the script was not started. Save the original .wasm or .wat file again. Then resume or discard the run.", "Se conserva una ejecución de este guion hasta que vuelva su módulo, así que el guion no se inició. Guarda otra vez el archivo .wasm o .wat original. Después reanuda la ejecución o descártala."),
         "script_running" => freemix.ui.guide_text("The script is running. Stop it first.", "El guion se está ejecutando. Detenlo primero."),
         "script_invalid" => freemix.ui.guide_text("The script has an error, so it cannot run.", "El guion tiene un error y no se puede ejecutar."),
         "script_unsupported" => freemix.ui.guide_text("This server cannot run what the script asks for.", "Este servidor no puede ejecutar lo que pide el guion."),
@@ -183,10 +183,18 @@ priv fn scripts_page_plain(text: str) -> str {
 
 /// The newest `room` lines, oldest first.
 priv fn scripts_page_log(s: ScriptsPageState, d: ScriptsPageData, room: u64) -> Vec<freemix.ui.GuideText> {
+    // The window repaints more often than the log changes. Walk back just
+    // far enough to fill it, without cloning all the retained lines.
+    let first = d.log.len()
+    let count: u64 = 0
+    while first > 0 && count < room {
+        first -= 1
+        if d.log[first].script == s.script { count += 1 }
+    }
     let out: Vec<freemix.ui.GuideText> = []
-    let own: Vec<freemix.protocol.ScriptLogLine> = []
-    for row in d.log { if row.script == s.script { own.push(row.clone()) } }
-    for i in own.len().saturating_sub(room)..own.len() { out.push(scripts_page_log_line(own[i])) }
+    for i in first..d.log.len() {
+        if d.log[i].script == s.script { out.push(scripts_page_log_line(d.log[i])) }
+    }
     out
 }
 
@@ -247,20 +255,22 @@ priv fn scripts_page_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.Guide
         SR_DISCARD => (freemix.ui.guide_text("Discard held run", "Descartar en espera"), freemix.ui.guide_text("Press twice. Gives up the run that a restart held.", "Pulsa dos veces. Abandona la ejecución que detuvo un reinicio.")),
         SR_SAVE => (freemix.ui.guide_text("Save to this script", "Guardar en este guion"), freemix.ui.guide_text("Replaces the script with the file, and its name. One Undo brings both back.", "Reemplaza el guion con el archivo, y su nombre. Un Deshacer recupera ambos.")),
         SR_NEW => (freemix.ui.guide_text("Save as new script", "Guardar como nuevo"), freemix.ui.guide_text("Makes a new script from the file. It does not run yet.", "Crea un guion nuevo con el archivo. Todavía no se ejecuta.")),
+        SR_REMOVE => (freemix.ui.guide_text("Remove script", "Quitar guion"), freemix.ui.guide_text("Press twice to remove the selected script from the project. Undo restores it.", "Pulsa dos veces para quitar del proyecto el guion elegido. Deshacer lo recupera.")),
         _ => (freemix.ui.guide_text("Refresh scripts", "Leer guiones"), freemix.ui.guide_text("Asks the server for the scripts again.", "Vuelve a pedir los guiones al servidor.")),
     }
 }
 
 // ---- Help and menus ------------------------------------------------------
 
-priv const SCRIPTS_PAGE_IDS: [(str, i64); 8] = [("scripts.refresh", SR_REFRESH), ("scripts.run", SR_RUN), ("scripts.stop", SR_STOP),
-    ("scripts.resume", SR_RESUME), ("scripts.discard", SR_DISCARD), ("scripts.save", SR_SAVE), ("scripts.new", SR_NEW), ("scripts.try", SR_TRY)]
+priv const SCRIPTS_PAGE_IDS: [(str, i64); 9] = [("scripts.refresh", SR_REFRESH), ("scripts.run", SR_RUN), ("scripts.stop", SR_STOP),
+    ("scripts.resume", SR_RESUME), ("scripts.discard", SR_DISCARD), ("scripts.save", SR_SAVE), ("scripts.new", SR_NEW), ("scripts.try", SR_TRY),
+    ("scripts.remove", SR_REMOVE)]
 priv const GUIDE_SCRIPTS_FIELDS: [str; 3] = ["scripts.script", "scripts.name", "scripts.file"]
 
 priv fn scripts_page_guides(mut o: Vec<GuideEntry>) {
     for row in SCRIPTS_PAGE_IDS {
         let (title, help) = scripts_page_button(row.1)
-        let need: GuideNeed = if row.1 == SR_REFRESH { .Open } else if row.1 == SR_SAVE || row.1 == SR_NEW { .Edit } else { .Take }
+        let need: GuideNeed = if row.1 == SR_REFRESH { .Open } else if scripts_edit_tag(row.1) { .Edit } else { .Take }
         guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
     }
 }
@@ -268,13 +278,13 @@ priv fn scripts_page_guides(mut o: Vec<GuideEntry>) {
 priv fn scripts_page_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "scripts.script", .Open, "Script to look at", "Guion que se mira", "Its state, its rights and its log are below.", "Abajo están su estado, sus permisos y su registro.")
     guide_field(mut o, "scripts.name", .Edit, "Name of the script", "Nombre del guion", "It is saved with either Save button.", "Se guarda con cualquiera de los dos botones de guardar.")
-    guide_field(mut o, "scripts.file", .Edit, "File to save as a script", "Archivo que se guarda como guion", "In a script, cut 4 puts input 5 on air and nothing is refused when the inputs are 1, 2, 4 and 5: a number is an input's place in the list, not its ID. Places move when an input is removed or moved; a name in quotes and an ID do not: cut id 5 puts input 5 on air. This field takes the full path on this computer of a text script or a .wasm module.",
-        "En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza cuando las entradas son 1, 2, 4 y 5: un número es el puesto de una entrada en la lista, no su ID. Los puestos cambian al quitar o mover una entrada; un nombre entre comillas y un ID, no: cut id 5 pone al aire la entrada 5. Este campo lleva la ruta completa en este ordenador de un guion de texto o un módulo .wasm.")
+    guide_field(mut o, "scripts.file", .Edit, "File to save as a script", "Archivo que se guarda como guion", "In a script, cut 4 puts input 5 on air and nothing is refused when the inputs are 1, 2, 4 and 5. A number counts places in the list. After a reorder, cut id 5 puts input 5 on air wherever it moved. Use let back = id of program 2 to remember the input on mix 2, then cut back after a wait. Enter the full path to a script or a WebAssembly file (.wat or .wasm). Save, then use Try script to check it off air.",
+        "En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza cuando las entradas son 1, 2, 4 y 5. Un número cuenta puestos en la lista. Tras reordenarla, cut id 5 pone al aire la entrada 5 esté donde esté. Usa let back = id of program 2 para recordar la entrada de la mezcla 2 y cut back para volver a ella tras una espera. Escribe la ruta completa de un guion o archivo WebAssembly (.wat o .wasm). Guarda y usa Probar guion para comprobarlo sin salir al aire.")
 }
 
 priv fn scripts_page_menu() -> Vec<MenuRow> {
     [menu_row("Refresh Scripts", SR_REFRESH), menu_row("Try Script", SR_TRY), menu_row("Run Script Now", SR_RUN), menu_row("Stop Script", SR_STOP), menu_row("Resume Held Run", SR_RESUME),
-        menu_row("Discard Held Run", SR_DISCARD), menu_row("Save to This Script", SR_SAVE), menu_row("Save as New Script", SR_NEW)].to_vec()
+        menu_row("Discard Held Run", SR_DISCARD), menu_row("Save to This Script", SR_SAVE), menu_row("Save as New Script", SR_NEW), menu_row("Remove Script", SR_REMOVE)].to_vec()
 }
 
 /// Why a control of the page is off, for the window's Help.

@@ -2,7 +2,7 @@
 
 [Specification index](README.md)
 
-Last updated: 2026-12-25
+Last updated: 2026-12-31
 
 FreeMix has its own interfaces for plugins, for capture and output devices, and for
 media over a network. None of them needs a vendor SDK, header or licence to build,
@@ -51,6 +51,55 @@ VST3, AU and LV2 are not part of this contract. No VST3 licence or host is neede
 Automation that must not be trusted belongs in a WebAssembly script, not in a
 plugin. Scripts run in an interpreter with fuel, memory and size limits
 ([security-reliability.md](security-reliability.md) section 5).
+
+### WebAssembly scripts
+
+Export `run` with no parameters or results. Import host functions from
+`freemix_v1`. FreeMix derives the permissions of a module from all its
+imports, including ones that a run never calls. The following reads need
+`state`. They see the results of earlier commands in the same part of a run.
+
+| Source | Place in the input list (`i32`) | Stable ID (`i64`) | Argument |
+|---|---|---|---|
+| Main Program | `program_input` | `program_id` | none |
+| Main Preview | `preview_input` | `preview_id` | none |
+| Mix Program | `mix_program_input` | `mix_program_id` | `i64` from 1 to 16 |
+| Mix Preview | `mix_preview_input` | `mix_preview_id` | `i64` from 1 to 16 |
+| Overlay | `overlay_input` | `overlay_id` | `i64` from 1 to 8 |
+
+Mix 1 is Main. A missing mix or out-of-range argument stops the run. With
+no input on a bus, the place is 0 and asking for an ID stops the run. Check
+the place first if the bus might be empty. Input places start at 1 and can
+change after a reorder. Keep all 64 bits of an ID to refer to the same input
+after a wait.
+
+Commands take two `i32` arguments for each input. Pass the address and byte
+length of a UTF-8 name, a place and 0, or an unsigned 32-bit ID and -1.
+For any 64-bit ID, use `i64.store` and pass the address and -2. A zero ID,
+an address without eight bytes of accessible memory or an input removed
+before the command stops the run.
+
+This example cuts Main to the input on Program of mix 2. To rehearse it,
+save it as a UTF-8 `.wat` file. In Studio's Scripts page, use an administrator
+key to save a script that switches inputs. Enter its name and full path,
+choose **Save as new script**, then **Try script**. The trial runs on a
+copy. **Run script now** changes the live show.
+
+```wat
+(module
+  (import "freemix_v1" "mix_program_id" (func $get (param i64) (result i64)))
+  (import "freemix_v1" "cut" (func $cut (param i32 i32)))
+  (memory 1)
+  (func (export "run")
+    (i64.store (i32.const 0) (call $get (i64.const 2)))
+    (call $cut (i32.const 0) (i32.const -2))))
+```
+
+Studio accepts a `.wat` or `.wasm` file up to 256 KiB. It assembles text
+locally and reports a line and column on failure. The project stores the
+compiled module and its manifest. Keep the original file for editing.
+For C, see the [header](../../blood/tools/e2e/wasm/freemix_v1.h) and
+[example using `FM_ID_AT`](../../blood/tools/e2e/wasm/state.c).
 
 ## 2. Device I/O SDK
 

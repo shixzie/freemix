@@ -27,7 +27,7 @@ priv fn sk_example(call: Call) -> str {
 
 test "script capabilities: every built-in has exactly one, and no other lets it save or run" {
     let expected: Vec<(Capability, Vec<str>)> = [
-        (.State, ["program", "preview"]), (.Wait, ["wait"]),
+        (.State, ["program", "preview", "program 1", "preview 1", "overlay 1"]), (.Wait, ["wait"]),
         (.Switch, ["preview", "cut", "transition", "stinger", "ftb", "ftb_off"]),
         (.Overlays, ["overlay", "overlay_off", "title_on", "title_off", "overlay_cut", "overlay_off_cut", "title_on_cut", "title_off_cut"]), (.Scores, ["title_number", "title_add"]),
         (.Edit, ["title_text"]), (.Audio, ["gain", "mute", "unmute"]),
@@ -36,7 +36,7 @@ test "script capabilities: every built-in has exactly one, and no other lets it 
         (.Record, ["record_start", "record_stop"]), (.Stream, ["stream_start", "stream_stop"]), (.Clocks, ["clock"]),
     ]
     let calls = Call.all()
-    assert expected.len() == Capability.all().len() && calls.len() == Verb.all().len() + 3
+    assert expected.len() == Capability.all().len() && calls.len() == Verb.all().len() + 6
     let seen: u64 = 0
     for (capability, words) in expected {
         assert Capability.from_word(capability.word()) == .Some(capability)
@@ -59,6 +59,8 @@ test "script capabilities: every built-in has exactly one, and no other lets it 
             }
         }
         provide { ScriptHost.Memory } {
+            ScriptHostControl.set_bus(.Mix { number: 1, preview: false }, 1)
+            ScriptHostControl.set_bus(.Mix { number: 1, preview: true }, 2)
             let rest: Vec<Capability> = []
             for c in Capability.all() { if c != needed { rest.push(c) } }
             let denied = run(sk_program(source), Limits.default(), CapabilitySet.of(rest))

@@ -585,6 +585,15 @@ priv fn read_place(which: Builtin, at: Span) -> Result<(u32, u64), ScriptFailure
     }
 }
 
+/// No input is an ordinary result when reading a place, but it cannot be
+/// kept as an ID. This rule applies to modules as well as text.
+priv fn read_input_id(which: Builtin, at: Span) -> Result<u64, ScriptFailure> needs { ScriptHost } {
+    let found = read_place(which, at)?
+    if found.1 != 0 { return .Ok(found.1) }
+    let place = which.word()
+    .Err(runtime(at, "there is no input on ${place}, so there is no ID; ${place} is 0 then"))
+}
+
 priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, ScriptFailure> needs { ScriptHost } {
     m.tick(expression.at)?
     let at = expression.at
@@ -610,10 +619,7 @@ priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, Sc
         }
         .IdOf(which) => {
             m.permit(.Read(which), at)?
-            let place = which.word()
-            let found = read_place(which, at)?
-            if found.1 == 0 { return Result.Err(runtime(at, "there is no input on ${place}, so there is no ID; ${place} is 0 then")) }
-            Result.Ok(ScriptValue.InputId(found.1))
+            Result.Ok(ScriptValue.InputId(read_input_id(which, at)?))
         }
         .Unary(UnaryOp.Not, operand) => match m.eval(operand.view())? {
             .Bool(value) => Result.Ok(ScriptValue.Bool(!value)),

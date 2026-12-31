@@ -49,13 +49,14 @@ priv struct ScriptsWork {
     module: Vec<u8> = []
     sha256: str = ""
     at: u64 = 0
-    /// The text to save.
+    /// The text to save. For .wat this is the expected manifest from the
+    /// local assembler, checked against the complete reply before saving.
     source: Option<str> = .None
     parts: Vec<freemix.protocol.ScriptDeskMessage> = []
     /// The daemon's number of a trial, and when to ask about it again.
     trial: u64 = 0
     again_at: u64 = 0
-    /// The script as it was at the first check.
+    /// The script as it was at the press or the first check.
     base: str = ""
 }
 
@@ -78,6 +79,7 @@ priv struct ScriptsLink {
     frame: u64 = 0
     rows: Vec<freemix.protocol.ScriptDeskRow> = []
     detail: Option<freemix.protocol.ScriptDeskDetail> = .None
+    detail_pages: Vec<freemix.protocol.ScriptDeskMessage> = []
     log: Vec<freemix.protocol.ScriptLogLine> = []
     current: bool = false
     next: ScriptsAsk = .List
@@ -105,6 +107,7 @@ priv fn scripts_link_offline(mut s: ScriptsLink, en: str, es: str, now_ms: u64, 
     s.server = .None
     s.rows = []
     s.detail = .None
+    s.detail_pages = []
     // The numbers of the lines begin again with another daemon.
     s.log = []
     s.current = false
@@ -151,6 +154,7 @@ priv fn scripts_link_greet(mut s: ScriptsLink, target: DeckTarget, now_ms: u64) 
 /// Begins a new round of reads at `at_ms`.
 priv fn scripts_link_again(mut s: ScriptsLink, at_ms: u64) {
     s.ask = .None
+    s.detail_pages = []
     s.next = .List
     s.poll_at = at_ms
 }
@@ -212,8 +216,7 @@ priv fn scripts_link_step(mut s: ScriptsLink, target: DeckTarget, now_ms: u64) n
         .List => {}
         .Detail => {
             request.script = .Some(s.look)
-            // The last page has the variables.
-            request.page = freemix.protocol.MAX_SCRIPT_DESK_PAGES - 1
+            request.page = s.detail_pages.len().to_u32()
         }
         .Log => {
             request.script = .Some(s.look)
@@ -229,8 +232,59 @@ priv fn scripts_link_ask(s: ScriptsLink, request: freemix.protocol.ScriptDeskReq
     scripts_link_write(s, line)
 }
 
+priv fn scripts_read_matches(s: ScriptsLink, reply: freemix.protocol.ScriptDeskReply) -> bool {
+    match reply {
+        .List { .. } => s.next == .List,
+        .Detail { detail } => s.next == .Detail && detail.row.script == s.look &&
+            detail.page.to_u64() == s.detail_pages.len() && detail.page < freemix.protocol.MAX_SCRIPT_DESK_PAGES,
+        .Log { .. } => s.next == .Log,
+        .Unknown { script } => s.next != .List && script == s.look,
+        .Module { .. } | .Bytes { .. } | .Trial { .. } => false,
+    }
+}
+
+/// Saved projects can contain more text than a new script may have, and
+/// variables may follow the source on another page. Never authorize an
+/// edit against the tail of a script or pages from different revisions.
+priv fn scripts_read_detail(mut s: ScriptsLink, message: freemix.protocol.ScriptDeskMessage, detail: freemix.protocol.ScriptDeskDetail, now_ms: u64) {
+    let full = if detail.pages == 1 { detail.clone() } else {
+        if !s.detail_pages.is_empty() && s.detail_pages[0].revision != message.revision {
+            return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS))
+        }
+        s.detail_pages.push(message.clone())
+        if message.next_page().is_some() { return }
+        let .Some(whole) = freemix.routing.script_board_join(s.detail_pages) else {
+            return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS))
+        }
+        s.detail_pages = []
+        let .Detail { detail: joined } = whole.reply else { return scripts_link_again(mut s, now_ms) }
+        joined.clone()
+    }
+    // It is newer than the list.
+    for i in 0..s.rows.len() { if s.rows[i].script == full.row.script { s.rows[i] = full.row.clone() } }
+    s.detail = .Some(full)
+    s.frame = message.frame
+    s.next = .Log
+}
+
+/// A duplicate or unrelated page cannot advance the cursor or keep the
+/// session polling for more without ever refreshing the controls.
+priv fn scripts_link_log(mut s: ScriptsLink, log: freemix.protocol.ScriptLogPage) -> bool {
+    let after = if s.log.is_empty() { 0u64 } else { s.log[s.log.len() - 1].line }
+    let added = false
+    for row in log.lines {
+        if row.script == s.look && row.line > after {
+            s.log.push(row.clone())
+            added = true
+        }
+    }
+    if s.log.len() > SCRIPTS_LOG_KEPT { s.log = s.log[s.log.len() - SCRIPTS_LOG_KEPT..s.log.len()].to_vec() }
+    log.more && added
+}
+
 priv fn scripts_link_read(mut s: ScriptsLink, message: freemix.protocol.ScriptDeskMessage, now_ms: u64) {
     s.ask = .None
+    if !scripts_read_matches(s, message.reply) { return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS)) }
     match message.reply {
         .List { rows } => {
             s.rows = rows.clone()
@@ -242,20 +296,8 @@ priv fn scripts_link_read(mut s: ScriptsLink, message: freemix.protocol.ScriptDe
             }
             s.detail = .None
         }
-        .Detail { detail } => {
-            if detail.row.script != s.look { return scripts_link_again(mut s, now_ms) }
-            s.detail = .Some(detail.clone())
-            // It is newer than the list.
-            for i in 0..s.rows.len() { if s.rows[i].script == detail.row.script { s.rows[i] = detail.row.clone() } }
-            s.frame = message.frame
-            s.next = .Log
-            return
-        }
-        .Log { log } => {
-            for row in log.lines { if row.script == s.look { s.log.push(row.clone()) } }
-            if s.log.len() > SCRIPTS_LOG_KEPT { s.log = s.log[s.log.len() - SCRIPTS_LOG_KEPT..s.log.len()].to_vec() }
-            if log.more && !log.lines.is_empty() { return }
-        }
+        .Detail { detail } => return scripts_read_detail(mut s, message, detail, now_ms),
+        .Log { log } => if scripts_link_log(mut s, log) { return },
         // It went between the list and the detail.
         .Unknown { .. } => s.detail = .None,
         .Module { .. } | .Bytes { .. } | .Trial { .. } => return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS)),
@@ -346,6 +388,44 @@ priv fn scripts_link_refuse(mut s: ScriptsLink, en: str, es: str, now_ms: u64) {
     scripts_link_settle(mut s, .Refused { why: freemix.ui.guide_text(en, es) }, now_ms)
 }
 
+/// Runs on the session worker. The file is already bounded and was read
+/// without following links. Never send the path or the WAT source.
+priv fn scripts_work_file(mut work: ScriptsWork, read: Result<Vec<u8>, freemix.ui.GuideText>) -> Result<(), freemix.ui.GuideText> {
+    let bytes = read.clone()?
+    if bytes.len() >= 4 && bytes[0] == 0 && bytes[1] == 'a' && bytes[2] == 's' && bytes[3] == 'm' {
+        let raw: [u8] = bytes
+        work.sha256 = std.enc.hex_32(std.crypto.sha256(raw))
+        work.module = bytes
+        work.stage = .Module
+        return .Ok(())
+    }
+    let .Ok(text) = (try std.text.from_utf8(bytes)) else { return .Err(scripts_page_bad_file()) }
+    let wat = work.wish is .Save { path, .. } && std.text.ascii_lower_str(path).ends_with(".wat")
+    if wat || text.trim().starts_with("(module") {
+        let made = freemix.script.assemble_wat_script(text) catch {
+            why => {
+                let line = why.line
+                let column = why.column
+                let said = feed_page_plain(why.what)
+                return .Err(freemix.ui.guide_text("WAT line ${line}, column ${column}. ${said}", "WAT, línea ${line}, columna ${column} (en inglés). ${said}"))
+            }
+        }
+        work.sha256 = made.sha256
+        work.module = made.bytes
+        work.source = .Some(made.manifest)
+        work.stage = .Module
+    } else {
+        if text.is_empty() || !freemix.protocol.script_source_is_valid(text) { return .Err(scripts_page_bad_file()) }
+        work.source = .Some(text)
+    }
+    .Ok(())
+}
+
+priv fn scripts_page_bad_file() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("The file is neither a .wasm module nor a script of up to ${freemix.protocol.MAX_SCRIPT_SOURCE_BYTES / 1024} KiB of text. Use UTF-8 for .wat and scripts.",
+        "El archivo no es un módulo .wasm ni un guion de texto de hasta ${freemix.protocol.MAX_SCRIPT_SOURCE_BYTES / 1024} KiB. Usa UTF-8 para .wat y guiones.")
+}
+
 /// `file` is what `path` holds, if the order names one.
 priv fn scripts_link_send(mut s: ScriptsLink, epoch: u64, order: ScriptsOrder, file: Option<Result<Vec<u8>, freemix.ui.GuideText>>, now_ms: u64)
     needs { freemix.client.ClientTransport } {
@@ -359,30 +439,10 @@ priv fn scripts_link_send(mut s: ScriptsLink, epoch: u64, order: ScriptsOrder, f
     }
     // An answer to a read that is out describes the time before the order.
     scripts_link_again(mut s, now_ms)
-    let work = ScriptsWork { token: order.token, wish: order.wish.clone(), stage: if order.wish is .Try { .. } { .Trial } else { .Read } }
-    if file is .Some(read) {
-        match read {
-            .Err(why) => {
-                s.work = .Some(work)
-                return scripts_link_settle(mut s, .Refused { why: why.clone() }, now_ms)
-            }
-            .Ok(bytes) => {
-                if bytes.len() > 4 && bytes[0] == 0 && bytes[1] == 'a' && bytes[2] == 's' && bytes[3] == 'm' {
-                    let raw: [u8] = bytes
-                    work.sha256 = std.enc.hex_32(std.crypto.sha256(raw))
-                    work.module = bytes.clone()
-                    work.stage = .Module
-                } else {
-                    let text = std.text.from_utf8(bytes) catch { _ => "" }
-                    if text.is_empty() || !freemix.protocol.script_source_is_valid(text) {
-                        s.work = .Some(work)
-                        return scripts_link_refuse(mut s, "The file is neither a .wasm module nor a script of up to ${freemix.protocol.MAX_SCRIPT_SOURCE_BYTES / 1024} KiB of text.",
-                            "El archivo no es un módulo .wasm ni un guion de texto de hasta ${freemix.protocol.MAX_SCRIPT_SOURCE_BYTES / 1024} KiB.", now_ms)
-                    }
-                    work.source = .Some(text)
-                }
-            }
-        }
+    let work = ScriptsWork { token: order.token, wish: order.wish.clone(), base: order.base.clone(), stage: if order.wish is .Try { .. } { .Trial } else { .Read } }
+    if file is .Some(read) && scripts_work_file(mut work, read) is .Err(why) {
+        s.work = .Some(move work)
+        return scripts_link_settle(mut s, .Refused { why: why.clone() }, now_ms)
     }
     scripts_work_ask(mut s, move work, now_ms)
 }
@@ -417,8 +477,61 @@ priv fn scripts_work_reread(mut s: ScriptsLink, move work: ScriptsWork, now_ms: 
     scripts_work_ask(mut s, move work, now_ms)
 }
 
+/// A request ID identifies the exchange, not the contents. In particular,
+/// never accept a manifest for different bytes or append a repeated page.
+priv fn scripts_work_matches(work: ScriptsWork, reply: freemix.protocol.ScriptDeskReply) -> bool {
+    let script = scripts_wish_script(work.wish)
+    match reply {
+        .Trial { trial } => work.stage == .Trial && trial.script == script && (work.trial == 0 || work.trial == trial.trial),
+        .Module { module } => work.stage == .Module && scripts_module_matches(work, module),
+        .Unknown { script: id } => (work.stage == .Read || work.stage == .Trial) && id == script,
+        .Detail { detail } => work.stage == .Read && detail.row.script == script && detail.page.to_u64() == work.parts.len() &&
+            detail.page < freemix.protocol.MAX_SCRIPT_DESK_PAGES,
+        .List { .. } | .Log { .. } | .Bytes { .. } => false,
+    }
+}
+
+priv fn scripts_module_matches(work: ScriptsWork, module: freemix.protocol.ScriptModuleState) -> bool {
+    if module.sha256 != work.sha256 || module.received > work.module.len() { return false }
+    let .Some(source) = module.source else { return true }
+    if module.received != work.module.len() { return false }
+    if work.source is .Some(expected) { return source == expected }
+    // A binary file has no local manifest until the server says it accepted
+    // the last piece. Preserve a refusal's original diagnostic in that case.
+    let .Ok(script) = freemix.script.load_wasm_script(work.module) else { return false }
+    script.manifest == source
+}
+
+priv fn scripts_work_module(mut s: ScriptsLink, move work: ScriptsWork, module: freemix.protocol.ScriptModuleState, now_ms: u64)
+    needs { freemix.client.ClientTransport } {
+    if module.problem is .Some(why) {
+        s.work = .Some(move work)
+        return scripts_link_settle(mut s, .Refused { why: scripts_page_module_problem(why) }, now_ms)
+    }
+    if module.source is .Some(source) {
+        work.source = .Some(source.clone())
+        work.module = []
+        work.stage = .Read
+        work.tries = 0
+    } else {
+        // Somebody else may be sending the same module, so the place can move.
+        work.tries += 1
+        if module.received >= work.module.len() || work.tries > 64 {
+            s.work = .Some(move work)
+            return scripts_link_refuse(mut s, "The server did not take the whole module. The project was not changed.", "El servidor no aceptó el módulo completo. El proyecto no cambió.", now_ms)
+        }
+        work.at = module.received
+    }
+    scripts_work_ask(mut s, move work, now_ms)
+}
+
 priv fn scripts_work_reply(mut s: ScriptsLink, reply: freemix.protocol.ScriptDeskMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
     let .Some(work) = s.work.take() else { return }
+    if !scripts_work_matches(work, reply.reply) {
+        let why = scripts_page_issue(if work.stage == .Module { "script_module_mismatch" } else { "script_changed" })
+        s.work = .Some(move work)
+        return scripts_link_settle(mut s, .Refused { why }, now_ms)
+    }
     if work.stage == .Trial {
         let .Trial { trial } = reply.reply else {
             let late = work.trial != 0
@@ -437,32 +550,7 @@ priv fn scripts_work_reply(mut s: ScriptsLink, reply: freemix.protocol.ScriptDes
         s.work = .Some(move work)
         return
     }
-    if work.stage == .Module {
-        let .Module { module } = reply.reply else {
-            s.work = .Some(move work)
-            return
-        }
-        if module.problem is .Some(why) {
-            s.work = .Some(move work)
-            return scripts_link_settle(mut s, .Refused { why: scripts_page_module_problem(why) }, now_ms)
-        }
-        if module.source is .Some(source) {
-            work.source = .Some(source.clone())
-            work.module = []
-            work.stage = .Read
-        } else {
-            // Somebody else may be sending the same module, so the place can move.
-            work.tries += 1
-            if module.received >= work.module.len() || work.tries > 64 {
-                s.work = .Some(move work)
-                return scripts_link_refuse(mut s, "The server did not take the whole module. The project was not changed.", "El servidor no aceptó el módulo completo. El proyecto no cambió.", now_ms)
-            }
-            work.at = module.received
-            return scripts_work_ask(mut s, move work, now_ms)
-        }
-        work.tries = 0
-        return scripts_work_ask(mut s, move work, now_ms)
-    }
+    if reply.reply is .Module { module } { return scripts_work_module(mut s, move work, module, now_ms) }
     work.parts.push(reply.clone())
     if reply.next_page().is_some() { return scripts_work_ask(mut s, move work, now_ms) }
     let .Some(whole) = freemix.routing.script_board_join(work.parts) else { return scripts_work_reread(mut s, move work, now_ms) }
@@ -470,34 +558,44 @@ priv fn scripts_work_reply(mut s: ScriptsLink, reply: freemix.protocol.ScriptDes
 }
 
 /// What must not change between the operator's look and the command.
-priv fn scripts_work_base(whole: freemix.protocol.ScriptDeskMessage) -> str {
-    let .Detail { detail } = whole.reply else { return "none" }
+priv fn scripts_detail_base(detail: freemix.protocol.ScriptDeskDetail) -> str {
     let text = if detail.text is .Some(t) { t.source.clone() } else { "" }
     let module = if detail.row.module is .Some(m) { m.sha256.clone() } else { "" }
     "${detail.row.missing} ${module} ${std.text.join(detail.row.capabilities, ",")} ${detail.row.name}\n${text}"
 }
 
+priv fn scripts_work_action(work: ScriptsWork) -> freemix.routing.ScriptBoardAction {
+    match work.wish {
+        .Run { script } => .Run { script },
+        .Stop { script, .. } => .Stop { script },
+        .Remove { script } => .Remove { script },
+        .Resume { script, ticket } => .Recover(.Resume { script, ticket: ticket.clone() }),
+        .Discard { script, ticket } => .Recover(.Discard { script, ticket: ticket.clone() }),
+        .Try { script } => .Try { script, seconds: .None },
+        .Save { script, name, create, .. } => {
+            let source: Option<freemix.routing.ScriptBoardSource> = if work.source is .Some(text) { .Some(.Inline(text.clone())) } else { .None }
+            if create { .Create { script, name: name.clone(), source: source ?? .Inline("") } } else { .Edit { script, name: .Some(name.clone()), source } }
+        },
+    }
+}
+
 priv fn scripts_work_command(mut s: ScriptsLink, move work: ScriptsWork, whole: freemix.protocol.ScriptDeskMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
-    let base = scripts_work_base(whole)
+    let base = if whole.reply is .Detail { detail } { scripts_detail_base(detail) } else { "none" }
     let seen: Option<freemix.protocol.ScriptDeskRow> = if whole.reply is .Detail { detail } { .Some(detail.row.clone()) } else { .None }
     let why = freemix.ui.guide_text("", "")
-    if work.tries > 0 && !(work.wish is .Stop { .. }) && base != work.base && !work.base.is_empty() {
-        why = freemix.ui.guide_text("Somebody changed the script first. Check it and press again.", "Alguien cambió el guion antes. Compruébalo y pulsa otra vez.")
+    if work.wish is .Stop { run, .. } {
+        if !(seen is .Some(row) && row.run is .Waiting { run: active, .. } && active == run) {
+            why = freemix.ui.guide_text("That run ended. No other run was stopped.", "Esa ejecución terminó. No se detuvo ninguna otra.")
+        }
+    } else if base != work.base && !work.base.is_empty() {
+        why = scripts_page_issue("script_changed")
     }
     if seen is .Some(row) && (work.wish is .Run { .. } | .Resume { .. }) {
         let grant = scripts_page_grant(row, s.role)
         if !grant.en.is_empty() { why = grant }
     }
     work.base = base
-    let source: Option<freemix.routing.ScriptBoardSource> = if work.source is .Some(text) { .Some(.Inline(text.clone())) } else { .None }
-    let action: freemix.routing.ScriptBoardAction = match work.wish {
-        .Run { script } => .Run { script },
-        .Stop { script } => .Stop { script },
-        .Resume { script, ticket } => .Recover(.Resume { script, ticket: ticket.clone() }),
-        .Discard { script, ticket } => .Recover(.Discard { script, ticket: ticket.clone() }),
-        .Try { script } => .Try { script, seconds: .None },
-        .Save { script, name, create, .. } => if create { .Create { script, name: name.clone(), source: source ?? .Inline("") } } else { .Edit { script, name: .Some(name.clone()), source } },
-    }
+    let action = scripts_work_action(work)
     if action is .Recover(_) && !(whole.reply is .Detail { detail } && detail.ticket == scripts_wish_ticket(work.wish)) { why = scripts_page_issue("script_resume_stale") }
     let payload: Option<freemix.protocol.CommandPayload> = match freemix.routing.script_board_order(action, .Some(whole.clone())) {
         .Ok(.Command(command)) => .Some(command.clone()),
@@ -653,7 +751,7 @@ priv fn scripts_mount_take(mut m: ScriptsMount, move frame: ScriptsLinkFrame, no
     if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
         for answer in frame.answers { scripts_page_answer(mut m.state, answer.token, answer.outcome) }
     }
-    m.data = frame.data.clone()
+    m.data = move frame.data
     scripts_page_sync(mut m.state, m.data, now_ms)
 }
 
@@ -670,6 +768,7 @@ priv fn scripts_mount_pull(mut m: ScriptsMount, visible: bool, now_ms: u64, jobs
 priv fn scripts_mount_press(mut m: ScriptsMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<ScriptsLinkJob>) {
     if tag == SR_REFRESH {
         m.state.trial = .None
+        m.state.sure = .None
         let _ = jobs.try_send(.Refresh)
         return
     }

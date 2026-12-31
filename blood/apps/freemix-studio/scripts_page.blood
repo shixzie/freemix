@@ -14,6 +14,7 @@ priv const SR_DISCARD: i64 = 3605
 priv const SR_SAVE: i64 = 3606
 priv const SR_NEW: i64 = 3607
 priv const SR_TRY: i64 = 3608
+priv const SR_REMOVE: i64 = 3609
 priv const SR_LAST: i64 = 3699
 
 /// A second press is taken within this time.
@@ -42,18 +43,19 @@ priv struct ScriptsPageData {
 @derive(Eq)
 priv enum ScriptsWish {
     Run { script: u64 }
-    Stop { script: u64 }
+    Stop { script: u64, run: u64 }
     Resume { script: u64, ticket: str }
     Discard { script: u64, ticket: str }
     /// On a copy of the show, which stays as it is.
     Try { script: u64 }
+    Remove { script: u64 }
     /// Text or a module, whichever `path` holds. Without `path` only the name
     /// changes. `create`: the number must be free.
     Save { script: u64, name: str, path: str, create: bool }
 }
 
 priv fn scripts_wish_script(w: ScriptsWish) -> u64 {
-    match w { .Run { script } | .Stop { script } | .Try { script } | .Resume { script, .. } | .Discard { script, .. } | .Save { script, .. } => script }
+    match w { .Run { script } | .Stop { script, .. } | .Try { script } | .Remove { script } | .Resume { script, .. } | .Discard { script, .. } | .Save { script, .. } => script }
 }
 
 priv enum ScriptsOutcome {
@@ -67,7 +69,7 @@ priv enum ScriptsOutcome {
     Unknown
 }
 
-priv struct ScriptsOrder { token: u64, wish: ScriptsWish }
+priv struct ScriptsOrder { token: u64, wish: ScriptsWish, base: str }
 
 priv struct ScriptsPageState {
     script: u64 = 0
@@ -80,7 +82,7 @@ priv struct ScriptsPageState {
     /// something else is pressed.
     trial: Option<freemix.protocol.ScriptTrialReport> = .None
     epoch: u64 = 0
-    /// The button pressed once, for which script and ticket, and until when.
+    /// The button pressed once, for which script and ticket or text, and until when.
     sure: Option<(i64, u64, str, u64)> = .None
 }
 
@@ -119,6 +121,9 @@ priv fn scripts_page_choose(mut s: ScriptsPageState, d: ScriptsPageData, script:
 priv fn scripts_page_sync(mut s: ScriptsPageState, d: ScriptsPageData, now_ms: u64) {
     if s.epoch != d.epoch {
         s.epoch = d.epoch
+        // A script number in a new session may belong to another show.
+        if s.trial.is_some() { s.note = freemix.ui.guide_text("", "") }
+        s.trial = .None
         if s.out.is_some() { scripts_page_uncertain(mut s) }
         s.sure = .None
     }
@@ -159,6 +164,31 @@ priv fn scripts_page_grant(row: freemix.protocol.ScriptDeskRow, role: Option<fre
     freemix.ui.guide_text("", "")
 }
 
+priv fn scripts_edit_tag(tag: i64) -> bool { tag == SR_SAVE || tag == SR_NEW || tag == SR_REMOVE }
+
+priv fn scripts_edit_off(s: ScriptsPageState, d: ScriptsPageData, tag: i64) -> freemix.ui.GuideText {
+    let none = freemix.ui.guide_text("", "")
+    if !(d.role is .Some(r) && r.allows_edit()) { return freemix.ui.guide_text("Needs a graphics or administrator key.", "Requiere una clave de gráficos o de administrador.") }
+    if tag != SR_REMOVE && !freemix.protocol.script_name_is_valid(s.name) { return freemix.ui.guide_text("Type a name of 1 to 64 bytes.", "Escribe un nombre de 1 a 64 bytes.") }
+    if tag == SR_NEW {
+        if d.rows.len() >= freemix.protocol.MAX_SCRIPT_DESK_ROWS { return freemix.ui.guide_text("The project has no room for another script.", "El proyecto no admite otro guion.") }
+        return if s.path.trim().is_empty() { freemix.ui.guide_text("Type the path to a script, .wat or .wasm file.", "Escribe la ruta de un guion o un archivo .wat o .wasm.") } else { none }
+    }
+    none
+}
+
+/// Only an editor sees the source. Require every page before an edit, so a
+/// local confirmation names the complete text the server will compare.
+priv fn scripts_edit_ready(s: ScriptsPageState, d: ScriptsPageData, row: freemix.protocol.ScriptDeskRow, tag: i64) -> freemix.ui.GuideText {
+    if !(d.detail is .Some(detail) && detail.row == row && detail.pages == 1 && detail.text.is_some()) {
+        return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.")
+    }
+    if tag == SR_SAVE && s.path.trim().is_empty() && s.name == row.name {
+        return freemix.ui.guide_text("Change the name, or type the path of a file.", "Cambia el nombre o escribe la ruta de un archivo.")
+    }
+    freemix.ui.guide_text("", "")
+}
+
 /// Why a control is off, or empty text while it may be pressed.
 priv fn scripts_page_off(s: ScriptsPageState, d: ScriptsPageData, tag: i64) -> freemix.ui.GuideText {
     let none = freemix.ui.guide_text("", "")
@@ -166,13 +196,9 @@ priv fn scripts_page_off(s: ScriptsPageState, d: ScriptsPageData, tag: i64) -> f
     let why = scripts_page_blocked(d)
     if !why.en.is_empty() { return why }
     if s.out.is_some() || !d.current { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
-    if tag == SR_SAVE || tag == SR_NEW {
-        if !(d.role is .Some(r) && r.allows_edit()) { return freemix.ui.guide_text("Needs a graphics or administrator key.", "Requiere una clave de gráficos o de administrador.") }
-        if !freemix.protocol.script_name_is_valid(s.name) { return freemix.ui.guide_text("Type a name of 1 to 64 bytes.", "Escribe un nombre de 1 a 64 bytes.") }
-        if tag == SR_NEW {
-            if d.rows.len() >= freemix.protocol.MAX_SCRIPT_DESK_ROWS { return freemix.ui.guide_text("The project has no room for another script.", "El proyecto no admite otro guion.") }
-            return if s.path.trim().is_empty() { freemix.ui.guide_text("Type the path of a script or .wasm file.", "Escribe la ruta de un archivo de guion o .wasm.") } else { none }
-        }
+    if scripts_edit_tag(tag) {
+        let off = scripts_edit_off(s, d, tag)
+        if tag == SR_NEW || !off.en.is_empty() { return off }
     }
     let .Some(row) = scripts_page_row(s, d) else { return freemix.ui.guide_text("Choose a script first.", "Elige primero un guion.") }
     if tag == SR_STOP {
@@ -193,49 +219,66 @@ priv fn scripts_page_off(s: ScriptsPageState, d: ScriptsPageData, tag: i64) -> f
     }
     if row.held.is_some() { return freemix.ui.guide_text("The run is held. Resume or discard it.", "La ejecución está en espera. Reanúdala o descártala.") }
     if row.run is .Waiting { .. } { return freemix.ui.guide_text("The script is running. Stop it first.", "El guion se está ejecutando. Detenlo primero.") }
-    if tag == SR_SAVE {
-        return if s.path.trim().is_empty() && s.name == row.name { freemix.ui.guide_text("Change the name, or type the path of a file.", "Cambia el nombre o escribe la ruta de un archivo.") } else { none }
-    }
+    if tag == SR_REMOVE || tag == SR_SAVE { return scripts_edit_ready(s, d, row, tag) }
     if row.syntax is .Some(at) { return freemix.ui.guide_text("The script has an error at line ${at.line}.", "El guion tiene un error en la línea ${at.line}.") }
     scripts_page_grant(row, d.role)
 }
 
-/// One press. `Some`: send this once.
-priv fn scripts_page_press(mut s: ScriptsPageState, d: ScriptsPageData, tag: i64, now_ms: u64) -> Option<ScriptsOrder> {
-    let why = scripts_page_off(s, d, tag)
-    if !why.en.is_empty() {
-        s.note = why
-        return .None
+/// Confirm the same operation on the same run or the same saved text.
+priv fn scripts_page_confirm(mut s: ScriptsPageState, tag: i64, key: str, now_ms: u64) -> bool {
+    if s.sure is .Some(sure) && sure.0 == tag && sure.1 == s.script && sure.2 == key && now_ms < sure.3 { return true }
+    s.sure = .Some((tag, s.script, key.clone(), now_ms.saturating_add(SCRIPTS_CONFIRM_MS)))
+    s.note = match tag {
+        SR_REMOVE => freemix.ui.guide_text("Press Remove again to remove script ${s.script}. Undo restores it.", "Pulsa Quitar otra vez para quitar el guion ${s.script}. Deshacer lo recupera."),
+        SR_RESUME => freemix.ui.guide_text("Check the variables below. The run goes on at once. Press Resume again.", "Comprueba las variables abajo. La ejecución sigue de inmediato. Pulsa Reanudar otra vez."),
+        _ => freemix.ui.guide_text("The rest of this run will never happen. Press Discard again.", "El resto de esta ejecución no ocurrirá nunca. Pulsa Descartar otra vez."),
     }
+    false
+}
+
+priv fn scripts_page_wish(s: ScriptsPageState, d: ScriptsPageData, tag: i64) -> Option<ScriptsWish> {
     let path = s.path.trim()
     let ticket = scripts_page_ticket(s, d) ?? ""
     let wish: ScriptsWish = match tag {
         SR_RUN => .Run { script: s.script },
-        SR_STOP => .Stop { script: s.script },
+        SR_STOP => {
+            let .Some(row) = scripts_page_row(s, d) else { return .None }
+            let .Waiting { run, .. } = row.run else { return .None }
+            .Stop { script: s.script, run }
+        },
         SR_TRY => .Try { script: s.script },
+        SR_REMOVE => .Remove { script: s.script },
         SR_RESUME => .Resume { script: s.script, ticket: ticket.clone() },
         SR_DISCARD => .Discard { script: s.script, ticket: ticket.clone() },
         SR_SAVE => .Save { script: s.script, name: s.name.clone(), path, create: false },
         SR_NEW => .Save { script: scripts_page_free(d), name: s.name.clone(), path, create: true },
         _ => return .None,
     }
-    if tag == SR_RESUME || tag == SR_DISCARD {
-        // Another ticket is another run, or the same one somewhere else.
-        if !(s.sure is .Some(sure) && sure.0 == tag && sure.1 == s.script && sure.2 == ticket && now_ms < sure.3) {
-            s.sure = .Some((tag, s.script, ticket, now_ms.saturating_add(SCRIPTS_CONFIRM_MS)))
-            s.note = if tag == SR_RESUME { freemix.ui.guide_text("Check the variables below. The run goes on at once. Press Resume again.", "Comprueba las variables abajo. La ejecución sigue de inmediato. Pulsa Reanudar otra vez.") }
-                else { freemix.ui.guide_text("The rest of this run will never happen. Press Discard again.", "El resto de esta ejecución no ocurrirá nunca. Pulsa Descartar otra vez.") }
-            return .None
-        }
+    .Some(wish)
+}
+
+/// One press. `Some`: send this once.
+priv fn scripts_page_press(mut s: ScriptsPageState, d: ScriptsPageData, tag: i64, now_ms: u64) -> Option<ScriptsOrder> {
+    let why = scripts_page_off(s, d, tag)
+    if !why.en.is_empty() {
+        s.sure = .None
+        s.note = why
+        return .None
     }
+    let .Some(wish) = scripts_page_wish(s, d, tag) else { return .None }
+    let base = if (tag == SR_SAVE || tag == SR_REMOVE || tag == SR_RUN) && d.detail is .Some(detail) && detail.row.script == s.script && detail.pages == 1 {
+        scripts_detail_base(detail)
+    } else { "" }
+    if scripts_wish_ticket(wish) is .Some(ticket) && !scripts_page_confirm(mut s, tag, ticket, now_ms) { return .None }
+    if tag == SR_REMOVE && !scripts_page_confirm(mut s, tag, base, now_ms) { return .None }
     s.sure = .None
     s.trial = .None
     s.token += 1
-    let order = ScriptsOrder { token: s.token, wish: wish.clone() }
-    s.out = .Some(order)
+    let order = ScriptsOrder { token: s.token, wish, base }
+    s.out = .Some(order.clone())
     s.note = if tag == SR_TRY { freemix.ui.guide_text("Trying it on a copy of the show.", "Probándolo en una copia del programa.") }
         else { freemix.ui.guide_text("Sent. Waiting for the server.", "Enviado. Esperando al servidor.") }
-    .Some(ScriptsOrder { token: s.token, wish })
+    .Some(order)
 }
 
 priv fn scripts_page_answer(mut s: ScriptsPageState, token: u64, outcome: ScriptsOutcome) {

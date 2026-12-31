@@ -73,9 +73,11 @@ pub enum Call {
     Pause
 }
 
-/// Without the reads that have a number. A module imports from this list, and none of its functions takes one yet.
+/// One entry per operation. A numbered read has 1 as its example in the
+/// manifest. The module supplies the actual mix or channel at each call.
 pub fn Call.all() -> Vec<Call> {
-    let out: Vec<Call> = [Call.Read(Builtin.Program), Call.Read(Builtin.Preview), Call.Pause]
+    let out: Vec<Call> = [.Read(.Program), .Read(.Preview), .Read(.Mix { number: 1, preview: false }),
+        .Read(.Mix { number: 1, preview: true }), .Read(.Overlay(1)), .Pause]
     for verb in Verb.all() { out.push(Call.Act(verb)) }
     out
 }
