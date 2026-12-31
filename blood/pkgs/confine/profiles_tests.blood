@@ -48,10 +48,10 @@ test "hostile: no profile opens a file without saying what for, or empties one t
             for (flags, good) in rows {
                 let want = if answer == 0 { NO_ACCESS } else if good { CALL_ALLOW } else { NOT_PERMITTED }
                 let got = verdict(filter, if arm { ARM } else { X86 }, if arm { 56 } else { 257 }, [0, 0, flags, 0, 0, 0])
-                if got != want { std.test.assert_eq("openat with ${flags}, ${profile}, AArch64: ${arm}", got, want) }
+                assert got == want
                 if arm { continue }
                 let old = verdict(filter, X86, 2, [0, flags, 0, 0, 0, 0])
-                if old != want { std.test.assert_eq("open with ${flags}, ${profile}", old, want) }
+                assert old == want
             }
         }
     }

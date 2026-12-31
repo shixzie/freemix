@@ -10,11 +10,13 @@ priv fn as_text() -> str fails { DeskError, DeskConfigError } {
 priv const AS_ROW: str = "blocked-author 66616b65 6368616e6e656c"
 
 priv fn as_salvage(text: str, base: ModerationDesk) -> SocialArchive {
-    let .Some(part) = SocialArchive.salvage(text, base.clone()) else {
-        assert false
-        return SocialArchive { desk: base.clone() }
+    match SocialArchive.salvage(text, base) {
+        .Some(part) => part,
+        .None => {
+            assert false
+            SocialArchive { desk: base }
+        },
     }
-    part
 }
 
 test "social desk: from a document that does not read everybody on a whole line is taken, and nothing else" {

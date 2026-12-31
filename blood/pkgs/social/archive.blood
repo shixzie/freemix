@@ -277,6 +277,7 @@ pub fn SocialArchive.salvage(text: str, base: ModerationDesk) -> Option<SocialAr
         if line.starts_with("blocked-author ") {
             if (try parse_blocked_author(line)) is .Ok(author) { let _ = desk.social.blocked_authors.insert(author.clone()) }
         } else if line.starts_with("author ") {
+            // lint-ignore silent_try_discard -- a damaged name line is skipped by design; the salvage keeps the lines that read
             let _ = try take_author(mut names, line)
         } else if line.starts_with("changed ") {
             if (try archive_changed(line)) is .Ok(found) { earlier = .Some(found) }
