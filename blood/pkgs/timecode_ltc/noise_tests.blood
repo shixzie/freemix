@@ -7,6 +7,7 @@ namespace freemix.timecode_ltc
 /// Just before ten o'clock, so that every digit turns over in a tape.
 priv const NT_FIRST: u64 = 899_950
 
+@derive(Copy)
 priv struct NoiseDice { state: u64 = 0x9e37_79b9_7f4a_7c15 }
 
 priv fn NoiseDice.next(mut d: NoiseDice) -> u64 {
@@ -235,7 +236,7 @@ test "ltc noise: when the timecode ends in noise the time is held, then lost, an
         for v in nt_halves(20, mut dice) { for _ in 0..12 { t.push(v) } }
         for _ in 0..102_000 { t.push((size * dice.normal()).to_f32()) }
         let d = LtcDecoder.new(48_000)
-        let f = LtcFollower.new(48_000, .Some(25), LTC_DEFAULT_HOLD_MS)
+        let f = LtcFollower.new(48_000, .Some(25), 2_000)
         let states: Vec<LtcState> = []
         for i in 0..t.len() / 480 {
             follow(mut f, mut d, t.view_of()[i * 480..(i + 1) * 480])
