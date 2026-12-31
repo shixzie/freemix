@@ -1,0 +1,272 @@
+namespace freemixd_main
+
+// What a start can still take out of a list that does not read, a list that is gone, a checker that the system ended, and a disk
+// that refuses to save. The helpers are those of social_unread_tests.blood, social_lasting_tests.blood and social_store_tests.blood.
+
+/// `a-two` of `sky` at `bluesky`, whom nobody blocks on the page.
+priv const SLS_TWO: str = "blocked-author 626c7565736b79 736b79 612d74776f\n"
+priv const SLS_GONE: str = "The saved list of blocked authors was gone, though pictures that were saved with it were still there."
+priv const SLS_FULL: str = "Messages and blocked authors could not be saved."
+
+/// The list no longer reads. The lines of its authors are whole.
+priv fn sls_broken(good: str) -> str { good.replace("\nconfig ", "\nconfig x") }
+
+/// Fails the first `times` checks of a saved list, as if the system had ended them.
+priv layer SlsCrashes(times: u64): Vetting {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
+        if kind != .Social { return .None }
+        if asked.fetch_add(1, .Relaxed) < times { .Some(.Crashed) } else { .None }
+    }
+    fn counts() -> VetCounts { VetCounts { tried: asked.load(.Relaxed) } }
+}
+
+/// A full disk: files get other names, and nothing is written.
+priv layer SlsFull: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Denied, "full") }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Denied, "full") }
+    ..
+}
+
+priv fn sls_authors(role: freemix.protocol.Role) -> Vec<str> needs { SocialDesk } fails { SocialRefusal } {
+    let out: Vec<str> = []
+    for row in SocialDesk.view(social_caller(role), 0, 50)?.blocked { out.push(row.author.clone()) }
+    out.sort()
+    out
+}
+
+test "social list: a damaged list of the last run gives who is blocked at the same start, once, and the page tells how many" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
+        let good = slt_saved(launch)?
+        // Its last line lost its end. `a-t` would read, and nobody ever blocked them.
+        let bad = "${sls_broken(good)}${SLS_TWO}${SLS_TWO[0..SLS_TWO.len() - 5]}"
+        slt_put("desk.private", bad)?
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            // On the disk already, before anything is saved.
+            let written = std.sys.Fs.read_text(su_path("desk.private"))?
+            assert written.contains(SLS_TWO) && written.contains("\nchanged ") && std.sys.Fs.read_text(su_path("desk.taken-in"))? == bad && !std.sys.Fs.exists(su_path("desk.damaged"))?
+            SocialDesk.open(1_900_000_060_000, 0)
+            assert sls_authors(.Graphics)? == ["a-old", "a-two"].to_vec()
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 60)?
+            assert seen.not_loaded is .None && seen.blocks_taken is .None && seen.approved.is_empty() && seen.blocked.any { row => row.name == "Ana" }
+            assert seen.blocks_salvaged is .Some(found) && found.count == 2 && found.file == "assets/social/desk.taken-in"
+            assert seen.list_changed is .Some(found) && found.file == "assets/social/desk.taken-in"
+            // Who may approve reads how many, and that the messages stayed behind.
+            for role in [freemix.protocol.Role.Graphics, .Operator] {
+                let page = su_page(role, false)?
+                assert page.contains("2 blocked authors were taken out of a saved file that does not read.") && page.contains("The messages in the older file were not taken over.")
+                assert page.contains("<bdi>assets/social/desk.taken-in</bdi>") && page.contains(SLT_TOLD) && !page.contains("Nobody on that list is blocked.") && !page.contains(SU_NOTE)
+            }
+            assert su_page(.Graphics, true)?.contains("2 autores bloqueados se recuperaron de un archivo guardado que no se puede leer.")
+            let said = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert said.contains("Blocked people taken from its whole lines: 2; new on the list in use: 2.") && said.contains("Its messages were not taken.") && !said.contains("without the list of blocked people")
+            // One of them writes again.
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("old", "", ""), pic_message("n1", "", "")] }, 100)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 110)?.waiting == 1
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "unblock", platform: "bluesky", source: "sky", author: "a-old" }, 120)?
+            let stored: Vec<str> = []
+            assert social_store_once(SST_ROOT, mut stored)
+        }
+        // Unblocked stays unblocked, though the damaged file still names them.
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_120_000, 0)
+            assert sls_authors(.Graphics)? == ["a-two"].to_vec()
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 60)?
+            assert seen.blocks_salvaged is .None && seen.not_loaded is .None && seen.list_changed.is_some()
+        }
+        // Whoever repairs the file gives it its name back.
+        slt_put("desk.damaged", good)?
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_180_000, 0)
+            assert sls_authors(.Graphics)? == ["a-old", "a-two"].to_vec() && SocialDesk.view(social_caller(.Graphics), 0, 60)?.blocks_taken is .Some(found) && found.count == 1
+        }
+        assert std.sys.Fs.read_text(su_path("desk.taken-in"))? == bad && std.sys.Fs.read_text(su_path("desk.taken-in-2"))? == good
+    }
+}
+
+test "social list: bytes that are no text cost their own line, and the child reads the same as the daemon" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vetting.Off } {
+        let good = slt_saved(launch)?
+        // In a line that must read, behind which a power cut left zeros. Then only in the sum on the first line.
+        let rows: Vec<(u64, bool)> = [(std.text.find(good, "\nconfig ")? + 8, false), (good.split("\n")[0].len() - 3, true)]
+        for (at, reads) in rows {
+            let bad = std.bytes.of_str(good).view_of().to_vec()
+            bad[at] = 0xff
+            if !reads { for _ in 0..40u64 { bad.push(0) } }
+            for leaf in ["desk.private", "desk.taken-in"] { let _ = try std.sys.Fs.remove(su_path(leaf)) }
+            freemix.persistence.replace_private(su_path("desk.private"), bad.view_of())?
+            assert try_input(.Social, bad.view_of()).taken == reads
+            provide { SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_060_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+                assert sls_authors(.Graphics)? == ["a-old"].to_vec() && seen.not_loaded is .None && seen.list_changed.is_some()
+                assert seen.blocks_salvaged.is_some() == !reads && seen.approved.len() == if reads { 1u64 } else { 0u64 }
+            }
+            assert std.sys.Fs.exists(su_path("desk.taken-in"))? == !reads
+        }
+    }
+}
+
+test "social list: beside an older file that gives nobody the last run's list is taken first, and the title it may have left is told" {
+    let held = HeldFeeds {}
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let hint = "The title may still show a message from before the start."
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vetting.Off, freemix.persistence.ProjectPersistence.Disk } {
+        let core = fd_core(feed_show(4, 9))
+        let field = freemix.titles.FieldId.new(1)
+        let stored: Vec<str> = []
+        provide { SocialDesk.Live(launch) } {
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [social_incoming("m1", "First one", 1), social_incoming("m2", "Two", 2)] }, 0)
+            SocialDesk.act(social_caller(.Operator), social_ask("approve", "m1"), 10)?
+            SocialDesk.act(social_caller(.Operator), social_ask("block", "m2"), 10)?
+            SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 20)?
+            assert tick_social(mut core, mut held, 200) == 0 && core.revision() == 1
+            assert social_store_once(SST_ROOT, mut stored)
+        }
+        slt_put("desk.private", sls_broken(std.sys.Fs.read_text(su_path("desk.private"))?))?
+        slt_put("desk.damaged", "freemix-social 9\n")?
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_060_000, 0)
+            assert tick_social(mut core, mut held, 100) == 0 && core.revision() == 1
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 150)?
+            assert seen.blocks_salvaged is .Some(found) && found.count == 1 && found.title_unknown
+            assert seen.not_loaded is .Some(lost) && lost.file == "assets/social/desk.damaged" && lost.code == "set_aside" && lost.saving
+            assert su_count(su_page(.Graphics, false)?, hint) == 1 && su_count(su_page(.Operator, false)?, hint) == 0
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 300)?
+            assert tick_social(mut core, mut held, 400) == 0 && core.revision() == 2 && core.show().titles[0].runtime.value(field) == .Some(.Text(""))
+            assert su_count(su_page(.Graphics, false)?, hint) == 0
+        }
+        assert std.sys.Fs.read_text(su_path("desk.damaged"))? == "freemix-social 9\n" && std.sys.Fs.exists(su_path("desk.taken-in"))?
+    }
+}
+
+test "social list: a checker that the system ended once does not cost the list, and nobody remembers that it ended" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    for (times, whole) in [(1u64, true), (2u64, false)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            let good = slt_saved(launch)?
+            provide { SlsCrashes(times), SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_060_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+                assert seen.approved.len() == if whole { 1u64 } else { 0u64 }
+                assert seen.not_loaded.is_none() == whole && seen.blocked.len() == if whole { 1u64 } else { 0u64 }
+                // The third is the empty list, which passes.
+                assert Vetting.counts().tried == if whole { 2u64 } else { 3u64 }
+            }
+            assert std.sys.Fs.read_text(su_path(if whole { "desk.private" } else { "desk.damaged" }))? == good
+        }
+    }
+    let book = VetBook { running: 3 }
+    vet_remember(mut book, .Social, "a", .Some(.Crashed))
+    vet_remember(mut book, .Social, "b", .None)
+    vet_remember(mut book, .Picture, "a", .Some(.Crashed))
+    assert vet_recall(book, .Social, "a") is .None && vet_recall(book, .Social, "b") is .Some(.None) && vet_recall(book, .Picture, "a") is .Some(.Some(.Crashed))
+    assert book.running == 0 && book.counts.refused == 2 && !vet_log(.Social, .Crashed).contains("was not read here")
+}
+
+test "social list: a list that is gone while its pictures are there is told until somebody confirms, and the log names who did" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
+        // A project in which the desk never ran.
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.list_changed is .None
+        }
+        provide { SocialDesk.Live(launch) } { assert sst_many(2)?.len() == 2 && sst_files().len() == 2 }
+        std.sys.Fs.remove(su_path("desk.private"))?
+        // The first save takes the pictures away, and the second start still knows.
+        for turn in 0..2u64 {
+            provide { SocialDesk.Live(launch) } {
+                let stored = resume_social(SST_ROOT, launch).get()?
+                SocialDesk.open(1_900_000_060_000 + turn * 60_000, 0)
+                assert SocialDesk.view(social_caller(.Operator), 0, 50)?.list_changed is .Some(found) && found.lines == 0 && found.saved_lines == 0
+                let (page, other, spanish) = (su_page(.Graphics, false)?, su_page(.Operator, false)?, su_page(.Graphics, true)?)
+                assert page.contains(SLS_GONE) && page.contains("The blocked authors are right") && !page.contains(SLT_TOLD)
+                assert other.contains(SLS_GONE) && !other.contains("The blocked authors are right") && spanish.contains("La lista guardada de autores bloqueados había desaparecido")
+                assert social_store_once(SST_ROOT, mut stored) && sst_files().is_empty()
+                if turn == 1 {
+                    for _ in 0..2u64 { SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "confirm_blocked" }, 1_000)? }
+                    let at = std.time.format_rfc3339(std.time.Timestamp { ns: 1_900_000_121_000_000_000 })
+                    assert SocialDesk.log_lines() == ["freemixd: social: ${at}: principal-5 confirmed the list of blocked people, 0 now, and ended the warning about assets/social/desk.private"].to_vec()
+                    assert social_store_once(SST_ROOT, mut stored)
+                }
+            }
+        }
+        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "the list of blocked people was gone from assets/social") == 2
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.list_changed is .None
+        }
+        // A list that lies aside is not gone.
+        slt_put("desk.damaged", "freemix-social 9\n")?
+        std.sys.Fs.remove(su_path("desk.private"))?
+        std.sys.Fs.write_durable(su_path("${std.text.repeat("a", 64)}.png"), [1, 2], .Stable)?
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 0)?
+            assert seen.list_changed is .None && seen.not_loaded.is_some()
+        }
+    }
+}
+
+test "social list: a save that the disk refuses is told on the page and in the log until one works" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off, DataFeeds.Off } {
+        provide { SocialDesk.Live(launch) } {
+            let stored = resume_social(SST_ROOT, launch).get()?
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("n1", "", "")] }, 0)
+            SocialDesk.act(social_caller(.Operator), pic_do("block", "n1"), 10)?
+            assert !su_page(.Graphics, false)?.contains(SLS_FULL)
+            for turn in 0..2u64 {
+                provide { SlsFull } { assert !social_store_once(SST_ROOT, mut stored) }
+                let lines = SocialDesk.log_lines()
+                assert lines.len() == 1 - turn && lines.all { line => line.contains("messages and blocks could not be saved in the project: ") }
+                for role in [freemix.protocol.Role.Graphics, .Operator] { assert su_page(role, false)?.contains(SLS_FULL) }
+                assert su_page(.Graphics, true)?.contains("No se pudieron guardar los mensajes ni los autores bloqueados.")
+                assert std.json.encode(SocialDesk.view(social_caller(.Operator), 0, 50)?).contains("\"save_failed\":true")
+            }
+            // Nobody has touched the desk since.
+            assert social_store_once(SST_ROOT, mut stored) && std.sys.Fs.exists(su_path("desk.private"))?
+            assert !su_page(.Graphics, false)?.contains(SLS_FULL) && !SocialDesk.view(social_caller(.Operator), 0, 60)?.save_failed
+            assert SocialDesk.log_lines() == ["freemixd: social: messages and blocks are saved in the project again"].to_vec()
+            // The last save of a run has no page to tell it.
+            SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "unblock", platform: "bluesky", source: "sky", author: "a-n1" }, 70)?
+            SocialDesk.close()
+            provide { SlsFull } { social_store_lane(SST_ROOT, .Some(stored)) }
+            let said = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert su_count(said, "could not be saved in the project: ") == 1 && said.ends_with("freemixd: social: the last messages and blocks of this run are not in the project\n")
+        }
+    }
+}
+
+test "social list: if the disk refuses the new list, the damaged file stays and the next start takes its blocks" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
+        let bad = sls_broken(slt_saved(launch)?)
+        slt_put("desk.private", bad)?
+        provide { SocialDesk.Live(launch) } {
+            provide { SlsFull } { assert resume_social(SST_ROOT, launch) is .Some(_) }
+            SocialDesk.open(1_900_000_060_000, 0)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 50)?.not_loaded is .Some(lost) && lost.code == "not_saved" && lost.file == "assets/social/desk.damaged" && lost.saving
+            let page = su_page(.Graphics, false)?
+            assert page.contains("FreeMix tries again at its next start. The disk may be full.") && !page.contains("Repair the file") && page.contains("Nobody on that list is blocked.")
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("The disk may be full. The next start tries again")
+        }
+        assert std.sys.Fs.read_text(su_path("desk.damaged"))? == bad && !std.sys.Fs.exists(su_path("desk.private"))?
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_120_000, 0)
+            assert sls_authors(.Graphics)? == ["a-old"].to_vec() && SocialDesk.view(social_caller(.Graphics), 0, 50)?.blocks_salvaged is .Some(found) && found.count == 1
+        }
+    }
+}

@@ -62,7 +62,9 @@ test "social list: when the checker gives no verdict, the page and the API say s
             provide { VtBad(.Social, fault) } { provide { SocialDesk.Live(launch) } {
                 assert su_start(launch)? is .None
                 assert su_faults(en, es, fault.code(), "assets/social/desk.private")? == []
-                assert su_page(.Graphics, false)?.contains("No messages are saved, and authors you block now are forgotten at the next start.")
+                // Nobody has found a fault in the file, so nobody is sent to repair it.
+                assert su_page(.Graphics, false)?.contains("No messages are saved, and authors you block now are forgotten at the next start. Start FreeMix again to load the list. The file may be fine, so leave it as it is.")
+                assert !su_page(.Graphics, false)?.contains("repair the file")
             } }
         }
     }
@@ -105,7 +107,8 @@ test "social list: a damaged file that is repaired where it lies gives its block
         let (en, es, file) = ("The file is damaged and was set aside.", "El archivo está dañado y se apartó.", "assets/social/desk.damaged")
         let good: Vec<u8> = []
         provide { SocialDesk.Live(launch) } { good = su_older(launch)? }
-        freemix.persistence.replace_private(su_path("desk.private"), good[0..good.len() - 9])?
+        // Neither the name nor the block of anybody reads, or the start would take that one out of the file by itself.
+        slt_put("desk.private", slt_text(good[0..good.len() - 9].to_vec()).replace("author ", "auth0r "))?
         provide { SocialDesk.Live(launch) } {
             let stored = su_start(launch)?.get()?
             let wrong = su_faults(en, es, "set_aside", file)?
