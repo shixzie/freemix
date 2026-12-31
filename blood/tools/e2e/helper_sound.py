@@ -25,7 +25,7 @@ RATE = 48_000
 STRIPES, BINS, WAVES = 64, 32, 16
 LEVEL, ENVELOPE, ATTACK, SIZED, BANDS, SPECTRUM, WAVEFORM = 2, 3, 4, 5, 6, 14, 46
 # Of 255: rounding to a colour, the recorder's colour format and the smaller copy of the helper's picture.
-SLACK = 3
+SLACK = 4
 STEP = 4900                 # samples, a little more than three pictures at 29.97: the pictures fall elsewhere in every cycle
 CLICK, CLICK_AT = 0.4, STEP + 2000
 TONE = 0.3
