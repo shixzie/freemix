@@ -1,0 +1,129 @@
+namespace freemix_studio_main
+
+// The row under the show's name. It says the role and the revision, or the
+// worst alert that nobody has seen yet. A lock is never hidden by an alert:
+// it keeps a place of its own at the end of the row, and only the alert's
+// text is cut when there is no room.
+
+priv const ALERT_MARK_W: f64 = 150.0
+priv const ALERT_GAP: f64 = 8.0
+// NSAccessibilityPriorityHigh
+priv const ALERT_SAY_FIRST: i64 = 90
+
+/// What the row shows, without a window.
+@derive(Eq, Show)
+priv struct AlertFace {
+    text: str = ""
+    /// Beside an alert only: what the row without one says of a lock.
+    mark: str = ""
+    /// Everything, for when the text is cut.
+    hint: str = ""
+    alert: bool = false
+    tone: freemix.ui.AlertTone = .Quiet
+}
+
+priv struct AlertRow {
+    line: TextLine
+    mark: TextLine
+    press: Option<Ref> = .None
+    x: f64
+    top: f64
+    w: f64
+    tall: f64
+    right: bool = false
+    face: AlertFace = AlertFace {}
+    said: Vec<freemix.ui.AlertMark> = []
+}
+
+/// `calm` is what the row says without an alert. With `wrong`, that is a
+/// trouble of its own, which stays behind the alert.
+priv fn alert_face(board: freemix.ui.AlertBoard, calm: str, wrong: bool, locked: bool, barred: bool, lang: freemix.ui.GuideLanguage) -> AlertFace {
+    let .Some(said) = board.text() else { return AlertFace { text: calm.clone() } }
+    let alert = said.pick(lang)
+    let text = alert.clone()
+    if wrong { text.push("   ·   ${calm}") }
+    let mark = if locked { freemix.ui.guide_text("Settings locked", "Ajustes bloqueados").pick(lang) }
+        else if barred { freemix.ui.guide_text("View only", "Solo lectura").pick(lang) } else { "" }
+    AlertFace { text, mark, hint: "${alert}\n${calm}", alert: true, tone: board.tone() }
+}
+
+/// With `picks`, a press on an alert opens Statistics & Alerts.
+priv fn build_alert_row(root: Ref, picks: Option<Ref>, x: f64, top: f64, w: f64, tall: f64) -> AlertRow needs { OutputKit, StudioWords } {
+    let line = text_line(root, x, top, w, false, tall)
+    let mark = text_line(root, x + w - ALERT_MARK_W, top, ALERT_MARK_W, false, tall)
+    OutputKit.hide(mark.view, true)
+    let press: Option<Ref> = .None
+    if picks is .Some(to) {
+        // It lies over the text and draws nothing itself.
+        let over = push_button(root, to, "", TAG_PAGE + page_index(.Statistics).to_i64(), spot(x, top - 1.0, w, 20.0, tall))
+        OutputKit.transparent(over, true)
+        OutputKit.hide(over, true)
+        press = .Some(over)
+    }
+    AlertRow { line, mark, press, x, top, w, tall }
+}
+
+priv fn alert_row_place(mut row: AlertRow) needs { OutputKit } {
+    let wide = if row.face.mark.is_empty() { row.w } else { row.w - ALERT_MARK_W - ALERT_GAP }
+    let line_x = if row.right { row.x + row.w - wide } else { row.x }
+    let mark_x = if row.right { row.x } else { row.x + row.w - ALERT_MARK_W }
+    OutputKit.frame(row.line.view, spot(line_x, row.top, wide, 18.0, row.tall))
+    OutputKit.frame(row.mark.view, spot(mark_x, row.top, ALERT_MARK_W, 18.0, row.tall))
+}
+
+/// The end of the row is on the left in a language that is read from there.
+priv fn alert_row_turn(mut row: AlertRow, right: bool) needs { OutputKit } {
+    row.right = right
+    alert_row_place(mut row)
+}
+
+priv fn paint_alert_row(mut row: AlertRow, face: AlertFace) needs { OutputKit, StudioWords } {
+    put(mut row.line, face.text)
+    if row.face == face { return }
+    row.face = face.clone()
+    put(mut row.mark, face.mark)
+    OutputKit.hide(row.mark.view, face.mark.is_empty())
+    alert_row_place(mut row)
+    let color = OutputKit.color_class()
+    OutputKit.ink(row.line.view, match face.tone {
+        .Quiet => OutputKit.plain_color(color), .Warning => OutputKit.orange(color), .Critical => OutputKit.red(color),
+    })
+    OutputKit.tip(row.line.view, words(face.hint))
+    OutputKit.tip(row.mark.view, words(face.hint))
+    if row.press is .Some(over) {
+        OutputKit.hide(over, !face.alert)
+        OutputKit.tip(over, words(face.hint))
+        OutputKit.speak(over, words(face.text))
+        // VoiceOver reads the button then, not the same words twice.
+        OutputKit.spoken(row.line.view, !face.alert)
+    }
+}
+
+/// VoiceOver says each critical alert once, whatever the operator is doing.
+/// Only the Outputs window does this, so that two windows do not say it twice.
+priv fn alert_row_say(mut row: AlertRow, win: Ref, board: freemix.ui.AlertBoard, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    for one in board.unsaid(mut row.said) {
+        let alone = freemix.ui.AlertBoard { active: [one].to_vec() }
+        let .Some(text) = alone.text() else { continue }
+        let info = OutputKit.table(OutputKit.table_class())
+        OutputKit.put_object(info, words(text.pick(lang)), given("AXAnnouncementKey"))
+        OutputKit.put_object(info, OutputKit.whole_number(OutputKit.number_class(), ALERT_SAY_FIRST), given("AXPriorityKey"))
+        OutputKit.announce(win, given("AXAnnouncementRequested"), info)
+    }
+}
+
+/// The offscreen check: a press on an alert opens its page, and the lock keeps its place.
+priv fn check_alert_row(mut b: Board, locked: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
+    let .Some(over) = b.link.press else { return false }
+    if !OutputKit.covered(over) || !OutputKit.covered(b.link.mark.view) { return false }
+    let view = locked.clone()
+    view.alerts = freemix.ui.AlertBoard { active: [freemix.ui.AlertMark { rule: .OutputFailed, severity: .Critical, since_ms: 1 }].to_vec() }
+    paint_board(mut b, view, 8)
+    if OutputKit.covered(over) || OutputKit.covered(b.link.mark.view) { return false }
+    OutputKit.click(over, .None)
+    let _ = take_input(mut b, view, 9)
+    let opened = b.page == .Statistics
+    set_page(mut b, .Controls)
+    paint_board(mut b, locked, 10)
+    opened && OutputKit.covered(over) && OutputKit.covered(b.link.mark.view)
+}

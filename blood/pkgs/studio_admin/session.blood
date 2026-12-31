@@ -125,6 +125,7 @@ pub struct OutputSession {
     refused_changes: u64 = 0
     meters: Option<freemix.protocol.AudioMetersMessage> = .None
     meters_at: u64 = 0
+    alerts: freemix.ui.AlertWatch = freemix.ui.AlertWatch {}
     /// Scenes, titles, mixer, cues and their receipts. See editor_session.
     pub editors: EditorSession
     wall: WallFeed = WallFeed {}
@@ -170,6 +171,8 @@ pub struct OutputView {
     pub link: str = "Connecting"
     pub role: str = ""
     pub show: str = ""
+    /// What is wrong at the station. Empty while the connection is gone.
+    pub alerts: freemix.ui.AlertBoard = freemix.ui.AlertBoard {}
     pub revision: u64 = 0
     pub live_lan: freemix.protocol.LiveLanEntry = freemix.protocol.LiveLanEntry {}
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None
@@ -337,6 +340,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
     }
     OutputView {
         online, link: s.link.clone(), role: s.role.clone(), show: m.show_name.clone(), revision: m.revision,
+        alerts: if online { s.alerts.board() } else { freemix.ui.AlertBoard {} },
         live_lan: m.live_lan.clone(), live_lan_status: m.live_lan_status.clone(),
         outputs: m.outputs.map { row => OutputChoice { id: row.output.value, name: row.name.clone() } },
         audio_buses: m.audio_buses.map { row => OutputChoice { id: row.id.value, name: row.name.clone() } },
@@ -406,6 +410,7 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
     }
     s.sent = .None
     s.meters = .None
+    s.alerts.lost()
     keymap_reset(mut s)
     disconnect_editors(mut s)
     s.bar.lose()
@@ -475,6 +480,7 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         break
     }
     if s.meters.is_some() && now_ms.saturating_sub(s.meters_at) >= METERS_MS { s.meters = .None }
+    s.alerts.tick(now_ms)
     if s.sent is .Some(sent) {
         let limit = if sent.copying { IMPORT_ANSWER_MS } else { ANSWER_MS }
         if now_ms.saturating_sub(sent.at) >= limit {
@@ -616,6 +622,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             .PtzDesk(reply) => camera_news(mut s, reply, now_ms),
             .TitlePreviewPart(part) => { let _ = s.editors.preview.receive(part, now_ms) }
             .AudioMeters(sample) => take_meters(mut s, sample, now_ms),
+            .HealthStatus(status) => if s.server == .Some(status.server.clone()) { s.alerts.hear(status, now_ms) },
             .MultiviewResponse(answer) => pointed(mut s, answer),
             .Still(answer) => still_answer(mut s, answer),
             .MultiviewFrame(part) => take_part(mut s, part, now_ms),
@@ -664,6 +671,7 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
     // have been replaced without any visible difference.
     if !same || m.revision != old.revision || catalogue_differs(old, m) { s.catalogue_revision = m.revision }
     if !same || m.revision != old.revision { s.own_from = m.revision }
+    if !same && old.has_view { s.alerts.forget() }
     s.model = move m
     connect_editors(mut s, old, same)
     s.phase = .Live

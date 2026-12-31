@@ -1,0 +1,37 @@
+namespace freemix.studio_admin
+
+priv fn alerts_report(sequence: u64, failed: bool, server: freemix.protocol.ServerIdentity) -> freemix.protocol.ServerMessage {
+    let alerts: Vec<freemix.protocol.HealthAlert> = []
+    if failed { alerts.push(freemix.protocol.HealthAlert { rule: .OutputFailed, severity: .Critical, since_ms: 1_000, value_milli: .Some(1_000), acknowledged_until_ms: .None }) }
+    .HealthStatus(freemix.protocol.HealthStatusMessage { server: server.clone(), sequence, request_id: .None,
+        health: freemix.protocol.DaemonHealth { uptime_ms: 60_000, cpu_permille: .None, gpu_permille: .None, alerts, notifications: [], silences: [] } })
+}
+
+test "station alerts: every session hears them unasked, keeps them over a lost connection and says when they end" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        let other = identity()
+        other.log_id = "other"
+        inject(alerts_report(9, true, other))?
+        s.step(target()?, 3)
+        assert s.view().online && s.view().alerts == freemix.ui.AlertBoard {}
+        inject(alerts_report(5, true, identity()))?
+        s.step(target()?, 4)
+        assert s.view().alerts.active.len() == 1 && s.view().alerts.active[0].rule == .OutputFailed
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        // Nothing is known while the daemon is silent, and the row says OFFLINE then.
+        s.step(target()?, 20_000)
+        assert !s.view().online && s.view().alerts == freemix.ui.AlertBoard {}
+        s.step(target()?, 21_000)
+        inject(hello(.Operator, 5))?
+        inject(picture(5, freemix.protocol.LiveLanEntry {}))?
+        s.step(target()?, 21_001)
+        // The next report can take ten seconds. The output has not healed meanwhile.
+        assert s.view().online && s.view().alerts.active.len() == 1
+        inject(alerts_report(1, false, identity()))?
+        s.step(target()?, 21_002)
+        assert s.view().alerts.active.is_empty() && s.view().alerts.ended is .Some(over) && over.rule == .OutputFailed
+        s.step(target()?, 21_002 + freemix.ui.ALERT_ENDED_MS)
+        assert s.view().alerts == freemix.ui.AlertBoard {}
+    }
+}

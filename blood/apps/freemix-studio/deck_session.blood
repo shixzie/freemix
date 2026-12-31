@@ -50,6 +50,8 @@ pub struct DeckView {
     pub link: str = "Connecting"
     pub role: str = ""
     pub show: str = ""
+    /// What is wrong at the station. Empty while the connection is gone.
+    pub alerts: freemix.ui.AlertBoard = freemix.ui.AlertBoard {}
     pub revision: u64 = 0
     pub rate: freemix.types.FrameRate = freemix.types.FPS_25
     pub inputs: Vec<freemix.studio_admin.OutputChoice> = []
@@ -117,6 +119,9 @@ pub struct DeckSession {
     asked_reels: Option<DeckAsk> = .None
     replay_at: u64 = 0
     reels_at: u64 = 0
+    alerts: freemix.ui.AlertWatch = freemix.ui.AlertWatch {}
+    /// Whose alerts those are.
+    alerts_of: Option<freemix.protocol.ServerIdentity> = .None
 }
 
 /// `nonce` must be unique per process: the daemon answers a repeated
@@ -134,6 +139,7 @@ pub fn DeckSession.settled(s: DeckSession) -> bool {
 pub fn DeckSession.view(s: DeckSession) -> DeckView {
     let v = s.view.clone()
     v.busy = s.sent is .Some(_)
+    if v.online { v.alerts = s.alerts.board() }
     v
 }
 
@@ -159,6 +165,7 @@ priv fn deck_offline(mut s: DeckSession, reason: str, now_ms: u64, slow: bool = 
     s.sent = .None
     s.asked = .None
     s.asked_reels = .None
+    s.alerts.lost()
     s.phase = .Idle
     s.pending_sheet = .None
     s.denied = slow
@@ -226,6 +233,7 @@ pub fn DeckSession.step(mut s: DeckSession, target: DeckTarget, now_ms: u64) nee
     if now_ms >= s.heard_at + DECK_SILENCE_MS || (s.phase == .Greeting && now_ms >= s.began_at + DECK_ANSWER_MS) {
         return deck_offline(mut s, "the daemon stopped responding", now_ms)
     }
+    s.alerts.tick(now_ms)
     if s.phase != .Live { return }
     if s.ptz.enabled {
         if s.resync { return deck_offline(mut s, "Camera session out of sync", now_ms) }
@@ -397,6 +405,11 @@ priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.
                     })) catch { _ => return }
                 if !deck_send(mut s, answer) { deck_offline(mut s, "the control connection was lost", now_ms) }
             }
+            .HealthStatus(status) => if s.server == .Some(status.server.clone()) {
+                if s.alerts_of != s.server { s.alerts.forget() }
+                s.alerts_of = s.server.clone()
+                s.alerts.hear(status, now_ms)
+            },
             .ReplayStatus(status) => deck_take_status(mut s, move status, now_ms),
             .ReelStatus(status) => {
                 if s.phase != .Live || s.server != .Some(status.server.clone()) { return }

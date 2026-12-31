@@ -195,6 +195,9 @@ pub extern service OutputKit {
     priv fn target(obj: Ref, target: Ref);
     @objc("setAction:")
     priv fn action(obj: Ref, action: Ref);
+    /// Still answers a press, but draws nothing.
+    @objc("setTransparent:")
+    priv fn transparent(button: Ref, flag: bool);
     @objc("setTag:")
     priv fn set_tag(obj: Ref, value: i64);
     @objc("tag")
@@ -247,6 +250,18 @@ pub extern service OutputKit {
     priv fn main_menu(app: Ref, menu: Ref);
     @objc("dictionary")
     priv fn dictionary(cls: Ref) -> Ref;
+    // What VoiceOver says at once, without the operator going there.
+    @objc_class("NSMutableDictionary")
+    priv fn table_class() -> Ref;
+    @objc("dictionary")
+    priv fn table(cls: Ref) -> Ref;
+    @objc("setObject:forKey:")
+    priv fn put_object(table: Ref, value: Ref, key: Ref);
+    @objc_class("NSNumber")
+    priv fn number_class() -> Ref;
+    @objc("numberWithInteger:")
+    priv fn whole_number(cls: Ref, value: i64) -> Ref;
+    priv fn announce(element: Ref, name: Ref, info: Ref) = "NSAccessibilityPostNotificationWithUserInfo";
     @objc("bitmapImageRepForCachingDisplayInRect:")
     priv fn bitmap(view: Ref, move rect: Box) -> Option<Ref>;
     @objc("cacheDisplayInRect:toBitmapImageRep:")

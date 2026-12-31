@@ -1,0 +1,111 @@
+namespace freemix.ui
+
+priv fn alt_alert(rule: freemix.protocol.HealthAlertRule, severity: freemix.protocol.HealthSeverity, since_ms: u64 = 1_000, seen: bool = false) -> freemix.protocol.HealthAlert {
+    freemix.protocol.HealthAlert { rule, severity, since_ms, value_milli: .None, acknowledged_until_ms: if seen { .Some(90_000) } else { .None } }
+}
+
+/// The daemon lists alerts in the order of their rules.
+priv fn alt_status(sequence: u64, alerts: Vec<freemix.protocol.HealthAlert>, silenced: Vec<freemix.protocol.HealthAlertRule> = []) -> freemix.protocol.HealthStatusMessage {
+    freemix.protocol.HealthStatusMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "7", state_epoch: 1, log_id: "log" }, sequence, request_id: .None,
+        health: freemix.protocol.DaemonHealth { uptime_ms: 60_000, cpu_permille: .None, gpu_permille: .None, alerts: alerts.clone(), notifications: [],
+            silences: silenced.map { rule => freemix.protocol.HealthSilence { rule, until_ms: 90_000 } } },
+    }
+}
+
+priv fn alt_en(w: AlertWatch) -> str {
+    match w.board().text() { .Some(text) => text.en.clone(), .None => "" }
+}
+
+priv fn alt_es(w: AlertWatch) -> str {
+    match w.board().text() { .Some(text) => text.es.clone(), .None => "" }
+}
+
+test "alert line: the worst alert comes first and the others are counted" {
+    let w = AlertWatch {}
+    assert w.board().text().is_none() && w.board().tone() == .Quiet
+    w.hear(alt_status(1, [alt_alert(.CpuSaturated, .Warning)]), 10)
+    std.test.assert_eq("the row", alt_en(w), "Warning: Processor busy")
+    assert w.board().tone() == .Warning
+    w.hear(alt_status(2, [alt_alert(.CpuSaturated, .Warning), alt_alert(.OutputFailed, .Critical), alt_alert(.InputLost, .Warning)]), 20)
+    std.test.assert_eq("the row", alt_en(w), "Critical: Output failed   ·   2 more")
+    std.test.assert_eq("the row", alt_es(w), "Crítica: Falló una salida   ·   y 2 más")
+    assert w.board().tone() == .Critical
+    // Of two that are equally bad, the order never depends on which came first.
+    w.hear(alt_status(3, [alt_alert(.DiskLow, .Critical, 50_000), alt_alert(.OutputFailed, .Critical, 1)]), 30)
+    std.test.assert_eq("the row", alt_en(w), "Critical: Disk space low   ·   1 more")
+}
+
+test "alert line: what somebody has seen or silenced, or what only informs, does not count" {
+    let w = AlertWatch {}
+    w.hear(alt_status(1, [alt_alert(.CpuSaturated, .Info), alt_alert(.OutputFailed, .Critical, 1_000, true), alt_alert(.InputLost, .Warning)], [freemix.protocol.HealthAlertRule.InputLost]), 10)
+    assert w.board() == AlertBoard {} && w.board().text().is_none()
+    // The daemon takes the mark back when its time is over.
+    w.hear(alt_status(2, [alt_alert(.OutputFailed, .Critical)]), 20)
+    std.test.assert_eq("the row", alt_en(w), "Critical: Output failed")
+    // Seen while it fires is not ended.
+    w.hear(alt_status(3, [alt_alert(.OutputFailed, .Critical, 1_000, true)]), 30)
+    assert w.board() == AlertBoard {}
+}
+
+test "alert line: the end of an alert stands for five seconds and never covers one that goes on" {
+    let w = AlertWatch {}
+    w.hear(alt_status(1, [alt_alert(.OutputFailed, .Critical)]), 100)
+    w.hear(alt_status(2, []), 200)
+    std.test.assert_eq("the row", alt_en(w), "Ended: Output failed")
+    std.test.assert_eq("the row", alt_es(w), "Terminó: Falló una salida")
+    assert w.board().tone() == .Quiet
+    w.tick(200 + ALERT_ENDED_MS - 1)
+    assert w.board().ended.is_some()
+    w.tick(200 + ALERT_ENDED_MS)
+    assert w.board() == AlertBoard {}
+    // Under a warning that has stood all evening, a short critical one is still told.
+    let busy = alt_alert(.CpuSaturated, .Warning)
+    w.hear(alt_status(3, [busy, alt_alert(.OutputFailed, .Critical)]), 10_000)
+    w.hear(alt_status(4, [busy]), 10_500)
+    std.test.assert_eq("the row", alt_en(w), "Ended: Output failed   ·   1 more")
+    assert w.board().tone() == .Warning
+    // It fires again: that is no end.
+    w.hear(alt_status(5, [busy, alt_alert(.OutputFailed, .Critical, 11_000)]), 11_000)
+    std.test.assert_eq("the row", alt_en(w), "Critical: Output failed   ·   1 more")
+    // One of two critical ones ended. The other is what matters.
+    w.hear(alt_status(6, [alt_alert(.DiskLow, .Critical), alt_alert(.OutputFailed, .Critical, 11_000)]), 12_000)
+    w.hear(alt_status(7, [alt_alert(.OutputFailed, .Critical, 11_000)]), 13_000)
+    std.test.assert_eq("the row", alt_en(w), "Critical: Output failed")
+    // Two end at once: the worse one is named.
+    w.hear(alt_status(8, [busy, alt_alert(.OutputFailed, .Critical, 11_000)]), 14_000)
+    w.hear(alt_status(9, []), 15_000)
+    std.test.assert_eq("the row", alt_en(w), "Ended: Output failed")
+    // It is back, and somebody has seen it already. It is not over.
+    w.hear(alt_status(10, [alt_alert(.OutputFailed, .Critical, 15_050, true)]), 15_100)
+    assert w.board() == AlertBoard {}
+}
+
+test "alert line: an older report changes nothing, and a restarted daemon is heard at once" {
+    let w = AlertWatch {}
+    w.hear(alt_status(7, [alt_alert(.OutputFailed, .Critical)]), 10)
+    w.hear(alt_status(6, []), 20)
+    std.test.assert_eq("the row", alt_en(w), "Critical: Output failed")
+    // The same show again: what was wrong stays until its first report.
+    w.lost()
+    std.test.assert_eq("the row", alt_en(w), "Critical: Output failed")
+    w.hear(alt_status(1, []), 30)
+    std.test.assert_eq("the row", alt_en(w), "Ended: Output failed")
+    w.hear(alt_status(2, [alt_alert(.DiskLow, .Critical)]), 40)
+    w.forget()
+    assert w.board() == AlertBoard {}
+}
+
+test "alert line: each firing of a critical alert is said once" {
+    let said: Vec<AlertMark> = []
+    let w = AlertWatch {}
+    w.hear(alt_status(1, [alt_alert(.CpuSaturated, .Warning), alt_alert(.DiskLow, .Critical), alt_alert(.OutputFailed, .Critical)].to_vec()), 10)
+    let first = w.board().unsaid(mut said)
+    assert first.len() == 2 && first[0].rule == .DiskLow && first[1].rule == .OutputFailed
+    assert w.board().unsaid(mut said).is_empty()
+    // The connection breaks and comes back while the same alerts fire.
+    assert (AlertBoard {}).unsaid(mut said).is_empty() && w.board().unsaid(mut said).is_empty()
+    w.hear(alt_status(2, [alt_alert(.DiskLow, .Critical), alt_alert(.OutputFailed, .Critical, 9_000)].to_vec()), 20)
+    let again = w.board().unsaid(mut said)
+    assert again.len() == 1 && again[0].rule == .OutputFailed && again[0].since_ms == 9_000
+}

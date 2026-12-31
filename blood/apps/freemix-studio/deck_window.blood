@@ -68,7 +68,7 @@ priv struct DeckBoard {
     priv win: Ref
     priv picks: Ref
     priv header: TextLine
-    priv link: TextLine
+    priv link: AlertRow
     priv storage: TextLine
     priv marks: TextLine
     priv capture: Vec<Ref>
@@ -172,7 +172,7 @@ priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { Outpu
     OutputKit.fill(backdrop.view, true)
     OutputKit.spoken(backdrop.view, false)
     let header = deck_line(root, 20.0, 14.0, 960.0, "", true)
-    let link = deck_line(root, 20.0, 34.0, 960.0)
+    let link = build_alert_row(root, .None, 20.0, 34.0, 960.0, DECK_H)
     let storage = deck_line(root, 20.0, 54.0, 960.0)
     let _ = deck_line(root, 20.0, 86.0, 300.0, "Capture", true)
     let marks = deck_line(root, 20.0, 106.0, 470.0)
@@ -478,7 +478,7 @@ priv fn paint_deck_exports(mut b: DeckBoard, view: DeckView, ready: bool, run: b
 
 priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit, StudioWords } {
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
-    put(mut b.link, deck_reason(view))
+    paint_alert_row(mut b.link, alert_face(view.alerts, deck_reason(view), false, view.edit_refusal.is_some(), view.replay_refusal.is_some(), .En))
     if view.status is .Some(status) { paint_menus(mut b, view, status) }
     let ready = view.online && view.status is .Some(_)
     let run = ready && view.replay_refusal is .None

@@ -55,7 +55,7 @@ priv struct Board {
     priv sheet: PlaylistPage
     priv roster: InputPage
     priv header: TextLine
-    priv link: TextLine
+    priv link: AlertRow
     priv lan: TextLine
     priv address: TextLine
     priv enable: Ref
@@ -209,7 +209,7 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
     let pages = pop_up(parent, "Outputs page", spot(458.0, 8.0, 205.0, 26.0))
     for title in page_titles() { OutputKit.add_choice(pages, words(title)) }
     OutputKit.tip(pages, words("Show another control page. / Ver otro panel de control."))
-    let link = text_line(parent, 20.0, 38.0, 640.0)
+    let link = build_alert_row(parent, .Some(picks), 20.0, 38.0, 640.0, OUT_H)
     heading(root, mut faces, 72.0, "LiveLAN")
     let lan = text_line(root, 140.0, 72.0, 520.0)
     caption(root, mut faces, 98.0, "Address")
@@ -432,6 +432,10 @@ priv fn first_reason(view: freemix.studio_admin.OutputView) -> str {
     "Role ${view.role}, revision ${view.revision}"
 }
 
+priv fn board_row(mut b: Board, view: freemix.studio_admin.OutputView, calm: str, wrong: bool = false) needs { OutputKit, StudioWords } {
+    paint_alert_row(mut b.link, alert_face(view.alerts, calm, wrong, view.edit_refusal.is_some(), view.run_refusal.is_some(), b.lang))
+}
+
 priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u64,
     inventory: Option<freemix.protocol.DisplayInventory> = .None, problem: str = "") needs { OutputKit, StudioWords } {
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
@@ -441,22 +445,22 @@ priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u6
             let edit = if view.edit_refusal.is_none() { "Settings unlocked" } else { "Settings locked" }
             "Role ${view.role}   ·   ${live}   ·   ${edit}   ·   Revision ${view.revision}"
         }
-        put(mut b.link, status)
+        board_row(mut b, view, status)
         if b.page == .Mixes { paint_mixes(mut b.mixes, view, now) }
         else if b.page == .Playlist { paint_playlist(mut b.sheet, view, now) }
         else if b.page == .Inputs { paint_inputs(mut b.roster, view, now) }
         else { paint_stingers(mut b.stingers, view, now) }
     } else if native_page(b.page) {
         // `native_pass` paints the page itself.
-        put(mut b.link, native_status(view, problem))
+        board_row(mut b, view, native_status(view, problem), !problem.is_empty())
     } else if b.page == .Routing {
         let text = if !view.online { first_reason(view) } else if view.edit_refusal is .Some(reason) {
             "Role ${view.role}. Read-only: ${reason}"
         } else { "Role ${view.role}, revision ${view.revision}" }
-        put(mut b.link, text)
+        board_row(mut b, view, text)
         paint_routes(mut b.panel, view, inventory, problem, now)
     } else {
-        put(mut b.link, first_reason(view))
+        board_row(mut b, view, first_reason(view))
         paint_controls(mut b, view, now)
     }
     OutputKit.enable(b.undo, view.online && !view.busy && view.undo_refusal is .None)
@@ -708,6 +712,7 @@ priv fn check_board() -> bool needs { OutputKit, StudioWords } fails { OutputsEr
     locked.edit_refusal = .Some("read-only")
     locked.run_refusal = .Some("read-only")
     paint_board(mut b, locked, 7)
+    if !check_alert_row(mut b, locked) { return false }
     !OutputKit.enabled(b.enable) && !OutputKit.enabled(b.pin) && !OutputKit.enabled(b.recorders[0].button) && check_still_controls(mut b)
 }
 
@@ -1008,6 +1013,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         let view = frame.view
         sync_bar(mut b.mixes.hand, view)
         paint_board(mut b, view, now, frame.inventory, if native_page(b.page) { frame.native.problem } else { frame.problem })
+        if !offscreen && !draining { alert_row_say(mut b.link, b.win, view.alerts, b.lang) }
         native_pass(mut panes, mut native, b.page, view, b.roster.loaded, now)
         media_pass(mut panes.media, mut native, b.page, view, b.win, sight, now, wires)
         station_notice_turn(mut native.station, panes.media.station.lang, now / 1_000_000, b.closing.until)
