@@ -355,6 +355,8 @@ isf_reference.sh	freemix-fx-host,freemix-fx-probe	chromium,peer:isf-js	900	VJ-00
 visual_plugins.sh	freemixd,freemix-cli,freemix-fx-host	-	150	VJ-001,VJ-002,VJ-004,VJ-006	performance	check	quiet
 modulation_targets.sh helper	freemixd,freemix-cli,freemix-fx-host	-	900	VJ-004	performance	check	quiet
 visual_slow.sh	freemixd,freemix-cli,freemix-fx-host	-	900	VJ-001,VJ-002	performance	check	quiet
+helper_sound.sh	freemixd,freemix-cli,freemix-fx-host	-	900	VJ-006	performance	check	quiet
+helper_sound.sh load	freemixd,freemix-cli,freemix-fx-host	-	900	VJ-006	performance	check	quiet
 vj_probe.sh	freemix-vj-probe	-	45	VJ-003,VJ-004,VJ-005,VJ-006,VJ-007,VJ-008	performance	check	-
 vj_clips.sh	freemix-vj-probe	-	90	VJ-005	performance	check	-
 vj_prepare.sh	freemix-vj-probe	-	120	VJ-005	performance	check	-
