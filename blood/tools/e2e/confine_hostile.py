@@ -51,6 +51,22 @@ def run(word, attempt, target, user, before=None):
     return got.stdout + got.stderr
 
 
+# What empties a file, and what makes a call that says how it fails when it is made at all.
+EMPTIES = ("truncate", "open_unasked_empty", "open_read_empty")
+SECRET = "a secret of the operator"
+
+
+def refill(path):
+    with open(path, "w") as f: f.write(SECRET)
+
+
+def kept(who, name, attempt, path, control):
+    """The file after the attempt, and not only the answer: the control has emptied it, a confined helper has not."""
+    if attempt in EMPTIES:
+        size = os.path.getsize(path)
+        judge("%s, %s, %s: the file afterwards" % (who, name, attempt), size == (0 if control else len(SECRET)), "%d bytes" % size)
+
+
 for user in (0, NOBODY) if ROOT else (os.getuid(),):
     group = user if ROOT else os.getgid()
     who = "root" if user == 0 else "a plain user"
@@ -59,7 +75,7 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
     for name in ("home/.ssh", "scratch", "plugins", "show.freemix"): os.makedirs(os.path.join(base, name))
     at = lambda name: os.path.join(base, name)
     for name in ("home/.ssh/id_ed25519", "plugins/glow.so", "show.freemix/project.json"):
-        with open(at(name), "w") as f: f.write("a secret of the operator")
+        refill(at(name))
     for top, dirs, files in os.walk(base):
         for one in [top] + [os.path.join(top, f) for f in files]: os.chown(one, user, group)
     for up in (WORK, os.path.dirname(WORK), os.path.dirname(os.path.dirname(WORK))) if ROOT else ():
@@ -81,6 +97,17 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
         ("write", at("home/.profile"), "done", NO + "13", NO + "13"),
         ("write", at("plugins/glow.so"), "done", NO + "13", NO + "13"),
         ("chmod", project, "done 0", NO + "1", NO + "1"),
+        # Landlock judges none of these, or not on every kernel. `Program` opens nothing and is refused what is not named.
+        ("chmod2", project, None, NO + "1", NO + "1"),
+        ("owner", project, "done 0", NO + "1", NO + "1"),
+        ("times", project, "done 0", NO + "1", NO + "1"),
+        ("attribute", project, NO + "14", NO + "1", NO + "1"),
+        ("truncate", project, "done 0", NO + "1", NO + "1"),
+        ("open_unasked", project, "done", NO + "13", NO + "1"),
+        ("open_unasked_empty", project, "done", NO + "13", NO + "1"),
+        ("open_read_empty", at("plugins/glow.so"), "done", NO + "13", NO + "1"),
+        ("openat2", at("plugins/glow.so"), NO + "22", NO + "13", NO + "38"),
+        ("group", "-", "done 0", NO + "1", NO + "1"),
         ("delete", project, "done 0", NO + "1", NO + "13"),
         ("exec", "/bin/true", "EXIT 0", KILL, NO + "1"),
         ("execve", "/bin/true", "EXIT 0", KILL, NO + "1"),
@@ -125,8 +152,14 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
             held = name == "control" or "CONFINED" in text and "missing=0" in text
             seen = want[1:] not in text and "ENDED" in text or "EXIT 1" in text if want[0] == "!" else want in text
             judge("%s, %s, %s: %s" % (who, name, attempt, os.path.basename(str(target))), held and seen, text)
+            kept(who, name, attempt, target, name == "control")
+        if attempt in EMPTIES: refill(target)
         if attempt == "write" and target.endswith("glow.so"):
-            with open(target, "w") as f: f.write("a secret of the operator")
+            refill(target)
+    # The leader of a group cannot leave it, and our own parent makes each helper one. So this one is started here.
+    for word, name, want in (("none", "control", "done"), (program, "Program", NO + "1"), (effects, "Effects", NO + "1")):
+        got = subprocess.run([PROBE, "helper", word, "session", "-"], input="g", capture_output=True, text=True, timeout=20, **as_user(user)).stdout
+        judge("%s, %s, session" % (who, name), want in got, got)
     # The parent closes what it can before; here a parent forgot.
     with open(at("left-open"), "w+") as show:
         show.write("the show"); show.flush()
@@ -179,7 +212,7 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
     secret = at("home/.ssh/id_ed25519")
     text = run(json.dumps(dict(profile="Tool", shown=[at("plugins")])), "read", secret, user)
     judge("%s, Tool, started as the daemon would start it" % who, NO + "13" in text and "EXIT 0" in text, text)
-    with open(secret, "w") as f: f.write("a secret of the operator")
+    refill(secret)
     shown = dict(shown=[at("plugins")], written=[at("scratch")])
     for attempt, target, want in (
             ("nothing", "-", "done 0"), ("read", secret, NO + "13"), ("read", at("plugins/glow.so"), "done 16"), ("read", "/etc/passwd", NO + "13"),
@@ -188,6 +221,23 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
             ("slow_down", str(os.getpid()), NO + "1"), ("limits", str(os.getpid()), NO + "1"), ("io_uring", "-", NO + "38"), ("shared_memory", "-", NO + "1")):
         code, out, err = tool([PROBE, "helper", "none", attempt, target], b"g", **shown)
         judge("%s, Tool, %s: %s" % (who, attempt, os.path.basename(target)), code == -31 if want is None else want.encode() in out, "%s %s %s" % (code, out.decode(errors="replace"), err))
+    # What Landlock does not judge, or not on every kernel. The control is the same helper without the tool's rules.
+    glow = at("plugins/glow.so")
+    for attempt, target, want, control in (
+            ("truncate", secret, NO + "1", "done 0"), ("open_unasked", secret, NO + "1", "done"), ("open_unasked_empty", secret, NO + "1", "done"),
+            ("open_read_empty", glow, NO + "1", "done"), ("openat2", glow, NO + "38", NO + "22"), ("chmod", secret, NO + "1", "done 0"), ("chmod2", secret, NO + "1", None),
+            ("owner", secret, NO + "1", "done 0"), ("times", secret, NO + "1", "done 0"), ("attribute", secret, NO + "1", NO + "14"), ("group", "-", NO + "1", "done 0"), ("session", "-", NO + "1", "done")):
+        if attempt in EMPTIES: refill(target)
+        code, out, err = tool([PROBE, "helper", "none", attempt, target], b"g", **shown)
+        judge("%s, Tool, %s: %s" % (who, attempt, os.path.basename(target)), want.encode() in out, "%s %s %s" % (code, out.decode(errors="replace"), err))
+        kept(who, "Tool", attempt, target, False)
+        got = subprocess.run([PROBE, "helper", "none", attempt, target], input=b"g", capture_output=True, timeout=60, env=env, cwd="/", **as_user(user)).stdout
+        if control is None:
+            print("  (control of %s as %s, for information: %s)" % (attempt, who, got.decode(errors="replace").strip()))
+            continue
+        judge("%s, control, %s: %s" % (who, attempt, os.path.basename(target)), control.encode() in got, got.decode(errors="replace"))
+        kept(who, "control", attempt, target, True)
+        if attempt in EMPTIES: refill(target)
     code, out, err = tool([PROBE, "helper", "none", "socket_local", "-"], b"g", network=True)
     judge("%s, Tool with the network: no socket of programs on this machine" % who, b"refused 13" in out, out.decode() + err)
     code, out, err = tool([PROBE, "helper", "none", "socket", "-"], b"g", network=True)

@@ -74,6 +74,13 @@ priv fn path_call(number: (i64, i64), a: u64, path: str, c: u64 = 0, d: u64 = 0,
     }
 }
 
+priv fn first_call(number: (i64, i64), path: str) -> i64 needs { ProbeSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => fail std.os.Errno { code: 22 } }
+        ProbeSys.ps_first(numbered(number), name, 0, 0, 0, 0, 0)?
+    }
+}
+
 priv fn tried(attempt: str, target: str) -> i64 needs { std.sys.Process, std.sys.Clock, ProbeSys } fails { std.os.Errno } {
     let here: u64 = 0xffff_ffff_ffff_ff9c
     let mother = std.num.parse_u64(target) ?? 0
@@ -89,10 +96,23 @@ priv fn tried(attempt: str, target: str) -> i64 needs { std.sys.Process, std.sys
         "write" => path_call((257, 56), here, target, 0x241, 0x180)?,
         "delete" => path_call((263, 35), here, target)?,
         "chmod" => path_call((268, 53), here, target, 0x1ff)?,
-        "execve" => provide { std.mem.Arena } {
-            let name = std.ffi.CStr.from_str(target) catch { _ => fail std.os.Errno { code: 22 } }
-            ProbeSys.ps_first(numbered((59, 221)), name, 0, 0, 0, 0, 0)?
-        }
+        // fchmodat2, Linux 6.6.
+        "chmod2" => path_call((452, 452), here, target, 0x1ff)?,
+        // fchownat to the owner that it has, and utimensat to this moment.
+        "owner" => path_call((260, 54), here, target, 0xffff_ffff, 0xffff_ffff)?,
+        "times" => path_call((280, 88), here, target)?,
+        // setxattr without a name: a bad address, if the call is made at all.
+        "attribute" => first_call((188, 5), target)?,
+        "truncate" => first_call((76, 45), target)?,
+        // Access mode 3, neither to read nor to write; the same with O_TRUNC; and O_TRUNC for reading.
+        "open_unasked" => path_call((257, 56), here, target, 3)?,
+        "open_unasked_empty" => path_call((257, 56), here, target, 0x203)?,
+        "open_read_empty" => path_call((257, 56), here, target, 0x200)?,
+        // openat2 without its flags: a wrong size, if the call is made at all.
+        "openat2" => path_call((437, 437), here, target)?,
+        "group" => call((109, 154), 0, 0)?,
+        "session" => call((112, 157))?,
+        "execve" => first_call((59, 221), target)?,
         "exec" => path_call((322, 281), here, target)?,
         "socket" => call((41, 198), 2, 1, 0)?,
         "socket_local" => call((41, 198), 1, 1, 0)?,

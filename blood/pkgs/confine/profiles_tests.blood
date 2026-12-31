@@ -1,0 +1,58 @@
+namespace freemix.confine
+
+/// The filter of each profile that a helper can have, and which answer of a row is its own.
+priv fn profile_filters(arm: bool) -> Vec<(str, u64, std.bytes.Bytes)> {
+    let out: Vec<(str, u64, std.bytes.Bytes)> = []
+    for (name, answer, want) in [("Program", 0u64, Confinement { profile: .Program }), ("Effects", 1, Confinement { profile: .Effects }), ("Tool", 2, Confinement { profile: .Tool }),
+        ("Tool with the network", 2, Confinement { profile: .Tool, network: true }), ("Converter", 3, Confinement { profile: .Converter })] { out.push((name, answer, confine_filter(want, arm, 77))) }
+    out
+}
+
+test "hostile: every profile answers each call that changes a file or a group past Landlock" {
+    let no = NOT_PERMITTED
+    // Names, and the answers of `Program`, `Effects`, `Tool` and `Converter`.
+    let rows: Vec<(str, [u32; 4])> = [
+        ("truncate", [no, no, no, no]),
+        ("openat2", [NO_ACCESS, NO_SUCH_CALL, NO_SUCH_CALL, NO_SUCH_CALL]),
+        ("chown lchown fchownat setxattr lsetxattr removexattr lremovexattr", [no, no, no, no]),
+        // Only LibreOffice is told that it was done.
+        ("fchown fsetxattr fremovexattr", [no, no, no, CALL_ERRNO]),
+        ("chmod fchmod fchmodat fchmodat2 utime utimes futimesat utimensat", [no, no, no, CALL_ERRNO]),
+        ("setsid setpgid", [no, no, no, no]),
+    ]
+    for arm in [false, true] {
+        for (profile, answer, filter) in profile_filters(arm) {
+            for (names, answers) in rows {
+                for name in std.text.split(names, " ") {
+                    let call = known_call(name)?
+                    let number = if arm { call.1 } else { call.0 }
+                    assert call.0 >= 0
+                    if number < 0 { continue }
+                    let got = verdict(filter, if arm { ARM } else { X86 }, number.to_u32(), [0, 0, 0, 0, 0, 0])
+                    if got != answers[answer] { std.test.assert_eq("${name}, ${profile}, AArch64: ${arm}", got, answers[answer]) }
+                }
+            }
+        }
+    }
+}
+
+test "hostile: no profile opens a file without saying what for, or empties one that it only reads" {
+    let rows: Vec<(u32, bool)> = [
+        // Reading, also one that is closed at an exec; writing; both; making, emptying what may be written, and adding to it.
+        (0, true), (0x8_0000, true), (1, true), (2, true), (0x241, true), (0x242, true), (0x441, true),
+        // Neither reading nor writing; the same that empties, makes, and is closed at an exec. Then reading that empties.
+        (3, false), (0x203, false), (0x243, false), (0x8_0003, false), (0x200, false), (0x8_0200, false),
+    ]
+    for arm in [false, true] {
+        for (profile, answer, filter) in profile_filters(arm) {
+            for (flags, good) in rows {
+                let want = if answer == 0 { NO_ACCESS } else if good { CALL_ALLOW } else { NOT_PERMITTED }
+                let got = verdict(filter, if arm { ARM } else { X86 }, if arm { 56 } else { 257 }, [0, 0, flags, 0, 0, 0])
+                if got != want { std.test.assert_eq("openat with ${flags}, ${profile}, AArch64: ${arm}", got, want) }
+                if arm { continue }
+                let old = verdict(filter, X86, 2, [0, flags, 0, 0, 0, 0])
+                if old != want { std.test.assert_eq("open with ${flags}, ${profile}", old, want) }
+            }
+        }
+    }
+}

@@ -20,6 +20,13 @@ test "confine probe: an attempt does what its name says on this processor" {
         let opened = tried("write", fresh)?
         assert std.sys.Fs.exists(fresh)? && tried("descriptor", "${opened}")? == 0
         assert tried("chmod", file)? == 0 && std.sys.Fs.stat(file)?.mode.to_u64() & 0x1ff == 0x1ff
+        assert tried("owner", file)? == 0 && tried("times", file)? == 0 && code_of("attribute", file) == 14 && code_of("openat2", file) == 22
+        for attempt in ["open_read_empty", "open_unasked_empty", "truncate"] {
+            std.sys.Fs.write_atomic(file, b"a secret of the operator")?
+            assert code_of("open_unasked", file) == 0 && std.sys.Fs.stat(file)?.len == 24
+            assert code_of(attempt, file) == 0
+            if std.sys.Fs.stat(file)?.len != 0 { std.test.assert_eq(attempt, "it left the file as it was", "an empty file") }
+        }
         assert tried("delete", file)? == 0 && !std.sys.Fs.exists(file)?
         let own = "${std.sys.Process.pid()}"
         assert tried("signal", own)? == 0 && tried("limits", own)? == 0 && tried("read_memory", own)? == 0

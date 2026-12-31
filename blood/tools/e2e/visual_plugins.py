@@ -2,6 +2,7 @@
 import array
 import copy
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -11,6 +12,8 @@ from data_daemon import BIN, Daemon, Run, need, read, recorder
 from modulation_daemon import H, RATE, ROOT, SCENE, W, fixture, layers, levels
 
 FPS = 30000
+# FM_EFFECTS_GPU=1: drawn by the driver of the graphics card, behind the same rules. Everywhere else it is Mesa's software.
+SOFTWARE = os.environ.get("FM_EFFECTS_GPU") != "1"
 SLOTS = ("mirror", "generator", "mix", "level")
 SHADER = """/*{
   "ISFVSN":"2",
@@ -55,7 +58,7 @@ def setup():
             read("cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-DFM_SHOW_CLOCK",
                  f"-DFM_ROLE={i}", *flags, "-o", where / leaf, "tools/e2e/ffgl_fixture.c", "-l:libGL.so.1")
         slots.append(dict(scene=SCENE, layer=i + 1, input=52, key=name, folder=str(where), leaf=leaf,
-                          software=True, inputs=(1, 0, 2, 1)[i]))
+                          software=SOFTWARE, inputs=(1, 0, 2, 1)[i]))
     slots[2]["other"] = 53
     slots[3]["audio"] = "Program"
     grants = ROOT / "visuals.json"
