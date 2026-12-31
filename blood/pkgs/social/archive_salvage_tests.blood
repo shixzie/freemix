@@ -9,13 +9,21 @@ priv fn as_text() -> str fails { DeskError, DeskConfigError } {
 
 priv const AS_ROW: str = "blocked-author 66616b65 6368616e6e656c"
 
+priv fn as_salvage(text: str, base: ModerationDesk) -> SocialArchive {
+    let .Some(part) = SocialArchive.salvage(text, base.clone()) else {
+        assert false
+        return SocialArchive { desk: base.clone() }
+    }
+    part
+}
+
 test "social desk: from a document that does not read everybody on a whole line is taken, and nothing else" {
     let base = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
     let text = as_text()?
     let count = text.split("\n").len() - 2
     let bad = text.replace("\nconfig ", "\nconfig x")
     assert bad != text && (try SocialArchive.from_document(bad, base)).is_err()
-    let part = SocialArchive.salvage(bad, base)?
+    let part = as_salvage(bad, base)
     assert du_blocked(part) == ["bob", "eve"].to_vec() && du_names(part.desk) == ["Author bob", "Author eve"].to_vec() && part.restored.is_empty()
     assert part.desk.message_count() == 0 && part.title is .None && part.pictures.is_empty()
     assert part.changed == .Some(ArchiveChange { lines: count, saved_lines: count })
@@ -24,13 +32,13 @@ test "social desk: from a document that does not read everybody on a whole line 
     assert du_blocked(again) == du_blocked(part) && again.changed == part.changed && again.restored.is_empty()
 
     // Eve's line is lost, so her saved name tells of her. Then both rows about Bob are damaged as well.
-    let named = SocialArchive.salvage(bad.replace("${AS_ROW} 657665\n", ""), base)?
+    let named = as_salvage(bad.replace("${AS_ROW} 657665\n", ""), base)
     assert du_blocked(named) == ["bob", "eve"].to_vec() && named.restored.len() == 1 && named.restored[0].author_id.as_str() == "eve"
     assert named.changed == .Some(ArchiveChange { lines: count - 1, saved_lines: count })
-    assert du_blocked(SocialArchive.salvage(bad.replace(" 626f62", " 626f6"), base)?) == ["eve"].to_vec()
+    assert du_blocked(as_salvage(bad.replace(" 626f62", " 626f6"), base)) == ["eve"].to_vec()
     // The first line does not matter, nor whether it is there. Without a number in it nobody knows how many there should be.
-    assert SocialArchive.salvage("freemix-social 9\n${AS_ROW} 626f62\n", base)?.changed == .Some(ArchiveChange { lines: 1, saved_lines: 0 })
-    assert du_blocked(SocialArchive.salvage("${AS_ROW} 626f62\n${AS_ROW} 657665\n", base)?) == ["bob", "eve"].to_vec()
+    assert as_salvage("freemix-social 9\n${AS_ROW} 626f62\n", base).changed == .Some(ArchiveChange { lines: 1, saved_lines: 0 })
+    assert du_blocked(as_salvage("${AS_ROW} 626f62\n${AS_ROW} 657665\n", base)) == ["bob", "eve"].to_vec()
     // Nobody there: then nothing was taken, which is something else than a list with nobody on it.
     for none in ["", "freemix-social 1", "freemix-social 1\n", "${AS_ROW} 626f62", "freemix-social 1\n${AS_ROW}\n${AS_ROW} 6\n", SocialArchive { desk: base.clone() }.to_document()] {
         if SocialArchive.salvage(none, base).is_some() { std.test.assert_eq(none, "somebody was taken", "nobody") }
@@ -50,7 +58,7 @@ test "social desk: of a document that was cut anywhere nobody is taken who was n
     }
     // Both names stand before everything else, so a file that lost its second half still tells of both.
     let half: str = freemix.types.text_between(text, 0, std.text.find(text, "freemix-social-desk ")?)
-    assert (try SocialArchive.from_document(half, base)).is_err() && du_blocked(SocialArchive.salvage(half, base)?) == ["bob", "eve"].to_vec()
+    assert (try SocialArchive.from_document(half, base)).is_err() && du_blocked(as_salvage(half, base)) == ["bob", "eve"].to_vec()
 }
 
 test "social desk: one that is as it was saved and refused for another reason lacks nobody" {
@@ -62,7 +70,7 @@ test "social desk: one that is as it was saved and refused for another reason la
     for earlier in [Option<ArchiveChange>.None, .Some(told)] {
         let text = SocialArchive { desk: desk.clone(), changed: earlier }.to_document()
         assert (try SocialArchive.from_document(text, base)) is .Err(.TooManyRotation)
-        let part = SocialArchive.salvage(text, base)?
+        let part = as_salvage(text, base)
         // What an earlier start found still stands.
         assert du_blocked(part) == ["bob"].to_vec() && part.changed == earlier && part.desk.rotation().is_empty()
     }

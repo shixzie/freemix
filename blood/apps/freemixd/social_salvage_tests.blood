@@ -100,7 +100,7 @@ test "social list: bytes that are no text cost their own line, and the child rea
             if !reads { for _ in 0..40u64 { bad.push(0) } }
             for leaf in ["desk.private", "desk.taken-in"] { let _ = try std.sys.Fs.remove(su_path(leaf)) }
             freemix.persistence.replace_private(su_path("desk.private"), bad.view_of())?
-            assert try_input(.Social, bad.view_of()).taken == reads
+            assert try_input(.Social, bad.view_of())?.taken == reads
             provide { SocialDesk.Live(launch) } {
                 assert resume_social(SST_ROOT, launch) is .Some(_)
                 SocialDesk.open(1_900_000_060_000, 0)

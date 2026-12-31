@@ -288,7 +288,7 @@ pub fn SocialArchive.salvage(text: str, base: ModerationDesk) -> Option<SocialAr
     let first = freemix.types.text_between(text, 0, end)
     let rest = freemix.types.text_from(text, end + 1)
     // One that is as it was saved lacks nobody. It is refused for something else, such as a shorter rotation in the launch file.
-    let changed = if first == archive_head(rest) { earlier } else { .Some(archive_change(first, rest) ?? ArchiveChange { lines: archive_lines(rest), saved_lines: 0 }) }
+    let changed: Option<ArchiveChange> = if first == archive_head(rest) { earlier } else { .Some(archive_change(first, rest) ?? ArchiveChange { lines: archive_lines(rest), saved_lines: 0 }) }
     .Some(SocialArchive { desk, restored, changed })
 }
 
