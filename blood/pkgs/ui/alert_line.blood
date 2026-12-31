@@ -18,7 +18,7 @@ pub struct AlertMark {
 /// What a window shows.
 @derive(Eq, Show)
 pub struct AlertBoard {
-    /// Firing and seen by nobody yet, the most severe first. Never one that is only information.
+    /// Firing and seen by nobody yet, the most severe first, then newest first within one severity. Never one that is only information.
     pub active: Vec<AlertMark> = []
     /// Ended a moment ago, and worse than everything that is active.
     pub ended: Option<AlertMark> = .None
@@ -50,6 +50,7 @@ priv fn alert_marks(health: freemix.protocol.DaemonHealth) -> Vec<AlertMark> {
         let mark = AlertMark { rule: a.rule, severity: a.severity, since_ms: a.since_ms }
         let at: u64 = 0
         while at < out.len() && alert_before(out[at], mark) { at += 1 }
+        // lint-ignore silent_try_discard -- one mark per rule fits the vector; a failed insert leaves the earlier sorted alerts
         let _ = try out.insert(at, mark)
     }
     out

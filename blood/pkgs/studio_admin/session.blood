@@ -286,6 +286,7 @@ priv fn ended_rolls(rows: [freemix.ui.UiInputEntry]) -> Vec<u64> {
     out
 }
 
+// bandage-ignore-next-line high-complexity -- one projection of every part of the output session model
 pub fn OutputSession.view(s: OutputSession) -> OutputView {
     let m = s.model
     let online = s.phase == .Live && m.connection == .Ready && m.has_view
@@ -557,6 +558,7 @@ priv fn session_error(mut s: OutputSession, error: freemix.protocol.ErrorMessage
     refused_request(mut s, error, now_ms)
 }
 
+// bandage-ignore-next-line high-complexity -- one arm for each wire message and its reconnect checks
 priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     let frame = freemix.client.decode_inbound_line(line) catch {
         _ => {

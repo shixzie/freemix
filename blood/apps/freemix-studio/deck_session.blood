@@ -366,6 +366,7 @@ priv fn deck_welcome(mut s: DeckSession, response: freemix.protocol.HandshakeRes
     s.view.role = response.granted_role.token()
 }
 
+// bandage-ignore-next-line high-complexity -- one arm for each wire message and its reconnect checks
 priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     let frame = freemix.client.decode_inbound_line(line) catch {
         _ => {

@@ -863,6 +863,7 @@ priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
     OutputKit.save(data, given(path), true)
 }
 
+// bandage-ignore-next-line high-complexity -- one loop for every board action and its native controls
 priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, mut guide: GuideDesk, mut tongue: LanguageDesk, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
     views: std.sync.Channel<BoardFrame>, wires: MediaWires) -> freemix.studio_admin.OutputView
     needs { OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.Notifications, freemix.desktop.AppKit, std.sys.Clock } {
