@@ -1,0 +1,269 @@
+namespace freemix.timecode_ltc
+
+// Timecode from a bad line or an old tape. Two things count: how many frames
+// are lost, which costs little because the time runs on, and that no time that
+// is told is wrong, which would start things and name recordings wrongly.
+
+/// Just before ten o'clock, so that every digit turns over in a tape.
+priv const NT_FIRST: u64 = 899_950
+
+priv struct NoiseDice { state: u64 = 0x9e37_79b9_7f4a_7c15 }
+
+priv fn NoiseDice.next(mut d: NoiseDice) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state
+}
+
+/// Twelve even numbers together are as good as a normal one, of size 1.
+priv fn NoiseDice.normal(mut d: NoiseDice) -> f64 {
+    let sum: u64 = 0
+    for _ in 0..3 {
+        let v = d.next()
+        sum += (v & 65_535) + ((v >> 16) & 65_535) + ((v >> 32) & 65_535) + (v >> 48)
+    }
+    sum.to_f64() / 65_536.0 - 6.0
+}
+
+/// The level of each half of a bit, `frames` frames with any user bits.
+priv fn nt_halves(frames: u64, mut dice: NoiseDice) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames * 160)
+    let level = 0.4f32
+    for i in 0..frames {
+        let user = (dice.next() & 0xffff_ffff).to_u32()
+        let word = ltc_pack(LtcLabel { timecode: ltc_label(NT_FIRST + i, 25, false), user_bits: user }, 25)
+        for bit in 0..80u32 {
+            level = -level
+            out.push(level)
+            let one = if bit < 64 { (word >> bit) & 1 == 1 } else { (LTC_SYNC.to_u64() >> (bit - 64)) & 1 == 1 }
+            if one { level = -level }
+            out.push(level)
+        }
+    }
+    out
+}
+
+/// Sound at 48 kHz, and where in the tape each sample is, in frames.
+priv struct NoisyTape {
+    samples: Vec<f32> = []
+    places: Vec<f64> = []
+}
+
+priv struct NoiseCase {
+    name: str
+    /// So many frames have to be read. The first or second is lost while the length of a bit is unknown.
+    least: u64
+    frames: u64 = 120
+    /// Samples in a half of a bit: 12 is the speed of the label.
+    half: f64 = 12.0
+    /// Wow of 5 per cent and flutter of 2.
+    wobble: bool = false
+    /// A line that carries 300 Hz to 4 kHz.
+    narrow: bool = false
+    hum: bool = false
+    clicks: bool = false
+    /// White noise so many dB below the timecode, both as power over all of the band.
+    noise_db: Option<f64> = .None
+}
+
+priv fn NoiseCase.tape(c: NoiseCase) -> NoisyTape {
+    let dice = NoiseDice {}
+    let halves = nt_halves(c.frames, mut dice)
+    let t = NoisyTape {}
+    let at = 0.0f64
+    while at < (halves.len() - 1).to_f64() {
+        t.samples.push(halves[at.to_u64()])
+        t.places.push(at / 160.0)
+        let n = t.samples.len().to_f64() / 48_000.0
+        let turn = std.f64.PI * 2.0 * n
+        let speed = if c.wobble { 1.0 + 0.05 * std.f64.sin(turn * 0.5) + 0.02 * std.f64.sin(turn * 10.0) } else { 1.0 }
+        at += speed / c.half
+    }
+    if c.narrow {
+        // Two low-passes at 4 kHz and a high-pass at 300 Hz, 6 dB an octave each.
+        let (a, b, slow) = (0.0f64, 0.0f64, 0.0f64)
+        for i in 0..t.samples.len() {
+            a += 0.407_57 * (t.samples[i].to_f64() - a)
+            b += 0.407_57 * (a - b)
+            slow += 0.038_51 * (b - slow)
+            t.samples[i] = (b - slow).to_f32()
+        }
+    }
+    if c.hum {
+        // Twice as strong as the timecode.
+        for i in 0..t.samples.len() { t.samples[i] += (0.8 * std.f64.sin(std.f64.PI * 2.0 * (i % 960).to_f64() / 960.0)).to_f32() }
+    }
+    if c.clicks {
+        // 48 a second, three times as strong as the timecode.
+        for i in 0..t.samples.len() {
+            if dice.next() % 1_000 == 0 { t.samples[i] += if dice.next() & 0x10_0000 != 0 { 1.2f32 } else { -1.2 } }
+        }
+    }
+    if c.noise_db is .Some(db) {
+        let power = 0.0f64
+        for v in t.samples { power += v.to_f64() * v.to_f64() }
+        let size = std.f64.sqrt(power / t.samples.len().to_f64()) * std.f64.pow(10.0, -db / 20.0)
+        for i in 0..t.samples.len() { t.samples[i] += (size * dice.normal()).to_f32() }
+    }
+    move t
+}
+
+test "ltc noise: white noise, a narrow line, wow and flutter, other speeds, hum and clicks cost few frames, and no time that is told is wrong" {
+    // Of the frames that are whole in the tape, one less than it has: 97 per cent at 10 dB, 90 at 6 dB, 95 for the others.
+    // Before the average over a quarter of a bit 6 dB gave none at all, and a narrow line at 10 dB a third.
+    for c in [
+        NoiseCase { name: "10 dB", noise_db: .Some(10.0), least: 116 },
+        NoiseCase { name: "6 dB", noise_db: .Some(6.0), least: 108 },
+        NoiseCase { name: "narrow, 10 dB", narrow: true, noise_db: .Some(10.0), least: 113 },
+        NoiseCase { name: "wow and flutter, 10 dB", wobble: true, noise_db: .Some(10.0), least: 113 },
+        NoiseCase { name: "half the speed, 10 dB", half: 24.0, noise_db: .Some(10.0), least: 113 },
+        NoiseCase { name: "three times the speed, 10 dB", half: 4.0, frames: 240, noise_db: .Some(10.0), least: 227 },
+        NoiseCase { name: "hum", hum: true, least: 116 },
+        NoiseCase { name: "clicks", clicks: true, least: 113 },
+    ] {
+        let t = c.tape()
+        let d = LtcDecoder.new(48_000)
+        let f = LtcFollower.new(48_000, .Some(25), 1_000)
+        let (at, seen, told, silent) = (0u64, 0u64, 0u64, 0u64)
+        while at < t.samples.len() {
+            let end = std.num.min<u64>(at + 480, t.samples.len())
+            let rows: Vec<LtcRead> = []
+            d.push(t.samples.view_of()[at..end], 1, 0, mut rows)
+            for r in rows {
+                let place = t.places[std.f64.round(std.f64.max(r.start, 0.0)).to_u64()]
+                let n = std.f64.round(place)
+                if std.f64.abs(place - n) > 0.1 || r.reverse || r.label.timecode != ltc_label(NT_FIRST + n.to_u64(), 25, false) {
+                    std.test.fail_msg("${c.name}: ${r.label.timecode.format()} was read at frame ${place}")
+                }
+                f.take(r)
+                seen += 1
+            }
+            at = end
+            // At every moment the right time or none.
+            if f.place(at.to_f64()) is .Some(p) {
+                told += 1
+                let off = p.number.to_f64() + p.part - NT_FIRST.to_f64() - t.places[at - 1]
+                if std.f64.abs(off) > 0.1 { std.test.fail_msg("${c.name}: the time is ${off} frames off at sample ${at}") }
+            } else { silent += 1 }
+        }
+        if seen < c.least { std.test.fail_msg("${c.name}: ${seen} of ${c.frames - 1} frames were read, not ${c.least}") }
+        // Once it runs it does not stop.
+        assert f.jumps == 0 && silent * 10 < told
+    }
+}
+
+test "ltc noise: a border between two bits that is misread, once or again in the next frame but one, never moves the time" {
+    // The smallest fault that still looks like timecode: the sound of the second half of a bit and of the first half
+    // of the next is turned over, and both bits change. Every place in a label has its turn.
+    let dice = NoiseDice { state: 77 }
+    let halves = nt_halves(64 * 6, mut dice)
+    for bit in 0..64u64 {
+        for frame in [bit * 6 + 2, bit * 6 + 4] {
+            for half in [2 * bit + 1, 2 * bit + 2] { halves[frame * 160 + half] = -halves[frame * 160 + half] }
+        }
+    }
+    for count in [Option.Some(25u64), .None] {
+        let d = LtcDecoder.new(48_000)
+        let f = LtcFollower.new(48_000, count, 1_000)
+        let (wrong, seen) = (0u64, 0u64)
+        for i in 0..halves.len() / 40 {
+            let part: Vec<f32> = []
+            for k in 0..480u64 { part.push(halves[i * 40 + k / 12]) }
+            let rows: Vec<LtcRead> = []
+            d.push(part, 1, 0, mut rows)
+            for r in rows {
+                seen += 1
+                if r.label.timecode != ltc_label(NT_FIRST + std.f64.round(r.start / 1920.0).to_u64(), 25, false) { wrong += 1 }
+                f.take(r)
+            }
+            if i < 15 { continue }
+            let p = f.place(d.position().to_f64()) ?? fail std.NotFound {}
+            let truth = NT_FIRST.to_f64() + d.position().to_f64() / 1920.0
+            if std.f64.abs(p.number.to_f64() + p.part - truth) > 0.05 { std.test.fail_msg("the time is ${p.timecode.format()} at frame ${truth}") }
+        }
+        // Without wrong labels that look right this would prove nothing. By count there are 48, and 22 that no label can be.
+        assert seen > 340 && wrong > 40 && f.jumps == 0
+    }
+}
+
+test "ltc noise: the bit for an even number of ones catches no misreading, so only the next frame can tell" {
+    // Any stretch of a frame turned over. Where a border of it falls between two bits, the step is gone that every bit
+    // begins with, and the frame is not read. All others change two bits at once and leave the number of ones even.
+    let dice = NoiseDice { state: 9 }
+    let (passed, valid) = (0u64, 0u64)
+    for number in [900_000u64, 1_234_567, 2_159_999, 899_999, 45] {
+        let label = LtcLabel { timecode: ltc_label(number, 25, false), user_bits: (dice.next() & 0xffff_ffff).to_u32() }
+        let word = ltc_pack(label, 25)
+        // Whether the level is high, from the half before the frame to the one after it.
+        let level: Vec<bool> = [false]
+        for bit in 0..80u32 {
+            let first = !level[level.len() - 1]
+            level.push(first)
+            let one = if bit < 64 { (word >> bit) & 1 == 1 } else { (LTC_SYNC.to_u64() >> (bit - 64)) & 1 == 1 }
+            level.push(first != one)
+        }
+        let after = !level[160]
+        level.push(after)
+        for from in 1..=160u64 {
+            for to in from + 1..=161u64 {
+                let bent = level.clone()
+                for i in from..to { bent[i] = !bent[i] }
+                let whole = true
+                for bit in 0..=80u64 { if bent[2 * bit] == bent[2 * bit + 1] { whole = false; break } }
+                if !whole { continue }
+                let (low, high) = (0u64, 0u64)
+                for bit in 0..80u64 {
+                    if bent[2 * bit + 1] == bent[2 * bit + 2] { continue }
+                    if bit < 64 { low = low | (1u64 << bit.to_u32()) } else { high = high | (1u64 << (bit - 64).to_u32()) }
+                }
+                if high != LTC_SYNC.to_u64() { continue }
+                passed += 1
+                assert (std.u64.popcount(low) + std.u64.popcount(high)) % 2 == 0
+                if ltc_unpack(low) is .Some(read) && read.timecode != label.timecode { valid += 1 }
+            }
+        }
+    }
+    // Every pair of the 64 bits, for five labels, and about half of them are times that exist.
+    assert passed == 10_080 && valid > 4_000 && valid < 6_000
+}
+
+test "ltc noise: when the timecode ends in noise the time is held, then lost, and never jumps" {
+    for size in [0.05f64, 0.4] {
+        let dice = NoiseDice { state: 5 }
+        let t: Vec<f32> = []
+        for v in nt_halves(20, mut dice) { for _ in 0..12 { t.push(v) } }
+        for _ in 0..102_000 { t.push((size * dice.normal()).to_f32()) }
+        let d = LtcDecoder.new(48_000)
+        let f = LtcFollower.new(48_000, .Some(25), LTC_DEFAULT_HOLD_MS)
+        let states: Vec<LtcState> = []
+        for i in 0..t.len() / 480 {
+            follow(mut f, mut d, t.view_of()[i * 480..(i + 1) * 480])
+            let now = d.position().to_f64()
+            let state = f.state(now)
+            if states.is_empty() || states[states.len() - 1] != state { states.push(state) }
+            if f.place(now) is .Some(p) {
+                assert std.f64.abs(p.number.to_f64() + p.part - NT_FIRST.to_f64() - now / 1920.0) < 0.1
+            }
+        }
+        assert states == [LtcState.Waiting, .Locked, .Holding, .Lost].to_vec() && f.jumps == 0
+    }
+}
+
+test "ltc noise: after a silent frame the first one is read, whichever way its sound begins" {
+    for sign in [1.0f32, -1.0] {
+        let dice = NoiseDice { state: 3 }
+        let t: Vec<f32> = []
+        for v in nt_halves(24, mut dice) { for _ in 0..12 { t.push(v) } }
+        for i in 12 * 1920..13 * 1920u64 { t[i] = 0.0 }
+        for i in 13 * 1920..t.len() { t[i] *= sign }
+        let seen: Vec<u64> = []
+        for r in reads(t, 48_000) {
+            let n = std.f64.round(r.start / 1920.0)
+            assert std.f64.abs(r.start - n * 1920.0) < 3.0 && r.label.timecode == ltc_label(NT_FIRST + n.to_u64(), 25, false)
+            seen.push(n.to_u64())
+        }
+        // Frame 12 is silent, and nothing ends the last one.
+        assert seen.len() == 22 && !seen.contains(12) && seen.contains(13)
+    }
+}

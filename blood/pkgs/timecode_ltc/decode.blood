@@ -3,6 +3,10 @@ namespace freemix.timecode_ltc
 // Sound to labels. A bit is one step of level at its start; a one has another
 // step in its middle. So only the time between steps matters, not which way
 // they go, how loud they are, or whether the tape runs backwards.
+//
+// Noise makes steps of its own, and one of them costs a frame. So the sound is
+// first averaged over a quarter of a bit: that is short enough to leave both
+// halves of a one their level, and takes white noise down by 8 dB at 48 kHz.
 
 /// Steps kept to find the length of a bit before anything is known.
 priv const LTC_STEPS: u64 = 64
@@ -10,6 +14,14 @@ priv const LTC_STEPS: u64 = 64
 priv const LTC_LEAST_SWING: f64 = 0.002
 /// Bits without a whole frame after which the length of a bit is searched again.
 priv const LTC_LOST_BITS: u64 = 240
+/// The sound can be averaged over this many samples at the most.
+priv const LTC_NEAR: u64 = 32
+/// While the length of a bit is unknown, a sixteenth of a bit at 25 frames a
+/// second is averaged, then twice, four and eight times as much, and again.
+priv const LTC_WIDTHS: u32 = 4
+/// A step is found so much later for each sample more in the average: half of
+/// one until its middle, the rest until it is far enough from there.
+priv const LTC_LATE: f64 = 0.55
 
 /// One whole frame. `start` and `end` are where it lies in the sound, in
 /// samples since the decoder began; `start` is always the earlier one.
@@ -24,10 +36,17 @@ pub struct LtcRead {
 pub struct LtcDecoder {
     priv rate: f64
     priv at: u64 = 0
+    /// The last samples as they came, over how many the average goes, and which
+    /// of the widths is tried.
+    priv near: [f64; 32] = [0.0; 32]
+    priv wide: u64 = 1
+    priv turn: u32 = 0
     priv last: f64 = 0.0
     priv high: f64 = 0.0
     priv low: f64 = 0.0
     priv up: bool = false
+    /// There is no swing. The next one begins with a step, whichever way it goes.
+    priv quiet: bool = true
     /// The sound since the last step.
     priv wait: Vec<f64> = []
     priv step: Option<f64> = .None
@@ -65,6 +84,7 @@ pub fn LtcDecoder.push(mut d: LtcDecoder, samples: [f32], channels: u64, channel
         let x = samples[i * channels + channel].to_f64()
         // Not a number: treat it as silence, so that it cannot stay in the levels.
         if !(x > -100.0 && x < 100.0) { x = 0.0 }
+        x = d.average(x)
         // Anew for every sample: the pieces the sound comes in must not matter.
         let fade = (d.high - d.low) / (4.0 * std.f64.max(d.bit, 4.0))
         d.high = std.f64.max(x, d.high - fade)
@@ -76,13 +96,30 @@ pub fn LtcDecoder.push(mut d: LtcDecoder, samples: [f32], channels: u64, channel
     }
 }
 
+/// The mean of the last samples, over a quarter of a bit once a bit is known.
+@budget(max_heap_allocs: 0)
+priv fn LtcDecoder.average(mut d: LtcDecoder, x: f64) -> f64 {
+    d.near[d.at % LTC_NEAR] = x
+    let wide = if d.locked { (d.bit / 4.0 + 0.5).to_u64() } else { (d.rate / 32_000.0 * (1u64 << d.turn).to_f64()).to_u64() }
+    d.wide = std.num.clamp<u64>(wide, 1, std.num.clamp<u64>((d.rate / 4_000.0).to_u64(), 1, LTC_NEAR))
+    let sum = 0.0f64
+    for k in 0..d.wide { sum += d.near[(d.at + LTC_NEAR - k) % LTC_NEAR] }
+    sum / d.wide.to_f64()
+}
+
 /// False if the level fell to where the sound already was: no step, but a
 /// sign that the last ones were missed.
 priv fn LtcDecoder.look(mut d: LtcDecoder, x: f64, at: u64, again: bool, mut out: Vec<LtcRead>) -> bool {
     let sure = true
     let swing = d.high - d.low
+    if swing <= LTC_LEAST_SWING { d.quiet = true }
     if swing > LTC_LEAST_SWING {
         let middle = (d.high + d.low) / 2.0
+        let first = d.quiet
+        if first {
+            d.quiet = false
+            d.up = x < middle
+        }
         let gate = if d.up { middle - swing * 0.15 } else { middle + swing * 0.15 }
         let crossed = (d.up && x < gate) || (!d.up && x > gate)
         let back = std.num.max((d.bit * 0.2).to_u64(), 2)
@@ -93,7 +130,7 @@ priv fn LtcDecoder.look(mut d: LtcDecoder, x: f64, at: u64, again: bool, mut out
             let rise = x - d.last
             let part = if rise == 0.0 { 1.0 } else { std.f64.max(0.0, std.f64.min(1.0, (gate - d.last) / rise)) }
             d.wait.clear()
-            d.take_step(at.to_f64() - 1.0 + part, mut out)
+            d.take_step(if first { at.to_f64() } else { at.to_f64() - 1.0 + part - LTC_LATE * (d.wide - 1).to_f64() }, mut out)
         }
     }
     d.last = x
@@ -127,6 +164,15 @@ priv fn LtcDecoder.look_again(mut d: LtcDecoder, mut out: Vec<LtcRead>) {
     for i in from..old.len() { let _ = d.look(old[i], first + i, true, mut out) }
 }
 
+/// No frame for a long time. The length of a bit is searched again, each time
+/// with another average, since the right one is only known with the length.
+priv fn LtcDecoder.lose(mut d: LtcDecoder) {
+    d.turn = if d.locked { 0u32 } else { (d.turn + 1) % LTC_WIDTHS }
+    d.locked = false
+    d.since = 0
+    d.steps.clear()
+}
+
 priv fn LtcDecoder.slip(mut d: LtcDecoder) {
     d.half = .None
     d.good = 0
@@ -143,7 +189,7 @@ priv fn LtcDecoder.take_step(mut d: LtcDecoder, now: f64, mut out: Vec<LtcRead>)
     if gap > d.bit * 1.6 || gap < d.bit * 0.28 {
         d.slip()
         d.since += 1
-        if d.since > LTC_LOST_BITS { d.locked = false }
+        if d.since > LTC_LOST_BITS { d.lose() }
         return
     }
     if gap > d.bit * 0.75 {
@@ -180,7 +226,7 @@ priv fn LtcDecoder.take_bit(mut d: LtcDecoder, one: bool, began: f64, length: f6
     d.starts.push(began)
     d.good += 1
     d.since += 1
-    if d.since > LTC_LOST_BITS { d.locked = false }
+    if d.since > LTC_LOST_BITS { d.lose() }
     if d.good < LTC_FRAME_BITS { return }
     let forward = d.tail == LTC_SYNC
     // Backwards the sync word comes first, its last bit before all others.
