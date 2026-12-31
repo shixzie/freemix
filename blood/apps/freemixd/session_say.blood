@@ -71,7 +71,9 @@ priv fn say_in_desk(mut d: ActionDesk, key: str, ask: SayAsk, now_ms: u64) -> Op
         .Went(reply) => .Some(.Answer(.Reply(reply.clone()))),
         .Dropped => .Some(.Answer(.Unsent)),
         .Waits => {
-            let at = d.find(key)?
+            let at: Option<u64> = .None
+            for i in 0..d.rows.len() { if d.rows[i].key == key { at = .Some(i) } }
+            let at = at?
             if d.rows[at].asks.len() >= SAY_ASKS { let _ = d.rows[at].asks.try_remove(0) }
             d.rows[at].asks.push(SayAsk { caller: ask.caller, request_id: ask.request_id.clone() })
             .Some(.Later)
@@ -80,7 +82,9 @@ priv fn say_in_desk(mut d: ActionDesk, key: str, ask: SayAsk, now_ms: u64) -> Op
 }
 
 priv fn waits_for_another(desk: ActionDesk, key: str, request: freemix.protocol.GuestLobbyRequest) -> bool {
-    let .Some(at) = desk.find(key) else { return false }
+    let at: Option<u64> = .None
+    for i in 0..desk.rows.len() { if desk.rows[i].key == key { at = .Some(i) } }
+    let .Some(at) = at else { return false }
     match desk.rows[at].action { .SayStart { request: first, .. } => first.action != request.action, _ => false }
 }
 
