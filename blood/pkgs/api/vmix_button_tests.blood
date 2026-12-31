@@ -1,0 +1,102 @@
+namespace freemix.api
+
+test "vmix buttons: all four HTTP buttons take Preview with their own settings and ignore even an unset Dynamic input" {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        let want: Vec<freemix.protocol.CommandPayload> = [
+            .Fade { duration_frames: 15 }, .Transition { kind: .Merge, duration_frames: 30 },
+            .Transition { kind: .Wipe, duration_frames: 30 }, .Transition { kind: .CubeZoom, duration_frames: 30 },
+        ]
+        for i in 0..want.len() {
+            for suffix in ["Input=3", "Input=Dynamic4&Mix=15&Duration=2&Value=Dynamic1", "input=missing"] {
+                AuthorityProbe.clear()
+                let answer = http.call(http.Method.Get, "/api?Function=Transition${i + 1}&${suffix}", "Authorization: Bearer test-token")
+                assert response_body(answer) == "OK"
+                let sent = AuthorityProbe.commands()
+                assert sent.len() == 1 && sent[0].payload == want[i]
+            }
+        }
+        // Syntax errors are refused even on a button that uses none of the parameters.
+        AuthorityProbe.clear()
+        for suffix in ["Input=%GG", "Input=1&input=3"] {
+            let answer = http.call(http.Method.Get, "/api?Function=Transition1&${suffix}", "Authorization: Bearer test-token")
+            assert response_body(answer) != "OK" && AuthorityProbe.commands().is_empty()
+        }
+    }
+}
+
+test "vmix buttons: a waiting button stays aimed at the Preview seen then and QuickPlay still takes its named movie" {
+    provide { RecordingAuthority, freemix.server.NoMediaHost } {
+        let show = api_snapshot(7)
+        let seen = freemix.ingress.snapshot_previews(show)
+        show.desired_preview = api_id(3)
+        show.inputs[2].movie = true
+        let state = snapshot_compat_state(show)
+        let presets = VmixPresets.new()
+        presets.cuts[0] = true
+        presets.inputs[0] = "3"
+        let .Call(button) = vmix_translate_function("Transition1", "Input=Dynamic1")? else { assert false; return }
+        let row = vmix_start(test_caller(), show, state, VmixCall { aimed: .Some(seen.clone()), ..button }, "one", 1, mut presets)?
+        assert row.commands.len() == 1 && row.commands[0].payload == .Cut
+        assert row.aims[0].is_some() && row.aims[0] == seen.aim(.Cut) && row.aims[0] != freemix.ingress.snapshot_previews(show).aim(.Cut)
+        let .Call(quick) = vmix_translate_function("QuickPlay", "Input=Dynamic1")? else { assert false; return }
+        let play = vmix_start(test_caller(), show, state, VmixCall { aimed: .Some(seen), ..quick }, "two", 2, mut presets)?
+        assert play.commands.len() == 2 && play.aims[1].is_none()
+        assert play.commands[0].payload == .Media { input: api_id(3), operation: .Play }
+        assert play.commands[1].payload == .TakeInput { input: api_id(3), kind: .None, duration_frames: 0 }
+    }
+}
+
+test "vmix buttons: a bad last mix cannot change the first or start a movie" {
+    provide { RecordingAuthority, freemix.server.NoMediaHost } {
+        let show = api_snapshot(7)
+        show.inputs[2].movie = true
+        show.secondary_mix_states = [vt_bank(false, false)]
+        show.stingers = [http_stinger(1)]
+        let state = snapshot_compat_state(show)
+        let presets = VmixPresets.new()
+        for query in ["Cut&Mix=0,1", "Fade&Mix=0,1", "Stinger1&Mix=0,1", "PreviewInput&Input=3&Mix=0,1", "Cut&Input=3&Mix=0,2",
+            "ActiveInput&Input=3&Mix=0,2", "QuickPlay&Input=3&Mix=0,2"] {
+            let .Call(call) = parse_http_query("Function=${query}")? else { assert false; return }
+            assert (try vmix_execute(test_caller(), show, state, call, "bad", 1, mut presets)) is .Err(.BadRequest { .. })
+            assert AuthorityProbe.commands().is_empty()
+        }
+    }
+}
+
+test "vmix buttons: another mix takes only the named Preview and restores it only over the revision just accepted" {
+    provide { RecordingAuthority, freemix.server.NoMediaHost } {
+        let show = api_snapshot(7)
+        let bank = vt_bank(false, false)
+        bank.preview = .Some(.Input(api_id(2)))
+        show.secondary_mix_states = [bank]
+        let state = snapshot_compat_state(show)
+        let presets = VmixPresets.new()
+        let seen = freemix.ingress.snapshot_previews(show)
+        let selected = seen.clone()
+        selected.put(2, .Input(api_id(3)))
+        for name in ["Cut", "Fade", "ActiveInput"] {
+            AuthorityProbe.clear()
+            let .Call(call) = vmix_translate_function(name, "Input=3&Mix=1")? else { assert false; return }
+            vmix_execute(test_caller(), show, state, call, "take", 1, mut presets)?
+            let sent = AuthorityProbe.commands()
+            let callers = AuthorityProbe.callers()
+            assert sent.len() == (if name == "ActiveInput" { 3 } else { 2 })
+            assert sent[0].payload is .Bank { operation: .SecondaryMixSelectPreview { .. } }
+            assert callers[1].aimed.is_some() && callers[1].aimed == selected.aim(sent[1].payload)
+            assert callers[1].aimed != seen.aim(sent[1].payload)
+            if name == "ActiveInput" {
+                assert sent[0].expected_revision == .Some(7)
+                assert sent[1].expected_revision == .Some(8) && sent[2].expected_revision == .Some(8)
+                assert sent[2].payload is .Bank { operation: .SecondaryMixSelectPreview { source: .Input(id), .. } } && id == api_id(2)
+            }
+        }
+        // Starting a check at mix 2 must keep the take of Main for the caller's next waiting button.
+        let .Call(both) = vmix_translate_function("Cut", "Input=3&Mix=0,1")? else { assert false; return }
+        let row = vmix_start(test_caller(), show, state, both, "both", 1, mut presets)?
+        assert row.go_on(mut presets) is .Some(.Ok(_))
+        let left = row.previews(seen)
+        for mix in [1u8, 2] {
+            assert left.program(mix) == .Some(.Input(api_id(3))) && left.preview(mix) == .Some(.Input(api_id(1)))
+        }
+    }
+}

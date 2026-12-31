@@ -236,6 +236,12 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
     row.finish(mut presets)?
 }
 
+/// The switcher functions are planned entirely here, even when they would leave the buses as they are.
+priv fn vmix_plans_switch(op: VmixOp) -> bool {
+    op is .Cut | .Fade | .Named(_) | .TransitionButton(_) | .QuickPlay | .ActiveInput | .CutDirect
+        | .Stinger(_) | .PreviewInput | .PreviewStep(_) | .FadeToBlack | .Fader
+}
+
 /// Refuses what this caller, or this address, may not begin. `kept`: the call came through a vMix listener.
 priv fn vmix_may_begin(caller: freemix.ingress.CallerContext, revision: u64, call: VmixCall, kept: bool) fails { ApiError } {
     // Those desks time their work with the clock of the vMix listeners.
@@ -244,7 +250,7 @@ priv fn vmix_may_begin(caller: freemix.ingress.CallerContext, revision: u64, cal
         fail vmix_unavailable("this function needs the vMix listener")
     }
     // Also where nothing would have to change, as with an overlay that is off.
-    if caller.role is .Viewer {
+    if caller.role is .Viewer || (vmix_plans_switch(call.op) && !caller.role.allows_transition()) {
         fail ApiError.CommandRejected { code: "forbidden", message: "caller role is not authorized for this command",
             current_revision: revision, retryable: false }
     }
@@ -254,24 +260,36 @@ priv fn vmix_may_begin(caller: freemix.ingress.CallerContext, revision: u64, cal
     }
 }
 
+/// Transition1 to Transition4 use the main Preview. Drop extra parameters before looking up dynamic slots.
+/// QuickPlay uses the first button's settings with its own Input.
+priv fn vmix_expand(mut call: VmixCall, presets: VmixPresets) fails { ApiError } {
+    if call.op is .TransitionButton(slot) | .TransitionEffect(slot) | .TransitionDuration(slot) | .DynamicInput(slot) | .DynamicValue(slot)
+        && (slot == 0 || slot > 4) { fail vmix_bad("slot must be from 1 to 4") }
+    if call.op is .TransitionButton(_) {
+        call.parameters = []
+        return
+    }
+    for parameter in mut call.parameters {
+        let i = match parameter.value {
+            "Dynamic1" => 0u64, "Dynamic2" => 1, "Dynamic3" => 2, "Dynamic4" => 3,
+            _ => continue,
+        }
+        if vmix_eq_ignore_ascii_case(parameter.name, "Function") { continue }
+        let kept = if vmix_eq_ignore_ascii_case(parameter.name, "Input") { presets.inputs[i].clone() } else { presets.values[i].clone() }
+        if kept.is_empty() { fail vmix_bad("Dynamic${i + 1} is not set") }
+        parameter.value = kept
+    }
+}
+
 /// Understands one call on the show as it is, and does all of it that is no command to the authority. The commands
 /// are in the row, and nothing of them is sent yet.
 pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState,
     call: VmixCall, id: str, now_ms: u64, mut presets: VmixPresets) -> VmixRow needs { VmixHost } fails { ApiError } {
+    vmix_may_begin(caller, snapshot.revision, call, presets.kept)?
     // Whoever's token it is, what comes in here is a vMix panel or program.
     let job = VmixJob { caller: freemix.ingress.CallerContext { via: .Some(.Vmix), ..caller }, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
     if call.also is .Some(other) { job.call.also = .Some(freemix.ingress.CallerContext { via: .Some(.Vmix), ..other }) }
-    vmix_may_begin(caller, snapshot.revision, call, presets.kept)?
-    // A dynamic slot stands for the input that a client put there.
-    for parameter in mut job.call.parameters {
-        for i in 0..4 {
-            if parameter.value == "Dynamic${i + 1}" && !vmix_eq_ignore_ascii_case(parameter.name, "Function") {
-                let kept = if vmix_eq_ignore_ascii_case(parameter.name, "Input") { presets.inputs[i].clone() } else { presets.values[i].clone() }
-                if kept.is_empty() { fail vmix_bad("Dynamic${i + 1} is not set") }
-                parameter.value = kept
-            }
-        }
-    }
+    vmix_expand(mut job.call, presets)?
     if job.call.aimed is .Some(known) {
         let book = known.clone()
         book.fill(freemix.ingress.snapshot_previews(snapshot))
@@ -283,8 +301,8 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
         book.lose(0)
         job.call.aimed = .Some(move book)
     }
-    // Before the first command nothing of the call was done by the authority.
-    if ended is .Err(why) && job.row.is_empty() { fail why.clone() }
+    // Switcher calls have only queued commands. A bad last mix must not put the first on air or start a movie.
+    if ended is .Err(why) && (job.row.is_empty() || vmix_plans_switch(call.op)) { fail why.clone() }
     let row = job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
     row.apart = job.apart.clone()
     move row
@@ -503,9 +521,40 @@ priv fn vmix_preview(mut job: VmixJob, mix: u8, input: freemix.protocol.WireInpu
         job.send(.SelectPreview { input })?
     } else {
         let bank = job.bank(mix)?
+        if bank.preview.is_none() { fail vmix_bad("mix ${mix - 1} has no Preview") }
         if bank.preview == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { return job.stands(mix, .Input(input)) }
         job.send(.Bank { operation: .SecondaryMixSelectPreview { number: vmix_wire_mix(mix), source: .Input(input) } })?
     }
+}
+
+/// An immediate call can already have taken an earlier mix when it first needs a Preview check.
+fn VmixJob.watch_preview(mut job: VmixJob) {
+    if job.call.aimed.is_some() { return }
+    let book = freemix.ingress.snapshot_previews(job.snapshot)
+    for command in job.row { book.follow(command.payload) }
+    job.call.aimed = .Some(move book)
+}
+
+/// Output-only mixes take a named source directly. On a mix with Preview the named input must still be there when
+/// the cut arrives, even when the call itself did not have to wait. The authority checks that with the take's aim.
+priv fn vmix_take_bank(mut job: VmixJob, mix: u8, target: Option<freemix.protocol.WireInputId>,
+    kind: Option<freemix.protocol.AutoTransitionKind>, duration_frames: u32) needs { freemix.ingress.Authority } fails { ApiError } {
+    let number = vmix_wire_mix(mix)
+    let bank = job.bank(mix)?
+    if target is .Some(input) && vmix_bank_shows(bank) == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { return }
+    if bank.preview.is_none() && target.is_none() { fail vmix_bad("mix ${mix - 1} has no Preview") }
+    let direct = target
+    if bank.preview.is_some() && target is .Some(input) {
+        job.watch_preview()
+        vmix_preview(mut job, mix, input)?
+        direct = .None
+    }
+    job.send(.Bank { operation: match (kind, direct) {
+        (.None, .None) => .SecondaryMixCut { number },
+        (.None, .Some(input)) => .SecondaryMixCutTo { number, source: .Input(input) },
+        (.Some(k), .None) => .SecondaryMixTransition { number, kind: k, duration_frames },
+        (.Some(k), .Some(input)) => .SecondaryMixTransitionTo { number, source: .Input(input), kind: k, duration_frames },
+    } })?
 }
 
 /// `kind` None is a cut. With an Input, that input goes on air. `keep`, for a cut: Preview of the main mix stays as it is.
@@ -515,21 +564,7 @@ priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransition
     let duration_frames = if kind.is_some() { api_ms_to_frames(millis, job.snapshot.frame_rate)? } else { 1u32 }
     for mix in job.mixes()? {
         if mix > 1 {
-            let number = vmix_wire_mix(mix)
-            let bank = job.bank(mix)?
-            if target is .Some(input) && vmix_bank_shows(bank) == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { continue }
-            // A mix with a Preview takes only what stands there.
-            let aimed = target
-            if bank.preview is .Some(_) && target is .Some(input) {
-                vmix_preview(mut job, mix, input)?
-                aimed = .None
-            }
-            job.send(.Bank { operation: match (kind, aimed) {
-                (.None, .None) => .SecondaryMixCut { number },
-                (.None, .Some(input)) => .SecondaryMixCutTo { number, source: .Input(input) },
-                (.Some(k), .None) => .SecondaryMixTransition { number, kind: k, duration_frames },
-                (.Some(k), .Some(input)) => .SecondaryMixTransitionTo { number, source: .Input(input), kind: k, duration_frames },
-            } })?
+            vmix_take_bank(mut job, mix, target, kind, duration_frames)?
             continue
         }
         if target is .Some(input) {
@@ -552,8 +587,7 @@ priv fn vmix_button(mut job: VmixJob, presets: VmixPresets, slot: u64) needs { f
     vmix_take(mut job, .Some(presets.effects[slot]), presets.millis[slot])?
 }
 
-/// The input goes on air and Preview stays as it is. On the main mix that is one command. On another one a
-/// second puts Preview back.
+/// The input goes on air and Preview stays as it is. On other mixes we may need to put Preview back.
 priv fn vmix_direct(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
     let input = job.input()?
     let on: freemix.protocol.WireSecondaryMixSource = .Input(input)
@@ -561,6 +595,7 @@ priv fn vmix_direct(mut job: VmixJob) needs { freemix.ingress.Authority } fails 
     let seen: Vec<Option<freemix.protocol.WireSecondaryMixSource>> = []
     for mix in mixes { seen.push(job.saw(mix)) }
     vmix_take(mut job, .None, 0, true)?
+    let took = job.row.len()
     for i in 0..mixes.len() {
         let mix = mixes[i]
         if mix == 1 { continue }
@@ -572,6 +607,11 @@ priv fn vmix_direct(mut job: VmixJob) needs { freemix.ingress.Authority } fails 
         // Preview stays as the caller saw it, and not as somebody else left it while this waited.
         if seen[i] is .Some(kept) && bank.preview != .Some(kept) { job.stands(mix, if kept == on { bank.program ?? on } else { kept }) }
     }
+    // A restore is only good for the show we read. Each step expects the revision left by the previous one
+    // (VmixRow.stand or Authority.follow), so another operator's new Preview cannot be overwritten by a stale restore.
+    if job.row.len() > took {
+        for command in mut job.row { command.expected_revision = .Some(job.revision) }
+    }
 }
 
 priv fn vmix_stinger(mut job: VmixJob, number: u8) needs { freemix.ingress.Authority } fails { ApiError } {
@@ -580,7 +620,11 @@ priv fn vmix_stinger(mut job: VmixJob, number: u8) needs { freemix.ingress.Autho
     let target = job.target()?
     let duration_frames = api_ms_to_frames(DEFAULT_TRANSITION_MILLIS, job.snapshot.frame_rate)?
     let mixes = job.mixes()?
-    for mix in mixes { if mix > 1 { let _ = job.bank(mix)? } }
+    for mix in mixes {
+        if mix == 1 { continue }
+        let bank = job.bank(mix)?
+        if target.is_none() && bank.preview.is_none() { fail vmix_bad("mix ${mix - 1} has no Preview") }
+    }
     if target is .Some(input) {
         // One command for all the mixes, so that it either happens or does not, whatever stands on their Previews.
         let targets = mixes.map { n => vmix_wire_mix(n) }

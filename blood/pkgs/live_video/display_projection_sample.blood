@@ -1,0 +1,98 @@
+namespace freemix.live_video
+
+// A source coordinate is measured from the edge of the crop. Sample at
+// texel centres and extend the edge texels, never the neighbouring crop.
+// Eight fractional bits on each axis make the four weights sum to 65536.
+// Even a rounded channel weighted by both alpha and area fits in u32:
+// (255 * 255 + 255 / 2) * 65536 < 2^32.
+@derive(Copy)
+priv struct ProjectionAxis { first: u32, second: u32, weight: u32 }
+
+@inline(always)
+priv fn projection_axis(t: f32, origin: u32, size: u32) -> ProjectionAxis {
+    let position = std.f32.clamp(t * size.to_f32() - 0.5, 0.0, (size - 1).to_f32())
+    let fixed = (position * 256.0 + 0.5).to_u32()
+    let first = origin + (fixed >> 8)
+    let weight = fixed & 255
+    ProjectionAxis { first, second: if weight == 0 { first } else { first + 1 }, weight }
+}
+
+@inline(always)
+priv fn projection_visible(paint: ProjectionPaint, x: u32, y: u32) -> bool {
+    paint.mask.is_empty() || freemix.compositor.polygon_contains(paint.mask, x.to_u64(), y.to_u64()) != paint.invert
+}
+
+/// Keep the original hard mask footprint. Exclude every hidden neighbour
+/// as well and normalize over just the visible weights. Otherwise the next
+/// tile can show through a border, even when that tile is entirely masked.
+priv fn projection_clip_weights(paint: ProjectionPaint, x: ProjectionAxis, y: ProjectionAxis, u: f32, v: f32,
+    mut weights: [u32; 4]) -> bool {
+    let near_x = paint.crop.x + slice_index(u, paint.crop.width)
+    let near_y = paint.crop.y + slice_index(v, paint.crop.height)
+    if !projection_visible(paint, near_x, near_y) { return false }
+    for i in 0..4 {
+        if weights[i] == 0 { continue }
+        let sx = if i % 2 == 0 { x.first } else { x.second }
+        let sy = if i < 2 { y.first } else { y.second }
+        if sx == near_x && sy == near_y { continue }
+        if !projection_visible(paint, sx, sy) { weights[i] = 0 }
+    }
+    true
+}
+
+/// The packed layout and crop were checked before rasterizing. A zero
+/// weight needs no load, including at a one-pixel edge or a masked texel.
+@inline(always)
+priv fn projection_texel(data: [u8], at: u64, weight: u32) -> freemix.video.Rgba8 {
+    if weight == 0 { return freemix.video.Rgba8.black_opaque() }
+    freemix.video.Rgba8.new(data[at], data[at + 1], data[at + 2], data[at + 3])
+}
+
+@inline(always)
+priv fn projection_channel(a: u8, b: u8, c: u8, d: u8, w: [u32; 4], total: u32) -> u8 {
+    let sum = a.to_u32() * w[0] + b.to_u32() * w[1] + c.to_u32() * w[2] + d.to_u32() * w[3]
+    if total == 65_536 { ((sum + 32_768) >> 16).to_u8() } else { ((sum + total / 2) / total).to_u8() }
+}
+
+/// Filter in premultiplied alpha, keeping full precision until the last
+/// division. Return straight RGBA for the existing fade and source-over.
+@inline(always)
+priv fn projection_mix(a: freemix.video.Rgba8, b: freemix.video.Rgba8, c: freemix.video.Rgba8, d: freemix.video.Rgba8,
+    weights: [u32; 4]) -> freemix.video.Rgba8 {
+    let w = weights
+    let total = w[0] + w[1] + w[2] + w[3]
+    if total == 0 { return freemix.video.Rgba8.transparent() }
+    let alpha = 255u8
+    if a.a != 255 || b.a != 255 || c.a != 255 || d.a != 255 {
+        w = [w[0] * a.a.to_u32(), w[1] * b.a.to_u32(), w[2] * c.a.to_u32(), w[3] * d.a.to_u32()]
+        let covered = w[0] + w[1] + w[2] + w[3]
+        alpha = ((covered + total / 2) / total).to_u8()
+        if alpha == 0 { return freemix.video.Rgba8.transparent() }
+        total = covered
+    }
+    freemix.video.Rgba8.new(projection_channel(a.r, b.r, c.r, d.r, w, total),
+        projection_channel(a.g, b.g, c.g, d.g, w, total), projection_channel(a.b, b.b, c.b, d.b, w, total), alpha)
+}
+
+@inline(always)
+priv fn projection_sample(src: freemix.video.FrameBuffer, paint: ProjectionPaint, u: f32, v: f32) -> freemix.video.Rgba8 {
+    let (a, b) = if paint.swap { (v, u) } else { (u, v) }
+    let sx = if paint.mirror_x { 1.0 - a } else { a }
+    let sy = if paint.mirror_y { 1.0 - b } else { b }
+    let x = projection_axis(sx, paint.crop.x, paint.crop.width)
+    let y = projection_axis(sy, paint.crop.y, paint.crop.height)
+    let left = x.first.to_u64() * 4
+    let top = y.first.to_u64() * src.stride
+    if x.weight == 0 && y.weight == 0 {
+        if !projection_visible(paint, x.first, y.first) { return freemix.video.Rgba8.transparent() }
+        return projection_texel(src.pixels, top + left, 1)
+    }
+    let dx = x.weight
+    let dy = y.weight
+    let w = [(256 - dx) * (256 - dy), dx * (256 - dy), (256 - dx) * dy, dx * dy]
+    if !paint.mask.is_empty() && !projection_clip_weights(paint, x, y, sx, sy, mut w) { return freemix.video.Rgba8.transparent() }
+    let right = x.second.to_u64() * 4
+    let bottom = y.second.to_u64() * src.stride
+    projection_mix(projection_texel(src.pixels, top + left, w[0]), projection_texel(src.pixels, top + right, w[1]),
+        projection_texel(src.pixels, bottom + left, w[2]), projection_texel(src.pixels, bottom + right, w[3]), w)
+}

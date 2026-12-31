@@ -7,8 +7,16 @@ priv struct ProjectionCell {
     points: [freemix.types.ProjectionPoint; 4]
     bounds: freemix.types.ProjectionCrop
     map: Option<freemix.virtualset.QuadHomography> = .None
+    rectangle: bool = false
     column: u64
     row: u64
+}
+
+/// In clockwise cell order, starting at the top left. An ordinary rectangle
+/// needs no inverse homography at each pixel.
+priv fn projection_rectangle(p: [freemix.types.ProjectionPoint; 4]) -> bool {
+    p[0].x == p[3].x && p[1].x == p[2].x && p[0].y == p[1].y && p[2].y == p[3].y &&
+        p[0].x < p[1].x && p[0].y < p[3].y
 }
 
 priv fn projection_cell(s: freemix.types.ProjectionSlice, column: u64, row: u64)
@@ -17,6 +25,10 @@ priv fn projection_cell(s: freemix.types.ProjectionSlice, column: u64, row: u64)
     let box = freemix.types.projection_box(p)
     let cell = ProjectionCell { points: p, bounds: box, column, row }
     if s.columns == 2 && s.rows == 2 {
+        if projection_rectangle(p) {
+            cell.rectangle = true
+            return move cell
+        }
         // Normalize to the quad's own bounds. A one-pixel tile on an 8K
         // display is still a full, nondegenerate tile.
         let c = [(0u32, 0u32); 4]
@@ -48,8 +60,11 @@ priv fn mesh_uv(cell: ProjectionCell, x: u32, y: u32) -> Option<(f32, f32)> {
 }
 
 priv fn projection_uv(cell: ProjectionCell, s: freemix.types.ProjectionSlice, x: u32, y: u32) -> Option<(f32, f32)> {
+    let b = cell.bounds
+    if cell.rectangle {
+        return .Some((((x - b.x).to_f32() + 0.5) / b.width.to_f32(), ((y - b.y).to_f32() + 0.5) / b.height.to_f32()))
+    }
     if cell.map is .Some(map) {
-        let b = cell.bounds
         return map.unmap_uv(freemix.virtualset.NormalizedPoint.new(
             ((x - b.x).to_f32() + 0.5) / b.width.to_f32(), ((y - b.y).to_f32() + 0.5) / b.height.to_f32()))
     }
@@ -63,6 +78,9 @@ priv struct ProjectionPaint {
     mask: Vec<(i64, i64)> = []
     invert: bool = false
     grid: bool
+    swap: bool
+    mirror_x: bool
+    mirror_y: bool
 }
 
 priv fn projection_paint(s: freemix.types.ProjectionSlice, src: freemix.video.FrameBuffer, grid: bool)
@@ -70,7 +88,10 @@ priv fn projection_paint(s: freemix.types.ProjectionSlice, src: freemix.video.Fr
     let c = s.crop ?? freemix.types.ProjectionCrop { x: 0, y: 0, width: src.width, height: src.height }
     if !c.fits(src.width, src.height) { fail VideoError.InvalidCanvas }
     let crop = freemix.video.CropRect.new(c.x, c.y, c.width, c.height)
-    let paint = ProjectionPaint { crop, fade: projection_fade(s), grid }
+    // Undo the clockwise turn and then the reflections in source space.
+    let paint = ProjectionPaint { crop, fade: projection_fade(s), grid,
+        swap: s.turns == 1 || s.turns == 3, mirror_x: s.flip_x != (s.turns >= 2),
+        mirror_y: s.flip_y != (s.turns == 1 || s.turns == 2) }
     if s.mask is .Some(mask) {
         let vertices: Vec<freemix.compositor.MattePoint> = []
         for p in mask.points { vertices.push(freemix.compositor.MattePoint.new(p.x.to_u16(), p.y.to_u16())) }
@@ -97,13 +118,13 @@ priv fn projection_raster(mut out: freemix.video.FrameBuffer, src: freemix.video
         for dx in 0..b.width.to_u64() {
             let x = b.x + dx.to_u32()
             let .Some((u, v)) = projection_uv(cell, s, x, y) else { continue }
-            let (sx, sy) = slice_sample(paint.crop, s.turns.to_u32(), s.flip_x, s.flip_y, u, v)
-            if !paint.mask.is_empty() && freemix.compositor.polygon_contains(paint.mask, sx.to_u64(), sy.to_u64()) == paint.invert {
-                continue
-            }
             let sample = if paint.grid {
+                // Diagnostic lines stay a single source pixel wide.
+                let (sx, sy) = slice_sample(paint.crop, s.turns.to_u32(), s.flip_x, s.flip_y, u, v)
+                if !projection_visible(paint, sx, sy) { continue }
                 projection_grid(sx, sy, src.width, src.height)
-            } else { src.pixel(sx, sy) ?? fail VideoError.InvalidCanvas }
+            } else { projection_sample(src, paint, u, v) }
+            if sample.a == 0 { continue }
             let color = if s.blend.is_none() { sample } else { projection_color(paint.fade, sample, x, y) }
             if color.a == 255 {
                 out.set_pixel(x, y, color)
@@ -113,6 +134,17 @@ priv fn projection_raster(mut out: freemix.video.FrameBuffer, src: freemix.video
             }
         }
     }
+}
+
+/// The normal full-screen opaque picture already is the complete display
+/// raster. Only take this path after validating its packed layout.
+priv fn projection_passthrough(src: freemix.video.FrameBuffer, p: freemix.types.DisplayProjection) -> bool {
+    if p.test_grid || p.slices.len() != 1 || p.width != src.width || p.height != src.height { return false }
+    let s = p.slices[0]
+    if s.columns != 2 || s.rows != 2 || s.turns != 0 || s.flip_x || s.flip_y || s.mask.is_some() || s.blend.is_some() || s.crop.is_some() { return false }
+    let .Some(points) = s.cell(0, 0) else { return false }
+    projection_rectangle(points) && points[0].x == 0 && points[0].y == 0 &&
+        points[2].x == p.width && points[2].y == p.height && all_opaque(src.pixels)
 }
 
 /// Runs on the physical display worker's owned picture. A bad mapping,
@@ -125,6 +157,14 @@ pub fn project_display(move frame: freemix.types.RawVideo, projection: freemix.t
     let src = freemix.video.FrameBuffer.from_packed(d.width.to_u32(), d.height.to_u32(), move frame.data) catch {
         _ => fail VideoError.InvalidCanvas
     }
+    let data = if projection_passthrough(src, projection) { move src.pixels } else { projection_rasterize(src, projection)? }
+    let format = frame.format
+    format.dims = freemix.types.VideoDimensions { width: projection.width.to_u64(), height: projection.height.to_u64() }
+    freemix.types.RawVideo { data, format, pts_ns: frame.pts_ns, duration_ns: frame.duration_ns, keyframe: frame.keyframe,
+        capture_timecode: frame.capture_timecode }
+}
+
+priv fn projection_rasterize(src: freemix.video.FrameBuffer, projection: freemix.types.DisplayProjection) -> Vec<u8> fails { VideoError } {
     let out = freemix.video.FrameBuffer.packed(projection.width, projection.height) catch { _ => fail VideoError.InvalidCanvas }
     for i in 0..(out.pixels.len() / 4) { out.pixels[i * 4 + 3] = 255 }
     for s in projection.slices {
@@ -135,7 +175,5 @@ pub fn project_display(move frame: freemix.types.RawVideo, projection: freemix.t
             }
         }
     }
-    let format = frame.format
-    format.dims = freemix.types.VideoDimensions { width: projection.width.to_u64(), height: projection.height.to_u64() }
-    freemix.types.RawVideo { data: move out.pixels, format, pts_ns: frame.pts_ns, duration_ns: frame.duration_ns, keyframe: frame.keyframe }
+    move out.pixels
 }

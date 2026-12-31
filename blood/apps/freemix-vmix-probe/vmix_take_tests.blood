@@ -14,3 +14,37 @@ test "vmix compat: an Input goes to Program in one revision, and a direct cut le
         }
     } } }
 }
+
+test "vmix buttons: a secondary cut or fade refuses another operator's Preview even when the call did not wait" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let operator = vp_caller(3, .Operator)
+        for name in ["Cut", "Fade", "ActiveInput"] {
+            let before = freemix.ingress.Authority.snapshot()?
+            let state = freemix.api.snapshot_compat_state(before)
+            let .Call(call) = freemix.api.vmix_translate_function(name, "Mix=1&Input=2")? else { assert false; return }
+            let row = freemix.api.vmix_start(operator, before, state, call, "take-${name}", 1, mut presets)?
+            assert vp_as(operator, "Function=PreviewInput&Mix=1&Input=5", "change-${name}", mut presets) is .None
+            assert row.go_on(mut presets) is .Some(.Err(.CommandRejected { code, .. })) && code == freemix.ingress.PREVIEW_CHANGED_CODE
+            let after = freemix.ingress.Authority.snapshot()?
+            let mix = freemix.api.snapshot_compat_state(after).mixes[0]
+            assert (mix.program, mix.preview, after.revision - before.revision) == (.Some(vp_wire(1)), .Some(vp_wire(5)), 1u64)
+            assert vp_as(operator, "Function=PreviewInput&Mix=1&Input=2", "back-${name}", mut presets) is .None
+        }
+    } } }
+}
+
+test "vmix buttons: a stale direct cut cannot put an old Preview back over the operator's new selection" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let presets = freemix.api.VmixPresets.new()
+        let operator = vp_caller(3, .Operator)
+        let before = freemix.ingress.Authority.snapshot()?
+        let .Call(call) = freemix.api.vmix_translate_function("ActiveInput", "Mix=1&Input=5")? else { assert false; return }
+        let row = freemix.api.vmix_start(operator, before, freemix.api.snapshot_compat_state(before), call, "direct", 1, mut presets)?
+        assert vp_as(operator, "Function=PreviewInput&Mix=1&Input=3", "change", mut presets) is .None
+        assert row.go_on(mut presets) is .Some(.Err(.CommandRejected { .. }))
+        let after = freemix.ingress.Authority.snapshot()?
+        let mix = freemix.api.snapshot_compat_state(after).mixes[0]
+        assert (mix.program, mix.preview, after.revision - before.revision) == (.Some(vp_wire(1)), .Some(vp_wire(3)), 1u64)
+    } } }
+}

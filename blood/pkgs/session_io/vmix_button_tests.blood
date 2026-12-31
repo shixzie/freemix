@@ -16,3 +16,37 @@ test "vmix buttons: a transition button keeps its effect, an unknown one changes
         SessionIo.close()
     }
 }
+
+test "vmix buttons: TCP uses the operator alongside graphics and swaps Preview once even with Input on the line" {
+    let config = vmix_config(.Graphics)
+    config.trusted_vmix_also = .Some(freemix.ingress.CallerContext { principal_id: 8, session_id: 43, role: .Operator })
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config) } {
+        let _ = SessionIo.open()?
+        let desk = pt_meet()
+        let before = freemix.ingress.Authority.snapshot()?
+        VwWire.say(desk, "FUNCTION SetTransitionEffect4 Value=Cut\r\nFUNCTION Transition4 Input=3\r\n")
+        for now in 1..=3 { let _ = SessionIo.poll_once(now) }
+        assert vw_text(desk) == "${PT_OK}${PT_OK}" && pt_show()? == (2u64, 1u64)
+        assert freemix.ingress.Authority.snapshot()?.revision == before.revision + 1
+        VwWire.say(desk, "FUNCTION Transition4 Input=Dynamic2&Mix=15\r\n")
+        for now in 4..=6 { let _ = SessionIo.poll_once(now) }
+        assert vw_text(desk) == PT_OK && pt_show()? == (1u64, 2u64)
+        assert freemix.ingress.Authority.snapshot()?.revision == before.revision + 2
+        SessionIo.close()
+    }
+}
+
+test "vmix buttons: graphics alone cannot press a button or claim a successful take by naming Program" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Graphics)) } {
+        let _ = SessionIo.open()?
+        let desk = pt_meet()
+        let denied = "FUNCTION ER forbidden: caller role is not authorized for this command\r\n"
+        VwWire.say(desk, "FUNCTION Transition2 Input=1\r\nFUNCTION Cut Input=1\r\nFUNCTION PreviewInput Input=2\r\n")
+        for now in 1..=3 { let _ = SessionIo.poll_once(now) }
+        assert vw_text(desk) == "${denied}${denied}${denied}" && pt_show()? == (1u64, 2u64)
+        assert freemix.ingress.Authority.snapshot()?.revision == 0
+        SessionIo.close()
+    }
+}

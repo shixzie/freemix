@@ -6460,6 +6460,21 @@ says what is on air. After an `ER` with `outcome unknown` the change may still
 come, with its tally, and a function of several commands can end in `ER` after
 its first command took effect.
 
+`Transition1` through `Transition4` take the main Preview with the effect and
+duration saved for that button. They ignore extra parameters, including `Input`
+and `Mix`. A request still needs valid URL encoding and unique parameter names.
+`QuickPlay` uses the first button's settings for its own `Input`. Only an
+operator or administrator can switch buses, even when the requested picture is
+already on air.
+
+If a switch names several mixes, a missing mix or a required Preview that is
+absent prevents the whole request from starting. On a secondary mix with a
+Preview, a named cut or fade may need to select the input before taking it.
+The take fails with `preview_changed` if somebody replaces that selection.
+When `ActiveInput` needs to restore the earlier Preview, each step checks the
+revision left by the preceding step. If a step fails, check both buses before
+trying again. Earlier accepted steps remain in effect.
+
 Known difference from vMix, for the safety of what is on air: `SetFader` remembers the
 T-bar that it moves. In vMix, by the descriptions of its users, the next value after
 somebody else has completed the T-bar mixes back towards the old picture, and 255 cuts to

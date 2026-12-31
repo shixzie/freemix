@@ -325,8 +325,11 @@ a time. A take that waited, whoever pressed it, goes on air only if Preview is s
 one of its press, with the sender's own changes; otherwise it is refused with
 `preview_changed`. Calls of one sender that wait together are one row: a take is for the
 Preview that the earlier ones choose. One sender is one console session, one vMix TCP
-connection, or one bearer token of the vMix HTTP address. A take that did not wait takes
-what is there, and the takes inside a shortcut, a cue or a script are not compared. When
+connection, or one bearer token of the vMix HTTP address. An immediate take with no
+target takes what is there. If a vMix function names an input on a secondary mix with
+Preview, the take checks that selection even when the call began at once. A direct cut
+that restores Preview also checks the revision at each step. Takes inside a shortcut,
+a cue or a script are not compared. When
 the daemon stops, waiting vMix clients are told what is known by then; what they had
 sent is still saved. An order of the web room to a T-bar carries the revisions that began
 that T-bar and, for a movement, moved it last. They are compared when the order is carried

@@ -1,0 +1,152 @@
+namespace freemix.live_video
+
+priv fn projection_rgb(frame: freemix.types.RawVideo, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * frame.format.dims.width + x) * 4
+    (frame.data[at], frame.data[at + 1], frame.data[at + 2])
+}
+
+test "projection: a two by two source mixes four texels and keeps exact corners and timecode" {
+    let source = projection_pixels(2, 2)
+    source.data = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+    source.capture_timecode = .Some(freemix.types.Timecode { hours: 1, minutes: 2, seconds: 3, frames: 4, drop_frame: false })
+    assert project_display(source.clone(), freemix.types.DisplayProjection.full(2, 2))? == source
+    let larger = project_display(source.clone(), freemix.types.DisplayProjection.full(4, 4))?
+    assert larger.capture_timecode == source.capture_timecode && larger.pts_ns == source.pts_ns
+    assert projection_rgb(larger, 0, 0) == (255, 0, 0) && projection_rgb(larger, 3, 3) == (255, 255, 255)
+    // The four weights at (1, 1) are 9/16, 3/16, 3/16 and 1/16.
+    assert projection_rgb(larger, 1, 1) == (159, 64, 64)
+    assert projection_rgb(larger, 2, 1) == (96, 191, 64)
+    let smaller = project_display(move source, freemix.types.DisplayProjection.full(1, 1))?
+    assert projection_rgb(smaller, 0, 0) == (128, 128, 128)
+}
+
+/// A one-pixel blue backdrop and a strip of red and green above it. Neither
+/// the blue nor the white pixel beside the strip belongs in the filter.
+priv fn projection_strip() -> (freemix.types.RawVideo, freemix.types.DisplayProjection) {
+    let source = projection_pixels(4, 1)
+    source.data = [0, 0, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255]
+    let map = freemix.types.DisplayProjection.full(4, 1)
+    let layer = map.slices[0].clone()
+    map.slices[0].crop = .Some(freemix.types.ProjectionCrop { x: 0, y: 0, width: 1, height: 1 })
+    layer.crop = .Some(freemix.types.ProjectionCrop { x: 1, y: 0, width: 2, height: 1 })
+    map.slices.push(layer)
+    (source, map)
+}
+
+test "projection: cropped edges clamp and a transparent neighbour never tints the background" {
+    let (source, map) = projection_strip()
+    let opaque = project_display(source.clone(), map)?
+    assert projection_rgb(opaque, 0, 0) == (255, 0, 0) && projection_rgb(opaque, 3, 0) == (0, 255, 0)
+    assert projection_rgb(opaque, 1, 0) == (191, 64, 0) && projection_rgb(opaque, 2, 0) == (64, 191, 0)
+    source.data[11] = 0
+    let blended = project_display(move source, map)?
+    assert projection_rgb(blended, 1, 0) == (191, 0, 64) && projection_rgb(blended, 2, 0) == (64, 0, 191)
+    assert projection_rgb(blended, 3, 0) == (0, 0, 255)
+    for i in 0..4 { assert blended.data[i * 4 + 3] == 255 }
+}
+
+test "projection: a hard source mask and its inverse exclude hidden neighbours on both sides of a crop" {
+    let (source, map) = projection_strip()
+    for invert in [false, true] {
+        map.slices[1].mask = .Some(freemix.types.ProjectionMask { invert, points: [
+            freemix.types.ProjectionPoint { x: 0, y: 0 }, freemix.types.ProjectionPoint { x: 500, y: 0 },
+            freemix.types.ProjectionPoint { x: 500, y: 1_000 }, freemix.types.ProjectionPoint { x: 0, y: 1_000 },
+        ] })
+        let out = project_display(source.clone(), map)?
+        for x in 0..4 {
+            let left = x < 2
+            if left == invert { assert projection_rgb(out, x, 0) == (0, 0, 255) }
+            else if left { assert projection_rgb(out, x, 0) == (255, 0, 0) }
+            else { assert projection_rgb(out, x, 0) == (0, 255, 0) }
+        }
+    }
+}
+
+test "projection: every turn and reflection of a one to one crop matches the diagnostic exactly" {
+    let source = noise_frame(7, 7, 5, true)
+    let crop = freemix.video.CropRect.new(1, 1, 5, 3)
+    for turn in 0..4 {
+        for flags in 0..4 {
+            let (w, h) = if turn % 2 == 0 { (5u32, 3u32) } else { (3u32, 5u32) }
+            let map = freemix.types.DisplayProjection.full(w, h)
+            let (fx, fy) = (flags % 2 != 0, flags >= 2)
+            map.slices[0].turns = turn.to_u8()
+            map.slices[0].flip_x = fx
+            map.slices[0].flip_y = fy
+            map.slices[0].crop = .Some(freemix.types.ProjectionCrop { x: 1, y: 1, width: 5, height: 3 })
+            let out = project_display(source.frame.clone(), map)?
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let (sx, sy) = slice_sample(crop, turn.to_u32(), fx, fy, (x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / h.to_f32())
+                    assert projection_rgb(out, x, y) == projection_rgb(source.frame, sx.to_u64(), sy.to_u64())
+                }
+            }
+        }
+    }
+}
+
+test "projection: a scaled diagnostic grid keeps its original solid colours" {
+    let map = freemix.types.DisplayProjection.full(17, 11)
+    map.test_grid = true
+    let shown = project_display(projection_pixels(9, 7), map)?
+    for y in 0..11 {
+        for x in 0..17 {
+            let expected = projection_grid(((x * 2 + 1) * 9 / 34).to_u32(), ((y * 2 + 1) * 7 / 22).to_u32(), 9, 7)
+            assert projection_rgb(shown, x, y) == (expected.r, expected.g, expected.b)
+        }
+    }
+}
+
+test "projection: neighbouring mesh cells interpolate continuously across the shared source edge" {
+    let map = freemix.types.DisplayProjection.full(6, 2)
+    let points = map.slices[0].points.clone()
+    map.slices[0].columns = 3
+    map.slices[0].points = [
+        points[0], freemix.types.ProjectionPoint { x: 3, y: 0 }, points[1],
+        points[2], freemix.types.ProjectionPoint { x: 3, y: 2 }, points[3],
+    ]
+    let frame = projection_pixels(2, 1)
+    frame.data = [0, 0, 0, 255, 255, 0, 0, 255]
+    let shown = project_display(move frame, map)?
+    let red = [0u8, 0, 85, 170, 255, 255]
+    for y in 0..2 {
+        for x in 0..6 { assert projection_rgb(shown, x, y) == (red[x], 0, 0) }
+    }
+}
+
+test "projection: fractional alpha cannot bypass compositing or overflow a bright filter" {
+    let source = projection_pixels(1, 1)
+    source.data = [255, 128, 0, 128]
+    let shown = project_display(move source, freemix.types.DisplayProjection.full(1, 1))?
+    assert shown.data == [128, 64, 0, 255]
+    let white = freemix.video.Rgba8.white_opaque()
+    let mixed = projection_mix(white, white, white, white.with_alpha(254), [65_025, 255, 255, 1])
+    assert mixed == white
+    // Even at the widest accepted source, rounding a centre to the fixed
+    // grid must not read the first pixel after the crop.
+    let width = freemix.types.PROJECTION_SIDE
+    let last = projection_axis(1.000_01, 1, width - 1)
+    assert last.first == width - 1 && last.second == last.first && last.weight == 0
+}
+
+test "projection: a gradient follows the independent projective inverse to one colour code" {
+    let map = freemix.types.DisplayProjection.full(12, 8)
+    map.slices[0].points[2].x = 3
+    map.slices[0].points[3].x = 9
+    let frame = projection_pixels(2, 2)
+    frame.data = [0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 0, 255]
+    let shown = project_display(move frame, map)?
+    for y in 0..8 {
+        for x in 0..12 {
+            let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let u = (px - 0.375 * py) / (12.0 - 0.75 * py)
+            let v = py / (16.0 - py)
+            if u < 0.0 || u > 1.0 { continue }
+            let (red, green, _) = projection_rgb(shown, x, y)
+            let r = std.f64.clamp(u * 2.0 - 0.5, 0.0, 1.0) * 255.0
+            let g = std.f64.clamp(v * 2.0 - 0.5, 0.0, 1.0) * 255.0
+            assert red.to_f64() >= r - 1.0 && red.to_f64() <= r + 1.0
+            assert green.to_f64() >= g - 1.0 && green.to_f64() <= g + 1.0
+        }
+    }
+}
