@@ -37,7 +37,9 @@ pub struct AlertWatch {
 priv fn alert_before(a: AlertMark, b: AlertMark) -> bool {
     let left = health_severity_rank(a.severity)
     let right = health_severity_rank(b.severity)
-    if left != right { left > right } else { health_rule_rank(a.rule) < health_rule_rank(b.rule) }
+    if left != right { return left > right }
+    if a.since_ms != b.since_ms { return a.since_ms > b.since_ms }
+    health_rule_rank(a.rule) < health_rule_rank(b.rule)
 }
 
 /// Alerts that somebody has seen or silenced do not count, and neither do those that only inform.

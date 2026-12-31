@@ -480,7 +480,9 @@ priv fn change_health(health: std.sync.Mutex<DiagnosticWatch>, core: freemix.con
     -> Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, StatisticsDesk } {
     health.with { mut watch =>
         begin_health(mut watch, now_ms)
-        freemix.control.submit_health_alert(core, mut watch.desk, caller, request, now_ms)
+        let changed = freemix.control.submit_health_alert(core, mut watch.desk, caller, request, now_ms)
+        if changed is .Ok(_) { watch.pushed_ms = .None }
+        changed
     }
 }
 

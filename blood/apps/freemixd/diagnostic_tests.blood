@@ -168,6 +168,27 @@ test "diagnostic mount: the serving ticker measures and the mounted desk answers
     }
 }
 
+test "diagnostic desk: marking an alert seen pushes the new health to sessions at once" {
+    provide { freemix.auth.AuthGate.Memory, StatisticsDesk.Off, MediaDriver.Generated } {
+        let core = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo())
+        let server = core.server.clone()
+        let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+        defer { let _ = std.sync.Mutex.into_inner(move health) }
+        health.with { mut watch =>
+            begin_health(mut watch, 1_000)
+            measure_health(mut watch, [], .Some(1_000), [], 1_000)
+        }
+        let .Some(.HealthStatus(first)) = health_push(health, server.clone(), 1_000) else { return assert false }
+        assert first.health.alerts.len() == 1 && first.health.alerts[0].rule == .DiskLow && first.health.alerts[0].acknowledged_until_ms.is_none()
+        assert health_push(health, server.clone(), 2_000).is_none()
+        let hold = freemix.protocol.HealthAlertRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "hold",
+            rule: .DiskLow, action: .Acknowledge { duration_ms: 60_000 } }
+        assert change_health(health, core, dgd_caller(.Operator), hold, 3_000) is .Ok(marked) && marked.health.alerts[0].acknowledged_until_ms == .Some(62_000)
+        let .Some(.HealthStatus(again)) = health_push(health, server, 3_100) else { return assert false }
+        assert again.health.alerts.len() == 1 && again.health.alerts[0].acknowledged_until_ms == .Some(62_000)
+    }
+}
+
 test "alerts: browsers get the names of the daemon's active alerts from the last measurement" {
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
     defer { let _ = std.sync.Mutex.into_inner(move media) }

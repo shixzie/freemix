@@ -31,9 +31,9 @@ test "alert line: the worst alert comes first and the others are counted" {
     std.test.assert_eq("the row", alt_en(w), "Critical: Output failed   ·   2 more")
     std.test.assert_eq("the row", alt_es(w), "Crítica: Falló una salida   ·   y 2 más")
     assert w.board().tone() == .Critical
-    // Of two that are equally bad, the order never depends on which came first.
-    w.hear(alt_status(3, [alt_alert(.DiskLow, .Critical, 50_000), alt_alert(.OutputFailed, .Critical, 1)]), 30)
-    std.test.assert_eq("the row", alt_en(w), "Critical: Disk space low   ·   1 more")
+    // Of two that are equally bad, the newest one is named.
+    w.hear(alt_status(3, [alt_alert(.DiskLow, .Critical, 1_000), alt_alert(.OutputFailed, .Critical, 50_000)]), 30)
+    std.test.assert_eq("the row", alt_en(w), "Critical: Output failed   ·   1 more")
 }
 
 test "alert line: what somebody has seen or silenced, or what only informs, does not count" {
