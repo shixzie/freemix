@@ -508,6 +508,7 @@ priv fn plugin_link_error(mut s: PluginLink, id: str, code: str, now_ms: u64) {
 /// The key an edit has from its first try on.
 priv fn plugin_link_key(s: PluginLink, token: u64) -> str { "${s.nonce}-plugin-${token}" }
 
+// bandage-ignore-next-line high-complexity -- one arm for each kind of operation the page can send
 priv fn plugin_link_send(mut s: PluginLink, epoch: u64, operation: PluginDeskOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
     // Made for a connection that broke. The page has it in doubt.
     if epoch != s.epoch { return }

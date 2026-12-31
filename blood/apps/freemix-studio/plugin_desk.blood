@@ -508,6 +508,7 @@ priv fn plugin_desk_editorable(slot: freemix.protocol.PluginDeskSlot) -> bool {
 }
 
 /// The command behind a control, or why it is off.
+// bandage-ignore-next-line high-complexity -- one arm for each control of the page, with its own refusal word
 priv fn plugin_desk_plan(s: PluginDeskState, data: PluginDeskData, tag: i64) -> Result<PluginDeskAct, freemix.ui.GuideText> {
     let why = plugin_desk_blocked(s, data)
     if !why.en.is_empty() { return .Err(why) }
