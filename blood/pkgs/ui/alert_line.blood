@@ -109,14 +109,17 @@ priv fn alert_more(n: u64) -> GuideText { guide_count(n, "{n} more", "{n} more",
 pub fn AlertBoard.text(b: AlertBoard) -> Option<GuideText> {
     let rest = b.active.len()
     let out = if b.ended is .Some(over) {
-        let name = station_rule_name(over.rule)
-        guide_text("Ended: ${name.en}", "Terminó: ${name.es}")
+        let rule = station_rule_name(over.rule)
+        guide_text("Ended: ${rule.en}", "Terminó: ${rule.es}")
     } else {
         if rest == 0 { return .None }
         rest -= 1
-        let name = station_rule_name(b.active[0].rule)
-        let grade = station_severity_name(b.active[0].severity)
-        guide_text("${grade.en}: ${name.en}", "${grade.es}: ${name.es}")
+        let rule = station_rule_name(b.active[0].rule)
+        match b.active[0].severity {
+            .Info => guide_text("Information: ${rule.en}", "Información: ${rule.es}"),
+            .Warning => guide_text("Warning: ${rule.en}", "Aviso: ${rule.es}"),
+            .Critical => guide_text("Critical: ${rule.en}", "Crítica: ${rule.es}"),
+        }
     }
     if rest > 0 {
         let more = alert_more(rest)
