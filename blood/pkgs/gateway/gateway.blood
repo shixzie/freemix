@@ -287,7 +287,8 @@ priv fn form_limit(path: str) -> u64 {
 /// Read one only from a browser that is [[signed_in]].
 pub fn large_form(path: str) -> bool { form_limit(path) > SMALL_FORM_BYTES }
 
-priv fn form_policy(path: str) -> http.RoutePolicy { http.RoutePolicy { max_body: .Some(form_limit(path)) } }
+/// A form can wait for the project's disk. `.Worker`: a server with a lane for such routes serves others meanwhile.
+priv fn form_policy(path: str) -> http.RoutePolicy { http.RoutePolicy { max_body: .Some(form_limit(path)), body_plan: http.BodyPlan.Worker {} } }
 
 priv fn browser_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", ICON_PATH] {

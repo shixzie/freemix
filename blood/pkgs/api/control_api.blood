@@ -18,7 +18,8 @@ priv fn api_command_id(principal: u64, supplied: Option<str>) -> str needs { std
 }
 
 /// Typed HTTP control API over the narrow authority contract. Each route fails with the whole answer, made by `api_refused`:
-/// of an error of its own the web server would send the status alone.
+/// of an error of its own the web server would send the status alone. The routes that send commands have the plan `.Worker`:
+/// they can wait for the project's disk, and a server with a lane for them serves others meanwhile.
 @derive(http.Api)
 @http.Api(description: "FreeMix daemon HTTP control API")
 pub service ControlApi {
@@ -39,62 +40,62 @@ pub service ControlApi {
     @http.headers(auth: "Authorization")
     fn overlays(auth: Option<str>) -> ApiOverlaysView fails { http.Answered }
 
-    @http.post(path: "/api/switch/preview")
+    @http.post(path: "/api/switch/preview", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/switch/cut")
+    @http.post(path: "/api/switch/cut", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/switch/transition")
+    @http.post(path: "/api/switch/transition", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/overlays")
+    @http.post(path: "/api/overlays", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/record/start")
+    @http.post(path: "/api/record/start", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/record/stop")
+    @http.post(path: "/api/record/stop", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/stream/start")
+    @http.post(path: "/api/stream/start", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/stream/stop")
+    @http.post(path: "/api/stream/stop", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/media/control")
+    @http.post(path: "/api/media/control", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
-    @http.post(path: "/api/media/settings")
+    @http.post(path: "/api/media/settings", body_plan: .Worker)
     @http.body(body)
     @http.headers(auth: "Authorization")
     fn media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck fails { http.Answered }
 
-    @http.get(path: "/api", kind: .Reply)
+    @http.get(path: "/api", kind: .Reply, body_plan: .Worker, max_body: 0)
     @http.headers(auth: "Authorization")
     @http.request(req)
     fn vmix_api(auth: Option<str>, req: http.Request) -> http.Response
 
-    @http.get(path: "/vmix", kind: .Reply)
+    @http.get(path: "/vmix", kind: .Reply, body_plan: .Worker, max_body: 0)
     @http.headers(auth: "Authorization")
     @http.request(req)
     fn vmix_compat(auth: Option<str>, req: http.Request) -> http.Response

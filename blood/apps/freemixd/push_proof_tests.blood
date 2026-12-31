@@ -22,8 +22,14 @@ priv layer PpfDoor: PageDoor, PpfShow {
     fn leave() {}
     fn refuse(at: u64) { places.with { mut p => p.push(at) } }
     fn refused() -> Vec<u64> { [] }
-    fn next(wait_ms: u64) -> Option<http.Request> { .None }
-    fn answer(move response: http.Response) {}
+    fn hand(_from: http.ConnId, move req: http.Request) -> Option<http.Request> { .Some(move req) }
+    fn collect(mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { 0 }
+    fn gone(_from: http.ConnId) {}
+    fn handed() -> u64 { 0 }
+    fn attach(_reactor: u64, move wake: http.OffloadWake) -> bool { wake.release(); false }
+    fn detach(_reactor: u64) {}
+    fn next(_wait_ms: u64) -> Option<DoorCall> { .None }
+    fn answer(_from: Option<http.ConnId>, _response: http.Response) {}
     fn stop() {}
     fn left() -> bool { true }
     fn reached() -> Vec<u64> { bodies.with { b => b.clone() } }
