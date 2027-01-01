@@ -12,6 +12,31 @@ priv fn library_lines(names: Vec<str>) -> str needs { freemix.dynlib.Loader } {
     out
 }
 
+/// Each GLEW ABI has its own function table. Only resolve these in the
+/// system libraries, before loading the approved plug-in. A library which
+/// opens but cannot supply its initializer cannot satisfy a plug-in.
+priv fn glew_symbol(name: str) -> u64 needs { freemix.dynlib.Loader } {
+    let image = system_library(name) catch { _ => return 0 }
+    symbol(image, "glewInit") catch { _ => 0 }
+}
+
+priv fn glew_bindings(v22: u64, v23: u64) -> Vec<(str, u64)> {
+    let found: Vec<(str, u64)> = []
+    if v22 != 0 { found.push((freemix.effects.FX_GLEW, v22)) }
+    if v23 != 0 && v23 != v22 { found.push((freemix.effects.FX_GLEW_23, v23)) }
+    found
+}
+
+priv fn glew_system() -> Vec<(str, u64)> needs { freemix.dynlib.Loader } {
+    glew_bindings(glew_symbol(freemix.effects.FX_GLEW), glew_symbol(freemix.effects.FX_GLEW_23))
+}
+
+/// Doctor asks if the system has GLEW. Report the first usable ABI
+/// and keep the same one-line format on systems with both installed.
+priv fn glew_line(bindings: [(str, u64)]) -> str {
+    if bindings.is_empty() { "${freemix.effects.FX_GLEW} missing\n" } else { "${bindings[0].0} ok\n" }
+}
+
 /// Without Landlock this program draws nothing: it starts only confined. Forbidden counts as missing.
 priv fn landlock_line() -> str needs { freemix.confine.Kernel } {
     let version: Option<u64> = try freemix.confine.landlock_version()

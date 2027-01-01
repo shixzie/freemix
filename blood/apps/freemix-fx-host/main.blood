@@ -260,7 +260,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     if std.os.linux() && args.len() == 1 && args[0] == "--libraries" {
         provide { std.Unsafe } { provide { freemix.dynlib.Loader, freemix.confine.Kernel } {
-            let lines = library_lines([freemix.effects.FX_EGL, freemix.effects.FX_GLEW].to_vec())
+            let lines = library_lines([freemix.effects.FX_EGL].to_vec())
+            lines.push(glew_line(glew_system()))
             std.sys.Stdio.write_out("${lines}${landlock_line()}") catch { _ => return 4 }
             return 0
         } }

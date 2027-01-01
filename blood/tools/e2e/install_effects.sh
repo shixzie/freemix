@@ -30,7 +30,9 @@ cp "$OUT/freemix.deb" "$ROOT/root/new.deb"
 inside() { chroot "$ROOT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive "$@"; }
 # What apt would install by itself, without the web browser and the reader of slides, which have no part in this.
 libraries=$(dpkg-deb -f "$OUT/freemix.deb" Recommends | tr -d ' ' | tr ',' '\n' | grep -vx -e chromium -e poppler-utils | tr '\n' ' ')
-for name in libegl1 libglew2.2; do case " $libraries" in *" $name "*) ;; *) fail "the package does not recommend $name" ;; esac; done
+for name in libegl1 'libglew2.2|libglew2.3'; do case " $libraries" in *" $name "*) ;; *) fail "the package does not recommend $name" ;; esac; done
+# This fixture boots trixie, where apt selects the first alternative.
+libraries=$(printf '%s' "$libraries" | sed 's/libglew2[.]2|libglew2[.]3/libglew2.2/g')
 inside apt-get update -qq >/dev/null 2>&1 || fail "apt-get update"
 # shellcheck disable=SC2086
 inside apt-get install -y -qq --no-install-recommends /root/new.deb $libraries curl procps >"$FM_WORK/apt" 2>&1 || { tail -20 "$FM_WORK/apt"; fail "apt install"; }

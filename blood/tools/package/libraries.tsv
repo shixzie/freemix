@@ -5,7 +5,8 @@
 # release opens; Suggests for one of a program that programs.tsv does not ship. The test compares the two lists.
 # library	deb	rpm	level	for
 libEGL.so.1	libegl1	mesa-libEGL	Recommends	freemix-fx-host: every visual effect
-libGLEW.so.2.2	libglew2.2	libGLEW	Recommends	freemix-fx-host: FFGL plug-ins; ISF shaders do without it
+libGLEW.so.2.2	libglew2.2 | libglew2.3	libGLEW	Recommends	freemix-fx-host FFGL plug-ins linked to GLEW 2.2
+libGLEW.so.2.3	libglew2.2 | libglew2.3	libGLEW	Recommends	freemix-fx-host FFGL plug-ins linked to GLEW 2.3
 libc.so.6	-	-	-	every program; the package depends on it with its version
 libvulkan.so.1	-	-	-	freemix-gpu, which no release has
 libvulkan.so	-	-	-	freemix-gpu, which no release has

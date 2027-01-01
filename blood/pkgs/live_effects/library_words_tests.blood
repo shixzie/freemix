@@ -1,7 +1,9 @@
 namespace freemix.live_effects
 
 test "live effects: a missing library of the system is named, and only one of those that the helper needs" {
-    let cases: Vec<(str, str)> = [(freemix.effects.FX_EGL, "libegl1, on Fedora mesa-libEGL"), (freemix.effects.FX_GLEW, "libglew2.2, on Fedora libGLEW")]
+    let options = "libglew2.2 or libglew2.3, on Fedora libGLEW"
+    let cases: Vec<(str, str)> = [(freemix.effects.FX_EGL, "libegl1, on Fedora mesa-libEGL"),
+        (freemix.effects.FX_GLEW, options.clone()), (freemix.effects.FX_GLEW_23, options)]
     for (name, package) in cases {
         // The system's reason may hold paths and the word OpenGL. None of it goes on.
         let why = freemix.effects.library_fault(name, "NotOpened { reason: /usr/lib/x: no OpenGL approved FFGL }")

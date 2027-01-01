@@ -28,7 +28,7 @@ OPENERS = {
     "pkgs/av/ffi.blood": {"libavcodec.so.61", "libavutil.so.59"},
     "pkgs/dynlib/library.blood": set(),  # what its callers name
     "pkgs/vulkan/device.blood": {"libvulkan.so.1", "libvulkan.so"},
-    "apps/freemix-fx-host/sys.blood": {"libEGL.so.1", "libGLEW.so.2.2", "libc.so.6"},  # and approved plug-ins by their path
+    "apps/freemix-fx-host/sys.blood": {"libEGL.so.1", "libGLEW.so.2.2", "libGLEW.so.2.3", "libc.so.6"},  # and approved plug-ins by their path
     "pkgs/devices/screenkit_mac.blood": set(),  # macOS frameworks, like the next two
     "apps/freemix-adapter-syphon/sys.blood": set(),
     "apps/freemix-capture-node/webkit_sys.blood": set(),
@@ -81,6 +81,7 @@ class Libraries(unittest.TestCase):
         found = opened(package.ROOT)
         # An empty walk must not pass.
         self.assertIn("libGLEW.so.2.2", found)
+        self.assertIn("libGLEW.so.2.3", found)
         self.assertIn("libvulkan.so.1", found)
         for name, program in NOT_OPENED.items():
             self.assertEqual({p.split("/")[1] for p in found.pop(name)}, {program})
@@ -122,7 +123,7 @@ class Libraries(unittest.TestCase):
             self.assertEqual(sorted(opened(tmp)), ["libafter.so", "libnew.so.3", "libplain.so"])
 
     def test_the_packages_name_what_has_them(self):
-        for kind, glew, egl in (("deb", "libglew2.2", "libegl1"), ("rpm", "libGLEW", "mesa-libEGL")):
+        for kind, glew, egl in (("deb", "libglew2.2 | libglew2.3", "libegl1"), ("rpm", "libGLEW", "mesa-libEGL")):
             recommended, suggested = (package.wanted(kind, level).split(", ") for level in ("Recommends", "Suggests"))
             self.assertEqual(recommended[:2], ["chromium", "poppler-utils"])
             self.assertEqual(suggested[:2], ["libreoffice-impress", "pipewire"])

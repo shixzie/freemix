@@ -13,7 +13,8 @@ grep -Fxq 'Effects: re-enabled with a fresh helper, warmed again and reaped' "$F
 # What doctor asks: a line for each library that the helper opens by name, and one for the kernel's Landlock.
 libraries=$(timeout 8 "$FM_BIN/freemix-fx-host" --libraries)
 printf '%s\n' "$libraries"
-for name in libEGL.so.1 libGLEW.so.2.2; do printf '%s\n' "$libraries" | grep -Eqx "$name (ok|missing)"; done
+printf '%s\n' "$libraries" | grep -Eqx 'libEGL[.]so[.]1 (ok|missing)'
+printf '%s\n' "$libraries" | grep -Eqx 'libGLEW[.]so[.]2[.][23] (ok|missing)'
 printf '%s\n' "$libraries" | grep -Fqx 'landlock ok'
 [ "$(printf '%s\n' "$libraries" | wc -l)" -eq 3 ]
 [ "$(timeout 8 "$FM_BIN/freemix-fx-host" --version | cut -d' ' -f1)" = freemix-fx-host ]
@@ -63,8 +64,8 @@ cp tools/e2e/isf_fixture.fs "$selected/history.fs"
 # What needs no GLEW comes first. Everything after the shader has an FFGL plug-in in it.
 timeout -k 2 25 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --reload
 for effect in history.fs mirror.so; do
-    if [ "$effect" = mirror.so ] && printf '%s\n' "$libraries" | grep -Fxq 'libGLEW.so.2.2 missing'; then
-        echo "NEEDS libglew2.2 (Fedora: libGLEW), for the FFGL plug-ins of the rest"
+    if [ "$effect" = mirror.so ] && printf '%s\n' "$libraries" | grep -Eqx 'libGLEW[.]so[.]2[.][23] missing'; then
+        echo "NEEDS libglew2.2 or libglew2.3 (Fedora: libGLEW), for the FFGL plug-ins of the rest"
         exit 77
     fi
     log="$FM_WORK/$effect.log"

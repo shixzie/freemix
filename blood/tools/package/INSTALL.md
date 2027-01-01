@@ -41,10 +41,11 @@ stream needs. Install `ffmpeg` from RPM Fusion (`dnf swap ffmpeg-free ffmpeg
 even when `--browser-engine` names it; install the `.deb` file of Google Chrome from
 google.com/chrome. FreeMix finds it by itself, and the snap can stay.
 
-Visual effects need `libegl1` (Fedora: `mesa-libEGL`), and FFGL plug-ins also `libglew2.2`
-(Fedora: `libGLEW`); the package recommends both, so `apt` and `dnf` install them with it.
-ISF shaders do without the second. Debian forky and Ubuntu 26.10 have only `libglew2.3`, with
-which FFGL plug-ins do not work yet. Effects also need Linux 5.13 or newer with Landlock,
+Visual effects need `libegl1` (`mesa-libEGL` on Fedora). FFGL plug-ins also need
+`libglew2.2` or `libglew2.3` (`libGLEW` on Fedora). Use the version your plug-in links
+against. The helper initializes both tables when both versions are installed. An FFGL
+binary linked against 2.2 still requires that library on a 2.3 system. ISF shaders
+work without GLEW. Effects also need Linux 5.13 or newer with Landlock,
 because their helper runs only confined. Everything else works without any of this.
 
 The system service sees nothing below `/home`, `/root`, `/run/user` and your `/tmp`. Put effects
