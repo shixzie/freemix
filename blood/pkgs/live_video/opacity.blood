@@ -90,6 +90,7 @@ priv struct LayerDelta {
 /// One immutable snapshot for every consumer of this show tick.
 pub struct OpacityFrame {
     priv tick: u64 = 0
+    priv grid: Option<GridOffset> = .None
     priv deltas: Vec<LayerDelta> = []
     /// Sparse additional controls. The live rack publishes one contiguous
     /// range per layer. The legacy opacity bank contributes no extra controls.

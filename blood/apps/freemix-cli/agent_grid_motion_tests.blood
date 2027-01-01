@@ -1,0 +1,22 @@
+namespace freemix_cli_main
+
+test "grid motion: agent reads a lossless edit, the media grant cannot submit it" {
+    let .ClockDesk(page) = apt_clocks(0, 1) else { assert false; return }
+    let source = freemix.types.ModSource.Steps {
+        values: Vec.filled(64, 777_777i64), each: .Beats { length: 500_000 }, glide: 0
+    }
+    let p = freemix.types.LayerModulation {
+        routes: [freemix.types.Modulation { target: "crossfade", source }],
+        audio: .Some(freemix.types.AnalysisSettings { tap: .Strip { input: APT_BIG } })
+    }
+    let grid = freemix.types.ClipGrid { output: 4, layers: Vec.filled(4, freemix.types.ClipMix {}), modulation: .Some(p.clone()) }
+    page.clip_grid = .Some(freemix.types.ClipStatus { grid, position: 91 })
+    let report = apt_read("clocks.list", "{}", .ClockDesk(page))
+    let text = freemix.routing.grid_motion_text(p)
+    assert text.len() > 256 && text.contains("strip:${APT_BIG}")
+    assert report.contains("\"modulation\":\"${text}\"")
+    let edit = apt_change("clocks.editGrid", "{\"edit\":\"${text}\"}")
+    assert edit == .Some(.ProductionClock { operation: .Grid { edit: .Modulation { settings: .Some(p) } } })
+    assert apt_change("clocks.playGrid", r#"{"action":"motion clear"}"#).is_none()
+    assert apt_change("clocks.editGrid", r#"{"edit":"motion level +"}"#).is_none()
+}

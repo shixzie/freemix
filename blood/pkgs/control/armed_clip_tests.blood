@@ -1,0 +1,84 @@
+namespace freemix.control
+
+// The planner and the runtime clock only. No persistence host, reader or writer.
+priv fn armed_clip_core() -> ControlCore fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = media_project()?
+    project.settings.frame_rate = freemix.types.FPS_30
+    project.settings.video.rate = project.settings.frame_rate
+    project.tempo = .Some(freemix.types.TempoSetup { milli_bpm: 120_000 })
+    project.clip_grid = .Some(freemix.types.ClipGrid { output: 4, layers: Vec.filled(4, freemix.types.ClipMix {}), pads: [
+        freemix.types.ClipPad { layer: 1, column: 1, input: 3 },
+        freemix.types.ClipPad { layer: 1, column: 8, input: 1 },
+        freemix.types.ClipPad { layer: 3, column: 8, input: 3 },
+        freemix.types.ClipPad { layer: 4, column: 8, input: 1, trigger: .Toggle },
+    ] })
+    let core = ControlCore.from_project(ControlConfig.demo(), project)?
+    let _ = core.tick_in_place(1_000, 0)
+    cg_sources(mut core, .None)
+    move core
+}
+
+priv fn armed_clip_plan(core: ControlCore, action: freemix.types.BeatAction) -> Result<ControlCommandPlan, ControlRefusal> {
+    beat_plan(core, pc_caller(.Operator), action, core.beat_arrival(action, .Some(0)))
+}
+
+test "armed clips: a pad reserves only its own source and cancellation, a changed show or a revoked grant releases it" {
+    provide { freemix.auth.AuthGate.Memory } {
+        let core = armed_clip_core()?
+        assert core.pads_in_flight().is_empty()
+        let action = freemix.types.BeatAction.Arm { quantum: .Bar, target: .Pad { column: 8, layer: .Some(4) } }
+        let .Ok(arm) = armed_clip_plan(core, action) else { assert false; return }
+        publish_beat(mut core, arm)
+        assert core.pads_in_flight() == [1u64].to_vec()
+        let .Ok(cancel) = armed_clip_plan(core, .Cancel) else { assert false; return }
+        publish_beat(mut core, cancel)
+        assert core.pads_in_flight().is_empty()
+        publish_beat(mut core, arm)
+        publish_beat(mut core, ControlCommandPlan { commands: [.Cut] })
+        assert core.pads_in_flight().is_empty()
+        publish_beat(mut core, arm)
+        core.observe_beat_grant(pc_caller(.Viewer))
+        assert core.pads_in_flight().is_empty()
+        let .Ok(cut) = armed_clip_plan(core, .Arm { quantum: .Beat, target: .Cut }) else { assert false; return }
+        publish_beat(mut core, cut)
+        assert core.pads_in_flight().is_empty()
+    }
+}
+
+test "armed clips: a column protects each distinct input until the launch frame and the playing voices take over" {
+    provide { freemix.auth.AuthGate.Memory } {
+        let core = armed_clip_core()?
+        let action = freemix.types.BeatAction.Arm { quantum: .Beat, target: .Pad { column: 8 } }
+        let .Ok(plan) = armed_clip_plan(core, action) else { assert false; return }
+        let .Some(job) = plan.launch else { assert false; return }
+        let due = job.window.due
+        assert due > 1_000 && due <= 1_016
+        publish_beat(mut core, plan)
+        for frame in 1_001..=due {
+            assert core.pads_in_flight() == [1u64, 3].to_vec()
+            let tick = core.tick_in_place(frame, (frame - 1_000) * 100 / 3)
+            tick_beat(mut core, mut tick, frame - 1)
+        }
+        assert core.pads_in_flight().is_empty()
+        assert core.last_beat is .Some(fired) && fired.state == .Fired && fired.frame == due
+        let .Some(grid) = core.show().clip_grid else { assert false; return }
+        assert grid.at(0, due) is .Some(first) && first.input == 1 && first.frame == 0
+        assert grid.at(2, due) is .Some(other) && other.input == 3 && other.frame == 0
+    }
+}
+
+test "armed clips: a prepared arm protects its movies before publication and releases them on a missed beat" {
+    let core = armed_clip_core()?
+    let action = freemix.types.BeatAction.Arm { quantum: .Beat, target: .Pad { column: 8 } }
+    let .Ok(plan) = armed_clip_plan(core, action) else { assert false; return }
+    let .Some(job) = plan.launch else { assert false; return }
+    let due = job.window.due
+    let cmd = Submission { id: "pads", idempotency_key: "pads", expected_revision: .Some(core.revision()),
+        origin: .Peer(.ProductionClock { operation: .Beat { action } }) }
+    let .Ok(draft) = draft_plan(mut core, cmd, plan, 0) else { assert false; return }
+    core.flight = .Some(JournalFlight { cmd, plan, draft, now_ms: 0 })
+    assert core.pads_in_flight() == [1u64, 3].to_vec()
+    assert core.armed_beat.is_none()
+    core.now_frame = due
+    assert core.pads_in_flight().is_empty()
+}

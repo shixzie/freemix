@@ -49,15 +49,17 @@ pub struct ClipGrid {
     pub output: u64
     pub pads: Vec<ClipPad> = []
     pub layers: Vec<ClipMix>
+    @std.Json(omit_empty: true) pub modulation: Option<LayerModulation> = .None
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub enum ClipEdit {
     Output { output: u64 }
     Clear
     Bind { pad: ClipPad }
     Unbind { layer: u64, column: u64 }
     Mix { layer: u64, settings: ClipMix }
+    Modulation { settings: Option<LayerModulation> }
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -120,6 +122,8 @@ pub fn ClipEdit.is_valid(e: ClipEdit) -> bool {
         .Bind { pad } => pad.is_valid(),
         .Unbind { layer, column } => valid_grid_target(column, .Some(layer)),
         .Mix { layer, settings } => valid_grid_layer(layer) && settings.is_valid(),
+        .Modulation { settings: .Some(p) } => p.valid_for_grid(),
+        .Modulation { settings: .None } => true,
     }
 }
 
@@ -144,8 +148,13 @@ pub fn ClipGrid.uses(g: ClipGrid, input: u64) -> bool {
     g.pads.any { pad => pad.input == input }
 }
 
+pub fn ClipGrid.references(g: ClipGrid, id: InputId) -> bool {
+    g.output == id.value || g.uses(id.value) || (g.modulation is .Some(p) && p.strip() == .Some(id))
+}
+
 pub fn ClipGrid.is_valid(g: ClipGrid) -> bool {
     if g.output == 0 || g.layers.len() != GRID_LAYERS || g.pads.len() > GRID_LAYERS * GRID_COLUMNS { return false }
+    if g.modulation is .Some(p) && !p.valid_for_grid() { return false }
     for m in g.layers { if !m.is_valid() { return false } }
     for i in 0..g.pads.len() {
         let p = g.pads[i]

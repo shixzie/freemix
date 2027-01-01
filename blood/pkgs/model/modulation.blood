@@ -76,10 +76,22 @@ pub fn modulation_cost(scenes: [Scene]) -> freemix.types.ModulationCost fails { 
     cost
 }
 
+priv fn check_grid_cost(project: Project, mut cost: freemix.types.ModulationCost) fails { ModelError } {
+    if project.clip_grid is .Some(g) && g.modulation is .Some(p) && !cost.include(p) {
+        fail ModelError.OutOfRange { field: "clip_grid.modulation" }
+    }
+}
+
+priv fn check_motion_cost(project: Project) fails { ModelError } {
+    let cost = modulation_cost(project.scenes)?
+    check_grid_cost(project, mut cost)?
+}
+
 /// A replacement must fit alongside the other scenes. During a full
 /// validation the caller counts the project once, after validating each scene.
 priv fn check_scene_motion(project: Project, scene: Scene, alongside: [Scene]) fails { ModelError } {
-    let _ = motion_with(alongside, scene)?
+    let cost = motion_with(alongside, scene)?
+    check_grid_cost(project, mut cost)?
     for layer in scene.layers {
         if layer.analysis_strip() is .Some(id) && !has_input(project, id) { fail ModelError.UnknownInput { id: id.value } }
         if layer.analysis_bus() is .Some(id) && project.analysis_bus_name(id).is_none() {

@@ -207,15 +207,28 @@ pub fn LayerModulation.signal(p: LayerModulation) -> Option<AnalysisSettings> {
     if p.routes.any({ r => r.on && r.source.needs_audio() }) { .Some(p.audio ?? AnalysisSettings {}) } else { .None }
 }
 
-pub fn LayerModulation.is_valid(p: LayerModulation, layer: Option<LayerControls> = .None) -> bool {
+priv fn valid_modulation_parts(p: LayerModulation) -> bool {
     if p.routes.is_empty() && p.visual.is_none() { return false }
     if p.visual is .Some(fx) && !fx.is_valid() { return false }
     if (try check_modulations(p.routes)).is_err() { return false }
     if p.audio is .Some(a) && !a.is_valid() { return false }
     for r in p.routes {
         if r.source is .Band { index } && index >= 8 { return false }
-        if !p.supports(r.target, layer) { return false }
     }
+    true
+}
+
+pub fn LayerModulation.is_valid(p: LayerModulation, layer: Option<LayerControls> = .None) -> bool {
+    if !valid_modulation_parts(p) { return false }
+    for r in p.routes { if !p.supports(r.target, layer) { return false } }
+    true
+}
+
+/// The grid has a single global fader. It cannot host a visual effect
+/// or address a control on a layer of any scene.
+pub fn LayerModulation.valid_for_grid(p: LayerModulation) -> bool {
+    if p.visual.is_some() || p.routes.len() > MAX_ON_TARGET || !valid_modulation_parts(p) { return false }
+    for r in p.routes { if r.target != "crossfade" { return false } }
     true
 }
 

@@ -1,0 +1,40 @@
+namespace freemix.model
+
+test "grid motion: exact saved settings, omission, muted strip lifetime and unreachable bus" {
+    let project = ld_project()
+    project.inputs.push(color_input(3, "Audio"))
+    let grid = freemix.types.ClipGrid { output: 1, layers: Vec.filled(4, freemix.types.ClipMix {}) }
+    assert !std.json.encode(grid).contains("modulation")
+    let before = project.validate().errors.len()
+    let route = freemix.types.Modulation { target: "crossfade", source: .Follower, on: false }
+    let p = freemix.types.LayerModulation { routes: [route], audio: .Some(freemix.types.AnalysisSettings { tap: .Strip { input: 3 } }) }
+    grid.modulation = .Some(p.clone())
+    project.clip_grid = .Some(grid.clone())
+    let saved = std.json.encode(grid)
+    assert saved.contains(r#""modulation":{"routes":[{"target":"crossfade","source":"Follower","amount":1000000,"offset":0,"curve":"Straight","rise_ms":0,"fall_ms":0,"on":false,"low":0,"high":1000000}],"audio":{"tap":{"Strip":{"input":3}},"trim":1000000,"follow":false}}"#)
+    assert std.json.decode<freemix.types.ClipGrid>(saved)? == grid && project.validate().errors.len() == before
+    assert (try project.remove_input(iid(3))).is_err()
+    p.audio = .Some(freemix.types.AnalysisSettings { tap: .Bus { bus: 9 } })
+    grid.modulation = .Some(p.clone())
+    project.clip_grid = .Some(grid.clone())
+    assert project.validate().errors.len() == before + 1
+    p.audio = .Some(freemix.types.AnalysisSettings { tap: .Strip { input: 99 } })
+    grid.modulation = .Some(p)
+    project.clip_grid = .Some(grid)
+    assert project.validate().errors.len() == before + 1
+}
+
+test "grid motion: a muted grid route still counts towards the 64 project routes" {
+    let project = ld_project()
+    let route = freemix.types.Modulation { target: "opacity", source: .Level, on: false }
+    let settings = freemix.types.LayerModulation { routes: Vec.filled(4, route.clone()) }
+    for n in 0..16u64 {
+        project.scenes[1].layers.push(Layer { id: lid(n + 1), source: .Input { id: iid(1) }, modulation: .Some(settings.clone()) })
+    }
+    let before = project.validate().errors.len()
+    let fade = freemix.types.Modulation { target: "crossfade", source: .Level, on: false }
+    project.clip_grid = .Some(freemix.types.ClipGrid {
+        output: 1, layers: Vec.filled(4, freemix.types.ClipMix {}), modulation: .Some(freemix.types.LayerModulation { routes: [fade] })
+    })
+    assert (try check_motion_cost(project)).is_err() && project.validate().errors.len() > before
+}

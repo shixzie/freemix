@@ -1,0 +1,26 @@
+namespace freemixd_main
+
+test "armed clips: Stingers cannot take a reserved movie slot or trim its pictures, and capacity stays bounded" {
+    provide { StingerPasses.Off } {
+        let live = new_media()
+        let show = camera_grid()
+        room_pads(mut show, [0, 1, 2, 3, 4, 5, 6, 7])
+        for i in 0..freemix.live_video.STINGER_PLACES {
+            let input = reel_input(i)
+            let report = StingerBuffer { input: input.value, generation: 1, state: "ready", frames: 3, bytes: 48 }
+            live.stingers.loads.push(StingerLoad { input, uri: "", settings: freemix.model.MediaPlaybackSettings {},
+                report, rate: show.frame_rate, frame_bytes: 16, whole: true })
+            live.stingers.bytes += 48
+        }
+        assert last_spare(live, show) == .Some(7) && spare_place(live, show, true) == .Some(7)
+        // The last column is armed. Fall back to the last eligible clip.
+        for i in 4..8u64 { live.stingers.promised.push(reel_input(i).value) }
+        assert last_spare(live, show) == .Some(3) && spare_place(live, show, true) == .Some(3)
+        assert grid_spare(live.stingers, live.stingers.loads[7], show) == 0
+        for i in 0..4u64 { live.stingers.promised.push(reel_input(i).value) }
+        assert last_spare(live, show).is_none() && spare_place(live, show, true).is_none()
+        assert live.stingers.bytes == 8 * 48 && live.stingers.loads.len() == freemix.live_video.STINGER_PLACES
+        live.stingers.promised.clear()
+        assert last_spare(live, show) == .Some(7) && spare_place(live, show, true) == .Some(7)
+    }
+}

@@ -1,0 +1,149 @@
+namespace freemix.routing
+
+pub const GRID_MOTION_BYTES: u64 = 4096
+pub const CLIP_MOTION_USAGE: str = "clock grid motion clear | motion SOURCE [beats=N|ms=N] [amount=-1..1] [offset=-1..1] [low=0..1] [high=0..1] [curve=straight|slow|fast|inverted] [rise=MS] [fall=MS] [enabled=on|off] [tap=program|master|monitor|aux:N|strip:ID|bus:ID] [trim=0..16] [follow=on|off] [+ SOURCE ...]"
+pub const CLIP_MOTION_SOURCES: str = "Timed sources use beats or ms. sine|triangle|rise|fall|square:DUTY|random:SEED [phase=0..1], steps:0,0.5,1 [glide=0..1], envelope:ATTACK,HOLD,RELEASE. Audio sources use level|follower|onset|band:0..7|bin:0..512. Up to four sources share the first tap."
+
+priv struct GridTiming {
+    cycle: Option<freemix.types.ModCycle> = .None
+    phase: Option<i64> = .None
+    glide: Option<i64> = .None
+}
+
+priv fn motion_part(value: str, name: str, low: i64 = 0, high: i64 = 1) -> i64 fails { Usage } {
+    decimal_units(value, name, low, high, freemix.types.MOD_UNIT.to_u64(), 6)?
+}
+
+priv fn motion_switch(text: str) -> bool fails { Usage } {
+    match text { "on" => true, "off" => false, _ => fail problem("expected on or off") }
+}
+
+priv fn motion_tap(text: str) -> freemix.types.AnalysisTap fails { Usage } {
+    if text.starts_with("aux:") { return .Aux { bus: bounded(text[4..], "aux", 1, 7)? } }
+    if text.starts_with("strip:") { return .Strip { input: positive(text[6..], "input ID")? } }
+    if text.starts_with("bus:") { return .Bus { bus: positive(text[4..], "bus ID")? } }
+    match text {
+        "program" => .Program, "master" => .Master, "monitor" => .Monitor,
+        _ => fail problem("tap must be program, master, monitor, aux:1..7, strip:ID or bus:ID"),
+    }
+}
+
+priv fn motion_audio(mut p: freemix.types.LayerModulation, key: str, value: str) fails { Usage } {
+    if !p.routes.is_empty() { fail problem("set the shared tap, follow or trim on the first route only") }
+    let a = p.audio ?? freemix.types.AnalysisSettings {}
+    match key {
+        "tap" => a.tap = motion_tap(value)?,
+        "trim" => a.trim = motion_part(value, key, 0, 16)?,
+        "follow" => a.follow = motion_switch(value)?,
+        _ => fail problem(CLIP_MOTION_USAGE),
+    }
+    p.audio = .Some(a)
+}
+
+priv fn motion_time(mut t: GridTiming, key: str, value: str) fails { Usage } {
+    if key == "phase" { t.phase = .Some(motion_part(value, key)?); return }
+    if key == "glide" { t.glide = .Some(motion_part(value, key)?); return }
+    if t.cycle.is_some() { fail problem("choose either beats or ms for this cycle") }
+    if key == "beats" {
+        t.cycle = .Some(.Beats { length: motion_part(value, key, 0, 256)? })
+    } else {
+        t.cycle = .Some(.Free { millis: bounded(value, key, 10, 600_000)?.to_i64() })
+    }
+}
+
+priv fn motion_transfer(mut route: freemix.types.Modulation, key: str, value: str) fails { Usage } {
+    match key {
+        "amount" => route.amount = motion_part(value, key, -1)?,
+        "offset" => route.offset = motion_part(value, key, -1)?,
+        "low" => route.low = motion_part(value, key)?,
+        "high" => route.high = motion_part(value, key)?,
+        "rise" => route.rise_ms = bounded(value, key, 0, 10_000)?.to_i64(),
+        "fall" => route.fall_ms = bounded(value, key, 0, 10_000)?.to_i64(),
+        "enabled" => route.on = motion_switch(value)?,
+        "curve" => route.curve = match value {
+            "straight" => .Straight, "slow" => .Slow, "fast" => .Fast, "inverted" => .Inverted,
+            _ => fail problem("curve must be straight, slow, fast or inverted"),
+        },
+        _ => fail problem(CLIP_MOTION_USAGE),
+    }
+}
+
+priv fn motion_shape(text: str) -> freemix.types.ModShape fails { Usage } {
+    if text.starts_with("square:") { return .Square { duty: motion_part(text[7..], "duty")? } }
+    if text.starts_with("random:") {
+        let seed = std.num.parse_u64(text[7..]) catch { _ => fail problem("random needs an unsigned seed") }
+        return .Random { seed }
+    }
+    match text {
+        "sine" => .Sine, "triangle" => .Triangle, "rise" => .Rise, "fall" => .Fall,
+        _ => fail problem(CLIP_MOTION_SOURCES),
+    }
+}
+
+priv fn motion_source(text: str, t: GridTiming) -> freemix.types.ModSource fails { Usage } {
+    let .Some(cycle) = t.cycle else {
+        if t.phase.is_some() || t.glide.is_some() { fail problem(CLIP_MOTION_SOURCES) }
+        if text.starts_with("band:") { return .Band { index: bounded(text[5..], "band", 0, 7)? } }
+        if text.starts_with("bin:") { return .Bin { index: bounded(text[4..], "bin", 0, freemix.types.MOD_SPECTRUM_SIZE - 1)? } }
+        return match text {
+            "level" => .Level, "follower" => .Follower, "onset" => .Onset, _ => fail problem(CLIP_MOTION_SOURCES),
+        }
+    }
+    if text.starts_with("steps:") {
+        let body = text[6..].clone()
+        let parts = body.split(",")
+        if t.phase.is_some() || parts.len() > freemix.types.MAX_MOD_STEPS { fail problem(CLIP_MOTION_SOURCES) }
+        let values: Vec<i64> = []
+        for part in parts { values.push(motion_part(part, "step")?) }
+        return .Steps { values: move values, each: cycle, glide: t.glide ?? 0 }
+    }
+    if t.glide.is_some() { fail problem("only steps accept glide") }
+    if text.starts_with("envelope:") {
+        let body = text[9..].clone()
+        let parts = body.split(",")
+        if t.phase.is_some() || parts.len() != 3 { fail problem(CLIP_MOTION_SOURCES) }
+        return .Envelope { cycle, attack: motion_part(parts[0], "attack")?, hold: motion_part(parts[1], "hold")?,
+            release: motion_part(parts[2], "release")? }
+    }
+    .Wave { shape: motion_shape(text)?, cycle, phase: t.phase ?? 0 }
+}
+
+priv fn motion_route(mut p: freemix.types.LayerModulation, words: [str]) fails { Usage } {
+    if words.is_empty() || p.routes.len() >= freemix.types.MAX_ON_TARGET { fail problem(CLIP_MOTION_USAGE) }
+    let route = freemix.types.Modulation { target: "crossfade", source: .Level }
+    let t = GridTiming {}
+    let seen: Vec<str> = []
+    for word in words[1..] {
+        let pair = std.text.split_once(word, "=") catch { _ => fail problem(CLIP_MOTION_USAGE) }
+        if seen.contains(pair.before) { fail problem("duplicate motion option") }
+        seen.push(pair.before.clone())
+        match pair.before {
+            "tap" | "trim" | "follow" => motion_audio(mut p, pair.before, pair.after)?,
+            "beats" | "ms" | "phase" | "glide" => motion_time(mut t, pair.before, pair.after)?,
+            _ => motion_transfer(mut route, pair.before, pair.after)?,
+        }
+    }
+    route.source = motion_source(words[0], t)?
+    p.routes.push(move route)
+}
+
+priv fn grid_motion(words: [str]) -> freemix.types.ClipEdit fails { Usage } {
+    if words.len() == 1 && words[0] == "clear" { return .Modulation { settings: .None } }
+    if words.len() > 56 { fail problem(CLIP_MOTION_USAGE) }
+    let bytes = "motion".len()
+    for word in words {
+        bytes += word.len() + 1
+        if bytes > GRID_MOTION_BYTES { fail problem("motion command exceeds 4096 bytes") }
+    }
+    let p = freemix.types.LayerModulation { routes: [] }
+    let start = 0u64
+    for i in 0..words.len() {
+        if words[i] == "+" {
+            motion_route(mut p, words[start..i])?
+            start = i + 1
+        }
+    }
+    motion_route(mut p, words[start..])?
+    if !p.valid_for_grid() { fail problem("check motion ranges, cycle length and envelope duration") }
+    .Modulation { settings: .Some(move p) }
+}

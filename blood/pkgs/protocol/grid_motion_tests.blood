@@ -1,0 +1,75 @@
+namespace freemix.protocol
+
+test "grid motion: exact editor command and removal use the current revision" {
+    let route = freemix.types.Modulation { target: "crossfade", source: .Level, amount: -500_000 }
+    let settings = freemix.types.LayerModulation { routes: [route] }
+    let command = ClockDeskCommand.Grid { edit: .Modulation { settings: .Some(settings) } }
+    let wire = r#"{"Grid":{"edit":{"Modulation":{"settings":{"routes":[{"target":"crossfade","source":"Level","amount":-500000,"offset":0,"curve":"Straight","rise_ms":0,"fall_ms":0,"on":true,"low":0,"high":1000000}]}}}}}"#
+    assert std.json.encode(command) == wire && std.json.decode<ClockDeskCommand>(wire)? == command
+    let clear = ClockDeskCommand.Grid { edit: .Modulation { settings: .None } }
+    assert std.json.encode(clear) == r#"{"Grid":{"edit":{"Modulation":{"settings":null}}}}"#
+    for op in [command, clear] {
+        op.validate()?
+        assert CommandPayload.ProductionClock { operation: op.clone() }.needs_revision()
+    }
+}
+
+test "grid motion: bad targets, a fifth route, a visual and an unusable audio band fail closed" {
+    let route = freemix.types.Modulation { target: "crossfade", source: .Level }
+    let valid = freemix.types.LayerModulation { routes: [route.clone()] }
+    assert valid.valid_for_grid() && !valid.is_valid()
+    for bad in [
+        freemix.types.LayerModulation { routes: [] },
+        freemix.types.LayerModulation { routes: [freemix.types.Modulation { target: "opacity", source: .Level, on: false }] },
+        freemix.types.LayerModulation { routes: [freemix.types.Modulation { target: "crossfade", source: .Band { index: 8 } }] },
+        freemix.types.LayerModulation { routes: Vec.filled(5, route.clone()) },
+        freemix.types.LayerModulation { routes: [route.clone()], visual: .Some(freemix.types.VisualEffect { key: "fx" }) },
+    ] {
+        let op = ClockDeskCommand.Grid { edit: .Modulation { settings: .Some(bad.clone()) } }
+        assert (try op.validate()).is_err()
+        let grid = freemix.types.ClipGrid { output: 3, layers: Vec.filled(4, freemix.types.ClipMix {}), modulation: .Some(bad.clone()) }
+        assert !grid.is_valid()
+    }
+}
+
+test "grid motion: a full clock page with 32 pads and four long step sequences fits a single wire line" {
+    let source = freemix.types.ModSource.Steps {
+        values: Vec.filled(freemix.types.MAX_MOD_STEPS, 1_000_000i64), each: .Beats { length: 256_000_000 }, glide: 1_000_000
+    }
+    let route = freemix.types.Modulation {
+        target: "crossfade", source, curve: .Inverted, amount: -1_000_000, offset: -1_000_000, rise_ms: 10_000, fall_ms: 10_000
+    }
+    let p = freemix.types.LayerModulation {
+        routes: Vec.filled(freemix.types.MAX_ON_TARGET, route.clone()),
+        audio: .Some(freemix.types.AnalysisSettings { tap: .Strip { input: std.u64.MAX }, trim: 16_000_000 })
+    }
+    let grid = freemix.types.ClipGrid { output: 7, layers: Vec.filled(4, freemix.types.ClipMix {}), modulation: .Some(p) }
+    let status = freemix.types.ClipStatus { grid, position: 255 }
+    for layer in 1..=4u64 {
+        for column in 1..=8u64 {
+            let input = std.u64.MAX - status.grid.pads.len()
+            status.grid.pads.push(freemix.types.ClipPad { layer, column, input, cycle: .PingPong, length: 3600, speed_milli: -1000, beats: 64 })
+            status.issues.push(freemix.types.ClipIssue { input, reason: .Unavailable })
+            if column == 1 {
+                status.voices.push(freemix.types.ClipVoice { layer, column, input, press: std.u64.MAX - layer, frame: 3599 })
+            }
+        }
+    }
+    let page = ClockDeskResponse {
+        protocol: CURRENT_PROTOCOL_VERSION, request_id: "motion", current_revision: std.u64.MAX, frame: std.u64.MAX,
+        offset: 0, total: MAX_CLOCK_DESK_CLOCKS, clocks: [], clip_grid: .Some(status)
+    }
+    let zone = std.text.repeat("x", MAX_CLOCK_ZONE_BYTES)
+    let name = std.text.repeat("\"", MAX_CLOCK_DESK_NAME_BYTES)
+    let at = ClockDeskWall { date: .Some(ClockDeskDate { year: 2099, month: 12, day: 31 }), hour: 23, minute: 59, second: 59 }
+    for i in 0..32u64 {
+        let definition = ClockDeskDefinition {
+            clock: std.u64.MAX - i, name: name.clone(), kind: .ZoneTarget { zone: zone.clone(), at, overrun: true },
+            format: .HoursMinutesSecondsTenths
+        }
+        page.clocks.push(ClockDeskRow { fingerprint: definition.fingerprint(), definition, state: .Running,
+            value_ms: .Some(-359_999_999), text: std.text.repeat("\"", MAX_PRODUCTION_CLOCK_TEXT_BYTES) })
+    }
+    let line = encode_server_line(.ClockDesk(page.clone()))?
+    assert line.len() < MAX_LINE_BYTES && decode_server_line(line)? == .ClockDesk(page)
+}

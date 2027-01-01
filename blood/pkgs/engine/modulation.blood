@@ -1,17 +1,29 @@
 namespace freemix.engine
 
-priv fn check_analysis_source(show: ShowState, p: freemix.types.LayerModulation) -> Result<(), freemix.command.Rejection> {
+priv fn check_analysis_source(show: ShowState, p: freemix.types.LayerModulation, field: str = "layer") -> Result<(), freemix.command.Rejection> {
     if p.bus() is .Some(id) { let _ = require_bus_index(show, id)? }
     if p.strip() is .Some(id) && !show.has_input(id) {
-        return .Err(reject_not_found("layer", "unknown_input", "the audio analysis strip is not part of this show")
+        return .Err(reject_not_found(field, "unknown_input", "the audio analysis strip is not part of this show")
             .with_reason(.UnknownId { kind: .Input, id: freemix.command.WideId.from_u64(id.value) }))
     }
     .Ok(())
 }
 
+priv fn motion_full(field: str) -> freemix.command.Rejection {
+    reject_conflict(field, "too_many_modulations", "a show allows 64 modulations and four distinct audio analyses")
+}
+
 priv fn check_motion_limit(show: ShowState, candidate: freemix.model.Scene) -> Result<(), freemix.command.Rejection> {
-    if (try freemix.model.motion_with(show.scenes, candidate)).is_err() {
-        return .Err(reject_conflict("layer", "too_many_modulations", "a show allows 64 modulations and four distinct audio analyses"))
+    let .Ok(cost) = (try freemix.model.motion_with(show.scenes, candidate)) else { return .Err(motion_full("layer")) }
+    if show.clip_grid is .Some(g) && g.setup.modulation is .Some(p) && !cost.include(p) {
+        return .Err(motion_full("layer"))
     }
+    .Ok(())
+}
+
+priv fn check_grid_motion(show: ShowState, p: freemix.types.LayerModulation) -> Result<(), freemix.command.Rejection> {
+    check_analysis_source(show, p, "clip_grid")?
+    let .Ok(cost) = (try freemix.model.modulation_cost(show.scenes)) else { return .Err(motion_full("clip_grid")) }
+    if !cost.include(p) { return .Err(motion_full("clip_grid")) }
     .Ok(())
 }

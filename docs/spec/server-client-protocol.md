@@ -6051,9 +6051,20 @@ section says.
   true the voice reports `held` and stays there until another jump or
   transport command. A jump continues in the current direction. Voices
   and fader position reset on restart.
+  The saved grid can include `modulation` with one to four `LayerModulation`
+  routes targeting `crossfade`, optional audio settings and no visual
+  effect. The revision-checked `Grid` edit `Modulation` replaces all these
+  routes with `settings`, or removes them with `null`. The field is omitted
+  when unset. Routes count against the same 64 routes and four audio
+  analyses as scene layers. Each picture sums their signed contributions
+  with the live fader, clamped to 0–255. The desk reports the manual position.
   Agents read this state with `clocks.list`, edit it with `clocks.editGrid`
   and use the media grant for `clocks.playGrid` and `clocks.armGrid`.
   Input, output and press IDs are decimal strings in agent replies.
+  Agents see `grid.modulation` as the editable `motion` command, preserving
+  decimal strip and bus IDs and the precise step values. `clocks.editGrid`
+  accepts an `edit` of up to 4096 UTF-8 bytes, enough for four 64-step
+  routes with every option. `clocks.playGrid` cannot replace saved routes.
 - Project and preset files are at schema 119. A file of another schema is
   refused with both numbers named, also when it holds a word that this version
   does not know.

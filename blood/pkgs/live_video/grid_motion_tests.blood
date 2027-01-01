@@ -1,0 +1,86 @@
+namespace freemix.live_video
+
+priv fn gm_routes(mut show: freemix.engine.ShowState, move routes: Vec<freemix.types.Modulation>) {
+    let .Some(g) = show.clip_grid.take() else { assert false; return }
+    if routes.is_empty() { g.setup.modulation = .None }
+    else { g.setup.modulation = .Some(freemix.types.LayerModulation { routes: move routes }) }
+    show.clip_grid = .Some(move g)
+}
+
+test "grid motion: signed routes sum once, the endpoint and blend agree and neither overwrites the manual fader" {
+    let (show, project) = camera_show()
+    cg_bind(mut show, 20)?
+    let rack = ModulationRack.new()
+    let cache = Cache.new()
+    let sources = [camera(20, 100)]
+    gm_routes(mut show, [lm_wave("crossfade", 750_000), lm_wave("crossfade", -250_000)])
+    rack.reconcile(show, 1, [])
+    assert rack.active() == 2 && rack.signals().is_empty()
+    rack.publish(show, mut cache)
+    let first = render_clip_grid(mut cache, show, project, sources)?
+    assert first.data[0] == 100 && first.data[2] == 70
+    assert render_clip_grid(mut cache, show, project, sources)? == first
+    assert show.clip_grid is .Some(g) && g.position == 0
+    cg_step(mut show, .Crossfade { position: 180 })
+    rack.reconcile(show, 2, [])
+    rack.publish(show, mut cache)
+    assert render_clip_grid(mut cache, show, project, sources)?.data[0] == 200
+    assert show.clip_grid is .Some(g) && g.position == 180
+    gm_routes(mut show, [lm_wave("crossfade", -1_000_000)])
+    rack.reconcile(show, 3, [])
+    rack.publish(show, mut cache)
+    assert render_clip_grid(mut cache, show, project, sources)?.data[0] == 0
+    gm_routes(mut show, [])
+    rack.reconcile(show, 4, [])
+    rack.publish(show, mut cache)
+    assert rack.active() == 0 && render_clip_grid(mut cache, show, project, sources)?.data[0] == 141
+}
+
+test "grid motion: stale samples, output locks, project locks and an absent beat leave the base untouched" {
+    let (show, project) = camera_show()
+    cg_bind(mut show, 20)?
+    let rack = ModulationRack.new()
+    let cache = Cache.new()
+    let sources = [camera(20, 100)]
+    let beat = freemix.types.Modulation {
+        target: "crossfade", source: .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 },
+        amount: 0, offset: -1_000_000
+    }
+    gm_routes(mut show, [lm_wave("crossfade", 1_000_000), beat])
+    rack.reconcile(show, 1, [])
+    rack.publish(show, mut cache)
+    assert render_clip_grid(mut cache, show, project, sources)?.data[0] == 200
+    show.inputs[3].locked = true
+    assert render_clip_grid(mut cache, show, project, sources)?.data[0] == 0
+    show.inputs[3].locked = false
+    show.current_frame += 1
+    assert render_clip_grid(mut cache, show, project, sources)?.data[0] == 0
+    show.project_locked = true
+    rack.publish(show, mut cache)
+    assert render_clip_grid(mut cache, show, project, sources)?.data[0] == 0
+}
+
+test "grid motion: one audio reading serves a scene and the global grid, a missing block contributes nothing" {
+    let (show, project) = op_rig()
+    cg_bind(mut show, 1)?
+    let rack = ModulationRack.new()
+    let cache = Cache.new()
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation {
+        routes: [freemix.types.Modulation { target: "opacity", source: .Level }]
+    })
+    gm_routes(mut show, [freemix.types.Modulation { target: "crossfade", source: .Level, fall_ms: 2000 }])
+    rack.reconcile(show, 1, [])
+    assert rack.active() == 2 && rack.signals().len() == 1
+    rack.observe(0, 0, 0, signal_pcm(1600, 1.0))
+    rack.publish(show, mut cache)
+    assert render_clip_grid(mut cache, show, project, [])?.data[0] == 255
+    show.current_frame += 1
+    rack.reconcile(show, 2, [])
+    rack.observe(0, 1, 1600, signal_pcm(1600, 0.0))
+    rack.publish(show, mut cache)
+    assert render_clip_grid(mut cache, show, project, [])?.data[0] > 240
+    show.current_frame += 1
+    rack.publish(show, mut cache)
+    assert render_clip_grid(mut cache, show, project, [])?.data[0] == 0
+    assert rack.analyses() == 2 && rack.failures() == 0
+}

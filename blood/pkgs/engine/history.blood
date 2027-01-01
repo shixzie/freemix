@@ -132,6 +132,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .SetReplaySettings { settings } => settings.sources.contains(input),
         .EditProductionClock { edit: .Put { clock, .. } } => clock.kind is .MediaRemaining { input: id } && id == .Some(input),
         .EditProductionClock { edit: .Timecode { setup: .Some(row) } } => row.input == .Some(input),
+        .EditProductionClock { edit: .Grid { grid: .Some(g) } } => g.references(input),
         .Grade { target, .. } => match target {
             .Input(id) => id == input,
             _ => false,

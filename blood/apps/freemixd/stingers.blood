@@ -65,7 +65,7 @@ priv struct StingerPool {
     roll: StingerRoll = StingerRoll {}
     /// A pad lost its clip since the grid was last settled.
     recalled: bool = false
-    /// Inputs whose pads play as soon as a command lands that is on its way to the disk.
+    /// Inputs of presses in flight and pads reserved for a beat launch.
     promised: Vec<u64> = []
 }
 

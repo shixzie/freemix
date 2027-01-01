@@ -36,7 +36,7 @@ pub fn ClockDeskAction.command(request: ClockDeskAction, rows: [freemix.protocol
         .Timecode { source } => .Some(.Timecode { source: source.clone() }),
         .Tempo { setup } => .Some(.Tempo { setup }),
         .Beat { action } => .Some(.Beat { action }),
-        .Grid { edit } => .Some(.Grid { edit }),
+        .Grid { edit } => .Some(.Grid { edit: edit.clone() }),
         .PlayGrid { action } => .Some(.PlayGrid { action }),
         .Operate { clock, operation } => .Some(.Operate { clock, fingerprint: clock_seen(rows, clock)?, operation }),
         .Remove { clock } => .Some(.Remove { clock, fingerprint: clock_seen(rows, clock)? }),

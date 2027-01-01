@@ -85,6 +85,7 @@ pub fn clip_replacement(show: ShowState, edit: freemix.types.ClipEdit) -> Result
             let _ = grid.pads.try_remove(i)
         },
         .Mix { layer, settings } => grid.layers[layer - 1] = settings,
+        .Modulation { settings } => grid.modulation = settings.clone(),
         .Clear => return .Ok(.None),
     }
     .Ok(.Some(move grid))
@@ -147,6 +148,7 @@ priv fn valid_grid_source(show: ShowState, i: u64) -> bool {
 priv fn check_grid(show: ShowState, grid: freemix.types.ClipGrid) -> Result<(), freemix.command.Rejection> {
     if !grid.is_valid() { return .Err(reject_invalid("clip_grid", "invalid_grid", "check the four layers, pad addresses and output")) }
     grid_output(show, grid.output)?
+    if grid.modulation is .Some(p) { check_grid_motion(show, p)? }
     for p in grid.pads {
         let id = freemix.types.InputId { value: p.input }
         let i = require_input_index(show, id)?

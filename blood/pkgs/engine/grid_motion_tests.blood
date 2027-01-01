@@ -1,0 +1,38 @@
+namespace freemix.engine
+
+priv fn gm_edit(tap: freemix.types.AnalysisTap, on: bool = true) -> EngineCommand {
+    let p = motion_test_set(tap)
+    p.routes[0].target = "crossfade"
+    p.routes[0].on = on
+    let grid = freemix.types.ClipGrid { output: 3, layers: Vec.filled(4, freemix.types.ClipMix {}), modulation: .Some(p) }
+    .EditProductionClock { edit: .Grid { grid: .Some(grid) } }
+}
+
+test "grid motion: strip lifetime, history, missing audio and a locked output are checked before replacement" {
+    let show = ld_show()
+    let command = gm_edit(.Strip { input: 4 }, false)
+    assert command_names_input(command, input4()) && command_names_input(command, input3())
+    let saved = ok(show, command).show
+    assert ld_issue(saved, .RemoveInput { input: input4() }) == "conflict input input_referenced"
+    assert ld_issue(saved, gm_edit(.Bus { bus: 9 }, false)) == "not_found bus unknown_bus"
+    assert ld_issue(saved, gm_edit(.Strip { input: 99 })) == "not_found clip_grid unknown_input"
+    let undone = ld_undo(saved)
+    assert undone.clip_grid.is_none() && saved_clip_grid(ld_redo(undone)) == saved_clip_grid(saved)
+    saved.inputs[2].locked = true
+    assert ld_issue(saved, gm_edit(.Monitor)) == "conflict input input_locked"
+}
+
+test "grid motion: analysis budget is shared in both edit directions and releases on mute" {
+    let show = ld_show()
+    show.scenes[1].layers[0].modulation = .Some(motion_test_set(.Monitor))
+    let s1 = ok(show, motion_test_edit(1, motion_test_set(.Program))).show
+    let s2 = ok(s1, motion_test_edit(2, motion_test_set(.Master))).show
+    let s3 = ok(s2, gm_edit(.Strip { input: 4 })).show
+    let extra = motion_test_edit(3, motion_test_set(.Aux { bus: 1 }))
+    assert ld_issue(s3, extra) == "conflict layer too_many_modulations"
+    let muted = ok(s3, gm_edit(.Strip { input: 4 }, false)).show
+    let full = ok(muted, extra).show
+    assert ld_issue(full, gm_edit(.Strip { input: 4 })) == "conflict clip_grid too_many_modulations"
+    let shared = ok(full, gm_edit(.Monitor)).show
+    assert shared.clip_grid is .Some(g) && g.setup.modulation is .Some(p) && p.routes[0].on
+}

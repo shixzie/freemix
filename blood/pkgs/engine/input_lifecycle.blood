@@ -41,7 +41,7 @@ priv fn shortcut_names_input(shortcut: freemix.model.Shortcut, input: freemix.ty
 /// Removal must also preserve disabled layers and inactive shortcuts. Closing
 /// is less restrictive: it only checks enabled paths to a protected bus.
 priv fn input_referenced(show: ShowState, input: freemix.types.InputId) -> bool {
-    if grid_references(show, input) { return true }
+    if show.clip_grid is .Some(g) && g.setup.references(input) { return true }
     for scene in show.scenes {
         for layer in scene.layers { if layer.uses_input(input) { return true } }
     }

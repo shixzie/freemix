@@ -1,0 +1,35 @@
+namespace freemixd_main
+
+test "grid motion: two complete sweeps publish exact input pixels on every show frame without changing the show" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+    show.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    let a = freemix.types.ClipMix {}
+    let b = freemix.types.ClipMix { group: .B }
+    let route = freemix.types.Modulation { target: "crossfade", source: .Wave { shape: .Triangle, cycle: .Free { millis: 1000 }, phase: 0 } }
+    let grid = freemix.types.ClipGrid {
+        output: 4, layers: [a, a, b, b], modulation: .Some(freemix.types.LayerModulation { routes: [route] }),
+        pads: [freemix.types.ClipPad { layer: 1, column: 1, input: 1 }, freemix.types.ClipPad { layer: 3, column: 1, input: 2 }]
+    }
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+    let live = new_media()
+    show = freemix.engine.step(show, .EditProductionClock { edit: .Grid { grid: .Some(grid) } }).show
+    grid_availability(mut show, live)
+    show = freemix.engine.step(show, .ControlGrid { action: .Press { column: 1 } }).show
+    let before = show.clone()
+    let output = show.inputs[3].id
+    for frame in 0..61u64 {
+        show.current_frame = frame
+        live.motion.reconcile(show, 2, [])
+        live.motion.publish(show, mut live.video)
+        publish_grid(mut live, show, project)
+        let phase = frame % 30
+        let expected = std.num.min(phase, 30 - phase).to_i64() * 17
+        assert live.grid_fault.is_none() && port_red(live.frames, output) == expected
+        assert live.frames.len() == 1
+    }
+    show.current_frame = before.current_frame
+    assert show == before && live.motion.active() == 1 && live.motion.failures() == 0
+    assert show.clip_grid is .Some(g) && g.position == 0
+}

@@ -1,0 +1,51 @@
+namespace freemix.live_video
+
+// The grid is mixed once, before the result can appear in any scene.
+// A change to a scene or to the operator's base must not restart a glide.
+priv struct MotionGrid {
+    output: u64
+    signal: Option<freemix.types.AnalysisSettings>
+    meter: Option<u64>
+    bank: freemix.modulation.Modulator
+}
+
+priv struct GridOffset { output: u64, amount: i64 }
+
+priv fn add_grid_motion(mut r: ModulationRack, mut old: ModulationRack, output: u64, p: freemix.types.LayerModulation)
+    fails { freemix.model.ModelError, freemix.modulation.AnalysisError, freemix.types.BindingError } {
+    if !p.valid_for_grid() { fail freemix.model.ModelError.OutOfRange { field: "clip_grid.modulation" } }
+    let active = r.cost.active
+    let meter = motion_meter(mut r, mut old, p, "clip_grid.modulation")?
+    if r.cost.active == active { return }
+    let signal = p.signal()
+    if old.grid.take() is .Some(g) && g.output == output && g.signal == signal && g.bank.routes() == p.routes.view_of() {
+        g.meter = meter
+        r.grid = .Some(move g)
+        return
+    }
+    r.grid = .Some(MotionGrid { output, signal, meter, bank: freemix.modulation.Modulator.new(p.routes)? })
+}
+
+priv fn grid_motion_enabled(show: freemix.engine.ShowState, output: u64) -> bool {
+    if show.project_locked { return false }
+    let .Some(i) = show.input_index(freemix.types.InputId { value: output }) else { return false }
+    !show.inputs[i].locked
+}
+
+priv fn sample_grid(mut g: MotionGrid, show: freemix.engine.ShowState, meters: [MotionMeter], beat: Option<i64>, now: u64)
+    -> Option<GridOffset> {
+    if !grid_motion_enabled(show, g.output) { g.bank.reset(); return .None }
+    sample_motion(mut g.bank, g.meter, meters, beat, show.current_frame, now)
+    let amount = 0i64
+    for i in 0..g.bank.count() { amount += g.bank.contribution(i) }
+    if amount == 0 { .None } else { .Some(GridOffset { output: g.output, amount }) }
+}
+
+// Sum in millionths and round once. The endpoint fast path and the
+// compositor must agree even when signed routes cancel each other.
+priv fn grid_position(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, grid: freemix.engine.LiveGrid) -> u8 {
+    let .Some(delta) = frame.grid else { return grid.position }
+    if delta.output != grid.setup.output || grid.setup.modulation.is_none() || !current_motion(frame, c, show) ||
+        !grid_motion_enabled(show, delta.output) { return grid.position }
+    clamped(grid.position.to_i64() + shifted(delta.amount, 255), 0, 255).to_u8()
+}

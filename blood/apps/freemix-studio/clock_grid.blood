@@ -58,7 +58,7 @@ priv fn grid_apply(s: ClockPageState) -> Result<freemix.protocol.ClockDeskComman
         match request {
             .Grid { edit } => if clock_page_edits(s.role) {
                 clock_not_armed(s)?
-                return .Ok(.Grid { edit })
+                return .Ok(.Grid { edit: edit.clone() })
             },
             .PlayGrid { action } => return grid_play(s, action),
             _ => {},

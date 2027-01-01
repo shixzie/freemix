@@ -38,6 +38,9 @@ priv struct BeatReservation {
     program: Option<freemix.types.InputId>
     preview: Option<freemix.types.InputId>
     movie: Option<freemix.engine.MovieAhead>
+    /// At most one input per layer. Keep the identities checked at arm time
+    /// without retaining a show, a decoder or a copy of any pictures.
+    pad_inputs: Vec<u64>
     ready: bool = false
 }
 
@@ -179,7 +182,8 @@ priv fn beat_plan(core: ControlCore, caller: freemix.ingress.CallerContext, acti
     if trial.rejection is .Some(why) { return .Err(beat_target_refusal(why)) }
     let movie = beat_movie_for(show, trial.show)?
     let notice = freemix.types.BeatNotice { quantum, target, scheduled_frame: window.due, frame: show.current_frame, state: .Armed }
-    let launch = BeatReservation { movie, owner: caller, window, notice, program: show.current_program(), preview: show.current_preview() }
+    let launch = BeatReservation { movie, owner: caller, window, notice, program: show.current_program(), preview: show.current_preview(),
+        pad_inputs: armed_pad_inputs(show, target) }
     .Ok(ControlCommandPlan { commands: [.ControlBeat { action, principal, received_ms, scheduled_frame: .Some(window.due) }],
         launch: .Some(move launch) })
 }

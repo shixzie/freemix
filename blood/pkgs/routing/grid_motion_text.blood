@@ -1,0 +1,77 @@
+namespace freemix.routing
+
+priv fn motion_number(value: i64) -> str { decimal_units_text(value, freemix.types.MOD_UNIT.to_u64()) }
+
+priv fn motion_cycle_text(cycle: freemix.types.ModCycle) -> str {
+    match cycle {
+        .Beats { length } => "beats=${motion_number(length)}",
+        .Free { millis } => "ms=${millis}",
+    }
+}
+
+priv fn motion_shape_text(shape: freemix.types.ModShape) -> str {
+    match shape {
+        .Sine => "sine", .Triangle => "triangle", .Rise => "rise", .Fall => "fall",
+        .Square { duty } => "square:${motion_number(duty)}", .Random { seed } => "random:${seed}",
+    }
+}
+
+priv fn motion_source_text(source: freemix.types.ModSource) -> str {
+    match source {
+        .Level => "level", .Follower => "follower", .Onset => "onset",
+        .Band { index } => "band:${index}", .Bin { index } => "bin:${index}",
+        .Wave { shape, cycle, phase } => {
+            let out = "${motion_shape_text(shape)} ${motion_cycle_text(cycle)}"
+            if phase != 0 { out.push(" phase=${motion_number(phase)}") }
+            move out
+        },
+        .Steps { values, each, glide } => {
+            let parts: Vec<str> = []
+            for value in values { parts.push(motion_number(value)) }
+            let list = std.text.join(parts, ",")
+            let out = "steps:${list} ${motion_cycle_text(each)}"
+            if glide != 0 { out.push(" glide=${motion_number(glide)}") }
+            move out
+        },
+        .Envelope { cycle, attack, hold, release } =>
+            "envelope:${motion_number(attack)},${motion_number(hold)},${motion_number(release)} ${motion_cycle_text(cycle)}",
+    }
+}
+
+priv fn motion_audio_text(a: freemix.types.AnalysisSettings) -> str {
+    let tap = match a.tap {
+        .Program => "program", .Master => "master", .Monitor => "monitor",
+        .Aux { bus } => "aux:${bus}", .Strip { input } => "strip:${input}", .Bus { bus } => "bus:${bus}",
+    }
+    let out = " tap=${tap}"
+    if a.trim != freemix.types.MOD_UNIT { out.push(" trim=${motion_number(a.trim)}") }
+    if a.follow { out.push(" follow=on") }
+    move out
+}
+
+priv fn motion_transfer_text(mut out: str, r: freemix.types.Modulation) {
+    if r.amount != freemix.types.MOD_UNIT { out.push(" amount=${motion_number(r.amount)}") }
+    if r.offset != 0 { out.push(" offset=${motion_number(r.offset)}") }
+    if r.low != 0 { out.push(" low=${motion_number(r.low)}") }
+    if r.high != freemix.types.MOD_UNIT { out.push(" high=${motion_number(r.high)}") }
+    if r.rise_ms != 0 { out.push(" rise=${r.rise_ms}") }
+    if r.fall_ms != 0 { out.push(" fall=${r.fall_ms}") }
+    match r.curve {
+        .Straight => (), .Slow => out.push(" curve=slow"), .Fast => out.push(" curve=fast"),
+        .Inverted => out.push(" curve=inverted"),
+    }
+    if !r.on { out.push(" enabled=off") }
+}
+
+/// The saved settings form an editable command. Keep decimal IDs, integer
+/// seeds and every millionth exact even in clients using JSON doubles.
+pub fn grid_motion_text(p: freemix.types.LayerModulation) -> str {
+    let out = "motion ".clone()
+    for i in 0..p.routes.len() {
+        if i > 0 { out.push(" + ") }
+        out.push(motion_source_text(p.routes[i].source))
+        if i == 0 && p.audio is .Some(a) { out.push(motion_audio_text(a)) }
+        motion_transfer_text(mut out, p.routes[i])
+    }
+    move out
+}

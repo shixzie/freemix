@@ -92,7 +92,7 @@ priv fn queue_clip(mut clip: StingerLoad, mut generation: u64, whole: bool) {
     clip.report = StingerBuffer { input: clip.input.value, generation }
 }
 
-/// Neither a pad nor a take shows this clip on the current frame, and no press that will is on its way to the disk.
+/// Neither a pad nor a take shows this clip, and no pending press or beat launch needs it.
 priv fn clip_idle(pool: StingerPool, clip: StingerLoad, show: freemix.engine.ShowState) -> bool {
     if pool.promised.contains(clip.input.value) { return false }
     if show.clip_grid is .Some(grid) {

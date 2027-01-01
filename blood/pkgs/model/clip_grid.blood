@@ -13,6 +13,10 @@ pub fn clip_source_kind(kind: InputKind) -> bool {
 
 priv fn valid_clip_grid(project: Project, grid: freemix.types.ClipGrid) -> bool {
     if !grid.is_valid() { return false }
+    if grid.modulation is .Some(p) {
+        if p.strip() is .Some(id) && !has_input(project, id) { return false }
+        if p.bus() is .Some(id) && project.analysis_bus_name(id).is_none() { return false }
+    }
     let .Some(output) = project.input_position(freemix.types.InputId { value: grid.output }) else { return false }
     if !(project.inputs[output].kind is .Color | .Simulated { video: .Solid { .. }, .. }) { return false }
     for pad in grid.pads {

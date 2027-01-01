@@ -43,6 +43,7 @@ pub struct ModulationRack {
     priv revision: Option<u64> = .None
     priv cost: freemix.types.ModulationCost = freemix.types.ModulationCost {}
     priv layers: Vec<MotionLayer> = []
+    priv grid: Option<MotionGrid> = .None
     priv meters: Vec<MotionMeter> = []
     priv epoch: Option<u64> = .None
     priv counted: u64 = 0
@@ -79,30 +80,44 @@ priv fn keep_routes(mut old: Vec<MotionLayer>, target: freemix.model.SceneLayerR
     freemix.modulation.Modulator.new(p.routes)?
 }
 
+priv fn motion_meter(mut r: ModulationRack, mut old: ModulationRack, p: freemix.types.LayerModulation, field: str)
+    -> Option<u64> fails { freemix.model.ModelError, freemix.modulation.AnalysisError } {
+    if !r.cost.include(p) { fail freemix.model.ModelError.OutOfRange { field: field.clone() } }
+    let .Some(tap) = p.signal() else { return .None }
+    if r.cost.taps.len() > r.meters.len() { r.meters.push(keep_meter(mut old.meters, tap)?) }
+    for i in 0..r.meters.len() {
+        if r.meters[i].settings == tap {
+            if p.visual is .Some(fx) && fx.sound { r.meters[i].texture = true }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 priv fn add_motion(mut r: ModulationRack, mut old: ModulationRack, target: freemix.model.SceneLayerRef, p: freemix.types.LayerModulation)
     fails { freemix.model.ModelError, freemix.modulation.AnalysisError, freemix.types.BindingError } {
     let active = r.cost.active
-    if !r.cost.include(p) { fail freemix.model.ModelError.OutOfRange { field: "layers.modulation" } }
-    let signal = p.signal()
-    let meter: Option<u64> = .None
-    if signal is .Some(tap) {
-        if r.cost.taps.len() > r.meters.len() { r.meters.push(keep_meter(mut old.meters, tap)?) }
-        for i in 0..r.meters.len() {
-            if r.meters[i].settings == tap {
-                meter = .Some(i)
-                if p.visual is .Some(fx) && fx.sound { r.meters[i].texture = true }
-                break
-            }
-        }
-    }
+    let meter = motion_meter(mut r, mut old, p, "layers.modulation")?
     if r.cost.active == active { return }
     let bank = keep_routes(mut old.layers, target, p)?
-    r.layers.push(MotionLayer { target, signal, meter, bank: move bank, groups: motion_groups(p), controls: control_indices(p) })
+    r.layers.push(MotionLayer { target, signal: p.signal(), meter, bank: move bank, groups: motion_groups(p), controls: control_indices(p) })
+}
+
+// Ordinary routes still run when the layer's plug-in is off or unavailable.
+priv fn prepare_layer_motion(mut next: ModulationRack, mut old: ModulationRack,
+    target: freemix.model.SceneLayerRef, p: freemix.types.LayerModulation, visuals: [freemix.model.SceneLayerRef])
+    fails { freemix.model.ModelError, freemix.modulation.AnalysisError, freemix.types.BindingError } {
+    if p.visual is .Some(fx) && (!fx.on || !(visuals.any { v => v == target })) {
+        let plain = freemix.types.LayerModulation { routes: [], audio: p.audio }
+        for route in p.routes { if !route.target.starts_with("fx.") { plain.routes.push(route.clone()) } }
+        if !plain.routes.is_empty() { add_motion(mut next, mut old, target, plain)? }
+    } else {
+        add_motion(mut next, mut old, target, p)?
+    }
 }
 
 /// The project budget counts every possible route. The live plan builds only
-/// the meters and controls that have a consumer on this machine. A layer's
-/// ordinary routes still run when its plug-in is off or unavailable.
+/// the meters and controls that have a consumer on this machine.
 priv fn prepare_motion(mut r: ModulationRack, show: freemix.engine.ShowState, visuals: [freemix.model.SceneLayerRef])
     fails { freemix.model.ModelError, freemix.modulation.AnalysisError, freemix.types.BindingError } {
     let next = ModulationRack {}
@@ -111,15 +126,13 @@ priv fn prepare_motion(mut r: ModulationRack, show: freemix.engine.ShowState, vi
             let .Some(p) = layer.modulation else { continue }
             if !p.is_valid(.Some(layer.motion_controls())) { fail freemix.model.ModelError.OutOfRange { field: "layers.modulation" } }
             let target = freemix.model.SceneLayerRef { scene: scene.id, layer: layer.id }
-            if p.visual is .Some(fx) && (!fx.on || !(visuals.any { v => v == target })) {
-                let plain = freemix.types.LayerModulation { routes: [], audio: p.audio }
-                for route in p.routes { if !route.target.starts_with("fx.") { plain.routes.push(route.clone()) } }
-                if !plain.routes.is_empty() { add_motion(mut next, mut r, target, plain)? }
-            } else {
-                add_motion(mut next, mut r, target, p)?
-            }
+            prepare_layer_motion(mut next, mut r, target, p, visuals)?
         }
     }
+    if show.clip_grid is .Some(g) && g.setup.modulation is .Some(p) {
+        add_grid_motion(mut next, mut r, g.setup.output, p)?
+    }
+    r.grid = move next.grid
     r.meters = move next.meters
     r.layers = move next.layers
     r.cost = move next.cost
@@ -183,12 +196,12 @@ priv fn publish_offsets(mut frame: OpacityFrame, layer: MotionLayer) {
     }
 }
 
-priv fn sample_motion(mut layer: MotionLayer, meters: [MotionMeter], beat: Option<i64>, tick: u64, now: u64) {
-    if layer.meter is .Some(i) && i < meters.len() && meters[i].tick == .Some(tick) {
+priv fn sample_motion(mut bank: freemix.modulation.Modulator, meter: Option<u64>, meters: [MotionMeter], beat: Option<i64>, tick: u64, now: u64) {
+    if meter is .Some(i) && i < meters.len() && meters[i].tick == .Some(tick) {
         let f = meters[i].analyser.reading()
-        layer.bank.sample_bins(beat, now, f.sound, f.spectrum)
+        bank.sample_bins(beat, now, f.sound, f.spectrum)
     } else {
-        layer.bank.sample_bins(beat, now, freemix.modulation.Sound {}, [], false)
+        bank.sample_bins(beat, now, freemix.modulation.Sound {}, [], false)
     }
 }
 
@@ -198,13 +211,15 @@ pub fn ModulationRack.publish(mut r: ModulationRack, show: freemix.engine.ShowSt
     cache.mixes.opacity.deltas.clear()
     cache.mixes.opacity.adjustments.clear()
     cache.mixes.opacity.stack.clear()
+    cache.mixes.opacity.grid = .None
     cache.mixes.opacity.tick = show.current_frame
-    if r.layers.is_empty() { return }
+    if r.layers.is_empty() && r.grid.is_none() { return }
     let start = std.perf.now_ns()
     let cadence = freemix.clock.FrameCadence.new(show.frame_rate, freemix.clock.ClockTime.from_nanos(0))
     let .Ok(time) = (try cadence.time_of_frame(show.current_frame)) else {
         r.faults = r.faults.saturating_add(1)
         for layer in mut r.layers { layer.bank.reset() }
+        if r.grid.take() is .Some(g) { g.bank.reset(); r.grid = .Some(move g) }
         return
     }
     let beat = freemix.engine.beat_position(show)
@@ -213,8 +228,13 @@ pub fn ModulationRack.publish(mut r: ModulationRack, show: freemix.engine.ShowSt
     for layer in mut r.layers {
         if opacity_locked(show, layer.target.scene) { layer.bank.reset(); continue }
         if r.epoch != epoch { layer.bank.reset() }
-        sample_motion(mut layer, r.meters, beat, show.current_frame, time.nanos)
+        sample_motion(mut layer.bank, layer.meter, r.meters, beat, show.current_frame, time.nanos)
         publish_offsets(mut cache.mixes.opacity, layer)
+    }
+    if r.grid.take() is .Some(g) {
+        if r.epoch != epoch { g.bank.reset() }
+        cache.mixes.opacity.grid = sample_grid(mut g, show, r.meters, beat, time.nanos)
+        r.grid = .Some(move g)
     }
     r.epoch = epoch
     r.last_ns = r.last_ns.saturating_add(std.perf.now_ns().saturating_sub(start))

@@ -856,7 +856,7 @@ priv fn validate_scenes_report(project: Project, mut errors: Vec<ValidationError
             errors.push(ValidationError { entity: Option.None, field: "scene_flatten", kind: ValidationErrorKind.MissingReference { target: EntityRef.Scene { id: entry.scene.value } } })
         }
     }
-    try { let _ = modulation_cost(project.scenes)? } catch { e => errors.push(map_model_error(Option.None, e, "layers.modulation")) }
+    try { check_motion_cost(project)? } catch { e => errors.push(map_model_error(Option.None, e, "layers.modulation")) }
     try { validate_virtual_sets(project.virtual_sets, project.scenes)? } catch { e => errors.push(map_model_error(Option.None, e, "virtual_sets")) }
 }
 

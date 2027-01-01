@@ -1,0 +1,58 @@
+namespace freemix.routing
+
+test "grid motion: editor grammar round trips every source, audio tap, curve and cycle" {
+    for line in [
+        "triangle beats=4 amount=0.5 + sine ms=1200 phase=0.125 + rise beats=0.01 + fall ms=600000",
+        "square:0.000001 beats=255.999999 offset=-0.25 curve=slow + random:18446744073709551615 ms=450 curve=fast",
+        "steps:0,0.125,1 beats=0.5 glide=0.1 + envelope:0.05,0.25,0.7 beats=1 curve=inverted",
+        "follower tap=master trim=16 follow=on + level amount=-0.25 + onset rise=20 fall=900 + band:7",
+        "bin:512 tap=strip:18446744073709551615 low=0.000001 high=0.999999 enabled=off",
+        "level tap=aux:7", "onset tap=bus:9", "band:0 tap=program", "bin:0 tap=monitor",
+    ] {
+        let .Some(action) = pr_parse("clock grid motion ${line}") else { assert false; return }
+        assert action.role() == .Graphics
+        let .Some(.Grid { edit: .Modulation { settings: .Some(p) } }) = action.command([])? else { assert false; return }
+        assert p.valid_for_grid() && grid_motion_text(p) == "motion ${line}"
+        assert pr_parse("clock grid ${grid_motion_text(p)}") == .Some(action.clone())
+    }
+    let .Some(clear) = pr_parse("clock grid motion clear") else { assert false; return }
+    assert clear.role() == .Graphics && clear.command([])? == .Some(.Grid { edit: .Modulation { settings: .None } })
+}
+
+test "grid motion: incomplete, ambiguous, irrelevant and out of range options are refused" {
+    for bad in [
+        "", "clear + sine ms=10", "triangle", "sine beats=0.009999", "sine ms=9", "rise beats=1 ms=10",
+        "steps:0,1 beats=1 phase=0", "steps:0,,1 ms=20", "onset beats=1", "bin:513", "band:8",
+        "level tap=aux:0", "level tap=strip:0", "level + onset tap=master", "level trim=16.000001",
+        "level curve=slow curve=fast", "follower rise=10001", "level phase=0", "fall ms=100 glide=1",
+        "sine ms=100 amount=-1.000001", "level low=0.6 high=0.4", "level enabled=maybe",
+        "envelope:0.2,0.8,0.01 beats=1", "level +", "+ onset", "level + level + level + level + level",
+        "level amount=0.1234567", "level amount=NaN", "level target=opacity", "level visual=shader",
+    ] {
+        assert pr_parse("clock grid motion ${bad}").is_none()
+    }
+    let too_many = std.text.repeat("0,", 64)
+    assert pr_parse("clock grid motion steps:${too_many}1 beats=4").is_none()
+    let long = std.text.repeat("0", GRID_MOTION_BYTES)
+    assert pr_parse("clock grid motion level amount=${long}").is_none()
+}
+
+test "grid motion: four full step sequences with all controls fit a single editable agent command" {
+    let source = freemix.types.ModSource.Steps {
+        values: Vec.filled(freemix.types.MAX_MOD_STEPS, 999_999i64), each: .Beats { length: 255_999_999 }, glide: 999_999
+    }
+    let r = freemix.types.Modulation {
+        target: "crossfade", source, amount: -999_999, offset: -999_999, curve: .Inverted, rise_ms: 10_000,
+        fall_ms: 10_000, on: false, low: 111_111, high: 999_999
+    }
+    let p = freemix.types.LayerModulation {
+        routes: Vec.filled(freemix.types.MAX_ON_TARGET, r.clone()),
+        audio: .Some(freemix.types.AnalysisSettings { tap: .Strip { input: std.u64.MAX }, trim: 15_999_999, follow: true })
+    }
+    let text = grid_motion_text(p)
+    assert p.valid_for_grid() && text.len() > 256 && text.len() <= GRID_MOTION_BYTES
+    assert parse_clip_grid(std.text.split_whitespace(text))? == .Grid { edit: .Modulation { settings: .Some(p.clone()) } }
+    let setup = freemix.types.ClipGrid { output: 4, layers: Vec.filled(4, freemix.types.ClipMix {}), modulation: .Some(p) }
+    let status = freemix.types.ClipStatus { grid: setup, position: 55 }
+    assert clip_grid_text(.Some(status)).contains("clock grid ${text}")
+}

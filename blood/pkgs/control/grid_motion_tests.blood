@@ -1,0 +1,20 @@
+namespace freemix.control
+
+test "grid motion: the editor replaces routes and the operator keeps the live fader" {
+    let show = freemix.engine.ShowState.demo()
+    let route = freemix.types.Modulation { target: "crossfade", source: .Onset, fall_ms: 900 }
+    let p = freemix.types.LayerModulation { routes: [route] }
+    let edit = freemix.protocol.ClockDeskCommand.Grid { edit: .Modulation { settings: .Some(p.clone()) } }
+    let payload = freemix.protocol.CommandPayload.ProductionClock { operation: edit.clone() }
+    assert payload_permitted_for_role(.Graphics, payload)
+    assert !payload_permitted_for_role(.Operator, payload) && !payload_permitted_for_role(.Viewer, payload)
+    assert pj_run(mut show, edit) == "invalid_grid" && show.clip_grid.is_none()
+    assert pj_run(mut show, .Grid { edit: .Output { output: 4 } }) == "ok"
+    assert pj_run(mut show, .PlayGrid { action: .Crossfade { position: 92 } }) == "ok"
+    assert pj_run(mut show, edit) == "ok"
+    let .Ok(page) = clock_desk_response(pj_request(0), show, 4, .Some(0)) else { assert false; return }
+    page.validate()?
+    assert page.clip_grid is .Some(s) && s.grid.modulation == .Some(p) && s.position == 92
+    assert pj_run(mut show, .Grid { edit: .Modulation { settings: .None } }) == "ok"
+    assert show.clip_grid is .Some(g) && g.setup.modulation.is_none() && g.position == 92
+}

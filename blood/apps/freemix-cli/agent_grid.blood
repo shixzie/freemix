@@ -5,8 +5,9 @@ namespace freemix_cli_main
 priv fn agent_grid_specs(mut out: Vec<AgentSpec>, quantum: AgentParam) {
     let edits = freemix.routing.CLIP_GRID_USAGE.replace("clock grid ", "")
     let mix = freemix.routing.CLIP_MIX_USAGE.replace("clock grid ", "")
-    out.push(agent_spec("clocks.editGrid", "Set the clip grid output, bind pads to inputs or save the look of a layer. Read clocks.list for current settings.", .Graphics, "edit", true, [
-        agent_param("edit", .Text { bytes: 256 }, "${edits} | ${mix}"),
+    let motion = freemix.routing.CLIP_MOTION_USAGE.replace("clock grid ", "")
+    out.push(agent_spec("clocks.editGrid", "Set the clip grid output, pads, layer looks or crossfader motion. Read clocks.list before replacing settings. Example motion triangle beats=4 amount=0.5.", .Graphics, "edit", true, [
+        agent_param("edit", .Text { bytes: freemix.routing.GRID_MOTION_BYTES }, "${edits} | ${mix} | ${motion}. ${freemix.routing.CLIP_MOTION_SOURCES}"),
     ]))
     out.push(agent_spec("clocks.playGrid", "Play a clip grid pad or column, scrub to hold a movie frame, jump to resume, release, stop or crossfade. Use press IDs from clocks.list. Frames start at zero.", .Operator, "media", true, [
         agent_param("action", .Text { bytes: 64 }, freemix.routing.CLIP_PLAY_USAGE.replace("clock grid ", "")),
@@ -20,10 +21,12 @@ priv fn agent_grid_specs(mut out: Vec<AgentSpec>, quantum: AgentParam) {
 
 priv fn agent_grid_command(path: str, args: std.json.Value) -> freemix.protocol.ClockDeskCommand fails { AgentError } {
     let field = if path == "clocks.editGrid" { "edit" } else { "action" }
-    let words = std.text.split_whitespace(agent_text(args, field)?)
+    let text = agent_text(args, field)?
+    if text.len() > freemix.routing.GRID_MOTION_BYTES { fail agent_bad(field) }
+    let words = std.text.split_whitespace(text)
     let request = freemix.routing.parse_clip_grid(words) catch { _ => fail agent_bad(field) }
     match request {
-        .Grid { edit } if path == "clocks.editGrid" => .Grid { edit },
+        .Grid { edit } if path == "clocks.editGrid" => .Grid { edit: edit.clone() },
         .PlayGrid { action } if path == "clocks.playGrid" => .PlayGrid { action },
         _ => fail agent_bad(field),
     }
@@ -44,7 +47,12 @@ priv struct AgentGridPad {
 }
 
 @derive(std.Json)
-priv struct AgentGrid { output: str, pads: Vec<AgentGridPad>, layers: Vec<freemix.types.ClipMix> }
+priv struct AgentGrid {
+    output: str
+    pads: Vec<AgentGridPad>
+    layers: Vec<freemix.types.ClipMix>
+    @std.Json(omit_empty: true) modulation: Option<str> = .None
+}
 
 @derive(std.Json)
 priv struct AgentGridVoice { layer: u64, column: u64, input: str, press: str, frame: u64, held: bool }
@@ -57,6 +65,7 @@ priv struct AgentGridStatus { grid: AgentGrid, position: u8, voices: Vec<AgentGr
 
 priv fn agent_grid_view(s: freemix.types.ClipStatus) -> AgentGridStatus {
     let grid = AgentGrid { output: "${s.grid.output}", layers: s.grid.layers.clone(), pads: [] }
+    if s.grid.modulation is .Some(p) { grid.modulation = .Some(freemix.routing.grid_motion_text(p)) }
     for pad in s.grid.pads {
         grid.pads.push(AgentGridPad { layer: pad.layer, column: pad.column, input: "${pad.input}", trigger: pad.trigger, cycle: pad.cycle,
             length: pad.length, speed_milli: pad.speed_milli, beats: pad.beats })

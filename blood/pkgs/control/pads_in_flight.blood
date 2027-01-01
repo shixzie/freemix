@@ -1,21 +1,41 @@
 namespace freemix.control
 
-priv fn draft_pads(draft: PlanDraft, mut inputs: Vec<u64>) {
-    let show = draft.prepared.draft_view()
+/// Called only after the grid has accepted a trial of this launch. A toggle
+/// still needs its source available when the command runs on the beat.
+priv fn armed_pad_inputs(show: freemix.engine.ShowState, target: freemix.types.BeatTarget) -> Vec<u64> {
+    let .Pad { column, layer } = target else { return [] }
+    let .Some(grid) = show.clip_grid else { return [] }
+    let inputs: Vec<u64> = []
+    for pad in grid.setup.pads {
+        if pad.column != column || (layer.is_some() && layer != .Some(pad.layer)) { continue }
+        if !inputs.contains(pad.input) { inputs.push(pad.input) }
+    }
+    move inputs
+}
+
+priv fn keep_armed_pads(job: BeatReservation, frame: u64, mut inputs: Vec<u64>) {
+    if job.notice.state != .Armed || job.window.due <= frame { return }
+    for id in job.pad_inputs { if !inputs.contains(id) { inputs.push(id) } }
+}
+
+priv fn draft_pads(flight: JournalFlight, frame: u64, mut inputs: Vec<u64>) {
+    if flight.plan.launch is .Some(job) { keep_armed_pads(job, frame, mut inputs) }
+    let show = flight.draft.prepared.draft_view()
     let .Some(grid) = show.clip_grid else { return }
     for layer in 0..freemix.types.GRID_LAYERS {
         if grid.at(layer, show.current_frame) is .Some(voice) && !inputs.contains(voice.input) { inputs.push(voice.input) }
     }
 }
 
-/// Inputs that play on the clip grid as soon as the commands land that the journal's writer has, or gets next in a group
-/// that is being put together. A command that the show
-/// refuses by then still lands as it was accepted, so the host keeps the clips of these inputs as if they played now.
+/// Protect accepted presses and pending beat launches from Stinger eviction.
+/// The reservation spans both the prepared command and the time between its
+/// acknowledgement and its boundary. Once fired, playing voices take over.
 pub fn ControlCore.pads_in_flight(core: ControlCore) -> Vec<u64> {
     let inputs: Vec<u64> = []
-    if core.flight is .Some(flight) { draft_pads(flight.draft, mut inputs) }
-    for row in core.followers { draft_pads(row.draft, mut inputs) }
+    if core.armed_beat is .Some(job) { keep_armed_pads(job, core.now_frame, mut inputs) }
+    if core.flight is .Some(flight) { draft_pads(flight, core.now_frame, mut inputs) }
+    for row in core.followers { draft_pads(row, core.now_frame, mut inputs) }
     // The host puts no grid command in a group today (`goes_with_others`). If it ever does, its clip is kept too.
-    if core.ahead is .Some(ahead) { for row in ahead.flights { draft_pads(row.draft, mut inputs) } }
+    if core.ahead is .Some(ahead) { for row in ahead.flights { draft_pads(row, core.now_frame, mut inputs) } }
     move inputs
 }

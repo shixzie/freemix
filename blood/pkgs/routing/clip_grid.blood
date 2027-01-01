@@ -87,6 +87,7 @@ pub fn parse_clip_grid(words: [str]) -> ClockDeskAction fails { Usage } {
         "bind" => .Grid { edit: .Bind { pad: grid_pad(words[1..])? } },
         "unbind" if n == 3 => .Grid { edit: .Unbind { layer: grid_layer(words[1])?, column: grid_column(words[2])? } },
         "mix" => .Grid { edit: grid_mix(words[1..])? },
+        "motion" => .Grid { edit: grid_motion(words[1..])? },
         "pad" if n == 3 => .PlayGrid { action: .Press { layer: .Some(grid_layer(words[1])?), column: grid_column(words[2])? } },
         "column" if n == 2 => .PlayGrid { action: .Press { column: grid_column(words[1])? } },
         "jump" | "scrub" if n == 4 => .PlayGrid { action: .Seek {
@@ -104,6 +105,7 @@ pub fn parse_clip_grid(words: [str]) -> ClockDeskAction fails { Usage } {
 pub fn clip_grid_text(status: Option<freemix.types.ClipStatus>) -> str {
     let .Some(s) = status else { return "" }
     let out = "Clip grid on input ${s.grid.output}, crossfade ${s.position}/255\n"
+    if s.grid.modulation is .Some(p) { out.push("  clock grid ${grid_motion_text(p)}\n") }
     for i in 0..s.grid.layers.len() {
         let m = s.grid.layers[i]
         out.push("  Layer ${i+1}  ${m.group}  ${m.blend}  opacity ${m.opacity}  solo ${m.solo}  bypass ${m.bypass}\n")

@@ -25,7 +25,7 @@ test "live grid: out-of-range cells, contradictory lengths and duplicate voices 
         .Bind { pad: freemix.types.ClipPad { speed_milli: 249, ..p } },
         .Bind { pad: freemix.types.ClipPad { beats: 2, speed_milli: -2000, ..p } },
         .Unbind { layer: 5, column: 1 }, .Output { output: 0 }, .Mix { layer: 4, settings: freemix.types.ClipMix { blur: 17 } }
-    ] { assert (try ClockDeskCommand.Grid { edit }.validate()).is_err() }
+    ] { assert (try ClockDeskCommand.Grid { edit: edit.clone() }.validate()).is_err() }
     for action in [freemix.types.ClipAction.Press { column: 9 }, .Stop { layer: .Some(0) }, .Release { press: 0 }] {
         assert (try ClockDeskCommand.PlayGrid { action }.validate()).is_err()
     }
