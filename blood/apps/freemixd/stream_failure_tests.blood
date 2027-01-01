@@ -27,6 +27,8 @@ test "stream delivery: a stream's failure names its cause, from FFmpeg's own wor
     let exited: freemix.live_sink.SinkFailure = .Exited { exit: .Code { code: 251 } }
     for (text, code) in cases {
         assert stream_failure_code(text) == .Some(code)
+        let safe = freemix.live_sink.stream_diagnostic(text)
+        assert stream_failure_code(safe) == .Some(code) && !safe.contains("://") && !safe.contains("localhost")
         // The status holds the word and nothing of the text.
         assert stream_failure(d, exited, text) == freemix.protocol.OutputFailure.new(code)
     }

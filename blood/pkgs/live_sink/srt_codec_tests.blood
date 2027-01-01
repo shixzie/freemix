@@ -1,0 +1,72 @@
+namespace freemix.live_sink
+
+test "srt codec: HEVC keeps MPEG-TS pacing, private options and short closed groups" {
+    let spec = spec_for(.Srt {
+        host: "192.0.2.1", port: 9000, mode: .Caller, latency_ms: 120,
+        stream_id: .Some(SinkSecret.new("private-name")), passphrase: .Some(SinkSecret.new("private-pass")),
+    })
+    spec.encoder = .X265
+    spec.width = 3840
+    spec.height = 2160
+    spec.video_kbps = 20_000
+    let caps = pic_caps()
+    assert (try caps.require_spec(spec)) is .Err(.Missing { what: "the libx265 encoder" })
+    caps.x265 = true
+    caps.require_spec(spec)?
+    let args = sink_args(spec, .Some("/preset"))?
+    assert pic_after(args, "-c:v") == "libx265" && pic_after(args, "-profile:v") == "main"
+    assert pic_after(args, "-s") == "3840x2160" && pic_after(args, "-g") == "30" && pic_after(args, "-forced-idr") == "1"
+    assert pic_after(args, "-tune") == "zerolatency" && !args.contains("-tag:v")
+    let params = pic_after(args, "-x265-params")
+    assert params.contains("open-gop=0") && params.contains("repeat-headers=1") && params.contains("pools=6")
+    assert pic_after(args, "-c:a") == "aac" && has_pair(args, "-f", "mpegts")
+    assert pic_after(args, "-muxrate") == "22276k" && pic_after(args, "-bufsize:v") == "10000k"
+    assert pic_after(args, "-fpre") == "/preset" && !std.text.join(args, " ").contains("private-")
+    assert args[args.len() - 1].ends_with("&pbkeylen=32&enforced_encryption=1")
+    // This choice adds no other destinations to HEVC and leaves a recording's delay alone.
+    for target in [rtmp_to("rtmp://host/app", "key"), SinkTarget.Hls { dir: "/h", seconds: 2, window: 6 }, .Cmaf { dir: "/h" }] {
+        spec.target = target.clone()
+        assert refused(spec)
+    }
+    let recording = sink_args(pic_spec(.None, .X265), .None)?
+    assert !recording.contains("-tune") && !pic_after(recording, "-x265-params").contains("pools=")
+}
+
+test "srt codec: ten-bit HEVC requires an encoder of that depth and preserves the extra audio tracks" {
+    let spec = spec_for(mc_srt())
+    spec.encoder = .X265
+    spec.deep = .Some(.Pq)
+    spec.tracks = .Some(rt_tracks(.Aac, [2, 2, 2]))
+    let caps = pic_caps()
+    caps.x265 = true
+    caps.audio_tracks = true
+    assert (try caps.require_spec(spec)) is .Err(.Missing { what: "10 bits in the libx265 encoder" })
+    caps.x265_ten = true
+    caps.require_spec(spec)?
+    let args = sink_args(spec, .None)?
+    assert pic_after(args, "-profile:v") == "main10" && pic_after(args, "-color_trc") == "smpte2084"
+    assert pic_after(args, "-pix_fmt") == "yuv420p10le" && pic_after(args, "-c:a:3") == "aac"
+    spec.acceleration = .Auto
+    caps.hardware = [SinkHardware { acceleration: .Nvenc, codec: .H264, ten: false }]
+    assert caps.resolve_acceleration(spec)? == .Software
+    caps.hardware.push(SinkHardware { acceleration: .Nvenc, codec: .Hevc, ten: true })
+    spec.acceleration = caps.resolve_acceleration(spec)?
+    let hardware = sink_args(spec, .None)?
+    assert pic_after(hardware, "-c:v") == "hevc_nvenc" && pic_after(hardware, "-profile:v") == "main10"
+    assert !hardware.contains("-x265-params") && !hardware.contains("-tag:v")
+}
+
+test "srt codec: rendezvous gets its connect time only until FFmpeg reports progress" {
+    let spec = spec_for(.Srt { mode: .Rendezvous, host: "192.0.2.1", port: 9000, latency_ms: 200, stream_id: .None, passphrase: .None })
+    spec.encoder = .X265
+    let args = sink_args(spec, .None)?
+    assert args[args.len() - 1].contains("&connect_timeout=3000&")
+    let s = bl_sink(30, 1, 3)
+    s.stall_ns = 10_000 * NS_PER_MS
+    s.connecting_ns = srt_connecting_ns(spec.target)
+    assert stall_limit_ns(s) == 40_000 * NS_PER_MS
+    s.line = std.bytes.of_str("frame=1")
+    take_line(mut s, 32_000 * NS_PER_MS)
+    assert s.met && stall_limit_ns(s) == 10_000 * NS_PER_MS
+    assert srt_connecting_ns(mc_srt()) == 0 && srt_connecting_ns(srt_listener(9000).target) == 0
+}

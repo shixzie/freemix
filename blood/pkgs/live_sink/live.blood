@@ -34,6 +34,8 @@ priv struct Sink {
     /// The stereo part of a wider block, for a managed WAV.
     pair: Vec<f32> = []
     stall_ns: u64
+    /// A rendezvous may still be connecting before the first FFmpeg report.
+    connecting_ns: u64 = 0
     drain_ns: u64
     /// Offered audio minus offered video, in samples times `num`.
     skew: i64 = 0
@@ -73,8 +75,8 @@ priv struct Sink {
     failure: Option<SinkFailure> = .None
     ended: bool = false
     log: str = ""
-    preset: Option<str>
-    hidden: Vec<str>
+    /// Keep only a fixed diagnostic for a stream with credentials.
+    private_stream: bool = false
     /// The playlist of an HLS output.
     follow: Option<Follow> = .None
     outputs: Vec<Output>
@@ -190,9 +192,9 @@ priv fn status_of(s: Sink, now: u64) -> SinkStatus {
     }
 }
 
-priv fn remove_preset(mut s: Sink) needs { std.sys.Fs } {
-    if s.preset is .Some(path) { let _ = try std.sys.Fs.remove(path) }
-    s.preset = .None
+priv fn sink_log(s: Sink, tail: freemix.process.StderrTail) -> str {
+    let lines = complete_lines(tail)
+    if s.private_stream { stream_diagnostic(lines) } else { move lines }
 }
 
 /// Removes outputs that never received a byte, so a failed start leaves nothing behind.
@@ -248,20 +250,25 @@ priv fn working_dir(target: SinkTarget) -> Option<str> {
     }
 }
 
-priv fn start_ffmpeg(config: SinkConfig, spec: SinkSpec, preset: Option<str>) -> u64
-    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SinkError } {
-    let proc_spec = freemix.process.ProcSpec {
-        program: config.ffmpeg.clone(), args: sink_args(spec, preset, config.vaapi_render_node)?, cwd: working_dir(spec.target),
-        env: .Some(child_env()), stdin: true, stdin_bytes: WRITE_CHUNK, stdout: true, stdout_bytes: movie_pipe_bytes(spec), extra: .ToChild
+priv fn encoder_command(config: SinkConfig, spec: SinkSpec, preset: Option<SinkSecret>, move env: Vec<str>, stdout_bytes: u64)
+    -> freemix.process.ProcSpec fails { SinkError } {
+    freemix.process.ProcSpec {
+        program: config.ffmpeg.clone(), args: sink_args(spec, preset_source(preset), config.vaapi_render_node)?, cwd: working_dir(spec.target),
+        env: .Some(move env), stdin: true, stdin_bytes: WRITE_CHUNK, stdout: true, stdout_bytes, extra: .ToChild
     }
-    match (try freemix.process.Processes.start(proc_spec)) {
+}
+
+priv fn start_ffmpeg(config: SinkConfig, spec: SinkSpec, preset: Option<SinkSecret>) -> u64
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SinkError } {
+    let proc_spec = encoder_command(config, spec, preset, child_env(), movie_pipe_bytes(spec))?
+    match (try start_with_preset(move proc_spec, preset)) {
         .Ok(id) => id,
         .Err(error) => fail SinkError.Process { error },
     }
 }
 
 /// The writer or the feed of a recording, and its encoder. The outer failure is one from before the encoder.
-priv fn start_recording(config: SinkConfig, spec: SinkSpec, plan: RecordPlan, preset: Option<str>, mut writer: Option<RecordWriter>, mut feed: Option<RecordFeed>)
+priv fn start_recording(config: SinkConfig, spec: SinkSpec, plan: RecordPlan, preset: Option<SinkSecret>, mut writer: Option<RecordWriter>, mut feed: Option<RecordFeed>)
     -> Result<u64, SinkError> needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, Volume, RecordDesk } fails { SinkError } {
     if !RecordDesk.on() {
         writer = .Some(start_record(spec, plan)?)
@@ -299,10 +306,8 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, request: SinkSpec)
     let hidden = hidden_of(request.target)
     let caps = caps_of(mut t, config, dir)?
     let spec = request.clone()
-    spec.acceleration = check_caps(caps, request, hidden.values.len() > 0)?
-    let preset: Option<str> = if hidden.values.len() > 0 {
-        .Some(write_private(dir, preset_text(hidden.lines, caps.preset_target))?)
-    } else { .None }
+    spec.acceleration = check_caps(caps, request, !hidden.lines.is_empty())?
+    let preset = private_options(hidden, caps.preset_target)
     let made: Vec<Output> = []
     let directory_id: Option<std.sys.FileId> = .None
     let writer: Option<RecordWriter> = .None
@@ -324,7 +329,6 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, request: SinkSpec)
     match started {
         .Err(e) => {
             if writer.take() is .Some(w) { let _ = finish_record(mut w) }
-            if preset is .Some(p) { let _ = try std.sys.Fs.remove(p) }
             drop_empty(mut made)
             fail e
         }
@@ -337,8 +341,10 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, request: SinkSpec)
                 id, directory_id, proc, frame_bytes: spec.frame_bytes(), num: spec.fps_num, den: spec.fps_den,
                 hardware: if spec.uses_hardware() { .Starting } else { .None },
                 queue_frames: spec.queue_frames, channels: sink_audio_channels(spec.tracks), stall_ns: spec.stall_ms * NS_PER_MS,
-                drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
-                hidden: hidden.values.clone(), outputs: made, opened: writer.is_some(), storage_backup: writer is .Some(w) && w.backup, writer: move writer, feed: move feed,
+                connecting_ns: srt_connecting_ns(spec.target),
+                drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(),
+                private_stream: preset.is_some(),
+                outputs: made, opened: writer.is_some(), storage_backup: writer is .Some(w) && w.backup, writer: move writer, feed: move feed,
                 follow: move follow, ceiling_for: spec.ceiling_for, guard: move guard,
                 listener: is_listener(spec.target), pipe_wanted: movie_pipe_least(spec),
             })
@@ -359,7 +365,7 @@ priv fn caps_of(mut t: Table, config: SinkConfig, dir: str) -> SinkCaps
         fail SinkError.InvalidSpec { detail: "secret_dir must be absolute" }
     }
     sweep_private(dir)
-    let caps = probe_tools(config, dir)?
+    let caps = probe_tools(config)?
     t.caps = .Some(caps.clone())
     caps
 }
@@ -725,13 +731,11 @@ priv fn finish_movie(mut s: Sink) needs { std.sys.Fs } {
 
 /// Reads FFmpeg's progress reports. True once its stdout has ended.
 priv fn read_progress(mut s: Sink, now: u64) -> bool
-    needs { freemix.process.Processes, std.sys.Fs } fails { freemix.process.ProcError } {
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
     let buf: [u8; 4096] = [0u8; 4096]
     for _ in 0..64 {
         match freemix.process.Processes.read(s.proc, .Stdout, mut buf)? {
             .Moved { bytes } => {
-                // Reports start after every option has been parsed, so the private file is done with.
-                remove_preset(mut s)
                 for b in buf[0..bytes] {
                     if b == '\n' { take_line(mut s, now) } else if s.line.len() < 256 { s.line.push(b) }
                 }
@@ -766,7 +770,7 @@ priv fn settle_exit(mut s: Sink, exit: freemix.process.ProcExit) {
 
 priv fn settle(mut s: Sink, exit: freemix.process.ProcExit, now: u64)
     needs { freemix.process.Processes, std.sys.Fs, RecordDesk } fails { freemix.process.ProcError } {
-    s.log = clean_log(freemix.process.Processes.stderr(s.proc)?, s.hidden.view_of())
+    s.log = sink_log(s, freemix.process.Processes.stderr(s.proc)?)
     freemix.process.Processes.release(s.proc)?
     let written = s.feed is .Some(_)
     if !written { s.ended = true }
@@ -777,7 +781,6 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit, now: u64)
     if low && s.failure is .None { s.log = "" }
     if written { leave_to_desk(mut s, now) } else if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
     drop_queue(mut s)
-    remove_preset(mut s)
     if written { settle_record(mut s, now) }
 }
 
@@ -884,7 +887,7 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
     }
     if s.stopping {
         drain_child(mut s, now)?
-    } else if queued_bytes(s) > 0 && now.saturating_sub(s.progress_ns) >= s.stall_ns {
+    } else if queued_bytes(s) > 0 && now.saturating_sub(s.progress_ns) >= stall_limit_ns(s) {
         // The reader of the pipe has its own look at the clock, which can be later than `now`.
         end_child(mut s, .Stalled)?
     }
@@ -910,7 +913,6 @@ priv fn lost_encoder(mut s: Sink) needs { std.sys.Fs, std.sys.Clock, RecordDesk 
 /// next polls reap it. Closing the damaged port makes the next read EOF.
 priv fn broken_pipe(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock, RecordDesk } {
     if s.ended || s.settling.is_some() { return }
-    remove_preset(mut s)
     let _ = try freemix.process.Processes.close(s.proc, .Stdout)
     if (try end_child(mut s, .Pipe)) is .Err(.UnknownChild { .. }) { lost_encoder(mut s) }
 }
@@ -920,8 +922,7 @@ priv fn kill_sink(mut s: Sink, reason: SinkFailure) needs { freemix.process.Proc
     if s.ended || s.settling is .Some(_) { return }
     if s.failure is .None { s.failure = .Some(reason) }
     drop_queue(mut s)
-    remove_preset(mut s)
-    if (try freemix.process.Processes.stderr(s.proc)) is .Ok(tail) { s.log = clean_log(tail, s.hidden.view_of()) }
+    if (try freemix.process.Processes.stderr(s.proc)) is .Ok(tail) { s.log = sink_log(s, tail) }
     if (try freemix.process.Processes.abort(s.proc)) is .Ok(_) { lost_encoder(mut s) }
 }
 
@@ -1063,7 +1064,7 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
             let i = index_of(t, handle)?
             if t.sinks[i].ended { return t.sinks[i].log.clone() }
             match (try freemix.process.Processes.stderr(t.sinks[i].proc)) {
-                .Ok(tail) => clean_log(tail, t.sinks[i].hidden.view_of()),
+                .Ok(tail) => sink_log(t.sinks[i], tail),
                 .Err(error) => fail SinkError.Process { error },
             }
         }

@@ -31,7 +31,8 @@ priv fn st_count(d: Destination) -> u32 { if d.status.srt is .Some(link) { link.
 test "srt send limit: a connection that our own limit ended is counted, said once, and stays a lost connection" {
     let d = st_stream()?
     for (n, said) in [(1u32, ST_LIMIT.clone()), (2, "[out#0/mpegts @ 0x1] Error writing trailer: Operation timed out"), (3, ST_LIMIT.clone())] {
-        report_segment_end(mut d, st_ended(), 2, said, 1000)
+        let log = if n == 3 { freemix.live_sink.stream_diagnostic(said) } else { said.clone() }
+        report_segment_end(mut d, st_ended(), 2, log, 1000)
         assert st_count(d) == n && d.status.failure == .Some(freemix.protocol.OutputFailure.new(.ConnectionLost))
         assert d.status.state == "waiting_to_reconnect" && d.status.reconnects == n.to_u64()
     }

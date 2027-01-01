@@ -3,7 +3,7 @@ namespace freemix.live_sink
 priv fn bl_sink(num: u64, den: u64, queue: u64) -> Sink {
     Sink {
         id: 1, proc: 0, frame_bytes: 4, num, den, queue_frames: queue, stall_ns: 1, drain_ns: 1
-        progress_ns: 0, preset: .None, hidden: [], outputs: []
+        progress_ns: 0, outputs: []
     }
 }
 

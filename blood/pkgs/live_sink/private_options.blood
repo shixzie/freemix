@@ -1,0 +1,45 @@
+namespace freemix.live_sink
+
+// The largest permitted RTMP key is 900 bytes, and an SRT stream ID and
+// passphrase together take at most 591. All option names and the optional
+// target line fit beside them in one write to the empty nonblocking pipe.
+priv const PRESET_BYTES: u64 = 1024
+
+/// The process layer duplicates Note after the shared descriptors. Video,
+/// audio, stdout and stderr keep their usual ports on both Linux and macOS.
+priv fn preset_pipe() -> str { "/dev/fd/${freemix.process.note_number()}" }
+
+priv fn preset_source(preset: Option<SinkSecret>) -> Option<str> {
+    if preset.is_some() { .Some(preset_pipe()) } else { .None }
+}
+
+priv fn private_options(hidden: Hidden, target: bool) -> Option<SinkSecret> {
+    if hidden.lines.is_empty() { return .None }
+    .Some(SinkSecret { text: preset_text(hidden.lines, target) })
+}
+
+priv fn preset_matches(command: freemix.process.ProcSpec, data: SinkSecret) -> bool {
+    if command.note || !command.share.is_empty() || data.text.is_empty() || data.text.len() > PRESET_BYTES || !data.text.ends_with("\n") {
+        return false
+    }
+    let at = command.args.find_index({ arg => arg == "-fpre" })
+    at is .Some(i) && i + 1 < command.args.len() && command.args[i + 1] == preset_pipe()
+}
+
+/// No option bytes enter ProcSpec. Do not give the caller a child to feed
+/// until the pipe has accepted the entire preset and delivered EOF. Failure
+/// here kills and reaps the new process group, closing all its other ports.
+priv fn start_with_preset(move command: freemix.process.ProcSpec, preset: Option<SinkSecret>) -> u64
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let .Some(data) = preset else { return freemix.process.Processes.start(command)? }
+    if !preset_matches(command, data) { fail freemix.process.ProcError.InvalidSpec { detail: "invalid encoder option pipe" } }
+    command.note = true
+    let id = freemix.process.Processes.start(command)?
+    let bytes = std.bytes.of_str(data.text)
+    let sent = try freemix.process.Processes.write(id, .Note, bytes)
+    if sent is .Ok(.Moved { bytes: count }) && count == bytes.len() && (try freemix.process.Processes.close(id, .Note)).is_ok() {
+        return id
+    }
+    freemix.process.Processes.abort(id)?
+    fail freemix.process.ProcError.Io { operation: "send private encoder options", code: std.os.EPIPE }
+}

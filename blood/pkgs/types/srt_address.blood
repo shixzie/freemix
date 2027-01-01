@@ -1,0 +1,117 @@
+namespace freemix.types
+
+// Studio and the daemon admit the same SRT grants. The daemon also compares the
+// parsed address against the project before starting a network input or output.
+
+pub const SRT_GRANT_LIMIT: u64 = 8
+pub const SRT_INPUT_CHANNELS: u64 = 8
+
+/// One track of 1 to 8 channels, or 1 to 4 stereo tracks in stream order.
+/// The mixer and bounded PCM queues use the effective width in either case.
+pub fn srt_grant_channels(text: str, split: bool) -> Option<u64> {
+    if text.len() != 1 { return .None }
+    let n = std.num.parse_u64(text) ?? 0
+    let channels = if split { n * 2 } else { n }
+    if channels == 0 || channels > SRT_INPUT_CHANNELS { return .None }
+    .Some(channels)
+}
+
+/// FFmpeg's connect_timeout is in milliseconds. libsrt waits ten times as long
+/// in rendezvous mode. Do not pass the multiplied value to FFmpeg.
+pub const SRT_CONNECT_MS: u64 = 3_000
+pub const SRT_RENDEZVOUS_MS: u64 = SRT_CONNECT_MS * 10
+
+/// A saved output can require private, per-launch credentials. Absence keeps
+/// the established project-key contract. Neither policy carries a secret.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SrtSessionPolicy { Plain, Encrypted }
+
+/// A candidate for local approval, never an approval by itself. Only a
+/// canonical numeric address reaches the picker. A saved mode is an input,
+/// an output takes its mode from the operator. No key, URL, name or login.
+@derive(Eq)
+pub struct SrtGrantTarget {
+    pub id: u64
+    pub input_mode: Option<str> = .None
+    pub address: str = ""
+    pub encrypted: bool
+    pub latency_ms: u32
+    pub issue: Option<SrtGrantIssue> = .None
+    pub output: u64 = 0
+    pub bitrate_kbps: u32 = 4500
+    pub running: bool = false
+    pub session: Option<SrtSessionPolicy> = .None
+}
+
+impl std.Show for SrtGrantTarget {
+    fn show(_target: Self, mut out: str) { out.push("[private SRT target]") }
+}
+
+/// Private, local snapshot of the checked bundle. A replacement of a saved
+/// stream must match the checked destination even at the same revision.
+@derive(Eq)
+pub struct SrtEditBasis {
+    pub directory: Option<std.sys.FileId> = .None
+    pub project_id: u64
+    pub revision: u64
+    pub targets: str
+    pub outputs: Vec<u64>
+    pub next_id: Option<u64> = .None
+    pub locked: bool = false
+}
+
+impl std.Show for SrtEditBasis {
+    fn show(_basis: Self, mut out: str) { out.push("[private project identity]") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SrtGrantIssue { Address, NamedLogin, Backup, StreamId, Latency }
+
+/// A listener on any other interface needs a project passphrase.
+pub fn srt_grant_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.addr >> 24 == 127,
+        .V6(a) => a.hi == 0 && a.lo == 1,
+    }
+}
+
+/// The canonical positive ID and nonempty right hand side of an SRT option.
+pub fn srt_grant_pair(value: str) -> Option<(u64, str)> {
+    let at = std.text.find(value, "=") ?? 0
+    if at == 0 || at > 10 || at + 1 >= value.len() { return .None }
+    let id = std.num.parse_u64(value[0..at]) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() || value[0..at] != "${id}" { return .None }
+    .Some((id, value[at + 1..].clone()))
+}
+
+priv fn srt_machine(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.addr >> 24 != 0 && a.addr >> 28 < 14
+        .V6(a) => {
+            // An IPv4-mapped address must still name one host.
+            if a.hi == 0 && a.lo >> 32 == 0xffff {
+                let v4 = a.lo & 0xffff_ffff
+                return v4 >> 24 != 0 && v4 >> 28 < 14
+            }
+            !(a.hi == 0 && a.lo == 0) && a.hi >> 56 != 0xff
+        }
+    }
+}
+
+/// One mode and a numeric unicast address with a nonzero port. No DNS,
+/// wildcard, multicast, scope identifier, query string or credential.
+pub fn srt_grant_route(text: str) -> Option<(str, std.sys.SocketAddr)> {
+    let at = std.text.find(text, ":") ?? 0
+    let mode = text[0..at].clone()
+    if !(mode is "caller" | "listener" | "rendezvous") || text.contains("%") { return .None }
+    let .Ok(address) = try std.sys.SocketAddr.parse(text[at + 1..]) else { return .None }
+    if address.port() == 0 || address.scope_id() != 0 || !srt_machine(address.ip()) { return .None }
+    .Some((move mode, address))
+}
+
+/// The sink has a lower maximum than the input session.
+pub fn srt_output_latency_ms(text: str) -> Option<u32> {
+    let ms = std.num.parse_u64(text) ?? 0
+    if ms < 20 || ms > 60_000 || text != "${ms}" { return .None }
+    .Some(ms.to_u32())
+}

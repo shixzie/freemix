@@ -64,9 +64,19 @@ OMT and vMix over TCP have no sign-in in their protocols. vMix TCP is open on th
 local machine only. OMT outputs can be watched by anybody who reaches them.
 
 Stream keys, camera logins and SRT passphrases shall never appear in a process's
-arguments, a log, the project, the journal or a support bundle. FFmpeg gets them on
-standard input. Access tokens can be given as arguments, where every user of the
-machine can read them; the daemon warns about it.
+arguments, a log, the project, the journal or a support bundle. Access tokens
+can be given as arguments, where every user of the machine can read them.
+The daemon warns about this.
+
+Live SRT and RTMP encoders receive private FFmpeg options through a
+dedicated inherited pipe. Only the pipe path appears in the command.
+The sender tests the installed encoder with a public preset on that same
+pipe before allowing a target that needs credentials. A blocked, partial
+or failed write aborts the encoder before it receives media. There is no
+temporary file fallback. Private SRT and RTMP outputs report recognized
+network errors using fixed messages. The sender discards free-form error
+text, which may quote part of a secret. Unrecognized failures retain the
+process exit status.
 
 ## 3. Roles and dangerous actions
 

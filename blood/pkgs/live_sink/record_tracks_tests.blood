@@ -164,7 +164,7 @@ test "record tracks: camera groups and key pairs refuse extra tracks" {
 priv fn rt_sink(channels: u64) -> Sink {
     Sink {
         id: 1, proc: 0, frame_bytes: 4, num: 30_000, den: 1001, queue_frames: 8, channels, stall_ns: 1, drain_ns: 1
-        progress_ns: 0, preset: .None, hidden: [], outputs: []
+        progress_ns: 0, outputs: []
     }
 }
 

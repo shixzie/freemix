@@ -183,8 +183,8 @@ priv fn check_editing(spec: SinkSpec) fails { SinkError } {
 }
 
 priv fn check_picture(spec: SinkSpec) fails { SinkError } {
-    if spec.encoder.codec() == .Hevc && !(spec.target is .File { .. } | .Segments { .. }) {
-        bad("HEVC is offered only for recordings")?
+    if spec.encoder.codec() == .Hevc && !(spec.target is .File { .. } | .Segments { .. } | .Srt { .. }) {
+        bad("HEVC is offered only for recordings and SRT")?
     }
     check_edit_container(spec)?
     if spec.encoder.codec().intra() { check_editing(spec)? }
@@ -244,17 +244,26 @@ priv fn software_threads(spec: SinkSpec) -> u64 {
     std.num.max<u64>(4, std.num.min<u64>(load, 16))
 }
 
+priv fn add_x265(mut args: Vec<str>, spec: SinkSpec, preset: str) {
+    // Its own log goes to stderr, where a managed recording reads progress.
+    let params = "log-level=error:scenecut=0:open-gop=0:chromaloc=0"
+    add(mut args, ["-preset", preset.clone(), "-forced-idr", "1"])
+    if spec.target is .Srt { .. } {
+        // Do not hold a live picture for lookahead or let each stream start a worker per core.
+        // Repeat VPS, SPS and PPS so a receiver that joins at an IDR can start there.
+        add(mut args, ["-tune", "zerolatency"])
+        params.push(":repeat-headers=1:pools=${software_threads(spec)}")
+    }
+    add(mut args, ["-x265-params", params])
+}
+
 priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
     add(mut args, ["-c:v", spec.encoder.name()])
     let preset = if spec.quick { "ultrafast" } else { "veryfast" }
     match spec.encoder {
         .X264 => add(mut args, ["-preset", preset, "-sc_threshold", "0", "-threads:v", "${software_threads(spec)}"])
-        // Its own log goes to stderr, where a managed recording reads progress. `chromaloc=0` writes that the
-        // chroma is left-sited. x264 leaves the field out when it is 0; a stream without the field means left too.
-        // Hardware encoders are told by `add_output_tags`, and it depends on the encoder whether it writes it.
-        .X265 => add(mut args, [
-            "-preset", preset, "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0:chromaloc=0",
-        ])
+        // `chromaloc=0` writes that the chroma is left-sited. x264 leaves the field out when it is 0.
+        .X265 => add_x265(mut args, spec, preset)
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
         // Every picture stands alone and has checksums, so a damaged file loses only what is damaged.
         .Ffv1 | .Ffv1Yuv422 => {

@@ -1,0 +1,142 @@
+namespace freemix.live_sink
+
+@derive(Copy, Eq, Show)
+priv enum PresetFault { None, Blocked, Short, Closed, Write, Close, Abort }
+
+priv service PresetTrace { fn steps() -> str }
+
+// No real ports or processes. Keep only the operations, never the payload.
+priv layer PresetChild(expected: str, fault: PresetFault): freemix.process.Processes, PresetTrace {
+    let log: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn steps() -> str { log.with { trace => trace.clone() } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        if !spec.note || !spec.stdin || spec.extra != .ToChild || !has_pair(spec.args, "-fpre", "/dev/fd/4") {
+            fail freemix.process.ProcError.WrongPort
+        }
+        log.with { mut trace => trace.push("start") }
+        12
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        if id != 12 || port != .Note || bytes != std.bytes.of_str(expected).view_of() { fail freemix.process.ProcError.WrongPort }
+        log.with { mut trace => trace.push(" write") }
+        match fault {
+            .Blocked | .Abort => .Blocked,
+            .Short => .Moved { bytes: bytes.len() - 1 },
+            .Closed => .Closed,
+            .Write => fail freemix.process.ProcError.Unsupported,
+            _ => .Moved { bytes: bytes.len() },
+        }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) fails { freemix.process.ProcError } {
+        if id != 12 || port != .Note { fail freemix.process.ProcError.WrongPort }
+        log.with { mut trace => trace.push(" close") }
+        if fault == .Close { fail freemix.process.ProcError.Unsupported }
+    }
+    fn abort(id: u64) fails { freemix.process.ProcError } {
+        if id != 12 { fail freemix.process.ProcError.WrongPort }
+        log.with { mut trace => trace.push(" abort") }
+        if fault == .Abort { fail freemix.process.ProcError.StillRunning { id } }
+    }
+    fn read(_id: u64, _port: freemix.process.ProcPort, mut _into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn poll_once(_id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn release(_id: u64) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+}
+
+priv fn preset_srt() -> SinkTarget {
+    .Srt { host: "192.0.2.1", port: 9000, mode: .Caller, latency_ms: 120,
+        stream_id: .Some(SinkSecret.new("private-id")), passphrase: .Some(SinkSecret.new("private-pass")) }
+}
+
+test "private encoder pipe: SRT and RTMP send only preset bytes to Note and preserve the media ports" {
+    for target in [preset_srt(), rtmp_to("rtmp://example.test/live", "private-key")] {
+        let lines = if target is .Srt { .. } { "srt_streamid=private-id\npassphrase=private-pass\n" } else { "rtmp_playpath=private-key\n" }
+        for use_target in [false, true] {
+            let preset = private_options(hidden_of(target), use_target)
+            let spec = encoder_command(SinkConfig {}, spec_for(target), preset, ["LANG=C"], 0)?
+            assert !std.text.join(spec.args, " ").contains("private-") && spec.env == .Some(["LANG=C"].to_vec())
+            assert !"${preset}".contains("private-") && spec.args.contains("pipe:0") && spec.args.contains("pipe:3")
+            provide { PresetChild(preset_text(lines, use_target), .None) } {
+                assert start_with_preset(move spec, preset)? == 12
+                assert PresetTrace.steps() == "start write close"
+            }
+        }
+    }
+}
+
+test "private encoder pipe: blocked, partial and failed writes or EOF abort the new child exactly once" {
+    let target = preset_srt()
+    let preset = private_options(hidden_of(target), false)
+    for fault in [PresetFault.Blocked, .Short, .Closed, .Write, .Close, .Abort] {
+        let spec = encoder_command(SinkConfig {}, spec_for(target), preset, [], 0)?
+        provide { PresetChild(hidden_of(target).lines, fault) } {
+            let .Err(error) = (try start_with_preset(move spec, preset)) else { return assert false }
+            if fault == .Abort { assert error == .StillRunning { id: 12 } }
+            else { assert error is .Io { .. } }
+            assert !"${error}".contains("private-")
+            let trace = PresetTrace.steps()
+            if fault == .Close { assert trace == "start write close abort" }
+            else { assert trace == "start write abort" }
+        }
+    }
+}
+
+test "private encoder pipe: unsupported encoders, a wrong descriptor or an oversized preset never start" {
+    let target = preset_srt()
+    let caps = pic_caps()
+    caps.private_options = false
+    assert (try caps.require_spec(spec_for(target))) is .Err(.Missing { .. })
+    let preset = private_options(hidden_of(target), false)
+    let spec = encoder_command(SinkConfig {}, spec_for(target), preset, [], 0)?
+    let other = spec.clone()
+    other.args = ["-fpre", "/dev/fd/3"]
+    let long = ""
+    for _ in 0..PRESET_BYTES { long.push("x") }
+    long.push("\n")
+    provide { PresetChild("", .None) } {
+        assert (try start_with_preset(move other, preset)) is .Err(.InvalidSpec { .. })
+        assert (try start_with_preset(move spec, .Some(SinkSecret.new(long)))) is .Err(.InvalidSpec { .. })
+        assert PresetTrace.steps().is_empty()
+    }
+}
+
+test "private encoder pipe: an SRT error cannot disclose a quoted fragment of the passphrase" {
+    let sink = bl_sink(25, 1, 1)
+    let tail = freemix.process.StderrTail { bytes: b"option error\nprivate-pa".to_vec(), dropped: 0 }
+    assert sink_log(sink, tail).contains("option error")
+    sink.private_stream = true
+    assert sink_log(sink, tail).is_empty()
+}
+
+test "private encoder pipe: both capability trials share two seconds of startup time" {
+    assert preset_budget(100, 100) == 2_000_000_000
+    assert preset_budget(100, 1_500_000_100) == 500_000_000
+    assert preset_budget(100, 2_000_000_100) == 0 && preset_budget(100, 99) == 0
+}
+
+test "private encoder pipe: known failures keep their cause without a key, server or option fragment" {
+    let cases: Vec<(str, StreamCause)> = [
+        ("Failed to resolve hostname private.example", .HostNotFound),
+        ("certificate verify failed private.example", .TlsFailed),
+        ("Error opening output rtmp://private.example: Connection refused", .ConnectionRefused),
+        ("Error opening output rtmps://private.example: No route to host", .NetworkUnreachable),
+        ("Error opening output rtmps://private.example: Input/output error", .StreamKeyRejected),
+        ("Error opening output srt://private.example: BADSECRET", .StreamKeyRejected),
+        ("Error opening output srt://private.example: Connection timed out", .ConnectTimeout),
+        ("Error opening output rtmp://private.example: Cannot open connection tcp://private.example", .ConnectFailed),
+        ("Error writing trailer: Broken pipe", .ConnectionLost),
+        ("Error muxing a packet: Connection timed out", .SendTimeout),
+    ]
+    let sink = bl_sink(25, 1, 1)
+    sink.private_stream = true
+    for (message, cause) in cases {
+        let bytes = std.bytes.of_str("cut-off-token\n${message}\nprivate%2Fkey=sec\nprivate-pa")
+        let text = sink_log(sink, freemix.process.StderrTail { bytes: move bytes, dropped: 2 })
+        assert !text.contains("private") && !text.contains("token") && !text.contains("sec")
+        assert stream_cause(text) == .Some(cause) && stream_diagnostic(text) == text
+    }
+}

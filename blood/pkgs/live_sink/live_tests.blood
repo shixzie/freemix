@@ -347,7 +347,7 @@ test "RTMP publishes under a key that never reaches the argument list" {
     } } }
 }
 
-test "failures are visible, leave no empty output and free the private file" {
+test "failures are visible, leave no empty output and close private options" {
     provide { HostRig } {
         let tmp = std.test.TempDir.with_prefix("fmsink")?
         defer std.test.TempDir.close_quiet(move tmp)

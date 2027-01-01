@@ -73,6 +73,22 @@ test "srt live: a caller backs off, recovers and gives up" {
     assert absent.is_over() && absent.state() == "failed"
 }
 
+test "srt codec: only a connecting rendezvous receives the longer handshake window on every attempt" {
+    let link = live_link("rendezvous:192.0.2.1:9000", 2)?
+    assert (try link.check(false)) is .Err(.RendezvousBind)
+    link.check(true)?
+    assert link.receive_script().contains("option connect_timeout 3000\n")
+    let life = SrtLiveLife.new(link, 0)?
+    assert life.due(0) && life.calling_ms() == 30_000
+    life.lost(.Unreachable, 30_000)
+    assert !life.due(30_099) && life.calling_ms() == 0
+    assert life.due(30_100) && life.calling_ms() == 30_000
+    life.media(60_100)
+    assert life.is_connected() && life.calling_ms() == 0
+    assert SrtLiveLife.new(live_link("caller:192.0.2.1:9000", 2)?, 0)?.calling_ms() == 3_000
+    assert SrtLiveLife.new(live_link("listener:127.0.0.1:9000", 2)?, 0)?.calling_ms() == 0
+}
+
 test "srt live: a listener waits, reopens and stops when it cannot listen" {
     let life = SrtLiveLife.new(live_link("listener:127.0.0.1:9000", 2)?, 0)?
     assert life.due(0) && life.is_listening()

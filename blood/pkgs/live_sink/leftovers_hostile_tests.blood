@@ -1,5 +1,23 @@
 namespace freemix.live_sink
 
+/// Fixture for old option files only. A live encoder now takes a pipe.
+priv fn write_private(dir: str, text: str) -> str needs { std.sys.Fs } fails { SinkError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("freemix-sink")
+    let path = "${dir}/freemix-sink-${pid}-${nonce}.opt"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        std.sys.Fs.close(move fd)?
+        if wrote is .Err(e) {
+            let _ = try std.sys.Fs.remove(path)
+            fail e
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failed("write private options", std.sys.IoError { kind, path }),
+    }
+    path
+}
+
 test "hostile: option files with stream keys that a killed run left are removed, and nothing else is" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("leftovers")?

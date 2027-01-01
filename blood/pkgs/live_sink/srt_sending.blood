@@ -36,6 +36,14 @@ priv fn srt_send_bytes(spec: SinkSpec, latency_ms: u64) -> u64 {
 
 priv const SRT_WRITE_WAIT_US: u64 = 350_000
 
+priv fn srt_connecting_ns(target: SinkTarget) -> u64 {
+    if target is .Srt { mode: .Rendezvous, .. } { freemix.types.SRT_RENDEZVOUS_MS * NS_PER_MS } else { 0 }
+}
+
+/// A stalled sender after the first progress record gets no handshake allowance.
+priv fn stall_limit_ns(s: Sink) -> u64 { if s.met { s.stall_ns } else { s.stall_ns + s.connecting_ns } }
+
 priv fn srt_send_query(spec: SinkSpec, latency_ms: u64) -> str {
-    "&snddropdelay=-1&sndbuf=${srt_send_bytes(spec, latency_ms)}&timeout=${SRT_WRITE_WAIT_US}"
+    let setup = if spec.target is .Srt { mode: .Rendezvous, .. } { "&connect_timeout=${freemix.types.SRT_CONNECT_MS}" } else { "" }
+    "${setup}&snddropdelay=-1&sndbuf=${srt_send_bytes(spec, latency_ms)}&timeout=${SRT_WRITE_WAIT_US}"
 }

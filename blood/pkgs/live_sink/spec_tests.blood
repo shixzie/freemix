@@ -54,8 +54,8 @@ test "secrets stay out of arguments, Show and logs" {
     for target in [rtmp_to("rtmps://live.example/app/inst", "KEY-1?t=a=b"), srt.clone()] {
         let spec = spec_for(target)
         check_sink_spec(spec)?
-        let args = sink_args(spec, .Some("/private/x.opt"))?
-        assert has_pair(args.view_of(), "-fpre", "/private/x.opt")
+        let args = sink_args(spec, .Some(preset_pipe()))?
+        assert has_pair(args.view_of(), "-fpre", preset_pipe())
         let shown = "${spec}"
         for secret in ["KEY-1", "cam1", "correct horse"] {
             assert !shown.contains(secret)
@@ -64,7 +64,7 @@ test "secrets stay out of arguments, Show and logs" {
     }
     assert hidden_of(srt).lines == "srt_streamid=#!::r=cam1\npassphrase=correct horse\n"
     let tail = freemix.process.StderrTail { bytes: b"ct horse half\nopen KEY-1 failed\n".to_vec(), dropped: 9 }
-    assert clean_log(tail, ["KEY-1"]) == "open [redacted] failed"
+    assert complete_lines(tail) == "open KEY-1 failed" && stream_diagnostic(complete_lines(tail)).is_empty()
 }
 
 test "a preset holds a target line only for releases that need one" {

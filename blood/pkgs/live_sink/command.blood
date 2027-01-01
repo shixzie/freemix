@@ -1,14 +1,12 @@
 namespace freemix.live_sink
 
-/// Lines for the private preset file, and the values that must never be shown.
+/// Lines for the private preset pipe. Keep them out of Show.
 priv struct Hidden {
     lines: str = ""
-    values: Vec<str> = []
 }
 
 priv fn Hidden.add(mut h: Hidden, option: str, secret: SinkSecret) {
     h.lines.push("${option}=${secret.text}\n")
-    h.values.push(secret.text.clone())
 }
 
 priv fn hidden_of(target: SinkTarget) -> Hidden {
@@ -24,8 +22,8 @@ priv fn hidden_of(target: SinkTarget) -> Hidden {
     h
 }
 
-/// The preset file's text. Some FFmpeg releases (9.1 among them) leave a preset's muxer and
-/// protocol options in a global that only `target` hands to the output, so there the file ends with
+/// The preset's text. Some FFmpeg releases (9.1 among them) leave a preset's muxer and
+/// protocol options in a global that only `target` hands to the output, so there the preset ends with
 /// one. Others (7.1 and 8.0) hand the options over by themselves and refuse a preset that holds
 /// `target`. `probe_tools` finds out which kind is installed.
 /// The size, rate, formats and channels that `target` sets are overridden by the arguments after `-fpre`.
@@ -170,7 +168,7 @@ priv fn audio_header(channels: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// FFmpeg's complete argument list. `preset` is the private file's path when the target has secrets.
+/// FFmpeg's complete argument list. `preset` is the private pipe's path when the target has secrets.
 priv fn sink_args(spec: SinkSpec, preset: Option<str>, node: u64 = 128) -> Vec<str> fails { SinkError } {
     if spec.rung is .Some(r) { return rung_args(spec, r, node)? }
     let size = "${spec.width}x${spec.height}"
@@ -217,13 +215,12 @@ priv fn add_video(mut args: Vec<str>, spec: SinkSpec, rate: str) {
     ])
 }
 
-/// The end of stderr as text, without a first line cut in half and with every secret replaced.
-priv fn clean_log(tail: freemix.process.StderrTail, hidden: [str]) -> str {
+/// Drop a partial first line before classifying the tail.
+priv fn complete_lines(tail: freemix.process.StderrTail) -> str {
     let text = std.text.from_utf8_lossy(tail.bytes.view_of())
     if tail.dropped > 0 {
         let cut = std.text.find(text, "\n") ?? text.len()
         text = text[cut..].clone()
     }
-    for h in hidden { text = std.text.replace(text, h, "[redacted]") }
     std.text.trim(text)
 }

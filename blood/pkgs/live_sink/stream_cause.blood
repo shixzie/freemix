@@ -1,0 +1,68 @@
+namespace freemix.live_sink
+
+/// A closed vocabulary for encoder failures. Keep the send timeout
+/// distinct from an ordinary disconnect for the SRT stall counter.
+@derive(Copy, Eq, Show)
+pub enum StreamCause {
+    HostNotFound, TlsFailed, ConnectionLost, ConnectionRefused, NetworkUnreachable,
+    StreamKeyRejected, ConnectTimeout, ConnectFailed, SendTimeout
+}
+
+priv const LOST_WHILE_SENDING: str = "Connection lost while sending"
+priv const TIMEOUT_WHILE_SENDING: str = "Stream send timed out"
+
+// Why a stream's FFmpeg gave up, read from what it said. Only a fixed diagnostic leaves the sink. The raw text can
+// hold addresses. The sentences are those of FFmpeg 7.1 and 8.1, with GnuTLS and with OpenSSL, against
+// real servers (tools/e2e/stream_receivers.sh). A sentence nobody knows stays `FfmpegExited`.
+
+/// `None` when the text says nothing about the network.
+pub fn stream_cause(log: str) -> Option<StreamCause> {
+    if log == LOST_WHILE_SENDING { return .Some(.ConnectionLost) }
+    if log == TIMEOUT_WHILE_SENDING { return .Some(.SendTimeout) }
+    if log.contains("Failed to resolve hostname") { return .Some(.HostNotFound) }
+    if log.contains("certificate verify failed") || log.contains("certificate failed verification") || log.contains("does not match hostname") {
+        return .Some(.TlsFailed)
+    }
+    let opened = !log.contains("Error opening output")
+    if opened {
+        // It was sending. Whether the other end closed, reset or fell silent is all the same loss.
+        let sending = log.contains("Error muxing a packet") || log.contains("Error writing trailer")
+        if sending && timed_out(log) { return .Some(.SendTimeout) }
+        let lost = log.contains("Broken pipe") || log.contains("Connection reset") || log.contains("Input/output error") ||
+            log.contains("End of file")
+        return if sending && lost { .Some(.ConnectionLost) } else { .None }
+    }
+    if log.contains("Connection refused") { return .Some(.ConnectionRefused) }
+    if log.contains("Network is unreachable") || log.contains("No route to host") { return .Some(.NetworkUnreachable) }
+    // libsrt: a wrong passphrase (BADSECRET), or a stream id or passphrase the server will not have (PEER).
+    if log.contains("Stream key rejected") || log.contains("reception of a rejection") || log.contains("BADSECRET") { return .Some(.StreamKeyRejected) }
+    // Nobody at all answers an SRT call, which has no refusal of its own.
+    if log.contains("Connection to srt://") || log.contains("Connection timed out") { return .Some(.ConnectTimeout) }
+    if log.contains("Connection to tcp://") { return .Some(.ConnectFailed) }
+    if log.contains("Cannot open connection tls://") { return .Some(.TlsFailed) }
+    if log.contains("Cannot open connection") { return .Some(.ConnectFailed) }
+    // The connection stood and the server ended it instead of letting the stream begin.
+    if log.contains("output rtmp://") || log.contains("output rtmps://") { return .Some(.StreamKeyRejected) }
+    .None
+}
+
+/// One number of the system's in the words of Linux and of macOS. The second is not from a run.
+priv fn timed_out(log: str) -> bool { log.contains("Connection timed out") || log.contains("Operation timed out") }
+
+/// Freely quoted stderr can include partial keys and percent-encoded
+/// credentials. Return only constant strings that preserve the cause when
+/// read back from a SinkReport. The exit status handles unknown failures.
+pub fn stream_diagnostic(log: str) -> str {
+    match stream_cause(log) {
+        .Some(.HostNotFound) => "Failed to resolve hostname",
+        .Some(.TlsFailed) => "Peer certificate failed verification",
+        .Some(.ConnectionLost) => LOST_WHILE_SENDING,
+        .Some(.ConnectionRefused) => "Error opening output: Connection refused",
+        .Some(.NetworkUnreachable) => "Error opening output: Network is unreachable",
+        .Some(.StreamKeyRejected) => "Error opening output: Stream key rejected",
+        .Some(.ConnectTimeout) => "Error opening output: Connection timed out",
+        .Some(.ConnectFailed) => "Error opening output: Cannot open connection",
+        .Some(.SendTimeout) => TIMEOUT_WHILE_SENDING,
+        .None => "",
+    }
+}

@@ -1,0 +1,14 @@
+namespace freemix.types
+
+test "srt codec: one launch parser accepts only a numeric unicast route and canonical target" {
+    assert srt_grant_pair("4294967295=hevc") is .Some((id, text)) && id == 4_294_967_295 && text == "hevc"
+    for bad in ["", "1=", "=hevc", "0=hevc", "01=hevc", "+1=hevc", "4294967296=hevc"] { assert srt_grant_pair(bad).is_none() }
+    for route in ["caller:192.0.2.1:9000", "listener:[::1]:1", "rendezvous:[2001:db8::1]:65535"] {
+        assert srt_grant_route(route).is_some()
+    }
+    for bad in ["", "caller", "Caller:127.0.0.1:9", "caller:host:9", "caller:127.0.0.1:0", "caller:[fe80::1%2]:9",
+        "caller:224.0.0.1:9", "listener:[ff02::1]:9", "listener:[::ffff:0:0]:9", "caller:[::ffff:e000:1]:9",
+        "listener:0.0.0.0:9", "listener:[::]:9", "caller:192.0.2.1:9?passphrase=secret"] {
+        assert srt_grant_route(bad).is_none()
+    }
+}

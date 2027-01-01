@@ -308,9 +308,9 @@ pub struct SinkCaps {
     pub rtmp: bool
     pub rtmps: bool
     pub srt: bool
-    /// Options can be read from a private file. Without this, targets with secrets are refused.
+    /// Options can be read from a private pipe. Without this, targets with secrets are refused.
     pub private_options: bool
-    /// That file must end with a `target` line. Other releases refuse one; see `preset_text`.
+    /// That preset must end with a `target` line. Other releases refuse one. See `preset_text`.
     pub preset_target: bool = false
     pub x265: bool = false
     pub ffv1: bool = false
@@ -343,13 +343,13 @@ pub struct SinkCaps {
     pub tls: Option<freemix.types.TlsChecks> = .None
 }
 
-/// `ffmpeg` is a `PATH` name or an absolute path. Secrets wait in `secret_dir` (the user's
-/// temporary directory by default) in a 0600 file until FFmpeg has read them.
+/// `ffmpeg` is a `PATH` name or an absolute path. Its private options arrive over a pipe.
 @derive(Eq, Show)
 pub struct SinkConfig {
     pub ffmpeg: str = "ffmpeg"
     /// DRM render minor used for both the VAAPI trial and all later opens.
     pub vaapi_render_node: u64 = 128
+    /// Where to sweep old private preset files. Defaults to the user's temporary directory.
     pub secret_dir: Option<str> = .None
 }
 
@@ -387,7 +387,7 @@ pub service Sinks {
     /// A managed recorder can exceed this budget while committing one fragment to disk.
     fn pump(budget_us: u64) fails { SinkError }
     fn status(handle: SinkHandle) -> SinkStatus fails { SinkError }
-    /// The end of FFmpeg's error output with secrets replaced.
+    /// Private streams return only a recognized failure. Other sinks return the end of stderr.
     fn log(handle: SinkHandle) -> str fails { SinkError }
     /// Encodes what is queued and completes the output, while `pump` keeps being called.
     fn stop(handle: SinkHandle) fails { SinkError }
