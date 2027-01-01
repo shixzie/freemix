@@ -1,0 +1,63 @@
+namespace freemix.effects
+
+// Only a numeric index may address a control. A broken, oversized or
+// ambiguous helper label gets a neutral fallback. No file or shader text
+// is ever substituted for a missing label.
+priv fn effect_label(index: u64, title: str, suffix: str = "") -> freemix.types.VisualControlName {
+    let name = title.trim()
+    if !name.is_empty() && name.len() + suffix.len() <= freemix.types.MAX_VISUAL_CONTROL_NAME_BYTES &&
+        !name.contains("/") && !name.contains("\\") {
+        let c = freemix.types.VisualControlName { index, name: "${name}${suffix}" }
+        if c.is_valid() { return c }
+    }
+    freemix.types.VisualControlName { index, name: "fx.${index}${suffix}" }
+}
+
+/// Keep holes for FFT inputs, buffers and text. Do not copy the plug-in's
+/// native option lists, which can dwarf the bounded live control message.
+pub fn ffgl_control_names(parameters: [FfglParameter]) -> Vec<freemix.types.VisualControlName> {
+    let out: Vec<freemix.types.VisualControlName> = []
+    for i in 0..std.num.min(parameters.len(), MAX_VALUES) {
+        if parameters[i].numeric() { out.push(effect_label(i, parameters[i].name)) }
+    }
+    out
+}
+
+/// Match Controls.resolve exactly. Images and audio do not consume a
+/// control number. Vectors consume successive positions in component order.
+priv fn isf_control_names(inputs: [IsfInput]) -> Vec<freemix.types.VisualControlName> {
+    let out: Vec<freemix.types.VisualControlName> = []
+    for input in inputs {
+        let title = if input.label.trim().is_empty() { input.name.clone() } else { input.label.clone() }
+        match input.kind {
+            .Image | .Audio { .. } => {}
+            .Event | .Bool { .. } | .Long { .. } | .Float { .. } => out.push(effect_label(out.len(), title))
+            .Point2D { .. } => for suffix in [" X", " Y"] { out.push(effect_label(out.len(), title, suffix)) }
+            .Color { .. } => for suffix in [" R", " G", " B", " A"] { out.push(effect_label(out.len(), title, suffix)) }
+        }
+    }
+    out
+}
+
+/// The approved file determines the reply shape. A live native effect
+/// exposes only its numeric labels. A live shader retains its typed schema
+/// to reject incompatible replacements. An inspector retains the full scan.
+priv fn fx_inventory(mut s: FxSlot, text: str) fails { FxFault } {
+    let .Some(grant) = s.grant else { fail FxFault.Protocol }
+    let native = grant.path.ends_with(".so")
+    if native && !s.inspecting {
+        let rows = std.json.decode<Vec<freemix.types.VisualControlName>>(text) catch { _ => fail FxFault.Protocol }
+        if !freemix.types.valid_visual_controls(rows) { fail FxFault.Protocol }
+        s.labels = .Some(move rows)
+        return
+    }
+    let info = std.json.decode<FxInfo>(text) catch { _ => fail FxFault.Protocol }
+    if !info.valid() || native != (info.format == "FFGL") { fail FxFault.Protocol }
+    if !s.inspecting { s.labels = .Some(isf_control_names(info.uniforms)) }
+    s.info = .Some(move info)
+}
+
+/// Transfer once, after the approved helper completes its handshake.
+pub fn FxSlot.take_controls(mut s: FxSlot) -> Option<Vec<freemix.types.VisualControlName>> {
+    if s.ready { s.labels.take() } else { .None }
+}

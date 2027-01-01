@@ -359,3 +359,4 @@ for ordering and tests. Keep daemon, CLI and Studio on the same checkout.
 | IN-028 | Studio, `ptz_words.blood`, `locale/ar.po` | "Camera was not ready: privacy or standby" (`studio.cd1811104795`) | The words for the token, of the past |
 | IN-028 | `apps/freemixd/uvc_sim_tests.blood`, `uvc_standby_tests.blood`, `pkgs/ptz/uvc_ready_tests.blood` | `UvcLab.unready` | Tests only |
 | IN-028 | `tools/e2e/uvc_usbip.py` | `asleep` and `deaf` in `motor.json` | A software camera that stalls every order for pan and tilt, or every question for their place |
+| VJ-001, VJ-002 | CHANGED private visual helper startup | A live approved FFGL helper sends one `Inventory` before `Ready`, containing the JSON array of numeric `VisualControlName` rows only. An inspector and a live ISF helper keep the full `FxInfo` response. | Bound 60 KiB, at most 256 distinct controls. A helper with no numeric parameters sends `[]`. No plugin path or launch settings cross to Studio. |

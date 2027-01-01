@@ -1,0 +1,34 @@
+namespace freemix.types
+
+/// A display label for a normalized numeric control of one approved helper.
+/// Only the index addresses the control. The label is never executable.
+pub const MAX_VISUAL_CONTROL_NAME_BYTES: u64 = 80
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VisualControlName {
+    pub index: u64
+    pub name: str
+}
+
+pub fn VisualControlName.is_valid(c: VisualControlName) -> bool {
+    if c.index >= MAX_VISUAL_VALUES || c.name.is_empty() || c.name.len() > MAX_VISUAL_CONTROL_NAME_BYTES { return false }
+    if c.name.trim() != c.name || c.name.contains("/") || c.name.contains("\\") { return false }
+    // A helper cannot insert another line or change the direction of the
+    // adjacent index in a menu. Ordinary non-Latin labels remain intact.
+    for ch in c.name.chars() {
+        if ch < 32 || (ch >= 127 && ch < 160) || ch == 0x061c || ch == 0xfeff { return false }
+        if (ch >= 0x200b && ch <= 0x200f) || (ch >= 0x2028 && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069) { return false }
+    }
+    true
+}
+
+pub fn valid_visual_controls(controls: [VisualControlName]) -> bool {
+    if controls.len() > MAX_VISUAL_VALUES { return false }
+    let seen: [bool; 256] = [false; 256]
+    for c in controls {
+        if !c.is_valid() || seen[c.index] { return false }
+        seen[c.index] = true
+    }
+    true
+}

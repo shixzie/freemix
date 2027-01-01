@@ -33,10 +33,17 @@ priv fn send_picture(p: Port, mut a: Approval, now_us: u64, move request: Reques
 priv fn turn(p: Port, mut a: Approval) -> bool needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes, freemix.picture_ring.Sealed } {
     let now = std.sys.Clock.now() / 1000
     let worked = a.slot.turn(now)
+    if observed_starts(mut a.restarts, a.slot.start_count()) { p.restarts.store(a.restarts.total, .Release) }
     if a.change.is_some() { worked = refresh(p, mut a, now) || worked }
     if p.retry.load(.Acquire) {
         a.slot.release()
         if a.slot.state() != .Disabled { p.retry.store(false, .Release) }
+    }
+    if a.slot.take_controls() is .Some(labels) {
+        // Replace a pending list if a second shader has already taken
+        // over. A late UI read cannot block the picture worker.
+        let _ = p.controls.try_recv()
+        let _ = p.controls.try_send(move labels)
     }
     report_state(p, mut a)
     if a.slot.take() is .Some((picture, show)) {

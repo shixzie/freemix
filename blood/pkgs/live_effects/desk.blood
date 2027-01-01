@@ -17,6 +17,10 @@ pub shareable service Effects default Effects.Off {
     fn take(slot: u64) -> Option<Reply>
     fn edit(slot: u64) -> Option<Edit>
     fn state(slot: u64) -> State
+    /// Restart attempts of the active process, independent of shader replacement.
+    fn restarts(_slot: u64) -> u64 { 0 }
+    /// A new bounded list only when a supervised helper becomes ready.
+    fn controls(_slot: u64) -> Option<Vec<freemix.types.VisualControlName>> { .None }
     fn release(slot: u64)
     fn close()
     fn run(move approvals: Vec<Approval>) -> bool
@@ -37,6 +41,8 @@ priv struct Port {
     busy: std.sync.Atomic<bool>
     retry: std.sync.Atomic<bool>
     state: std.sync.Atomic<u64>
+    restarts: std.sync.Atomic<u64>
+    controls: std.sync.Channel<Vec<freemix.types.VisualControlName>>
     jobs: std.sync.Channel<Request>
     done: std.sync.Channel<Reply>
     edits: std.sync.Channel<Edit>
@@ -48,6 +54,8 @@ priv fn ports_for(count: u64) -> Vec<Port> {
     for _ in 0..count {
         ports.push(Port {
             busy: std.sync.Atomic.new<bool>(false), retry: std.sync.Atomic.new<bool>(false), state: std.sync.Atomic.new<u64>(0),
+            restarts: std.sync.Atomic.new<u64>(0),
+            controls: std.sync.Channel.new<Vec<freemix.types.VisualControlName>>(1),
             jobs: std.sync.Channel.new<Request>(1), done: std.sync.Channel.new<Reply>(1), edits: std.sync.Channel.new<Edit>(1) })
     }
     ports
@@ -57,18 +65,21 @@ priv fn close_port(p: Port) {
     std.sync.Channel.close(p.jobs)
     std.sync.Channel.close(p.done)
     std.sync.Channel.close(p.edits)
+    std.sync.Channel.close(p.controls)
 }
 
 priv fn drop_ports(move ports: Vec<Port>) {
     std.Vec.drain_with(move ports) { move p =>
         close_port(p)
-        let Port { busy, retry, state, jobs, done, edits } = move p
+        let Port { busy, retry, state, restarts, controls, jobs, done, edits } = move p
         let _ = std.sync.Atomic.into_inner(move busy)
         let _ = std.sync.Atomic.into_inner(move retry)
         let _ = std.sync.Atomic.into_inner(move state)
+        let _ = std.sync.Atomic.into_inner(move restarts)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move done)
         std.sync.Channel.release(move edits)
+        std.sync.Channel.release(move controls)
     }
 }
 
@@ -104,6 +115,10 @@ priv fn release_worker(p: Port) {
 
 priv fn edit_result(p: Port) -> Option<Edit> { p.edits.try_recv().ok() }
 
+priv fn restart_total(p: Port) -> u64 { p.restarts.load(.Acquire) }
+
+priv fn control_result(p: Port) -> Option<Vec<freemix.types.VisualControlName>> { p.controls.try_recv().ok() }
+
 priv fn release_claim(move claim: std.sync.Atomic<bool>) { let _ = std.sync.Atomic.into_inner(move claim) }
 
 pub layer Effects.Live(count: u64): Effects needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } {
@@ -126,6 +141,12 @@ pub layer Effects.Live(count: u64): Effects needs { std.sys.Clock, std.sys.Fs, s
     }
     fn state(slot: u64) -> State {
         if slot < ports.len() { status(ports[slot]) } else { .Closed }
+    }
+    fn restarts(slot: u64) -> u64 {
+        if slot < ports.len() { restart_total(ports[slot]) } else { 0 }
+    }
+    fn controls(slot: u64) -> Option<Vec<freemix.types.VisualControlName>> {
+        if slot < ports.len() { control_result(ports[slot]) } else { .None }
     }
     fn release(slot: u64) {
         if slot < ports.len() { release_worker(ports[slot]) }

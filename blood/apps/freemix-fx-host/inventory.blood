@@ -10,7 +10,13 @@ priv const EACH_US: u64 = 5_000_000
 @derive(std.Json)
 priv struct Entry { file: str, loaded: bool = false, detail: str = "", info: Option<freemix.effects.FxInfo> = .None }
 
-priv fn inventory(file: Pinned, room: Room) -> Option<str> {
+priv fn inventory(file: Pinned, room: Room, inspecting: bool) -> Option<str> {
+    if !inspecting && room.renderer is .Native { plug } {
+        let labels = freemix.effects.ffgl_control_names(plug.parameters)
+        let text = std.json.encode(labels)
+        if text.len() > freemix.effects.MAX_INVENTORY { return .None }
+        return .Some(move text)
+    }
     let info = match room.renderer {
         .Native { plug } => plug.info()
         .Isf { shader } => {

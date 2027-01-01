@@ -67,6 +67,7 @@ pub struct FxSlot {
     priv software: bool
     priv inspecting: bool = false
     priv info: Option<FxInfo> = .None
+    priv labels: Option<Vec<freemix.types.VisualControlName>> = .None
     /// How long a picture may take to count as in time.
     priv budget_us: u64
     priv gate: freemix.plugins.CrashGate
@@ -152,6 +153,9 @@ pub fn FxSlot.state(s: FxSlot) -> FxState {
     if pace_on(s.pace) { .On } else { .Warming }
 }
 
+/// Reading the start counter in the worker loop must not clone the diagnostic text.
+pub fn FxSlot.start_count(s: FxSlot) -> u64 { s.starts }
+
 pub fn FxSlot.report(s: FxSlot) -> FxReport {
     FxReport { state: s.state(), graphics: s.graphics.clone(), cleanup: s.cleanup.clone(), fault: s.fault.clone(), guilty: s.guilty, starts: s.starts, drawn: s.drawn, last_us: s.last_us }
 }
@@ -226,6 +230,7 @@ priv fn FxSlot.end(mut s: FxSlot, drain_ms: u64) needs { freemix.process.Process
     }
     s.greeted = false
     s.info = .None
+    s.labels = .None
     s.ready = false
     s.unsent = true
     s.outbox = []
@@ -383,7 +388,7 @@ priv fn FxSlot.receive(mut s: FxSlot, child: u64, pid: i32, now_us: u64) -> bool
             if s.head.len() < HEAD_BYTES { continue }
             let .Some(head) = read_head(s.head) else { fail FxFault.Protocol }
             s.head.clear()
-            s.expect(head)?
+            fx_expect(s, head)?
             s.coming = .Some(head)
             s.body = if head.kind == .Picture { Vec.with_capacity(head.length) } else { [] }
             if head.length == 0 { s.hear(head, pid, now_us)? }
@@ -393,12 +398,11 @@ priv fn FxSlot.receive(mut s: FxSlot, child: u64, pid: i32, now_us: u64) -> bool
 }
 
 /// Refuses a message out of place before any of its body is kept.
-priv fn FxSlot.expect(s: FxSlot, head: FxHead) fails { FxFault } {
-    let shader = s.grant is .Some(g) && !g.path.ends_with(".so")
+priv fn fx_expect(s: FxSlot, head: FxHead) fails { FxFault } {
     let right = match head.kind {
         .Hello => !s.greeted
-        .Ready => !s.inspecting && s.greeted && !s.unsent && !s.ready && (!shader || s.info.is_some())
-        .Inventory => (s.inspecting || shader) && s.greeted && !s.unsent && !s.ready && s.info.is_none()
+        .Ready => !s.inspecting && s.greeted && !s.unsent && !s.ready && (s.grant.is_none() || s.labels.is_some())
+        .Inventory => s.grant.is_some() && s.greeted && !s.unsent && !s.ready && s.info.is_none() && s.labels.is_none()
         .Calling => s.greeted
         .Refused => true
         .Setup => false
@@ -422,9 +426,7 @@ priv fn FxSlot.hear(mut s: FxSlot, head: FxHead, pid: i32, now_us: u64) needs { 
         .Ready => { s.graphics = std.text.from_utf8_lossy(body); s.ready = true; s.calling = .None }
         .Inventory => {
             let text = std.text.from_utf8(body) catch { _ => fail FxFault.Protocol }
-            let info = std.json.decode<FxInfo>(text) catch { _ => fail FxFault.Protocol }
-            if !info.valid() { fail FxFault.Protocol }
-            s.info = .Some(move info)
+            fx_inventory(mut s, text)?
         }
         .Calling => s.calling = .Some(head.width)
         .Refused => fail FxFault.Refused { why: std.text.from_utf8_lossy(body) }

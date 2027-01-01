@@ -186,8 +186,8 @@ priv fn draw_loop(args: [str], width: u64, height: u64) needs { std.sys.Clock, s
         room = .Some(move real)
     }
     defer { if room is .Some(real) && real.renderer is .Native { plug } { plug.shutdown() } }
-    if room is .Some(real) && (inspecting || real.renderer is .Isf { .. }) {
-        let .Some(entry) = inventory(file, real) else {
+    if room is .Some(real) {
+        let .Some(entry) = inventory(file, real, inspecting) else {
             wire.say(mut s, freemix.effects.FxHead { kind: .Refused }, "unsupported or oversized inventory entry")?
             return
         }

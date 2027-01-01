@@ -32,6 +32,7 @@ pub struct Refusal { pub detail: str }
 pub struct Approval {
     priv config: Config
     priv slot: freemix.effects.FxSlot
+    priv restarts: RestartMeter = RestartMeter {}
     priv pending: Option<Ticket> = .None
     priv seen: Option<freemix.effects.FxGrant> = .None
     /// Try the files again although they are the ones in `seen`.

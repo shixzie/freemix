@@ -1,0 +1,96 @@
+namespace freemix.effects
+
+// Synthetic approvals for the pure handshake. No process is started.
+priv fn control_slot(path: str, inspecting: bool = false) -> FxSlot fails { FxFault } {
+    let grant = FxGrant { path: path.clone(), mark: "unit" }
+    let s = FxSlot.new("/effects", FxPlug { path: path.clone() }, 1, 64, 32, 20_000, .Some(move grant))?
+    s.inspecting = inspecting
+    s.greeted = true
+    s.unsent = false
+    move s
+}
+
+test "visual inventory: FFGL keeps numeric indices and makes untrusted labels harmless" {
+    let params = [
+        FfglParameter { name: "  Speed ", type_code: 10 },
+        FfglParameter { name: "spectrum", type_code: 12 },
+        FfglParameter { name: "/forbidden/private", type_code: 1 },
+        FfglParameter { name: "A\nB", type_code: 0 },
+        FfglParameter { name: "لون", type_code: 203 },
+        FfglParameter { name: "text", type_code: 100 },
+    ]
+    let names = ffgl_control_names(params)
+    assert freemix.types.valid_visual_controls(names) && names.len() == 4
+    assert names[0].name == "Speed" && names[0].index == 0
+    assert names[1].name == "fx.2" && names[1].index == 2
+    assert names[2].name == "fx.3" && names[3].name == "لون" && names[3].index == 4
+    let slot = control_slot("/fx/delay.so")?
+    let ready = FxHead { kind: .Ready }
+    let list = FxHead { kind: .Inventory }
+    assert (try fx_expect(slot, ready)) == .Err(.Protocol)
+    fx_expect(slot, list)?
+    fx_inventory(mut slot, std.json.encode(names))?
+    assert (try fx_expect(slot, list)) == .Err(.Protocol) && slot.take_controls().is_none()
+    fx_expect(slot, ready)?
+    slot.ready = true
+    assert slot.take_controls() == .Some(names) && slot.take_controls().is_none()
+    assert (try fx_expect(slot, list)) == .Err(.Protocol)
+}
+
+test "visual inventory: all 256 escaped names fit the live message without option lists" {
+    let params: Vec<FfglParameter> = []
+    let title: str = ""
+    for _ in 0..64 { title.push("\"") }
+    for _ in 0..256 {
+        params.push(FfglParameter { name: title.clone(), type_code: 11, choices: [FfglChoice { name: "Private", value: 1.0 }] })
+    }
+    let text = std.json.encode(ffgl_control_names(params))
+    assert text.len() <= MAX_INVENTORY && !text.contains("Private")
+    let s = control_slot("/fx/effect.so")?
+    fx_inventory(mut s, text)?
+    s.ready = true
+    let .Some(all) = s.take_controls() else { return assert false }
+    assert all.len() == 256 && all[255].index == 255 && all[255].name == title
+}
+
+test "visual inventory: ISF follows scalar, point and color component order without counting images and audio" {
+    let r = IsfRange { low: .None, high: .None, initial: .None }
+    let info = FxInfo { format: "ISF", role: "effect", id: "", name: "private.fs", version: "2", uniforms: [
+        IsfInput { name: "source", label: "", kind: .Image, line: 1 },
+        IsfInput { name: "uv", label: "Position", kind: .Point2D { x: r, y: r }, line: 2 },
+        IsfInput { name: "wave", label: "", kind: .Audio { fft: true, maximum: .None }, line: 3 },
+        IsfInput { name: "tint", label: "", kind: .Color { red: r, green: r, blue: r, alpha: r }, line: 4 },
+        IsfInput { name: "pulse", label: "Trigger", kind: .Event, line: 5 },
+    ] }
+    let s = control_slot("/fx/private.fs")?
+    fx_inventory(mut s, std.json.encode(info))?
+    s.ready = true
+    let .Some(names) = s.take_controls() else { return assert false }
+    assert s.info == .Some(info) && names.len() == 7
+    let expected = ["Position X", "Position Y", "tint R", "tint G", "tint B", "tint A", "Trigger"]
+    for i in 0..names.len() { assert names[i].index == i && names[i].name == expected[i] }
+}
+
+test "visual inventory: a malformed live or inspection reply cannot create bindings" {
+    let s = control_slot("/fx/control.so")?
+    for bad in [
+        r#"[{"index":0,"name":"mix"},{"index":0,"name":"other"}]"#,
+        r#"[{"index":1,"name":"/untrusted/path"}]"#,
+        r#"[{"index":1,"name":"ok","file":"any"}]"#,
+        r#"[{"index":256,"name":"extra"}]"#,
+        r#"[{"index":1,"name":"\u202emix"}]"#,
+    ] {
+        assert (try fx_inventory(mut s, bad)) == .Err(.Protocol)
+    }
+    assert s.labels.is_none()
+    fx_inventory(mut s, "[]")?
+    s.ready = true
+    assert s.take_controls() == .Some([])
+    let inspector = control_slot("/fx/control.so", true)?
+    assert (try fx_inventory(mut inspector, "[]")) == .Err(.Protocol)
+    let info = FxInfo { format: "FFGL", role: "source", name: "Static", id: "FX00", version: "2" }
+    fx_inventory(mut inspector, std.json.encode(info))?
+    let shader = control_slot("/fx/check.fs")?
+    assert (try fx_inventory(mut shader, std.json.encode(info))) == .Err(.Protocol)
+    assert inspector.inspected() == .Some(info) && inspector.take_controls().is_none()
+}
