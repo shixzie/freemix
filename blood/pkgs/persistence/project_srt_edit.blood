@@ -1,0 +1,111 @@
+namespace freemix.persistence
+
+// Strictly local, one-shot edit. This request is never a wire message or a
+// launch grant. There is no field through which a new secret could be saved.
+@derive(Eq)
+pub struct SrtTargetEdit {
+    pub id: u64
+    pub create: bool
+    pub name: str = ""
+    pub output: u64
+    pub address: str
+    pub confirm_address: str
+    pub latency_ms: u32
+    pub bitrate_kbps: u32
+    pub policy: freemix.types.SrtSessionPolicy = .Encrypted
+    pub replace: bool = false
+    pub retire_saved: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SrtEditProblem {
+    Changed, Locked, Target, Running, Output, Name, Address, Confirm, Latency, Bitrate, StreamId, Passphrase, Remove, Private, Invalid
+}
+
+@derive(Eq, Show)
+pub enum SrtSaveFailure { Problem(SrtEditProblem), Workflow(WorkflowFailure) }
+
+/// Same checks in the local form and again against the writer's locked head.
+/// Converting an existing project-key target requires separate consent.
+pub fn check_srt_edit(basis: freemix.types.SrtEditBasis, targets: Vec<freemix.types.SrtGrantTarget>, edit: SrtTargetEdit)
+    fails { SrtEditProblem } {
+    if basis.locked { fail SrtEditProblem.Locked }
+    if edit.id == 0 || edit.id > std.u32.MAX.to_u64() { fail SrtEditProblem.Target }
+    if !basis.outputs.contains(edit.output) { fail SrtEditProblem.Output }
+    if freemix.types.srt_output_latency_ms("${edit.latency_ms}").is_none() { fail SrtEditProblem.Latency }
+    if edit.bitrate_kbps < 1_000 || edit.bitrate_kbps > 100_000 { fail SrtEditProblem.Bitrate }
+    let .Some((_, address)) = freemix.types.srt_grant_route("caller:${edit.address}") else { fail SrtEditProblem.Address }
+    if edit.address != address.text() { fail SrtEditProblem.Address }
+    if edit.confirm_address != edit.address || edit.create == edit.replace { fail SrtEditProblem.Confirm }
+    if edit.create {
+        if basis.next_id != .Some(edit.id) { fail SrtEditProblem.Target }
+        if edit.retire_saved { fail SrtEditProblem.Remove }
+    } else {
+        let .Some(i) = targets.find_index({ t => t.input_mode.is_none() && t.id == edit.id }) else { fail SrtEditProblem.Target }
+        let old = targets[i]
+        if old.issue == .Some(.Backup) { fail SrtEditProblem.Target }
+        if old.running { fail SrtEditProblem.Running }
+        if edit.retire_saved != old.session.is_none() { fail SrtEditProblem.Remove }
+    }
+    if !edit.name.is_empty() {
+        if edit.name != edit.name.trim() || edit.name.len() > freemix.model.MAX_STREAM_TARGET_NAME_BYTES { fail SrtEditProblem.Name }
+        if (try check_workflow_name(edit.name)).is_err() { fail SrtEditProblem.Name }
+    }
+}
+
+priv fn srt_edit_target(project: freemix.model.Project, basis: freemix.types.SrtEditBasis, edit: SrtTargetEdit)
+    -> freemix.model.StreamTarget fails { SrtEditProblem } {
+    check_srt_edit(basis, project_srt_targets(project), edit)?
+    let row = freemix.model.StreamTarget { id: edit.id, name: "SRT ${edit.id}", protocol: .Srt }
+    if !edit.create {
+        let .Some(i) = project.stream_targets.find_index({ t => t.id == edit.id }) else { fail SrtEditProblem.Target }
+        let old = project.stream_targets[i]
+        if old.protocol != .Srt || old.backup_endpoint.is_some() { fail SrtEditProblem.Target }
+        row = old.clone()
+    }
+    if !edit.name.is_empty() { row.name = edit.name.clone() }
+    if project.stream_targets.any({ t => t.id != edit.id && t.name == row.name }) { fail SrtEditProblem.Name }
+    row.key = .None
+    row.srt_passphrase = .None
+    row.srt_session = .Some(edit.policy)
+    row.endpoint = "srt://${edit.address}"
+    row.srt_latency_ms = .Some(edit.latency_ms)
+    row.video_bitrate_kbps = edit.bitrate_kbps
+    row.output = freemix.types.OutputId { value: edit.output }
+    row.startup = .Stopped
+    row.running = false
+    row
+}
+
+priv fn srt_edit_project(project: freemix.model.Project, revision: u64, basis: freemix.types.SrtEditBasis, edit: SrtTargetEdit)
+    -> freemix.model.Project fails { SrtEditProblem } {
+    if project_srt_basis(project, revision, basis.directory) != basis { fail SrtEditProblem.Changed }
+    let row = srt_edit_target(project, basis, edit)?
+    let next = project.clone()
+    if edit.create { next.stream_targets.push(move row) }
+    else {
+        let .Some(i) = next.stream_targets.find_index({ t => t.id == edit.id }) else { fail SrtEditProblem.Target }
+        next.stream_targets[i] = move row
+    }
+    if (try validate_persistable_project(next)).is_err() { fail SrtEditProblem.Invalid }
+    next
+}
+
+/// Refuse busy, replaced or shared bundles. The project worker vets the path
+/// before calling this. Reuse the same writer lock and durable journal commit
+/// as an offline relink, without importing a file or starting a stream.
+pub fn save_srt_target(path: str, basis: freemix.types.SrtEditBasis, edit: SrtTargetEdit, proceed: |u64| -> bool from { proceed })
+    -> u64 needs { std.sys.Fs } fails { SrtSaveFailure } {
+    if !proceed(0) { fail SrtSaveFailure.Workflow(WorkflowFailure { fault: .Cancelled }) }
+    let held = hold_bundle(path) catch { fault => fail SrtSaveFailure.Workflow(WorkflowFailure { fault }) }
+    defer release_project_bundle(move held)
+    if basis.directory != .Some(held.id) { fail SrtSaveFailure.Problem(.Changed) }
+    let guard = private_journal(held.root, held.id) catch { _ => fail SrtSaveFailure.Problem(.Private) }
+    let head = recover_bundle(held.root, false) catch { error => fail SrtSaveFailure.Workflow(WorkflowFailure { fault: .Project { error } }) }
+    let next = srt_edit_project(head.realized_project(), head.last_revision, basis, edit) catch { why => fail SrtSaveFailure.Problem(why) }
+    let delta = project_delta(head.project, next) catch { error => fail SrtSaveFailure.Workflow(WorkflowFailure { fault: .Project { error } }) }
+    let key = "srt-edit-${head.head_sequence}-${head.last_revision}-${edit.id}"
+    if !proceed(0) { fail SrtSaveFailure.Workflow(WorkflowFailure { fault: .Cancelled }) }
+    let batch = StagedImports.empty()
+    commit_staged_edit(held, head, key, "project-srt", 0, move delta, move batch, .Some(guard)) catch { e => fail SrtSaveFailure.Workflow(e) }
+}

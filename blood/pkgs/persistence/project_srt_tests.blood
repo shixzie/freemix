@@ -1,0 +1,27 @@
+namespace freemix.persistence
+
+test "SRT picker: derive local choices from the open show without exposing secrets or unsafe addresses" {
+    let show = freemix.model.Project {}
+    let net = freemix.model.NetworkStreamConfig { url: "srt://[2001:db8::1]:7788", mode: .Rendezvous, passphrase: .Some("never reveal this") }
+    show.inputs.push(freemix.model.Input { name: "private title", kind: .NetworkStream { config: net.clone() } })
+    net.url = "srt://private@10.0.0.12:9000?passphrase=secret"
+    show.inputs.push(freemix.model.Input { id: freemix.types.InputId { value: 2 }, kind: .NetworkStream { config: net.clone() } })
+    net.url = "srt://127.0.0.1:7000"
+    net.credential = .Some("private-login")
+    show.inputs.push(freemix.model.Input { id: freemix.types.InputId { value: 3 }, kind: .NetworkStream { config: net.clone() } })
+    net.url = "rtsp://example.test/live"
+    show.inputs.push(freemix.model.Input { id: freemix.types.InputId { value: 4 }, kind: .NetworkStream { config: net.clone() } })
+    let out = freemix.model.StreamTarget { id: 1, protocol: .Srt, endpoint: "srt://192.0.2.5:9001", key: .Some("private-key"), srt_latency_ms: .Some(300) }
+    show.stream_targets.push(out.clone())
+    out.id = 5
+    out.backup_endpoint = .Some("srt://192.0.2.6:9002")
+    show.stream_targets.push(out.clone())
+    let rows = project_srt_targets(show)
+    assert rows.len() == 5 && rows[0].input_mode == .Some("rendezvous") && rows[0].id == 1
+    assert rows[0].address == "[2001:db8::1]:7788" && rows[0].encrypted && rows[0].latency_ms == 120
+    assert rows[1].address.is_empty() && rows[1].issue == .Some(.Address)
+    assert rows[2].issue == .Some(.NamedLogin)
+    assert rows[3].input_mode.is_none() && rows[3].id == 1 && !rows[3].encrypted && rows[3].latency_ms == 300
+    assert rows[4].issue == .Some(.Backup)
+    for row in rows { assert "${row}" == "[private SRT target]" }
+}

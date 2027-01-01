@@ -163,14 +163,13 @@ priv fn lighting_target(name: str) -> Option<LightingTarget> {
     match freemix.automation.surface_action(name)? {
         .Mute(fader) => .Some(.Mute(fader)),
         .Shortcut(id) => .Some(.Shortcut(id)),
-        .Replay(_) | .Visual(_) | .Camera { .. } => .None,
+        .Replay(_) | .Visual(_) | .Clock(_) | .Camera { .. } => .None,
     }
 }
 
 /// `visual.SCENE.LAYER.KEY.CONTROL`, as a surface names it, and without the value: that is the channel's.
 priv fn lighting_effect(name: str) -> Option<freemix.types.VisualParameter> {
-    let words = std.text.split("${name}.0", ".")
-    freemix.types.visual_shortcut(words.view_of())
+    freemix.types.visual_axis(name)
 }
 
 /// A desk by its address alone.

@@ -1,0 +1,124 @@
+namespace freemix_studio_main
+
+// The same private worker dispatch with a scripted project and no file,
+// device or network services.
+priv fn srt_editor_show(empty: bool) -> freemix.studio.LauncherProject {
+    let p = srt_local_show()
+    if empty { p.srt.clear() }
+    p.srt_edit = .Some(freemix.types.SrtEditBasis { project_id: p.project_id, revision: p.revision, targets: "private-digest",
+        directory: .Some(std.sys.FileId { dev: 11, high: 22, low: 33 }),
+        outputs: [1u64, 2u64].to_vec(), next_id: .Some(1) })
+    p
+}
+
+priv fn srt_editor_drive(empty: bool) -> ProjectPickerDrive {
+    let d = pick_drive()
+    d.state.launcher.chosen = .Some(srt_editor_show(empty))
+    let _ = pick_press(mut d, .Native)
+    let _ = pick_press(mut d, .Srt(.Open))
+    d
+}
+
+priv fn srt_script_request() -> freemix.persistence.SrtTargetEdit {
+    freemix.persistence.SrtTargetEdit { id: 1, create: true, output: 1, address: "192.0.2.4:5612", confirm_address: "192.0.2.4:5612",
+        policy: .Encrypted, latency_ms: 120, bitrate_kbps: 4500 }
+}
+
+priv layer SrtScriptedWriter: SrtTargetWriter {
+    fn save(project: str, write: ProjectTargetWrite) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
+        if project != "/s/show.freemix" || write.edit != srt_script_request() || write.basis.targets != "private-digest" {
+            fail srt_save_fault(.Changed)
+        }
+        let after = srt_editor_show(true)
+        after.revision += 1
+        after.srt.push(freemix.types.SrtGrantTarget { id: 1, output: 1, address: write.edit.address.clone(), encrypted: true,
+            session: .Some(.Encrypted), latency_ms: 120 })
+        .Checked { project: move after }
+    }
+}
+
+test "SRT target editor: one private worker request, then an unapproved stopped target" {
+    let d = srt_editor_drive(true)
+    assert picker_refusal(d.state, .Srt(.NewTarget)).is_none() && picker_refusal(d.state, .Srt(.EditTarget)).is_some()
+    let _ = pick_press(mut d, .Srt(.NewTarget))
+    assert d.state.srt.editor == .Some(0) && picker_refusal(d.state, .Launch).is_some()
+    picker_submit_target(mut d, srt_script_request())
+    let .Some(order) = d.order else { return assert false }
+    assert order.write.is_some() && d.state.saving_srt == .Some(order.ticket)
+    assert picker_activity_text(d.state).es.contains("Guardando") && !d.state.srt.open
+    let shown = "${d.state}"
+    for value in ["test-stream-id", "test-passphrase", "private-digest", "192.0.2.4:5612"] { assert !shown.contains(value) }
+    let answer = provide { PickDesk, SrtScriptedWriter } { try picker_execute(order) }
+    assert answer is .Ok(.Checked { project }) && project.srt.len() == 1 && !project.srt[0].running
+    let _ = pick_do(mut d, .Answer { ticket: 99, result: answer.clone() })
+    assert d.state.saving_srt.is_some() && d.state.note.is_none()
+    pick_answer(mut d, answer)
+    assert d.state.saving_srt.is_none() && d.state.srt.allowed.is_empty() && picker_notice_text(d.state).es.contains("detenido")
+    let _ = pick_press(mut d, .Launch)
+    let .Some(end) = d.end else { return assert false }
+    let .Some(argv) = end.launch else { return assert false }
+    let .Run(run) = parse_args(argv)? else { return assert false }
+    assert run.grants.args.is_empty()
+}
+
+test "SRT target editor: cancelled and invalid replacements preserve the existing route" {
+    let d = srt_editor_drive(false)
+    let p = srt_editor_show(false)
+    srt_choose(mut d.state.srt, p, 1)
+    assert picker_refusal(d.state, .Srt(.EditTarget)).is_some()
+    srt_choose(mut d.state.srt, p, 2)
+    d.state.srt.draft.mode = "caller"
+    d.state.srt.confirmation = p.srt[1].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.srt.allowed.len() == 1
+    let _ = pick_press(mut d, .Srt(.EditTarget))
+    assert d.state.srt.editor == .Some(2)
+    let _ = pick_press(mut d, .Srt(.Clear))
+    assert d.state.srt.allowed.len() == 1
+    picker_submit_target(mut d, srt_script_request())
+    assert d.order.is_none() && d.state.note == .Some(srt_problem(.Changed))
+    let edit = freemix.persistence.SrtTargetEdit { id: 5, create: false, ..srt_script_request() }
+    picker_submit_target(mut d, edit.clone())
+    assert d.order.is_none() && d.state.note == .Some(srt_problem(.Confirm))
+    let _ = pick_press(mut d, .Srt(.CancelTarget))
+    assert d.state.srt.editor.is_none() && d.state.srt.allowed.len() == 1 && d.state.srt.selected == 2
+    edit.replace = true
+    edit.retire_saved = true
+    picker_submit_target(mut d, edit.clone())
+    assert d.order.is_none()
+    let _ = pick_press(mut d, .Srt(.EditTarget))
+    picker_submit_target(mut d, move edit)
+    assert d.state.srt.allowed.is_empty() && d.state.saving_srt.is_some()
+    pick_answer(mut d, .Err(srt_save_fault(.Private)))
+    assert d.state.launcher.chosen.is_none() && d.end.is_none() && !d.state.native_media
+    assert picker_notice_text(d.state) == srt_problem(.Private)
+}
+
+test "SRT target editor: unavailable or stale projects never authorize a write" {
+    let d = srt_pick_drive()
+    assert picker_refusal(d.state, .Srt(.NewTarget)).is_some()
+    let p = srt_editor_show(false)
+    p.srt[1].running = true
+    d.state.launcher.chosen = .Some(p.clone())
+    srt_choose(mut d.state.srt, p, 2)
+    assert picker_refusal(d.state, .Srt(.EditTarget)) == .Some(srt_problem(.Running))
+    let _ = pick_press(mut d, .Srt(.NewTarget))
+    p.revision += 1
+    d.state.launcher.chosen = .Some(p.clone())
+    picker_submit_target(mut d, srt_script_request())
+    assert d.order.is_none() && d.state.note == .Some(srt_problem(.Changed))
+    assert srt_target_number("4500") == 4500 && srt_target_number("4294967297") == 0 && srt_target_number("20ms") == 0
+    assert picker_tag_press(picker_press_tag(.Srt(.SaveTarget))) == .Some(.Srt(.SaveTarget))
+}
+
+test "SRT target editor: a replacement directory at the same path owns no launch permissions" {
+    let d = srt_editor_drive(false)
+    let _ = pick_press(mut d, .Srt(.Back))
+    let _ = pick_press(mut d, .Recheck)
+    let replacement = srt_editor_show(false)
+    let .Some(basis) = replacement.srt_edit.take() else { return assert false }
+    basis.directory = .Some(std.sys.FileId { dev: 11, high: 22, low: 34 })
+    replacement.srt_edit = .Some(move basis)
+    pick_answer(mut d, .Ok(.Checked { project: move replacement }))
+    assert !d.state.native_media && d.state.srt.allowed.is_empty()
+}

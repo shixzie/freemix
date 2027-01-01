@@ -56,11 +56,11 @@ test "replay bin playlists: Studio loads either deck and builds a whole bin beyo
     status.players[1].playlist_bin = .Some(7)
     let view = DeckView { online: true, status: .Some(status.clone()),
         reels: .Some(freemix.protocol.ReelStatusMessage { server: td_server(), sequence: 1, request_id: .None, reels: [], exports: [] }) }
-    assert bin_press(status, BIN_A, 7, 0, .Full, "") is .Act(.Replay(.PlaylistFromBin { input, bin: 7 })) && input == deck_wire(5)
-    assert bin_press(status, BIN_B, 7, 0, .Full, "") is .Act(.Replay(.PlaylistFromBin { input, bin: 7 })) && input == deck_wire(6)
-    assert bin_press(status, BIN_B, 8, 0, .Full, "") is .Not(_)
-    assert bin_press(status, BIN_SPEED, 0, 3, .Quarter, "") is .Act(.Replay(.Library { change: .PlaylistSpeed { event: 3, speed: .Quarter } }))
-    assert bin_press(status, BIN_REMOVE, 7, 0, .Full, "") is .Not(_)
+    assert bin_press(view, BIN_A, 7, 0, .Full, "") is .Act(.Replay(.PlaylistFromBin { input, bin: 7 })) && input == deck_wire(5)
+    assert bin_press(view, BIN_B, 7, 0, .Full, "") is .Act(.Replay(.PlaylistFromBin { input, bin: 7 })) && input == deck_wire(6)
+    assert bin_press(view, BIN_B, 8, 0, .Full, "") is .Not(_)
+    assert bin_press(view, BIN_SPEED, 0, 3, .Quarter, "") is .Act(.Replay(.Library { change: .PlaylistSpeed { event: 3, speed: .Quarter } }))
+    assert bin_press(view, BIN_REMOVE, 7, 0, .Full, "") is .Not(_)
     assert playlist_press(view, status.players[1], "Best") is .Act(.Reel(.Build { build })) && build.filter.bin == .Some(7) && build.playlist_order == .Some(true)
 }
 
@@ -281,11 +281,11 @@ test "replay: Program, stale reports and a daemon without replay are shown as th
         for message in td_sent()? {
             let id = match message { .ReplayStatusRequest(ask) => ask.request_id.clone(), .ReelStatusRequest(ask) => ask.request_id.clone(), _ => continue }
             td_inject(.Error(freemix.protocol.ErrorMessage {
-                request_id: .Some(id), current_revision: .None, error: freemix.protocol.StructuredError.new("unavailable", "replay is not enabled", false),
+                request_id: .Some(id), current_revision: .None, error: freemix.protocol.StructuredError.new("unavailable", "private server details", false),
             }))?
         }
         bare.step(td_target()?, 3)
-        assert bare.settled() && bare.view().problem.contains("replay is not enabled")
+        assert bare.settled() && bare.view().problem.contains("Check that replay is enabled") && !bare.view().problem.contains("private")
         assert !bare.act(.Replay(.MarkIn), 4) && freemix.client.ClientTransport.outbound_len() == 0
     }
 }
@@ -310,6 +310,20 @@ test "replay: a playlist becomes a new reel with a named angle for each clip" {
     let .Ok(spec) = playlist_reel(view, status.players[1], "Best") else { assert false; return }
     assert spec.id == 5 && spec.clips.len() == 1 && spec.clips[0].angle == deck_wire(1) && spec.clips[0].speed_percent == 50
     assert playlist_reel(view, status.players[0], "Best") is .Err(_) && playlist_reel(view, status.players[1], "") is .Err(_)
+}
+
+test "replay: a playlist reel follows the event main angle unless the entry chose another camera" {
+    let status = check_status(td_server())
+    status.events[1].main_angle = .Some(deck_wire(2))
+    let player = status.players[1].clone()
+    player.playlist.push(freemix.protocol.ReplayPlaylistEntry { event: 3, angle: .Some(deck_wire(1)), speed: .Full })
+    let view = DeckView { online: true, status: .Some(status.clone()),
+        reels: .Some(freemix.protocol.ReelStatusMessage { server: td_server(), sequence: 1, request_id: .None, reels: [], exports: [] }) }
+    let .Ok(spec) = playlist_reel(view, player, "Match") else { return assert false }
+    assert spec.clips.len() == 2 && spec.clips[0].angle == deck_wire(2) && spec.clips[0].speed_percent == 50
+    assert spec.clips[1].angle == deck_wire(1) && spec.clips[1].speed_percent == 100
+    player.playlist[1].angle = .Some(deck_wire(99))
+    assert playlist_reel(view, player, "Match").is_err()
 }
 
 priv fn td_library(ids: Vec<u32>, after: u32, limit: u64, id: str) -> freemix.protocol.ReplayStatusMessage {
@@ -344,8 +358,11 @@ priv fn td_serve(mut s: DeckSession, ids: Vec<u32>, now: u64) -> u64
 }
 
 priv fn td_shown(s: DeckSession) -> Vec<u32> {
-    let view = s.view()
-    if view.status is .Some(status) { deck_listed(view, status).map { e => e.id } } else { [] }
+    let ids: Vec<u32> = []
+    if s.view.status is .Some(status) {
+        for event in deck_listed(s.view, status) { ids.push(event.id) }
+    }
+    ids
 }
 
 test "replay: ten thousand events are turned page by page, also where many were deleted" {

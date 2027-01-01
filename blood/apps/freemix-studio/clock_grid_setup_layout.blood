@@ -1,0 +1,81 @@
+namespace freemix_studio_main
+
+// Setup and the 40 launch buttons occupy the same part of Clocks.
+// Every slot includes an 18-point caption and a native control below.
+@derive(Copy, Eq, Show)
+priv enum GridSetting {
+    Layer, Column, Input, Output, DropPad, DropGrid, Trigger, Cycle, Speed, Frames, Beats,
+    Group, Blend, Solo, Bypass, Opacity, Brightness, Contrast, Saturation, Blur
+}
+
+@derive(Copy, Eq)
+priv struct GridSetupSlot { key: GridSetting, x: u64, top: u64, width: u64 }
+
+priv fn grid_slot(key: GridSetting, x: u64, top: u64, width: u64) -> GridSetupSlot {
+    GridSetupSlot { key, x, top, width }
+}
+
+priv fn grid_setup_slots(mode: GridSetupMode) -> Vec<GridSetupSlot> {
+    match mode {
+        .Output => [grid_slot(.Output, 20, 122, 410), grid_slot(.DropGrid, 440, 122, 220)].to_vec(),
+        .Pad => [
+            grid_slot(.Layer, 20, 122, 116), grid_slot(.Column, 146, 122, 112), grid_slot(.Input, 268, 122, 392),
+            grid_slot(.Trigger, 20, 169, 192), grid_slot(.Cycle, 222, 169, 202), grid_slot(.DropPad, 434, 169, 226),
+            grid_slot(.Speed, 20, 216, 192), grid_slot(.Frames, 222, 216, 202), grid_slot(.Beats, 434, 216, 226),
+        ].to_vec(),
+        .Layer => [
+            grid_slot(.Layer, 20, 122, 116), grid_slot(.Group, 146, 122, 112), grid_slot(.Blend, 268, 122, 392),
+            grid_slot(.Opacity, 20, 169, 192), grid_slot(.Solo, 222, 169, 202), grid_slot(.Bypass, 434, 169, 226),
+            grid_slot(.Brightness, 20, 216, 151), grid_slot(.Contrast, 181, 216, 151),
+            grid_slot(.Saturation, 342, 216, 152), grid_slot(.Blur, 504, 216, 156),
+        ].to_vec(),
+        _ => [],
+    }
+}
+
+priv fn grid_setup_title(key: GridSetting) -> freemix.ui.GuideText {
+    match key {
+        .Layer => freemix.ui.guide_text("Layer", "Capa"),
+        .Column => freemix.ui.guide_text("Column", "Columna"),
+        .Input => freemix.ui.guide_text("Pad input", "Entrada del clip"),
+        .Output => freemix.ui.guide_text("Colour input for the grid output", "Entrada de color para la salida"),
+        .DropPad => freemix.ui.guide_text("Unbind pad", "Desvincular clip"),
+        .DropGrid => freemix.ui.guide_text("Clear the grid", "Vaciar cuadrícula"),
+        .Trigger => freemix.ui.guide_text("Trigger", "Disparo"),
+        .Cycle => freemix.ui.guide_text("Playback", "Reproducción"),
+        .Speed => freemix.ui.guide_text("Speed ×", "Velocidad ×"),
+        .Frames => freemix.ui.guide_text("Length in frames", "Duración en fotogramas"),
+        .Beats => freemix.ui.guide_text("Length in beats", "Duración en pulsos"),
+        .Group => freemix.ui.guide_text("Group", "Grupo"),
+        .Blend => freemix.ui.guide_text("Blend mode", "Modo de fusión"),
+        .Solo => freemix.ui.guide_text("Solo layer", "Solo esta capa"),
+        .Bypass => freemix.ui.guide_text("Bypass layer", "Omitir capa"),
+        .Opacity => freemix.ui.guide_text("Opacity", "Opacidad"),
+        .Brightness => freemix.ui.guide_text("Brightness", "Brillo"),
+        .Contrast => freemix.ui.guide_text("Contrast", "Contraste"),
+        .Saturation => freemix.ui.guide_text("Saturation", "Saturación"),
+        .Blur => freemix.ui.guide_text("Blur", "Desenfoque"),
+    }
+}
+
+priv fn grid_setup_help(key: GridSetting) -> freemix.ui.GuideText {
+    match key {
+        .Layer | .Column => freemix.ui.guide_text("Apply or reload before switching settings.", "Aplica o recarga antes de cambiar de ajustes."),
+        .Input => freemix.ui.guide_text("Choose a still, movie, generator or live input.", "Elige una imagen, un vídeo, un generador o una entrada en directo."),
+        .Output => freemix.ui.guide_text("Choose a colour input that no pad uses.", "Elige una entrada de color que no use ningún clip."),
+        .DropPad => freemix.ui.guide_text("Remove this binding and keep its input.", "Quita esta asignación y conserva la entrada."),
+        .DropGrid => freemix.ui.guide_text("Remove the output, pads, layer settings and fader motion.", "Quita la salida, los clips, los ajustes de capa y el movimiento del fundido."),
+        .Trigger => freemix.ui.guide_text("Choose how a press starts or stops this pad.", "Elige cómo una pulsación inicia o detiene este clip."),
+        .Cycle => freemix.ui.guide_text("Loop or reverse direction at each end.", "Repite o invierte el sentido en cada extremo."),
+        .Speed => freemix.ui.guide_text("Use 0.25 to 4. Negative plays backwards. With beats use 1 or −1.", "Usa de 0,25 a 4. Un valor negativo invierte la marcha. Con pulsos usa 1 o −1."),
+        .Frames => freemix.ui.guide_text("Use 1 to 3600 frames or 0 for the full clip.", "Usa de 1 a 3600 fotogramas o 0 para el clip completo."),
+        .Beats => freemix.ui.guide_text("Use 1 to 64 beats or 0 to follow speed.", "Usa de 1 a 64 pulsos o 0 para seguir la velocidad."),
+        .Group => freemix.ui.guide_text("Assign this layer to side A or B of the crossfader.", "Asigna la capa al lado A o B del fundido."),
+        .Blend => freemix.ui.guide_text("Choose how this layer combines with the picture below.", "Elige cómo se combina la capa con la imagen de abajo."),
+        .Solo => freemix.ui.guide_text("Show only solo layers.", "Muestra solo las capas en solo."),
+        .Bypass => freemix.ui.guide_text("Hide this layer without stopping playback.", "Oculta esta capa sin detener la reproducción."),
+        .Opacity => freemix.ui.guide_text("0 is transparent, 255 is opaque.", "0 es transparente y 255 es opaco."),
+        .Brightness | .Contrast | .Saturation => freemix.ui.guide_text("Use −100 to 100. Zero leaves the picture unchanged.", "Usa de −100 a 100. Cero conserva la imagen original."),
+        .Blur => freemix.ui.guide_text("Use a blur radius from 0 to 16.", "Usa un radio de desenfoque de 0 a 16."),
+    }
+}

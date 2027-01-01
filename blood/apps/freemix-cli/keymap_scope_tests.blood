@@ -1,0 +1,47 @@
+namespace freemix_cli_main
+
+test "console scopes: CLI set, press and remove address one page exactly" {
+    let map = freemix.automation.Keymap {}
+    for scope in ["color", "media", "overlays"] {
+        let flag = "page=${scope}"
+        let add = parse_keymap_cli(["keymap", "local", "set", "F8", "cut", flag.clone()])?
+        let .Edit(edit) = add.verb else { assert false; return }
+        let .Ok(next) = keymap_edited(map, edit, .Mac) else { assert false; return }
+        let call = parse_keymap_press(["keymap", "local", "press", "--control", "127.0.0.1:9", "F8", flag.clone()])?
+        assert keymap_pressed(next, call)[0].1 == .Some(.Cut)
+        let remove = parse_keymap_cli(["keymap", "local", "remove", "F8", flag.clone()])?
+        let .Edit(drop) = remove.verb else { assert false; return }
+        assert keymap_edited(next, drop, .Mac) == .Ok(map.clone())
+        map = move next
+    }
+    assert map.bindings.len() == 3
+    for bad in ["page=", "page=audio", "page=overlays-window", "page=media\n"] {
+        assert (try parse_keymap_cli(["keymap", "local", "set", "F8", "cut", bad.clone()])).is_err()
+    }
+    assert (try parse_keymap_cli(["keymap", "local", "set", "F8", "cut", "page=media", "page=color"])).is_err()
+    assert (try parse_keymap_press(["keymap", "local", "press", "--control", "127.0.0.1:9", "F8", "page=media", "page=media"])).is_err()
+}
+
+test "console scopes: CLI press never runs just the start or end of a mistyped chord" {
+    let map = freemix.automation.Keymap {}
+    for key in ["F8", "G K", "J"] {
+        let .Ok(b) = freemix.automation.keymap_binding(key, "cut", "media", "", "") else { assert false; return }
+        map.bindings.push(b)
+    }
+    let call = parse_keymap_press(["keymap", "local", "press", "--control", "127.0.0.1:9", "F8 J", "G J", "X F8", "G K", "page=media"])?
+    let asked = keymap_pressed(map, call)
+    assert asked.len() == 4 && asked[0].1.is_none() && asked[1].1.is_none() && asked[2].1.is_none() && asked[3].1 == .Some(.Cut)
+}
+
+test "console scopes: an old conflict cannot hide a new one with the same wording" {
+    let map = freemix.automation.Keymap {}
+    for row in [("G", "color"), ("G 2", "color"), ("G", "media")] {
+        let .Ok(b) = freemix.automation.keymap_binding(row.0, "cut", row.1, "", "") else { assert false; return }
+        map.bindings.push(b)
+    }
+    let .Ok(conflict) = freemix.automation.keymap_binding("G 2", "cut", "media", "", "") else { assert false; return }
+    assert keymap_edited(map, .Set(conflict.clone()), .Mac).is_err()
+    assert keymap_edited(map, .Add(freemix.automation.Keymap { bindings: [conflict] }), .Mac).is_err()
+    let .Ok(good) = freemix.automation.keymap_binding("F9", "cut", "media", "", "") else { assert false; return }
+    assert keymap_edited(map, .Set(good), .Mac).is_ok()
+}

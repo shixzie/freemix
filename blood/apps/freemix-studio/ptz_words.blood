@@ -144,5 +144,7 @@ priv fn camera_words() -> Vec<(str, str)> {
         ("Accepted by the daemon", "Aceptado por el servidor"),
         ("FreeMix Studio", "FreeMix Studio"),
         ("Quit FreeMix Studio", "Salir de FreeMix Studio"),
+        ("Close Window", "Cerrar ventana"),
+        ("Return to Switcher", "Volver al mezclador"),
     ].to_vec()
 }

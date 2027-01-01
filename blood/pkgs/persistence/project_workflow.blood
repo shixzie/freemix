@@ -146,7 +146,7 @@ pub fn template_project(project: freemix.model.Project) -> (freemix.model.Projec
     let report = TemplateReport {}
     for i in 0..next.stream_targets.len() {
         let old = next.stream_targets[i].clone()
-        let keyed = freemix.model.StreamProtocol.carries_key(old.protocol)
+        let keyed = freemix.model.StreamProtocol.carries_key(old.protocol) && old.srt_session.is_none()
         next.stream_targets[i] = freemix.model.StreamTarget {
             endpoint: "rtmp://stream-${old.id}.invalid/live", backup_endpoint: .None,
             key: if keyed { .Some("replace-me") } else { .None },

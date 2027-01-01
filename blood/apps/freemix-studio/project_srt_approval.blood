@@ -1,0 +1,109 @@
+namespace freemix_studio_main
+
+// Pass the generated arguments through the same bounded parser as the CLI.
+// Nothing the operator types can become an option, path or free-form URL.
+priv fn srt_grant_list(args: Vec<str>) -> bool {
+    let grants = freemix.studio.StudioDaemonGrants {}
+    let at = 0u64
+    while at < args.len() {
+        let .Ok(.Some(next)) = try grants.take(args, at) else { return false }
+        at = next
+    }
+    (try grants.validate()).is_ok()
+}
+
+priv fn srt_track_hint() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Use unique names and mixed buses. AC-3 allows up to six channels.",
+        "Usa nombres únicos y buses mezclados. AC-3 admite hasta seis canales.")
+}
+
+priv fn srt_audio_valid(id: u64, r: PickerRoute) -> bool {
+    if r.tracks.is_empty() { return true }
+    let args = ["--allow-stream", "${id}"].to_vec()
+    for track in r.tracks {
+        if track.name.contains("=") || track.name != track.name.trim() || track.buses.len() > 256 { return false }
+        args.push("--stream-track")
+        args.push("${id}:${track.name}=${track.buses}")
+    }
+    srt_add_pair(mut args, "--stream-track-codec", id, r.audio)
+    srt_grant_list(args)
+}
+
+priv fn srt_make_track(mut s: PickerSrt, target: freemix.types.SrtGrantTarget, remove: bool) -> Option<freemix.ui.GuideText> {
+    if target.input_mode.is_some() || s.track > s.draft.tracks.len() || (remove && s.track == 0) {
+        return .Some(srt_track_hint())
+    }
+    let r = s.draft.clone()
+    let n = s.track
+    if remove {
+        // Removing track two must not reorder three and four.
+        r.tracks.clear()
+        for i in 0..s.draft.tracks.len() {
+            if i + 1 != n { r.tracks.push(s.draft.tracks[i].clone()) }
+        }
+    } else {
+        let row = PickerTrack { name: s.sound.name.trim().clone(), buses: s.sound.buses.trim().clone() }
+        if n == 0 { r.tracks.push(move row) } else { r.tracks[n - 1] = move row }
+        if !srt_audio_valid(target.id, r) { return .Some(srt_track_hint()) }
+    }
+    s.draft = move r
+    srt_choose_track(mut s, 0)
+    .None
+}
+
+priv fn srt_authority(project: freemix.studio.LauncherProject, allowed: Vec<PickerPermit>, native: bool)
+    -> Result<Vec<str>, freemix.ui.GuideText> {
+    let args: Vec<str> = []
+    if allowed.is_empty() { return .Ok(args) }
+    if !native { return .Err(freemix.ui.guide_text("Allow native media for SRT.", "Permite los medios nativos para SRT.")) }
+    if allowed.any({ a => a.route.mode == "rendezvous" }) { args.push("--srt-rendezvous-ffmpeg") }
+    for a in allowed {
+        if !project.srt.contains(a.target) {
+            return .Err(freemix.ui.guide_text("The saved route changed. Review SRT again.", "La ruta guardada cambió. Vuelve a revisar SRT."))
+        }
+        if srt_check_route(a.target, a.route) is .Some(why) { return .Err(why) }
+        if !srt_session_matches(a, project) { return .Err(srt_problem(.Changed)) }
+        if !srt_audio_valid(a.target.id, a.route) { return .Err(srt_track_hint()) }
+        srt_route_args(mut args, a.target, a.route)
+    }
+    if !srt_grant_list(args) {
+        return .Err(freemix.ui.guide_text("Check the ports and settings. Allow up to eight inputs and five outputs.",
+            "Revisa los puertos y los ajustes. Se permiten hasta ocho entradas y cinco salidas."))
+    }
+    .Ok(move args)
+}
+
+priv fn srt_allow(mut s: PickerSrt, project: freemix.studio.LauncherProject, native: bool, stream_id: str = "", passphrase: str = "")
+    -> Option<freemix.ui.GuideText> {
+    let .Some(target) = srt_pick(project, s.selected) else { return .Some(srt_no_choice()) }
+    if srt_check_route(target, s.draft) is .Some(why) { return .Some(why) }
+    if s.confirmation != target.address {
+        return .Some(freemix.ui.guide_text("Confirm this route by entering the exact IP and port shown.",
+            "Confirma la ruta escribiendo la IP y el puerto que se muestran."))
+    }
+    let clean = if s.track == 0 { PickerTrack {} } else { s.draft.tracks.get_cloned(s.track - 1) ?? PickerTrack {} }
+    if clean != s.sound {
+        return .Some(freemix.ui.guide_text("Apply the pending track edit or clear its fields first.",
+            "Aplica primero el cambio de pista pendiente o borra sus campos."))
+    }
+    let next = s.allowed.clone()
+    let entry = PickerPermit { target: target.clone(), route: s.draft.clone() }
+    if target.session is .Some(policy) {
+        let .Some(basis) = project.srt_edit else { return .Some(srt_problem(.Changed)) }
+        let .Some(directory) = basis.directory else { return .Some(srt_problem(.Changed)) }
+        let session = freemix.types.SrtSession { project: project.project_id, directory, target: target.id, output: target.output,
+            mode: s.draft.mode.clone(), address: target.address.clone(), policy, stream_id: stream_id.clone(), passphrase: passphrase.clone() }
+        if session.issue() is .Some(issue) {
+            return .Some(srt_problem(match issue {
+                .Identity => .Changed, .Address => .Address, .StreamId => .StreamId, .Passphrase => .Passphrase,
+            }))
+        }
+        entry.session = .Some(move session)
+    } else if !stream_id.is_empty() || !passphrase.is_empty() { return .Some(srt_problem(.Changed)) }
+    if next.find_index({ a => a.target == target }) is .Some(i) { next[i] = move entry }
+    else { next.push(move entry) }
+    if srt_authority(project, next, native) is .Err(why) { return .Some(why) }
+    s.allowed = move next
+    s.confirmation = ""
+    .None
+}

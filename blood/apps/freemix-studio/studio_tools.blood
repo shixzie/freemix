@@ -1,0 +1,119 @@
+namespace freemix_studio_main
+
+// A window opened directly owns its event queue. A supervised companion
+// routes only the switcher's own events to it and advances both displays
+// once per burst. No second application, daemon, or menu loop is started.
+priv service Companion default StandaloneWindow {
+    fn active() -> bool
+    fn handle(event: Ref) -> bool
+    fn advance() -> freemix.desktop.ToolTurn
+    fn relabel(spanish: bool, tools: Vec<freemix.desktop.ToolItem>)
+}
+
+priv layer StandaloneWindow: Companion {
+    fn active() -> bool { false }
+    fn handle(event: Ref) -> bool { false }
+    fn advance() -> freemix.desktop.ToolTurn { freemix.desktop.ToolTurn {} }
+    fn relabel(spanish: bool, tools: Vec<freemix.desktop.ToolItem>) {}
+}
+
+priv layer Companion.Attached(live: std.sync.Mutex<freemix.desktop.SwitcherWindow>, lanes: freemix.desktop.SwitcherLanes,
+    tool: freemix.desktop.StudioTool): Companion needs { freemix.desktop.AppKit, freemix.desktop.SwitcherWords, freemix.desktop.GraphicsLink, std.sys.Clock } {
+    fn active() -> bool { true }
+    fn handle(event: Ref) -> bool { live.with { mut s => s.handle(event.raw) } }
+    fn advance() -> freemix.desktop.ToolTurn { live.with { mut s => s.step(lanes, tool) } }
+    fn relabel(spanish: bool, tools: Vec<freemix.desktop.ToolItem>) { live.with { mut s => s.relabel(spanish, tools.view_of()) } }
+}
+
+priv fn companion_turn(win: Ref) -> freemix.desktop.ToolTurn needs { Companion, OutputKit } {
+    let turn = Companion.advance()
+    if turn.raise { OutputKit.show(win, .None) }
+    turn
+}
+
+priv fn companion_close(menu: Ref, picks: Ref, tag: i64, close: bool = true) needs { OutputKit, StudioWords } {
+    if close { item(menu, "Close Window", "addObject:", "w", 0x100000, .Some(picks), tag) }
+    item(menu, "Return to Switcher", "addObject:", "q", 0x100000, .Some(picks), tag)
+}
+
+priv fn studio_tools(spanish: bool) -> Vec<freemix.desktop.ToolItem> {
+    let lang: freemix.ui.GuideLanguage = if spanish { .Es } else { .En }
+    let tools: Vec<freemix.desktop.ToolItem> = []
+    let option = 0x180000u64
+    tools.push(freemix.desktop.ToolItem { tool: .Multiview, title: picker_surface_words(.Multiview).pick(lang), key: "v", flags: option })
+    tools.push(freemix.desktop.ToolItem { tool: .Replay, title: picker_surface_words(.Replay).pick(lang), key: "r", flags: option })
+    tools.push(freemix.desktop.ToolItem { tool: .Cameras, title: picker_surface_words(.Cameras).pick(lang), key: "p", flags: option })
+    for i in 0..WINDOW_PAGES.len() {
+        // Command-D already opens paired devices on the switcher.
+        let (key, flags) = page_key(i)
+        if key == "d" && flags == 0x100000 { key = "r"; flags = 0x140000 }
+        let station: Option<freemix.desktop.Station> = match page_at(i) {
+            .Designer => .Some(.Editor),
+            .Clocks => .Some(.Vj),
+            .Projection => .Some(.Mapping),
+            .Grades => .Some(.Color),
+            _ => .None,
+        }
+        tools.push(freemix.desktop.ToolItem { tool: .Page(i), title: guide_page_name(page_at(i)).pick(lang), key, flags, station })
+    }
+    tools
+}
+
+priv fn studio_tool_titles(spanish: bool) -> Vec<freemix.desktop.ToolItem> needs { StudioWords } {
+    let tools = studio_tools(spanish)
+    for tool in mut tools { tool.title = StudioWords.say(tool.title) }
+    tools
+}
+
+// A preferences reply can arrive while the switcher is in front. Never
+// replace its menu with the companion's until the companion regains focus.
+priv fn companion_language(app: Ref, b: Board, locale: freemix.ui.GuideLocale) needs { Companion, OutputKit, StudioWords, KeyKit } {
+    if Companion.active() {
+        let spanish = locale.language == .Es
+        Companion.relabel(spanish, studio_tool_titles(spanish))
+        if !KeyKit.is_key(b.win) { return }
+    }
+    OutputKit.main_menu(app, build_menus(b.picks, locale))
+}
+
+priv fn tool_options(opts: StudioCliOptions, tool: freemix.desktop.StudioTool, language: Option<bool> = .None) -> Option<StudioCliOptions> {
+    if !opts.window || opts.project.is_none() || opts.snapshot.is_some() { return .None }
+    let next = opts.clone()
+    if language is .Some(spanish) {
+        next.language = .Some(freemix.ui.guide_locale(if spanish { .Es } else { .En }))
+        next.language_tag = .None
+    }
+    next.window = false
+    next.devices = false
+    match tool {
+        .Page(index) => {
+            if index >= OUTPUT_PAGE_FLAGS.len() { return .None }
+            next.outputs = true
+            next.page = output_page(OUTPUT_PAGE_FLAGS[index])
+        }
+        .Multiview => next.multiview = true,
+        .Replay => next.replay = true,
+        .Cameras => next.ptz_window = true,
+    }
+    .Some(move next)
+}
+
+// Installed by run_graphics_window only after both connections have been
+// obtained from the same launch plan. Never derive a control target from a
+// user-supplied HTTP URL. PTZ uses the operator connection, never the admin key.
+priv layer StudioTools(opts: StudioCliOptions, control: freemix.studio_admin.AdminTarget, deck: DeckTarget,
+    operator: DeckTarget): freemix.desktop.ToolWindows
+    needs { freemix.vetting.FileTrial, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys,
+        std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit,
+        freemix.desktop.GraphicsLink, freemix.desktop.SwitcherWords, std.tasks.Tasks, tls.Tls } {
+    fn choices(spanish: bool) -> Vec<freemix.desktop.ToolItem> { studio_tool_titles(spanish) }
+    fn open(tool: freemix.desktop.StudioTool, live: std.sync.Mutex<freemix.desktop.SwitcherWindow>,
+        lanes: freemix.desktop.SwitcherLanes) -> bool {
+        let language = live.with { mut s => s.language_choice() }
+        let .Some(next) = tool_options(opts, tool, language) else { return false }
+        let session = if tool == .Cameras { operator.clone() } else { deck.clone() }
+        provide { Companion.Attached(live, lanes, tool) } {
+            run_operator_window(next, .Some(control.clone()), .Some(move session)) == 0
+        }
+    }
+}

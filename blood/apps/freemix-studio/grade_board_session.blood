@@ -421,6 +421,7 @@ priv fn gbs_reason(code: str, issue: str) -> str {
         "invalid_grade" | "invalid_grade_desk_command" => "A value or the name is not allowed. / Un valor o el nombre no se admite.",
         "project_locked" => "The project padlock is engaged. / El candado del proyecto está puesto.",
         "input_locked" => "An input that shows this is padlocked. / Una entrada que muestra esto tiene el candado puesto.",
+        "invalid_lut" => "This LUT is invalid. Check the file before importing it again. / Esta LUT no es válida. Revisa el archivo antes de volver a importarlo.",
         "lut_no_size" => "The file names no size, or is empty. / El archivo no indica su tamaño o está vacío.",
         "lut_size" => "A 1D LUT needs 2 to 65536 points. / Una LUT 1D necesita de 2 a 65536 puntos.",
         "lut_grid" => "A 3D LUT needs 2 to 65 points a side. / Una LUT 3D necesita de 2 a 65 puntos por lado.",

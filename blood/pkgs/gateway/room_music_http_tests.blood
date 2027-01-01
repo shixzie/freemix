@@ -1,0 +1,140 @@
+namespace freemix.gateway
+
+// In-process browser, engine and clock. The demo authority has no bundle.
+priv fn music_test_config() -> freemix.control.ControlConfig {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].source = .Media { asset_uri: "asset://private/movie.mp4" }
+    show.inputs[1].name = "Loop <b>"
+    let setup = freemix.types.TempoSetup { milli_bpm: 120_000 }
+    show = freemix.engine.step(show, .EditProductionClock { edit: .Tempo { setup: .Some(setup) } }).show
+    show = freemix.engine.step(show, .EditProductionClock { edit: .Grid { grid: .Some(music_test_grid()) } }).show
+    if show.clip_grid.take() is .Some(grid) {
+        for i in 0..3 {
+            grid.sources.push(freemix.engine.ClipSource { input: i + 1, generation: show.inputs[i].generation, pictures: if i == 1 { 30 } else { 0 } })
+        }
+        show.clip_grid = .Some(move grid)
+    }
+    freemix.control.ControlConfig.demo().with_initial_show(show)
+}
+
+priv fn music_test_state(server: http.TestServer, jar: str) -> Option<RoomMusic> needs { http.Exchange } {
+    let res = server.call(get("/room/state?music=1", jar))
+    (try std.json.decode<RoomState>(res.body_text() ?? "")).ok()?.music
+}
+
+priv fn music_answer(reply: RoomReply) -> Option<RoomMusic> {
+    if reply.state is .Some(s) { s.music.clone() } else { .None }
+}
+
+priv fn music_pads(reply: RoomReply) -> Option<RoomGrid> { music_answer(reply)?.grid }
+
+priv fn music_test_send(server: http.TestServer, jar: str, key: str, n: u64, op: str) -> RoomReply needs { http.Exchange, MixerProbe } {
+    rm_do(server, jar, key, n, "op=${op}&revision=${MixerProbe.revision()}").1
+}
+
+test "web tempo room: both languages, opt-in polling, permissions, stale reads and stale commits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(music_test_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots, ClocksShow } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            for lang in ["en", "es"] {
+                let html = page_text(server, "/room?lang=${lang}", jar)
+                assert html.contains(if lang == "es" { ">Tempo y clips</summary>" } else { ">Tempo and clips</summary>" })
+                assert html.contains("id='music-desk' disabled")
+                assert html.contains("id='beat-input'") && !html.contains("private/movie") && html.contains("Loop &lt;b&gt;")
+                let choices = html.split("id='beat-input'")[1].split("</select>")[0]
+                assert choices.contains("value='2'") && !choices.contains("value='3'")
+                assert std.text.count(html, "data-op='grid-pad'") == 32 && std.text.count(html, "data-op='grid-column'") == 8
+                assert wg_check("room ${lang}", html) > 90
+                wg_help("room ${lang}", html)
+            }
+            assert rm_state(server, jar) is .Some(unopened) && unopened.music.is_none() && ClockReads.total() == 0
+            let .Some(state) = music_test_state(server, jar) else { return assert false }
+            assert state.runs && state.grid is .Some(grid) && grid.pads.len() == 3 && state.tempo is .Some(tempo) && tempo.now.milli_bpm == 120_000
+            assert music_test_state(server, jar) is .Some(current) && current.revision == state.revision && ClockReads.total() == 1
+            assert rm_state(server, jar) is .Some(unopened) && unopened.music.is_none()
+            for token in ["watch", "mixer"] {
+                let visitor = extract(authenticate(server, token), COOKIE)
+                let csrf = rm_key(page_text(server, "/room", visitor))
+                assert music_test_state(server, visitor) is .Some(read) && !read.runs
+                let denied = music_test_send(server, visitor, csrf, 1, "beat-double")
+                assert !denied.ok && denied.why == clocks_denied().why
+            }
+            let key = rm_key(page_text(server, "/room", jar))
+            let stale = rm_do(server, jar, key, 2, "op=beat-tap&revision=999")
+            assert !stale.1.ok && stale.1.why == music_changed().why && MixerProbe.sent().is_empty()
+            let before = MixerProbe.revision()
+            MixerProbe.rivals(1)
+            let conflict = music_test_send(server, jar, key, 3, "grid-column&column=1&moment=now")
+            assert !conflict.ok && MixerProbe.sent()[0].expected_revision == .Some(before)
+            assert MixerProbe.revision() == before + 1 && freemix.engine.clip_status(MixerProbe.show()) is .Some(clips) && clips.voices.is_empty()
+        } } }
+    }
+}
+
+test "web tempo room: a column acts once, a matching release leaves Toggle alive, and old controls cannot stop a new press" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(music_test_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots, ClocksShow } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn } { provide { http.Exchange.FromApp } {
+            MixerProbe.sample_frame(1000, 0)
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let column = "grid-column&column=1&moment=now"
+            let first = music_test_send(server, jar, key, 1, column)
+            assert first.ok
+            let .Some(started) = music_pads(first) else { return assert false }
+            let pads = started.pads
+            assert !pads[0].press.is_empty() && pads[0].press == pads[1].press
+            let again = music_test_send(server, jar, key, 1, column)
+            assert again.ok && again.revision == first.revision && MixerProbe.revision() == first.revision
+            let press = "layer=1&column=1&press=${pads[0].press}"
+            let freeze = music_test_send(server, jar, key, 2, "grid-hold&${press}&frame=19")
+            assert freeze.ok && music_pads(freeze) is .Some(grid) && grid.pads[0].held
+            let resume = music_test_send(server, jar, key, 3, "grid-seek&${press}&frame=4")
+            assert resume.ok && music_pads(resume) is .Some(grid) && !grid.pads[0].held
+            let release = music_test_send(server, jar, key, 4, "grid-release&${press}")
+            let .Some(live) = music_pads(release) else { return assert false }
+            assert release.ok && live.pads[0].press.is_empty() && live.pads[1].press == pads[1].press
+            let next = music_test_send(server, jar, key, 5, "grid-pad&layer=1&column=1&moment=now")
+            assert next.ok && music_pads(next) is .Some(grid) && grid.pads[0].press != pads[0].press
+            let old = music_test_send(server, jar, key, 6, "grid-stop&${press}")
+            assert !old.ok && MixerProbe.revision() == next.revision
+            let mix = music_test_send(server, jar, key, 7, "grid-crossfade&position=179")
+            assert mix.ok && music_pads(mix) is .Some(grid) && grid.position == 179
+            assert music_test_send(server, jar, key, 8, "grid-all").ok
+            assert freemix.engine.clip_status(MixerProbe.show()) is .Some(clips) && clips.voices.is_empty() && MixerProbe.all_web()
+        } } }
+    }
+}
+
+test "web tempo room: the next beat fires once at the promised frame and a cancelled launch never fires" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(music_test_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots, ClocksShow } { provide { PairedBrowser, PageHand.None, freemix.catalog.Catalogs.BuiltIn } { provide { http.Exchange.FromApp } {
+            MixerProbe.sample_frame(1000, 0)
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let arm = music_test_send(server, jar, key, 1, "grid-column&column=1&moment=beat")
+            assert arm.ok && arm.frame == .Some(1015) && music_answer(arm) is .Some(music) && music.armed is .Some(row) && row.frame == "1015"
+            assert !music_test_send(server, jar, key, 2, "grid-column&column=8&moment=now").ok
+            for frame in 1001..1015 { MixerProbe.sample_frame(frame, (frame - 1000) * 100 / 3) }
+            assert freemix.engine.clip_status(MixerProbe.show()) is .Some(clips) && clips.voices.is_empty()
+            MixerProbe.sample_frame(1015, 500)
+            assert freemix.engine.clip_status(MixerProbe.show()) is .Some(clips) && clips.voices.len() == 2 && MixerProbe.revision() == arm.revision
+            let second = music_test_send(server, jar, key, 3, "grid-column&column=8&moment=beat")
+            assert second.ok && music_answer(second) is .Some(music) && music.last is .Some(row) && row.state == .Fired
+            let cancel = music_test_send(server, jar, key, 4, "beat-cancel")
+            assert cancel.ok && music_answer(cancel) is .Some(music) && music.last is .Some(row) && row.state == .Cancelled
+            for frame in 1016..=1031 { MixerProbe.sample_frame(frame, (frame - 1000) * 100 / 3) }
+            assert freemix.engine.clip_status(MixerProbe.show()) is .Some(clips) && clips.voices[0].column == 1
+            let half = music_test_send(server, jar, key, 5, "beat-halve")
+            assert half.ok && music_answer(half) is .Some(music) && music.tempo is .Some(row) && row.now.milli_bpm == 60_000
+        } } }
+    }
+}

@@ -38,7 +38,7 @@ priv fn keys_presses(event: Ref, mut rest: WheelRest, tile: Option<u64>) -> Vec<
 /// Offers an event to the keys of this console, before AppKit gets it. True:
 /// it was used. What it asks for is added to `asks`.
 priv fn keys_window_event(mut s: KeysPage, mut rest: WheelRest, win: Ref, event: Ref, page: Option<str>, tile: Option<u64>, selected: Option<u64>, now: u64,
-    mut asks: Vec<freemix.studio_admin.KeymapAsk>) -> bool needs { OutputKit, KeyKit } {
+    mut asks: Vec<freemix.studio_admin.KeymapAsk>, revision: u64) -> bool needs { OutputKit, KeyKit } {
     if win.raw == 0 || event.raw == 0 || OutputKit.main_thread() == 0 { return false }
     // Another window, sheet or panel keeps its own.
     let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
@@ -47,7 +47,7 @@ priv fn keys_window_event(mut s: KeysPage, mut rest: WheelRest, win: Ref, event:
     let used = false
     let (id, code) = keys_event_place(event)
     for press in keys_presses(event, mut rest, tile) {
-        match keys_event(mut s, press, page, focus, selected, now / 1_000_000) {
+        match keys_event(mut s, press, page, focus, selected, now / 1_000_000, .Some(revision)) {
             .Pass => {}
             .Used => { used = true }
             .Ask(ask) => {
@@ -98,6 +98,21 @@ priv fn board_held(mut s: KeysPage, win: Ref, draining: bool, mut asks: Vec<free
     if !draining { keys_held_turn(mut s, win, std.sys.Clock.now(), mut asks) }
 }
 
+// Recheck focus after the whole event burst. A sheet, menu or another
+// window may have taken the keyboard since a shortcut began.
+priv fn board_send_keys(mut s: KeysPage, mut wheel: WheelRest, asks: [freemix.studio_admin.KeymapAsk], local: bool, mut input: BoardInput) {
+    if !local {
+        s.hand.calm()
+        wheel.x = 0.0
+        wheel.y = 0.0
+    }
+    for ask in asks {
+        if !local && !ask.system && !(ask.hold is .Up(_)) { continue }
+        if ask.action is .Page { .. } && (!local || !keys_page_ready(s)) { continue }
+        input.actions.push(.Keymap(ask.clone()))
+    }
+}
+
 /// The system-wide keys that the system gave us, with its name for each.
 priv struct KeysSystem { held: Vec<(KeysSystemKey, u64)> = [], seen: freemix.automation.Keymap = freemix.automation.Keymap {} }
 
@@ -106,7 +121,7 @@ priv struct KeysSystem { held: Vec<(KeysSystemKey, u64)> = [], seen: freemix.aut
 priv fn keys_system_follow(mut g: KeysSystem, mut s: KeysPage) needs { KeyKit } {
     if g.seen == s.map { return }
     g.seen = s.map.clone()
-    let want = keys_system_wanted(s.map, s.platform)
+    let want = keys_system_wanted(s)
     let kept: Vec<(KeysSystemKey, u64)> = []
     for row in g.held { if want.any({ w => w == row.0 }) { kept.push(row.clone()) } else { let _ = KeyKit.hot_drop(row.1) } }
     g.held = move kept

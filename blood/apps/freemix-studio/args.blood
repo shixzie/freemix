@@ -11,7 +11,7 @@ pub struct StudioUsageError {
 }
 
 /// Parsed operator console command line (arguments exclude argv[0]).
-@derive(Eq, Show)
+@derive(Eq)
 pub enum StudioCliCommand {
     Help
     Version
@@ -20,14 +20,14 @@ pub enum StudioCliCommand {
 
 @derive(Copy, Eq, Show)
 pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom, Presenter, Sources, Headphones }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom, Presenter, Sources, Headphones, Projection }
 
 // Each also has a `-snapshot` form with a PNG path. The Devices page is
 // `--pairing`, because `--devices` opens the panel of the switcher window.
-priv const OUTPUT_PAGE_FLAGS: [str; 40] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+priv const OUTPUT_PAGE_FLAGS: [str; 41] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
     "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad",
     "--virtual-set", "--plugins", "--pairing", "--clocks", "--mics", "--scoreboard",
-    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser", "--feeds", "--surfaces", "--capture-nodes", "--statistics", "--scripts", "--console-keys", "--intercom", "--presenter", "--sources", "--headphones"]
+    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser", "--feeds", "--surfaces", "--capture-nodes", "--statistics", "--scripts", "--console-keys", "--intercom", "--presenter", "--sources", "--headphones", "--projection"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -74,12 +74,14 @@ priv fn output_page(arg: str) -> OutputPage {
         "--console-keys" | "--console-keys-snapshot" => .ConsoleKeys,
         "--intercom" | "--intercom-snapshot" => .Intercom,
         "--headphones" | "--headphones-snapshot" => .Headphones,
+        "--projection" | "--projection-snapshot" => .Projection,
         _ => .Controls,
     }
 }
 
-/// Operator console connection and session options.
-@derive(Eq, Show)
+/// Operator console connection and session options. No Show: the session can
+/// hold a live bearer token.
+@derive(Eq)
 pub struct StudioCliOptions {
     pub url: str,
     pub token: Option<str>,
@@ -262,9 +264,11 @@ pub fn with_session_token(opts: StudioCliOptions, operator: Option<str>, viewer:
     fails { StudioUsageError } {
     let out = opts.clone()
     if out.project.is_some() || out.demo { return out }
-    // Panels over --control have their own key. Do not offer this one to
-    // whatever listens on the default HTTP port.
-    if out.control.is_some() && out.url == DEFAULT_STUDIO_URL { return out }
+    // Panels also accept --admin-control as their control endpoint. Both
+    // routes have their own key. Neither identifies the default HTTP server.
+    let panel = out.outputs || out.outputs_snapshot.is_some() || out.multiview || out.multiview_snapshot.is_some() ||
+        out.ptz_window || out.replay || out.replay_snapshot.is_some()
+    if out.url == DEFAULT_STUDIO_URL && (out.control.is_some() || (panel && out.admin_control.is_some())) { return out }
     for candidate in [operator.clone(), viewer.clone()] {
         if out.token.is_none() && candidate is .Some(key) && !key.trim().is_empty() { out.token = .Some(key.clone()) }
     }
@@ -287,7 +291,7 @@ priv fn take_replay_grant(mut grants: freemix.studio.StudioDaemonGrants, args: V
     let repeats = option == "--allow-replay"
     if !repeats && option != "--replay-dir" && option != "--replay-export-dir" && option != "--replay-music-dir" && option != "--replay-max-mib" { return .None }
     if !repeats && grants.has(option) { fail StudioUsageError { message: "option ${option} was provided more than once" } }
-    if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
+    if freemix.studio.studio_missing_value(args, at) {
         fail StudioUsageError { message: "missing value for ${option}" }
     }
     let value = args[at + 1].clone()
@@ -332,7 +336,7 @@ priv const PREFERENCES_USAGE: str = "--preferences requires an absolute path to 
 priv fn check_window_language(tag_option: Option<str>, dir: Option<str>, built_in: bool, supported: bool, native: bool)
     fails { StudioUsageError } {
     if tag_option is .Some(tag) && (dir.is_none() || freemix.catalog.catalog_tag(tag).is_empty()) {
-        fail StudioUsageError { message: "unknown language `${tag}`: expected en or es, such as es-MX, or a file in --locale-dir" }
+        fail StudioUsageError { message: "unknown language: expected en or es, such as es-MX, or a file in --locale-dir" }
     }
     if supported { return }
     if dir.is_some() {
@@ -341,6 +345,16 @@ priv fn check_window_language(tag_option: Option<str>, dir: Option<str>, built_i
     if (built_in && !native) || tag_option.is_some() {
         fail StudioUsageError { message: "--lang requires --window, --window-snapshot or an operator page such as --outputs" }
     }
+}
+
+/// A second occurrence must not silently replace the caller's server, key,
+/// executable or destination. Keep only option names for error reporting.
+priv fn studio_value(mut seen: Vec<str>, args: Vec<str>, at: u64) -> str fails { StudioUsageError } {
+    let option = args[at]
+    if seen.contains(option) { fail StudioUsageError { message: "option ${option} was provided more than once" } }
+    if freemix.studio.studio_missing_value(args, at) { fail StudioUsageError { message: "missing value for ${option}" } }
+    seen.push(option.clone())
+    args[at + 1].clone()
 }
 
 pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError } {
@@ -369,11 +383,16 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let project: Option<str> = .None
     let daemon: Option<str> = .None
     let grants = freemix.studio.StudioDaemonGrants {}
+    let cameras: Vec<freemix.ptz.PtzGrant> = []
     let remote = false
     let role: freemix.protocol.Role = .Operator
     let at: u64 = 0u64
+    let seen: Vec<str> = []
     while at < args.len() {
         let arg: str = args[at].clone()
+        if arg.starts_with(freemix.types.STUDIO_PROJECT_CHECK) {
+            fail StudioUsageError { message: "the private project check is reserved for the Studio supervisor" }
+        }
         if arg == "--help" || arg == "-h" {
             return StudioCliCommand.Help
         }
@@ -381,11 +400,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             return StudioCliCommand.Version
         }
         if arg == "--url" {
-            if at + 1u64 >= args.len() {
-                fail StudioUsageError { message: "missing value for --url" }
-            }
-            let raw: str = args[at + 1u64].clone()
-            match validate_base_url(raw.clone()) {
+            let raw = studio_value(mut seen, args, at)?
+            match validate_base_url(raw) {
                 .Ok(normalized) => {
                     url = normalized
                     remote = true
@@ -394,24 +410,14 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             at += 2u64
         } else if arg == "--token" {
-            if at + 1u64 >= args.len() {
-                fail StudioUsageError { message: "missing value for --token" }
-            }
-            let value: str = args[at + 1u64].clone()
-            if value.trim().is_empty() {
-                fail StudioUsageError { message: "--token must not be blank" }
-            }
-            token = .Some(value.clone())
+            token = .Some(studio_value(mut seen, args, at)?)
             at += 2u64
         } else if arg == "--role" {
-            if at + 1u64 >= args.len() {
-                fail StudioUsageError { message: "missing value for --role" }
-            }
-            let raw: str = args[at + 1u64].clone()
-            match freemix.protocol.Role.from_token(raw.clone()) {
+            let raw = studio_value(mut seen, args, at)?
+            match freemix.protocol.Role.from_token(raw) {
                 .Some(parsed) => { role = parsed },
                 .None => fail StudioUsageError {
-                    message: "invalid --role `${raw}`: expected viewer, graphics, audio, replay, operator, or admin"
+                    message: "invalid --role: expected viewer, graphics, audio, replay, operator, or admin"
                 },
             }
             at += 2u64
@@ -419,25 +425,16 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             demo = true
             at += 1u64
         } else if arg == "--admin-control" {
-            if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
-                fail StudioUsageError { message: "missing 127.0.0.1:PORT for --admin-control" }
-            }
-            admin_control = .Some(args[at + 1].clone())
+            admin_control = .Some(studio_value(mut seen, args, at)?)
             at += 2
         } else if output_snapshot_flag(arg) {
-            if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
-                fail StudioUsageError { message: "missing value for ${arg}" }
-            }
             if outputs_snapshot.is_some() { fail StudioUsageError { message: "choose one Outputs snapshot" } }
             page = output_page(arg)
-            outputs_snapshot = .Some(args[at + 1].clone())
+            outputs_snapshot = .Some(studio_value(mut seen, args, at)?)
             at += 2
         } else if arg == "--control" || arg == "--multiview-snapshot" ||
             arg == "--replay-snapshot" || arg == "--project" || arg == "--daemon" {
-            if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
-                fail StudioUsageError { message: "missing value for ${arg}" }
-            }
-            let value = args[at + 1].clone()
+            let value = studio_value(mut seen, args, at)?
             match arg {
                 "--control" => control = .Some(value),
                 "--multiview-snapshot" => multiview_snapshot = .Some(value),
@@ -452,15 +449,12 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             outputs = true
             at += 1
         } else if arg == "--locale-dir" {
-            if at + 1 >= args.len() || args[at + 1].starts_with("--") { fail StudioUsageError { message: "missing value for --locale-dir" } }
-            if locale_dir.is_some() { fail StudioUsageError { message: "option --locale-dir was provided more than once" } }
-            locale_dir = .Some(args[at + 1].clone())
+            locale_dir = .Some(studio_value(mut seen, args, at)?)
             at += 2
         } else if arg == "--lang" {
-            if at + 1 >= args.len() || args[at + 1].starts_with("--") { fail StudioUsageError { message: "missing value for --lang" } }
-            if language.is_some() || language_tag.is_some() { fail StudioUsageError { message: "option --lang was provided more than once" } }
-            let parsed = freemix.ui.guide_locale_from_tag(args[at + 1])
-            if parsed.is_none() { language_tag = .Some(args[at + 1].clone()) }
+            let tag = studio_value(mut seen, args, at)?
+            let parsed = freemix.ui.guide_locale_from_tag(tag)
+            if parsed.is_none() { language_tag = .Some(tag) }
             language = parsed
             at += 2
         } else if arg == "--preferences" {
@@ -485,21 +479,17 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             window = true
             at += 1u64
         } else if arg == "--window-snapshot" {
-            if at + 1 >= args.len() || args[at + 1].trim().is_empty() {
-                fail StudioUsageError { message: "missing PNG path for --window-snapshot" }
-            }
-            snapshot = .Some(args[at + 1].clone())
+            snapshot = .Some(studio_value(mut seen, args, at)?)
             at += 2
         } else if arg == "--window-size" {
-            if at + 1 >= args.len() { fail StudioUsageError { message: "missing value for --window-size" } }
-            let parsed = parse_window_size(args[at + 1])
+            let parsed = parse_window_size(studio_value(mut seen, args, at)?)
             if parsed is .None {
                 fail StudioUsageError { message: "invalid --window-size: expected WIDTHxHEIGHT from 800x560 to 7680x4320" }
             }
             size = parsed
             at += 2
         } else if arg == "--once" {
-            if at + 1u64 >= args.len() {
+            if freemix.studio.studio_missing_value(args, at) {
                 fail StudioUsageError { message: "missing command line for --once" }
             }
             let line: str = ""
@@ -509,14 +499,23 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
                 line.push(args[k].clone())
                 k += 1u64
             }
-            if line.trim().is_empty() {
-                fail StudioUsageError { message: "--once command line must not be blank" }
-            }
-            once = .Some(line.clone())
+            once = .Some(line)
             at = args.len()
+        } else if arg == freemix.ptz.PTZ_OPTION {
+            if freemix.studio.studio_missing_value(args, at) { fail StudioUsageError { message: "missing value for --ptz" } }
+            let grant = freemix.ptz.parse_ptz_grant(args[at + 1]) catch { e => fail StudioUsageError { message: e.message } }
+            cameras.push(grant)
+            freemix.ptz.check_ptz_grants(cameras.view_of()) catch { e => fail StudioUsageError { message: e.message } }
+            grants.native_media = true
+            grants.args.push(freemix.ptz.PTZ_OPTION.clone())
+            grants.args.push(args[at + 1].clone())
+            at += 2
         } else if take_replay_grant(mut grants, args, at)? is .Some(next) {
             at = next
         } else if (grants.take(args, at) catch { e => fail StudioUsageError { message: e.message } }) is .Some(next) {
+            if arg == "--allow-import" && !freemix.model.is_media_file_name(args[at + 1]) {
+                fail StudioUsageError { message: "--allow-import needs an absolute media file path" }
+            }
             at = next
         } else {
             fail StudioUsageError { message: "unexpected argument${argument_name(arg)} (use --help for usage)" }
@@ -535,14 +534,14 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if native && (demo || once is .Some(_)) {
         fail StudioUsageError { message: "--window requires a live interactive session" }
     }
-    if ptz_window && control.is_none() { fail StudioUsageError { message: "--ptz-window requires --control" } }
+    if ptz_window && control.is_none() && project.is_none() { fail StudioUsageError { message: "--ptz-window requires --control or --project" } }
     let panels: u64 = 0
     for chosen in [ptz_window, outputs, outputs_snapshot is .Some(_), multiview, multiview_snapshot is .Some(_), replay, replay_snapshot is .Some(_)] { if chosen { panels += 1 } }
     let console = panels > 0
     if panels > 1 || (console && (native || demo || once is .Some(_))) {
         fail StudioUsageError { message: "choose one Studio window or snapshot without other modes" }
     }
-    check_window_language(language_tag, locale_dir, language.is_some(), outputs || ptz_window || outputs_snapshot.is_some(), native)?
+    check_window_language(language_tag, locale_dir, language.is_some(), outputs || ptz_window || outputs_snapshot.is_some(), native || multiview || replay)?
     if preferences.is_some() && !outputs && outputs_snapshot is .None {
         fail StudioUsageError { message: "--preferences requires an Outputs page, such as --outputs or --settings" }
     }
@@ -662,6 +661,7 @@ pub fn help_text() -> str {
     out.push("  --statistics       Counters, alerts and the support bundle of this station\n")
     out.push("  --scripts          Run, stop, save and watch the project's scripts\n")
     out.push("  --intercom         Talk channels, and which bus plays on which device channel\n")
+    out.push("  --projection       Edit a saved display's mesh, slices, source masks and edge blending.\n")
     out.push("  --headphones       What the server's headphones play, how loud, and cues\n")
     out.push("  --console-keys     Set, test and share the keys and mouse buttons of this console\n")
     out.push("  --feeds            Preview, step and check the data feeds granted at launch\n")
@@ -679,7 +679,7 @@ pub fn help_text() -> str {
     out.push("  --cue-author-snapshot <png> | --media-lists-snapshot <png> | --templates-snapshot <png>\n")
     out.push("  --browser-snapshot <png> | --feeds-snapshot <png> | --surfaces-snapshot <png> | --scripts-snapshot <png>\n")
     out.push("  --capture-nodes-snapshot <png> | --statistics-snapshot <png> | --console-keys-snapshot <png>\n")
-    out.push("  --intercom-snapshot <png> | --presenter-snapshot <png> | --sources-snapshot <png> | --headphones-snapshot <png>\n")
+    out.push("  --intercom-snapshot <png> | --presenter-snapshot <png> | --sources-snapshot <png> | --headphones-snapshot <png> | --projection-snapshot <png>\n")
     out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
     out.push("                     stays offline and shows no guest. A Devices screenshot asks for\n")
     out.push("                     nothing and shows no code, address or device. A Settings\n")
@@ -696,7 +696,7 @@ pub fn help_text() -> str {
     out.push("                     cell for Preview, and edit the two saved grids\n")
     out.push("  --multiview-snapshot <png>\n")
     out.push("                     Write the live Multiview window as a PNG without opening it\n\n")
-    out.push("  --ptz-window       Open macOS camera controls for existing --ptz grants (needs --control).\n")
+    out.push("  --ptz-window       Open macOS camera controls for existing --ptz grants.\n")
     out.push("                     Supports --lang and --locale-dir. Wait for the first server heartbeat.\n")
     out.push("                     Arrows or mouse: one nudge per press. Escape stops the camera.\n\n")
     out.push("Replay (needs --control or --project):\n")
@@ -707,7 +707,7 @@ pub fn help_text() -> str {
     out.push("Local daemon (stops when Studio exits; restarts after a crash):\n")
     out.push("  --project <show.freemix>\n")
     out.push("                     Start freemixd for this bundle with new random keys. Add\n")
-    out.push("                     --outputs, --multiview, --replay, --window or --once, or use\n")
+    out.push("                     --outputs, --multiview, --replay, --ptz-window, --window or --once, or use\n")
     out.push("                     the prompt. If Studio ended unexpectedly and the show still\n")
     out.push("                     runs, this takes control of it again: the daemon gives new\n")
     out.push("                     keys to the same user and the old ones end\n")
@@ -723,19 +723,38 @@ pub fn help_text() -> str {
     out.push("    --record-keyframe-seconds <1 or 2>,\n")
     out.push("    --record-audio-bitrate-kbps[-2] <n>, --record-wav, --record-on-start,\n")
     out.push("    --record-fallback-dir <dir>, --allow-stream <id>, --allow-capture <id>,\n")
+    out.push("    --srt-input <id=mode:ip:port> (instead of --allow-network-input for that input),\n")
+    out.push("    --srt-input-media <id=av|video|audio>, --srt-input-key <id=128|192|256>,\n")
+    out.push("    --srt-input-channels <id=1..8> (one track, default 2) or --srt-input-pairs <id=1..4> (stereo tracks),\n")
+    out.push("    --srt-output <id=mode:ip:port> (needs --allow-stream for the same ID),\n")
+    out.push("    --srt-output-codec <id=h264|hevc> (default h264), --srt-output-key <id=128|192|256>,\n")
+    out.push("    --srt-output-latency <id=ms> (20 to 60000, overrides the project for this launch),\n")
+    out.push("    --srt-rendezvous-ffmpeg (only for a qualified FFmpeg),\n")
+    out.push("    --stream-track <id:name=sources> (repeat for extra SRT audio tracks, e.g. 5:English=aux:A),\n")
+    out.push("    --stream-track-codec <id=aac|ac3> (extra tracks only, default aac),\n")
+    out.push("    --stream-depth <8|10> (10 needs --linear-video), --linear-video,\n")
     out.push("    --stills-dir <existing absolute folder outside project bundles>,\n")
+    out.push("    --allow-import <absolute media file> (up to 64 distinct files),\n")
+    out.push("    --tempo-midi <clock device>, --timecode-midi <MTC device>,\n")
+    out.push("    --visual-plugins <file> (8-bit video), --audio-plugins <file>, --lighting <file>,\n")
+    out.push("    --data-feeds <file>, --input-triggers <file>, --alerts <file>, --social <file>.\n")
+    out.push("    Use separate absolute files outside project bundles for those grants.\n")
     out.push("    --video-encoder <mode>, --video-decoder <mode>,\n")
     out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>,\n")
     out.push("    --display-presenter or --display-presenter-if-available (physical screens),\n")
     out.push("    --diagnostic-display-inventory <tsv> (headless display test),\n")
     out.push("    --diagnostic-capture-inventory <tsv> (synthetic cameras; needs --allow-capture),\n")
     out.push("    --camera-helper <absolute-path> (trusted AVFoundation helper; needs --allow-capture),\n")
+    out.push("    --ptz ID=IPV4:PORT[,presets=N] lets operators move a VISCA camera (up to 8).\n")
+    out.push("    Each camera stops on daemon start and exit. N allows recall of slots 0 to N-1.\n")
     out.push("    --allow-replay <id> (up to 8), --replay-dir <dir>, --replay-export-dir <dir>,\n")
     out.push("    --replay-music-dir <dir>, --replay-max-mib <n>. The export directory must exist\n")
     out.push("  An existing movie is kept: the daemon records to <name>-2, then <name>-3\n")
     out.push("  --web-state-dir also turns on device pairing for --devices\n\n")
     out.push("Session options:\n")
     out.push("  --window           Open the macOS switcher with Program and Preview monitors.\n")
+    out.push("                     With --project use Tools for a control page or one companion.\n")
+    out.push("                     Command-Option-V Multiview, R Replay, P PTZ cameras.\n")
     out.push("                     The daemon grants permissions based on the bearer token.\n")
     out.push("                     Keys: 1-8 preview, Space cut, F or Return transition, T style,\n")
     out.push("                     D speed, B fade to black, Shift+1-8 overlays, Shift+R record,\n")

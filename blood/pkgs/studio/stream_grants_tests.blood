@@ -1,0 +1,99 @@
+namespace freemix.studio
+
+test "srt codec: Studio forwards each approved route unchanged across daemon launches" {
+    let args = ["--srt-output-codec", "9=hevc", "--srt-output", "5=caller:192.0.2.1:9010", "--srt-output-key", "9=192",
+        "--allow-stream", "5", "--allow-stream", "9", "--srt-output", "9=listener:[::1]:9020", "--srt-output-codec", "5=h264",
+        "--stream-depth", "10", "--linear-video", "--srt-output-latency", "9=4000"].to_vec()
+    let grants = t_grants(args)?
+    for port in [9000u16, 9001u16] {
+        let launch = studio_daemon_argv("show.freemix", port, 9011, grants)
+        assert launch[7] == "--native-media" && launch[8..].to_vec() == args
+    }
+    let rendezvous = ["--allow-stream", "5", "--srt-output", "5=rendezvous:192.0.2.1:9010"].to_vec()
+    assert (try t_grants(rendezvous)).is_err()
+    rendezvous.push("--srt-rendezvous-ffmpeg")
+    assert t_grants(rendezvous)?.native_media
+}
+
+test "srt codec: Studio rejects invalid or unapproved destinations without repeating secrets" {
+    let route = "5=caller:192.0.2.1:9010"
+    for bad in [
+        ["--allow-stream", "5", "--srt-output-codec", "5=hevc"].to_vec(),
+        ["--allow-stream", "9", "--srt-output", route.clone()].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route.clone(), "--srt-output-key", "5=96"].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route.clone(), "--srt-output-codec", "9=hevc"].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route.clone(), "--srt-output-codec", "5=secret"].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route.clone(), "--srt-output-codec", "5=hevc", "--srt-output-codec", "5=h264"].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route.clone(), "--srt-output", route.clone()].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route.clone(), "--srt-output-latency", "9=2000"].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route.clone(), "--srt-output-latency", "5=60001"].to_vec(),
+        ["--allow-stream", "5", "--srt-output", route, "--stream-depth", "10"].to_vec(),
+        ["--stream-depth", "12", "--linear-video"].to_vec(),
+    ] {
+        let .Err(e) = try t_grants(bad) else { assert false; return }
+        assert !e.message.contains("secret") && !e.message.contains("192.0.2.")
+    }
+    for bad in ["", "5", "05=caller:192.0.2.1:9", "5=bad:127.0.0.1:1", "5=caller:host:9", "5=listener:0.0.0.0:9",
+        "5=caller:224.1.2.3:9", "5=listener:[::]:9", "5=caller:127.0.0.1:0", "5=caller:127.0.0.1:9?passphrase=secret"] {
+        let .Err(e) = try t_grants(["--allow-stream", "5", "--srt-output", bad.clone()].to_vec()) else { assert false; return }
+        assert !e.message.contains("secret")
+    }
+}
+
+test "srt codec: Studio grants a dedicated input separately from output to the same ID" {
+    let args = ["--srt-input-channels", "5=8", "--srt-input-media", "5=av", "--srt-input-key", "5=192",
+        "--srt-input", "5=listener:127.0.0.1:9000", "--allow-stream", "5", "--srt-output", "5=caller:192.0.2.1:9000",
+        "--srt-output-key", "5=256", "--srt-output-codec", "5=hevc", "--stream-track-codec", "5=aac",
+        "--stream-track", "5:English=aux:A", "--stream-track", "5:Spanish=aux:B", "--stream-track", "5:French=aux:C"].to_vec()
+    let launch = studio_daemon_argv("show.freemix", 9, 10, t_grants(args)?)
+    assert launch[7] == "--native-media" && launch[8..].to_vec() == args
+    for bad in [
+        ["--srt-input-media", "5=video"].to_vec(),
+        ["--srt-input-media", "3=video", "--srt-input", "3=listener:127.0.0.1:9000", "--srt-input-media", "3=av"].to_vec(),
+        ["--srt-input-channels", "3=8", "--srt-input", "3=listener:127.0.0.1:9000", "--srt-input-channels", "3=2"].to_vec(),
+        ["--srt-input", "3=listener:127.0.0.1:9000", "--srt-rendezvous-ffmpeg", "--srt-rendezvous-ffmpeg"].to_vec(),
+        ["--srt-input", "5=caller:127.0.0.1:9", "--srt-input-media", "5=data"].to_vec(),
+        ["--srt-input", "5=caller:127.0.0.1:9", "--srt-input-key", "6=128"].to_vec(),
+        ["--srt-input", "5=caller:127.0.0.1:9", "--srt-input-channels", "5=9"].to_vec(),
+        ["--srt-input", "5=caller:127.0.0.1:9", "--allow-network-input", "5"].to_vec(),
+        ["--srt-input", "5=listener:127.0.0.1:9", "--allow-stream", "6", "--srt-output", "6=listener:127.0.0.1:9"].to_vec(),
+    ] { assert (try t_grants(bad)).is_err() }
+}
+
+test "SRT stereo pairs: supervised Studio keeps one explicit layout bound to the right input" {
+    let route = "5=caller:127.0.0.1:9000"
+    for n in 1..=4 {
+        let args = ["--srt-input-pairs", "5=${n}", "--srt-input", route.clone(), "--srt-input-media", "5=audio",
+            "--srt-input", "7=caller:127.0.0.1:9001", "--srt-input-channels", "7=8"].to_vec()
+        let launch = studio_daemon_argv("show.freemix", 9, 10, t_grants(args)?)
+        assert launch[7] == "--native-media" && launch[8..].to_vec() == args
+    }
+    for setting in ["5=0", "5=5", "5=04", "5=1.5", "5=secret", "7=1"] {
+        assert (try t_grants(["--srt-input", route.clone(), "--srt-input-pairs", setting.clone()].to_vec())).is_err()
+    }
+    for bad in [
+        ["--srt-input-pairs", "5=4"].to_vec(),
+        ["--srt-input-pairs", "5=4", "--srt-input", route.clone(), "--srt-input-pairs", "5=1"].to_vec(),
+        ["--srt-input", route.clone(), "--srt-input-channels", "5=8", "--srt-input-pairs", "5=4"].to_vec(),
+        ["--srt-input-pairs", "5=4", "--srt-input", route.clone(), "--srt-input-channels", "5=8"].to_vec(),
+        ["--srt-input-pairs", "5=4", "--srt-input", route.clone(), "--srt-input-media", "5=video"].to_vec(),
+        ["--srt-input-media", "5=video", "--srt-input", route.clone(), "--srt-input-pairs", "5=4"].to_vec(),
+        ["--srt-input-pairs", "5=4", "--allow-stream", "5", "--srt-output", route.clone()].to_vec(),
+    ] { assert (try t_grants(bad)).is_err() }
+}
+
+test "srt codec: Studio refuses dry strips, duplicate picks and unsupported channel layouts" {
+    let good = ["--allow-stream", "5", "--stream-track", "5:Wide=aux:A+aux:B+mix:1+output:2", "--stream-track",
+        "5:Commentary=master.mono+program.r"].to_vec()
+    assert t_grants(good)?.native_media
+    good.push("--stream-track-codec")
+    good.push("5=ac3")
+    assert (try t_grants(good)).is_err()
+    for bad in ["5", "5:", "5:=aux:A", "6:Name=master", "5:program=aux:B", "5:Name=strip:2", "5:Name=program+strip:1.mono",
+        "5:Name=aux:H", "5:Name=mix:17", "5:Name=output:0", "5:Name=aux:A+aux:A.l", "5:Name=aux:A+aux:B+aux:C+aux:D.l",
+        "5:Name=aux:A+aux:B+aux:C+aux:D+aux:E", "5:Na\nme=aux:A"] {
+        assert (try t_grants(["--allow-stream", "5", "--stream-track", bad.clone()].to_vec())).is_err()
+    }
+    assert (try t_grants(["--allow-stream", "5", "--stream-track-codec", "5=aac"].to_vec())).is_err()
+    assert (try t_grants(["--allow-stream", "5", "--stream-track", "5:EN=aux:A", "--stream-track", "5:en=aux:B"].to_vec())).is_err()
+}

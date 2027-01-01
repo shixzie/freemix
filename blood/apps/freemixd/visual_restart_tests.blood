@@ -1,0 +1,57 @@
+namespace freemixd_main
+
+// A helper slot at a particular observation, without launching a child.
+priv layer VrHealth(current: freemix.live_effects.State, retries: u64): freemix.live_effects.Effects {
+    fn free(_slot: u64) -> bool { false }
+    fn submit(_slot: u64, move _request: freemix.live_effects.Request) -> bool { false }
+    fn take(_slot: u64) -> Option<freemix.live_effects.Reply> { .None }
+    fn edit(_slot: u64) -> Option<freemix.live_effects.Edit> { .None }
+    fn state(_slot: u64) -> freemix.live_effects.State { current }
+    fn controls(_slot: u64) -> Option<Vec<freemix.types.VisualControlName>> {
+        .Some([freemix.types.VisualControlName { index: 3, name: "Mix" }])
+    }
+    fn restarts(_slot: u64) -> u64 { retries }
+    fn release(_slot: u64) {}
+    fn close() {}
+    fn run(move _approvals: Vec<freemix.live_effects.Approval>) -> bool { false }
+}
+
+test "visual restarts: the live slot reports counts and loses control names as soon as its helper is unavailable" {
+    let id = freemix.types.InputId { value: 7 }
+    let target = freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: 1 } }
+    let rack = VisualRack {}
+    rack.slots.push(VisualBinding { key: "wash", inputs: 1, source: VisualInput { id, owner: 0 },
+        link: freemix.live_video.VisualLink { target, input: id, width: 64, height: 32, generation: 1 } })
+    provide { VrHealth(.On, 1) } {
+        let _ = visual_result(mut rack.slots[0], 0, 1)
+        let .Some(rows) = rack.slots[0].controls else { return assert false }
+        assert rows.len() == 1 && rows[0].index == 3 && rows[0].name == "Mix"
+    }
+    provide { VrHealth(.Waiting, 2) } {
+        let _ = visual_result(mut rack.slots[0], 0, 2)
+        assert rack.slots[0].controls.is_none()
+    }
+    assert visual_restarts(rack) == 2
+    let found = false
+    for row in visual_rows(rack) {
+        if row.metric == "show.visual_restarts" {
+            assert row.subject == "1.wash" && row.unit == "count" && row.value == .Some(2)
+            found = true
+        }
+    }
+    assert found
+}
+
+test "visual restarts: an early retry reaches health once, survives retirement of another helper and expires in a minute" {
+    let watch = new_diagnostics()
+    let restarts = note_helpers(mut watch, 5, 2, 10, 1)
+    assert restarts == 1
+    let readings = show_readings(mut watch, describe_media(new_media()), false, restarts, 10)
+    measure_health(mut watch, [], .None, [], 10, readings)
+    assert dgd_value(watch, .HelperRestarted, 10) == .Some(1_000)
+    assert note_helpers(mut watch, 5, 2, 50, 1) == 1
+    assert note_helpers(mut watch, 1, 1, 100, 2) == 2
+    assert note_helpers(mut watch, 1, 1, 60_009, 2) == 2
+    assert note_helpers(mut watch, 1, 1, 60_010, 2) == 1
+    assert note_helpers(mut watch, 1, 1, 60_100, 2) == 0
+}

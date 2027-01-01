@@ -137,6 +137,8 @@ priv struct ClockPageState {
     amount: str = ""
     sheet: ClockSheet = .Timers
     grid_text: str = ""
+    grid_motion: Option<GridMotionDraft> = .None
+    grid_setup: Option<GridSetupDraft> = .None
     grid_position: u8 = 0
     grid_quantum: Option<freemix.types.BeatQuantum> = .None
     tempo_text: str = ""
@@ -306,6 +308,8 @@ priv fn clock_page_blank(mut s: ClockPageState) {
     s.tempo_conflict = false
     s.launch_text = ""
     s.grid_text = ""
+    s.grid_motion = .None
+    s.grid_setup = .None
     s.grid_position = 0
     s.grid_quantum = .None
     s.own = .None
@@ -342,15 +346,19 @@ priv fn clock_page_check_draft(mut s: ClockPageState) {
     }
 }
 
+// Numbers of another show mean nothing in this one.
+priv fn clock_page_other_show(mut s: ClockPageState) {
+    let lost = clock_page_unsaved(s)
+    let tempo = clock_tempo_typed(s)
+    let clips = grid_setup_unsaved(s)
+    clock_page_blank(mut s)
+    if clips { clock_page_say(mut s, "The show changed. Unsaved clip settings were discarded.", "Cambió el proyecto. Se descartaron los ajustes de clips sin guardar.") }
+    else if lost { clock_page_say(mut s, "This is another show now, so the unsaved clock was dropped.", "Es otro proyecto, así que se descartó el reloj sin guardar.") }
+    else if tempo { clock_page_say(mut s, "This is another show now, so the typed tempo was dropped.", "Es otro proyecto, así que se descartó el tempo escrito.") }
+}
+
 priv fn clock_page_follow(mut s: ClockPageState, next: ClockPagePicture) {
-    if s.picture is .Some(old) && !clock_page_home(old.server, next.server) {
-        // Numbers of another show mean nothing in this one.
-        let lost = clock_page_unsaved(s)
-        let tempo = clock_tempo_typed(s)
-        clock_page_blank(mut s)
-        if lost { clock_page_say(mut s, "This is another show now, so the unsaved clock was dropped.", "Es otro proyecto, así que se descartó el reloj sin guardar.") }
-        else if tempo { clock_page_say(mut s, "This is another show now, so the typed tempo was dropped.", "Es otro proyecto, así que se descartó el tempo escrito.") }
-    }
+    if s.picture is .Some(old) && !clock_page_home(old.server, next.server) { clock_page_other_show(mut s) }
     if s.again == CK_GRID_APPLY && s.picture is .Some(old) && old.revision != next.revision { clock_page_calm(mut s) }
     let setup = clock_read_setup(next.tempo)
     let retimed = clock_tempo_setup(s) != setup
@@ -399,6 +407,7 @@ priv fn clock_page_sync(mut s: ClockPageState, data: ClockPageData, now_ms: u64)
     if data.role.is_some() && data.role != s.role {
         clock_page_calm(mut s)
         s.role = data.role
+        grid_setup_role(mut s)
         if !clock_page_edits(s.role) && s.draft.is_some() {
             let lost = clock_page_unsaved(s)
             s.draft = .None
@@ -616,7 +625,7 @@ priv fn clock_page_twice(s: ClockPageState, command: freemix.protocol.ClockDeskC
     match command {
         .Remove { .. } => true,
         .Tempo { setup } => setup.is_none(),
-        .Grid { edit } => edit is .Clear | .Unbind { .. } | .Output { .. },
+        .Grid { edit } => grid_second_press(s, edit),
         .Create { .. } | .RefreshZones { .. } | .Timecode { .. } | .Beat { .. } | .PlayGrid { .. } => false,
         .Operate { operation, .. } => operation is .Reset && clock_page_row(s) is .Some(row) && clock_page_running(row),
         // Another way of counting returns the timer to its start.
@@ -801,7 +810,8 @@ priv fn clock_page_answer(mut s: ClockPageState, token: u64, outcome: ClockPageO
         .Accepted { revision } => {
             let done = freemix.ui.guide_text("Done.", "Hecho.")
             match flight.order.command {
-                .Operate { .. } | .Timecode { .. } | .Beat { .. } | .Grid { .. } | .PlayGrid { .. } => {}
+                .Grid { edit } => grid_setup_receipt(mut s, edit, revision),
+                .Operate { .. } | .Timecode { .. } | .Beat { .. } | .PlayGrid { .. } => {}
                 .Tempo { setup } => clock_tempo_done(mut s, setup, revision),
                 .RefreshZones { .. } => done = freemix.ui.guide_text("Zone rules saved. Undo Show Edit brings the old ones back.", "Reglas guardadas. Deshacer edición recupera las anteriores."),
                 .Create { definition } => {
@@ -862,7 +872,8 @@ priv fn clock_page_keep_open(mut s: ClockPageState, now_ms: u64) -> bool {
     let open = clock_page_open_order(s)
     let unsaved = clock_page_unsaved(s)
     let tempo = clock_tempo_typed(s)
-    if (open.is_none() && !unsaved && !tempo) || now_ms < s.leave_until { return false }
+    let clips = grid_setup_unsaved(s)
+    if (open.is_none() && !unsaved && !tempo && !clips) || now_ms < s.leave_until { return false }
     s.leave_until = now_ms.saturating_add(CLOCK_PAGE_AGAIN_MS)
     let en = ""
     let es = ""
@@ -871,7 +882,10 @@ priv fn clock_page_keep_open(mut s: ClockPageState, now_ms: u64) -> bool {
         en = "OUTCOME UNKNOWN: ${what.en}. It may have been done. "
         es = "RESULTADO DESCONOCIDO: ${what.es}. Puede haberse hecho. "
     }
-    if unsaved && tempo {
+    if clips {
+        en.push("Clip settings are unsaved. Close again to discard all unsaved changes.")
+        es.push("Hay ajustes de clips sin guardar. Cierra otra vez para descartar todos los cambios sin guardar.")
+    } else if unsaved && tempo {
         en.push("A clock and the typed tempo are not saved. Close again to lose them.")
         es.push("Hay un reloj y un tempo sin guardar. Cierra otra vez para perderlos.")
     } else if tempo {

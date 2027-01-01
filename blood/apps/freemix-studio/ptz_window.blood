@@ -251,16 +251,23 @@ priv fn camera_pick(mut b: CameraWindow, mut s: DeckSession, focused: bool, drai
 }
 
 priv fn run_ptz_window(target: DeckTarget)
-    needs { OutputKit, KeyKit, StudioWords, std.sys.Clock, freemix.client.ClientTransport, freemix.devices.Gamepad } fails { OutputsError } {
+    needs { Companion, OutputKit, KeyKit, StudioWords, std.sys.Clock, freemix.client.ClientTransport, freemix.devices.Gamepad } fails { OutputsError } {
     if !(std.os.target() is .MacOs) { fail OutputsError.Unsupported }
     if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
     let pool = OutputKit.pool()
     defer OutputKit.drain(pool)
-    let app = launch_studio_app()
+    let app = if Companion.active() { OutputKit.shared(OutputKit.app_class()) } else { launch_studio_app() }
     let b = build_camera_window()?
     defer OutputKit.release(b.win)
+    // The companion's Close command can arrive with the window still on
+    // screen. Remove it before the menu and button target go out of scope.
+    defer {
+        if OutputKit.visible(b.win) || OutputKit.minimized(b.win) { OutputKit.close(b.win) }
+    }
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
-    item(board_submenu(bar, "FreeMix Studio"), "Quit FreeMix Studio", "addObject:", "q", 0x100000, .Some(b.picks), 99)
+    let menu = board_submenu(bar, "FreeMix Studio")
+    if Companion.active() { companion_close(menu, b.picks, 99) }
+    else { item(menu, "Quit FreeMix Studio", "addObject:", "q", 0x100000, .Some(b.picks), 99) }
     OutputKit.main_menu(app, bar)
     OutputKit.center(b.win)
     OutputKit.show(b.win, .None)
@@ -280,9 +287,12 @@ priv fn run_ptz_window(target: DeckTarget)
         last = now
         let focused = camera_focused(app, b.win)
         camera_guard(mut s, focused, OutputKit.pressed(OutputKit.event_class()) & 1 != 0, now)
-        if e is .Some(event) {
+        if e is .Some(event) && !Companion.handle(event) {
             if !focused || !camera_event(mut b, mut s, event, now, draining) { OutputKit.send(app, event) }
         }
+        // Stop on focus loss before advancing another window's display.
+        if focused && !camera_focused(app, b.win) { camera_guard(mut s, false, false, now) }
+        if companion_turn(b.win).menu { OutputKit.main_menu(app, bar) }
         if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) { return }
         let tag = camera_pick(mut b, mut s, focused, draining, now)
         if tag == 99 { return }

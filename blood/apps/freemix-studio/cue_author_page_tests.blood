@@ -1,0 +1,58 @@
+namespace freemix_studio_main
+
+test "page keys: the Cue Editor authors a one-based slideshow step and keeps every target" {
+    assert CA_KINDS.any({ kind => kind == .Page })
+    let fresh = ca_turned(CaStep {}, .Page)
+    assert fresh.first == "1" && ca_targeted(fresh.kind) && ca_firsted(fresh) && !ca_seconded(fresh.kind)
+    assert ca_step_read(fresh) == .Ok(.Page { input: .Preview, page: 0 })
+    for input in [freemix.protocol.WireInputTarget.Program, .Preview, .Selected, .Input(input_wire(42))] {
+        let step: freemix.protocol.CueEditStep = .Page { input, page: 16_383 }
+        let form = ca_step_form(step)
+        assert form.kind == .Page && form.kept.is_none() && form.first == "16384" && form.target == input
+        assert ca_step_read(form) == .Ok(step.clone())
+        form.first = "2"
+        assert ca_step_read(form) == .Ok(.Page { input, page: 1 })
+    }
+    let original: freemix.protocol.CueEditStep = .Page { input: .Selected, page: 4_294_967_295 }
+    let kept = ca_step_form(original)
+    assert kept.kind == .Kept && ca_step_read(kept) == .Ok(original.clone())
+    assert ca_step_text(kept, [], .En).contains("4294967296")
+}
+
+test "page keys: the Cue Editor never sends an invalid draft or repeats the page field in an error" {
+    let m = cat_open(cat_show())
+    for bad in ["", "0", "-8", "+8", "8.0", "08", "16385", "4294967296", "5\n", "\n", "5\u{0}9", "private"] {
+        let step = CaStep { kind: .Page, first: bad.clone() }
+        ca_type_step(mut m.state, m.link.data, step)
+        assert cat_press(mut m, CA_SAVE, 1_100).is_none() && m.state.flight.is_none()
+        assert m.state.note.en.contains("16384") && m.state.note.es.contains("16384") && !m.state.note.en.contains("private")
+        assert !ca_step_text(step, [], .En).contains("private") && ca_step(m.state) == .Some(step.clone())
+    }
+}
+
+test "page keys: editing a page saves once, respects live locks and checks the cue's revision" {
+    let show = cat_show()
+    let page = CaStep { kind: .Page, target: .Input(input_wire(7)), first: "4" }
+    let m = cat_open(show)
+    ca_type_step(mut m.state, m.link.data, page)
+    let send = cat_press(mut m, CA_SAVE, 1_200)
+    let cue = cat_cue(1, "Cold open", [freemix.protocol.CueEditStep.Page { input: .Input(input_wire(7)), page: 3 }])
+    assert cat_command(send) == .Some(.ReplaceCue { list: 1, cue: cue.clone() }) && cat_named(send) == 5
+    assert cat_press(mut m, CA_SAVE, 1_201).is_none()
+    ca_mount_take(mut m, cat_accept(cat_id(send), 6), 1_300)
+    show.revision = 6
+    show.lists[0].cues[0] = cue
+    cat_changed(mut m, show, 1_400)
+    assert m.state.draft.is_none() && ca_step(m.state) == .Some(page.clone())
+    ca_type_step(mut m.state, m.link.data, CaStep { kind: .Page, target: .Selected, first: "9" })
+    show.revision = 7
+    show.lists[0].cues[0].name = "Changed elsewhere"
+    cat_changed(mut m, show, 1_500)
+    assert ca_clash(m.state) == .Changed && cat_press(mut m, CA_SAVE, 1_600).is_none()
+    show.busy = .Some(1)
+    let locked = cat_open(show)
+    ca_type_step(mut locked.state, locked.link.data, CaStep { kind: .Page, target: .Preview, first: "2" })
+    assert cat_press(mut locked, CA_SAVE, 1_700).is_none() && locked.state.note.en.contains("running")
+    ca_mount_take(mut m, .Online { server: td_server(), role: .Viewer, revision: 7 }, 1_800)
+    assert m.state.draft.is_none() && cat_press(mut m, CA_SAVE, 1_900).is_none()
+}

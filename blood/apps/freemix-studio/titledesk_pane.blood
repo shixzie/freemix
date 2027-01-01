@@ -92,8 +92,7 @@ priv fn build_title_desk_pane(root: Ref, picks: Ref) -> TitleDeskPane needs { Ou
 // `None` for text far beyond any title.
 priv fn title_desk_read(view: Ref) -> Option<str> needs { OutputKit } {
     let buffer: [u8; 32768] = [0; 32768]
-    if !OutputKit.copy_text(OutputKit.text(view), mut buffer, 32768, 4) { return .None }
-    .Some(copied_text(view, mut buffer))
+    guarded_field_text(view, mut buffer)
 }
 
 // Takes what was typed since the last pass, for the fields it was typed into.

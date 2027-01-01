@@ -44,7 +44,7 @@ test "surface cameras: a button moves the real desk's camera while it is held, a
         provide { TestViscaNetwork } {
             provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                 provide { SurfaceBook.Off, SucEyes(core) } {
-                    provide { ControlSurface.Live(config) } {
+                    provide { SurfaceClock.Off, ControlSurface.Live(config) } {
                         assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
                         let _ = ph_look(core, 0)
                         suc_until(0, 100)
@@ -80,7 +80,7 @@ test "surface cameras: a stop of another operator and a camera in other hands en
         provide { TestViscaNetwork } {
             provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                 provide { SurfaceBook.Off, SucEyes(core) } {
-                    provide { ControlSurface.Live(config) } {
+                    provide { SurfaceClock.Off, ControlSurface.Live(config) } {
                         assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
                         let _ = ph_look(core, 0)
                         suc_until(0, 100)
@@ -158,7 +158,7 @@ test "surface cameras: an unplugged controller, a new file and the end of the da
             provide { TestViscaNetwork } {
                 provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                     provide { SucBook, SucEyes(core) } {
-                        provide { ControlSurface.Live(config) } {
+                        provide { SurfaceClock.Off, ControlSurface.Live(config) } {
                             assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
                             let _ = ph_look(core, 0)
                             suc_until(0, 100)
@@ -244,7 +244,7 @@ test "surface cameras: a press during a stalled turn of the server moves nothing
             provide { TestViscaNetwork } {
                 provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                     provide { SurfaceBook.Off, SucEyes(core) } {
-                        provide { ControlSurface.Live(config), SucStall(41, 300, during.clone()) } {
+                        provide { SurfaceClock.Off, ControlSurface.Live(config), SucStall(41, 300, during.clone()) } {
                             provide { SurfaceTicker } {
                                 assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
                                 let _ = ph_look(core, ptz_now())
@@ -314,7 +314,7 @@ test "control surface: a lamp's echo and a motor's report during a slow turn of 
             provide { TestViscaNetwork } {
                 provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                     provide { SurfaceBook.Off, SucEyes(core) } {
-                        provide { ControlSurface.Live(config), SucStall(22, 50, back.clone()) } {
+                        provide { SurfaceClock.Off, ControlSurface.Live(config), SucStall(22, 50, back.clone()) } {
                             provide { SurfaceTicker } {
                                 assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
                                 let _ = ph_look(core, ptz_now())
@@ -347,7 +347,7 @@ test "control surface: after a slow turn of the server the same controls are the
         provide { TestViscaNetwork } {
             provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
                 provide { SurfaceBook.Off, SucEyes(core) } {
-                    provide { ControlSurface.Live(config), SucStall(22, 50, [0x90u8, 60, 127, 0xE1, 0, 40, 0x90, 1, 127].to_vec()) } {
+                    provide { SurfaceClock.Off, ControlSurface.Live(config), SucStall(22, 50, [0x90u8, 60, 127, 0xE1, 0, 40, 0x90, 1, 127].to_vec()) } {
                         provide { SurfaceTicker } {
                             assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
                             let _ = ph_look(core, ptz_now())

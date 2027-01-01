@@ -175,16 +175,25 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit, 
         origin, feed, new_name, new_id, files, images, lower, views, clip, alias, buttons, freeze, hdr, lock_input, lock_project, delay, set_delay, feedback, hint }
 }
 
-// Text too long for the buffer becomes a line break, which no setting accepts.
+// getCString can copy a NUL inside pasted text. Compare against the UTF-8
+// length of the same NSString so a prefix can never become a different ID,
+// command or secret. Callers allowing blank values must preserve failure.
+priv fn guarded_string(native: Ref, mut buffer: [u8]) -> Option<str> needs { OutputKit } {
+    let size = OutputKit.text_bytes(native, 4)
+    let capacity = buffer.len()
+    if size >= capacity || !OutputKit.copy_text(native, mut buffer, capacity, 4) { return .None }
+    for c in buffer[0..size] { if c == 0 { return .None } }
+    let text = std.text.from_utf8_slice(buffer[0..size]) catch { _ => return .None }
+    .Some(move text)
+}
+
+priv fn guarded_field_text(view: Ref, mut buffer: [u8]) -> Option<str> needs { OutputKit } {
+    guarded_string(OutputKit.text(view), mut buffer)
+}
+
+// Existing form validators reject an unreadable field as a line break.
 priv fn copied_text(view: Ref, mut buffer: [u8]) -> str needs { OutputKit } {
-    let size = buffer.len()
-    if !OutputKit.copy_text(OutputKit.text(view), mut buffer, size, 4) { return "\n" }
-    let text = std.bytes.Bytes.new()
-    for c in buffer {
-        if c == 0 { break }
-        text.push_byte(c)
-    }
-    match (try text.to_str()) { .Ok(value) => value.clone(), .Err(_) => "\n" }
+    guarded_field_text(view, mut buffer) ?? "\n"
 }
 
 // Names keep their spaces and quotes exactly.

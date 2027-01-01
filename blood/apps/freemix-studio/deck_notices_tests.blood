@@ -1,0 +1,52 @@
+namespace freemix_studio_main
+
+// Synthetic protocol records only. No worker or storage reader is used.
+priv fn deck_alert_sample(id: u64, stop: freemix.protocol.ReplayDiskStop) -> freemix.protocol.ReplaySourceStatus {
+    freemix.protocol.ReplaySourceStatus {
+        input: deck_wire(id), segments: 1, bytes: 80, first_frame: .Some(4), last_frame: .Some(5), stopped: .Some(stop),
+    }
+}
+
+test "replay notices: every source fault overrides the stale frame count and clears on recovery" {
+    let status = check_status(td_server())
+    status.root = "/private/label"
+    let faults: [freemix.protocol.ReplayDiskStop; 6] = [.DiskGone, .DiskHangs, .DiskFull, .DiskFails, .DiskSlow, .ClockJumped]
+    provide { StudioWords.BuiltIn } {
+        for reason in faults {
+            status.recorded = [deck_alert_sample(1, reason)]
+            let title = deck_native_storage(status)
+            let issue = deck_source_problem(reason)
+            assert title.starts_with("Replay input 1") && title.contains(issue.short) && !title.contains("Recording 2 sources")
+            assert deck_source_warning(status) && deck_source_details(status, title).contains(issue.help)
+            assert !deck_source_details(status, title).contains(status.root)
+        }
+        status.recorded = [deck_alert_sample(1, .DiskSlow), deck_alert_sample(2, .ClockJumped)]
+        let title = deck_native_storage(status)
+        assert title.contains("(+1)") && deck_source_details(status, title).contains("Replay input 2: Source clock changed")
+        status.recorded[0].stopped = .None
+        status.recorded[1].stopped = .None
+        assert !deck_source_warning(status) && deck_native_storage(status).starts_with("Recording 2 sources")
+    }
+}
+
+test "replay notices: the root and camera reports remain independent and the explanations are translated" {
+    let status = check_status(td_server())
+    let root = freemix.protocol.ReplayStorageStatus {
+        free_bytes: 3_000, bytes_per_second: 100, remaining_seconds: .Some(30), level: .Ok,
+        smart: .Some(freemix.protocol.ReplaySmartStatus { health: .Failed, temperature_celsius: .None, percentage_used: .None }),
+    }
+    status.storage = .Some(root)
+    provide { StudioWords.BuiltIn } {
+        assert deck_source_warning(status) && deck_native_storage(status).contains("DRIVE HEALTH FAILED")
+        root.smart = .None
+        root.level = .Full
+        status.storage = .Some(root)
+        assert deck_source_warning(status) && deck_native_storage(status).starts_with("Replay storage full")
+    }
+    status.recorded = [deck_alert_sample(1, .ClockJumped)]
+    provide { StudioWords.Loaded(studio_own("es")) } {
+        let title = deck_native_storage(status)
+        assert title.contains("Entrada de repetición") && title.contains("Cambió el reloj")
+        assert deck_source_details(status, title).contains("Vuelve a conectar la fuente")
+    }
+}

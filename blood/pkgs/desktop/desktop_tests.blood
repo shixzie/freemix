@@ -2,7 +2,7 @@ namespace freemix.desktop
 
 test "AppKit creates and resizes a real offscreen operator window" {
     if std.os.target_os() == 1u8 {
-        provide { AppKit } { diagnose()?; favorite_window_test()? }
+        provide { AppKit, SwitcherWords.Plain } { diagnose()?; favorite_window_test()? }
     }
 }
 
@@ -126,7 +126,7 @@ test "monitor revision: malformed input identity cannot fall back to revision al
 
 test "offscreen AppKit loop shows authenticated monitors and meters, sends one take and joins workers" {
     if std.os.target_os() == 1u8 {
-        provide { AppKit, GraphicsLink.Off, std.sys.Host, std.tasks.PoolTasks, freemix.studio_admin.AdminLink.Off, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { AppKit, SwitcherWords.Plain, GraphicsLink.Off, ToolWindows.Off, std.sys.Host, std.tasks.PoolTasks, freemix.studio_admin.AdminLink.Off, http.Client.Stub(http.ClientStubConfig {}) } {
             http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(10))
             http.ClientStubCtrl.on_json(.Get, "/v1/whoami", 200, freemix.api.ApiWhoAmI {
                 kind: "token", role: "operator", principal_id: 1, session_id: 1,

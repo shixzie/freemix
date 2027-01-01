@@ -6,16 +6,18 @@ priv fn check_output_page(page: OutputPage) -> bool needs { OutputKit, StudioWor
         .Mixes | .Stingers => check_mix_pages()?,
         .Playlist => check_playlist_page()?,
         .Inputs => check_input_page()?,
-        .Designer | .Presenter | .MediaLists | .Triggers | .Sources => {
+        .Designer | .Presenter | .MediaLists | .Triggers | .Sources | .Projection | .Clocks => {
             let b = build_board()?
             defer {
                 OutputKit.close(b.win)
                 OutputKit.release(b.win)
             }
             set_page(mut b, window_page(page))
+            if page == .Clocks { return check_clock_grid(mut b) }
             if page == .Designer { return check_designer(mut b) }
             if page == .Triggers { return check_trigger_board(mut b) }
             if page == .Sources { return check_sources_page(mut b) }
+            if page == .Projection { return check_projection(mut b)? }
             if page == .Presenter { check_presenter(mut b) } else { check_list_board(mut b) }
         }
         _ => true,

@@ -1,5 +1,11 @@
 namespace freemixd_main
 
+priv fn visual_restarts(rack: VisualRack) -> u64 {
+    let total: u64 = 0
+    for slot in rack.slots { total = total.saturating_add(slot.restarts) }
+    total
+}
+
 priv fn visual_state(state: freemix.live_effects.State) -> u64 {
     match state {
         .Starting => 0, .Warming => 1, .On => 2, .Slow => 3, .Waiting => 4, .Disabled => 5, .Closed => 6,
@@ -24,6 +30,7 @@ priv fn visual_rows(rack: VisualRack) -> Vec<freemix.protocol.StatisticsRow> {
         rows.push(stat_row("show.visual_sent", "count", .Value(b.sent), who))
         rows.push(stat_row("show.visual_us", "microseconds", .Value(b.elapsed), who))
         rows.push(stat_row("show.visual_reloads", "count", .Value(b.reloads), who))
+        rows.push(stat_row("show.visual_restarts", "count", .Value(b.restarts), who))
         rows.push(stat_row("show.visual_refused", "count", .Value(b.refused), who))
         if b.notice is .Some(detail) {
             // For reading: a compile error keeps its place and its words.

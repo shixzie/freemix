@@ -1,0 +1,199 @@
+namespace freemix_studio_main
+
+// Only argument and state transitions. The panel answers are supplied
+// strings, never paths to inspect, and no daemon, file or device is opened.
+priv fn permission_drive(native: bool) -> ProjectPickerDrive {
+    let d = pick_drive()
+    d.state.launcher.chosen = .Some(srt_local_show())
+    if native { let _ = pick_press(mut d, .Native) }
+    let _ = pick_press(mut d, .Permissions(.Open))
+    d
+}
+
+test "Studio launch permissions: each device or file requires a deliberate approval for this project" {
+    let d = permission_drive(true)
+    assert d.state.permissions.open && d.state.permissions.selected == 0 && d.state.permissions.allowed.is_empty()
+    assert picker_refusal(d.state, .Launch).is_some() && picker_refusal(d.state, .Srt(.Open)).is_some()
+    assert picker_refusal(d.state, .Permissions(.Allow)).is_some() && picker_refusal(d.state, .Open).is_some()
+    let expected = ["--tempo-midi", "Beat 1", "--timecode-midi", "Time 2", "--visual-plugins", "/private/look.json",
+        "--audio-plugins", "/private/voice.json", "--lighting", "/private/light.json", "--data-feeds", "/private/data feeds.json",
+        "--input-triggers", "/private/signals.json", "--alerts", "/private/alerts.json", "--social", "/private/social.json"].to_vec()
+    for i in 0..LAUNCH_PERMISSIONS.len() {
+        let choice = LAUNCH_PERMISSIONS[i]
+        let value = expected[2 * i + 1]
+        assert permission_flag(choice) == expected[2 * i]
+        assert !permission_name(choice).en.is_empty() && !permission_purpose(choice).es.is_empty()
+        permission_select(mut d.state.permissions, i + 1)
+        assert d.state.permissions.draft.is_empty()
+        if permission_device(choice) {
+            assert picker_refusal(d.state, .Permissions(.Browse)).is_some()
+            d.state.permissions.draft = value.clone()
+        } else {
+            let panels = pick_press(mut d, .Permissions(.Browse), [pick_panel(value)].to_vec())
+            assert panels.len() == 1 && panels[0].kind == .OpenMedia && panels[0].suggested.is_empty()
+            assert d.state.permissions.draft == value
+        }
+        assert d.state.permissions.allowed.len() == i
+        let _ = pick_press(mut d, .Permissions(.Allow))
+        assert d.state.note.is_none() && d.state.permissions.allowed.len() == i + 1
+    }
+    assert std.text.show(d.state.permissions) == "[private launch permissions]"
+    let _ = pick_press(mut d, .Permissions(.Back))
+    let _ = pick_press(mut d, .Launch)
+    let .Some(done) = d.end else { return assert false }
+    let .Some(approved) = done.check else { return assert false }
+    assert approved.matches(80, .Some(std.sys.FileId { dev: 11, high: 22, low: 33 }))
+    let .Some(args) = done.launch else { return assert false }
+    let .Run(opts) = parse_args(args)? else { return assert false }
+    assert opts.grants.args == expected && opts.grants.native_media && d.state.srt.allowed.is_empty()
+}
+
+test "Studio launch permissions: simulation accepts only explicit alerts and triggers and never upgrades itself" {
+    let d = permission_drive(false)
+    for i in 0..LAUNCH_PERMISSIONS.len() {
+        permission_select(mut d.state.permissions, i + 1)
+        let kind = LAUNCH_PERMISSIONS[i]
+        if permission_native(kind) {
+            assert picker_refusal(d.state, .Permissions(.Allow)) == .Some(permission_needs_native())
+        } else {
+            d.state.permissions.draft = "/private/${i}.json"
+            let _ = pick_press(mut d, .Permissions(.Allow))
+        }
+    }
+    assert !d.state.native_media && d.state.permissions.allowed.len() == 2
+    let _ = pick_press(mut d, .Permissions(.Back))
+    let _ = pick_press(mut d, .Launch)
+    let .Some(done) = d.end else { return assert false }
+    let .Some(args) = done.launch else { return assert false }
+    let .Run(opts) = parse_args(args)? else { return assert false }
+    assert done.check.is_some() && !opts.grants.native_media
+    assert opts.grants.args == ["--input-triggers", "/private/6.json", "--alerts", "/private/7.json"].to_vec()
+}
+
+test "Studio launch permissions: a cancelled selection, stale click or unapproved edit never adds a grant" {
+    let d = permission_drive(false)
+    permission_select(mut d.state.permissions, 8)
+    let _ = pick_press(mut d, .Permissions(.Browse))
+    assert d.state.permissions.draft.is_empty() && d.state.permissions.allowed.is_empty()
+    let _ = pick_press(mut d, .Permissions(.Browse), [pick_panel("/private/alerts.json")].to_vec())
+    assert !permission_reviewed(8, "", d.state.permissions)
+    assert !permission_reviewed(7, "/private/alerts.json", d.state.permissions)
+    assert permission_reviewed(8, "/private/alerts.json", d.state.permissions)
+    let _ = pick_press(mut d, .Permissions(.Back))
+    let _ = pick_press(mut d, .Permissions(.Open))
+    assert d.state.permissions.draft.is_empty() && d.state.permissions.selected == 0
+    let _ = pick_press(mut d, .Permissions(.Back))
+    let _ = pick_press(mut d, .Launch)
+    let .Some(done) = d.end else { return assert false }
+    let .Some(args) = done.launch else { return assert false }
+    let .Run(opts) = parse_args(args)? else { return assert false }
+    assert done.check.is_none() && opts.grants.is_empty()
+}
+
+test "Studio launch permissions: a private SRT session must match the same project and folder" {
+    let spec = freemix.process.ProcSpec { program: "/fixed/freemixd",
+        args: ["serve", "show.freemix", "--native-media", "--rejoin"], env: .Some([]) }
+    let project = freemix.types.StudioProjectCheck { project: 80, directory: std.sys.FileId { dev: 11, high: 22, low: 33 } }
+    let rows = [freemix.types.SrtSession { project: 80, directory: project.directory, target: 5, output: 1,
+        mode: "caller", address: "192.0.2.5:9001", policy: .Encrypted, stream_id: "cam 1", passphrase: "test-private" }].to_vec()
+    let .Some(child) = guarded_child_spec(spec, project, rows) else { return assert false }
+    assert child.stdin && child.args[4] == "--srt-session-stdin" && child.args[5] == "--studio-project-check=80:11:22:33"
+    for arg in child.args { assert !arg.contains("cam 1") && !arg.contains("test-private") }
+    rows[0].project += 1
+    assert guarded_child_spec(spec, project, rows).is_none()
+    rows[0].project = project.project
+    rows[0].directory = std.sys.FileId { dev: 11, high: 22, low: 34 }
+    assert guarded_child_spec(spec, project, rows).is_none()
+}
+
+test "Studio launch permissions: bad names, ambiguous paths, switches and repeated files never replace an approval" {
+    let d = permission_drive(true)
+    permission_select(mut d.state.permissions, 1)
+    d.state.permissions.draft = "Clock / A"
+    let _ = pick_press(mut d, .Permissions(.Allow))
+    for bad in ["", "  ", "--allow-stream", "--studio-project-check=7:2:3:4", "-h", "MIDI\nsecret", "secret\r", "x".repeat(129)] {
+        d.state.permissions.draft = bad.clone()
+        let _ = pick_press(mut d, .Permissions(.Allow))
+        assert d.state.note == .Some(permission_invalid(true)) && d.state.permissions.allowed[0].value == "Clock / A"
+    }
+    d.state.permissions.draft = "Clock / B"
+    let _ = pick_press(mut d, .Permissions(.Allow))
+    assert d.state.permissions.allowed.len() == 1 && d.state.permissions.allowed[0].value == "Clock / B"
+    permission_select(mut d.state.permissions, 7)
+    d.state.permissions.draft = "/private/show.json"
+    let _ = pick_press(mut d, .Permissions(.Allow))
+    permission_select(mut d.state.permissions, 8)
+    for bad in ["--tempo-midi", "/private/show.json", "relative", "/a/../secret.json", "/show.FREEMIX/secret.json", "/app/secret\n.json"] {
+        d.state.permissions.draft = bad.clone()
+        let _ = pick_press(mut d, .Permissions(.Allow))
+        assert d.state.note == .Some(permission_invalid(false)) && d.state.permissions.allowed.len() == 2
+    }
+    permission_select(mut d.state.permissions, 1)
+    let _ = pick_press(mut d, .Permissions(.Revoke))
+    assert d.state.permissions.allowed.len() == 1 && d.state.permissions.draft.is_empty()
+    let _ = pick_press(mut d, .Permissions(.Clear))
+    assert d.state.permissions.allowed.is_empty() && d.state.permissions.selected == 0
+}
+
+test "Studio launch permissions: disabling native media revokes hardware while clearing other permissions leaves SRT alone" {
+    let d = permission_drive(true)
+    permission_select(mut d.state.permissions, 1)
+    d.state.permissions.draft = "Clock 1"
+    let _ = pick_press(mut d, .Permissions(.Allow))
+    permission_select(mut d.state.permissions, 8)
+    d.state.permissions.draft = "/private/warnings.json"
+    let _ = pick_press(mut d, .Permissions(.Allow))
+    let _ = pick_press(mut d, .Permissions(.Back))
+    let _ = pick_press(mut d, .Native)
+    assert !d.state.native_media && d.state.permissions.allowed.len() == 1 && d.state.permissions.allowed[0].kind == .Alerts
+    let _ = pick_press(mut d, .Native)
+    let _ = pick_press(mut d, .Srt(.Open))
+    let p = srt_local_show()
+    srt_choose(mut d.state.srt, p, 1)
+    d.state.srt.confirmation = p.srt[0].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    let _ = pick_press(mut d, .Srt(.Back))
+    let _ = pick_press(mut d, .Permissions(.Open))
+    assert d.state.permissions.selected == 0 && d.state.permissions.allowed.len() == 1
+    let _ = pick_press(mut d, .Permissions(.Clear))
+    assert d.state.permissions.allowed.is_empty() && d.state.srt.allowed.len() == 1
+}
+
+test "Studio launch permissions: a stale revision, changed directory or unavailable identity cannot carry grants" {
+    let d = permission_drive(false)
+    permission_select(mut d.state.permissions, 8)
+    d.state.permissions.draft = "/private/approved.json"
+    let _ = pick_press(mut d, .Permissions(.Allow))
+    let _ = pick_press(mut d, .Permissions(.Back))
+    for change in 0..6 {
+        let p = srt_local_show()
+        let .Some(basis) = p.srt_edit.take() else { return assert false }
+        if change == 0 { p.revision += 1; basis.revision = p.revision }
+        if change == 1 { p.project_id += 1; basis.project_id = p.project_id }
+        if change == 2 { basis.directory = .Some(std.sys.FileId { dev: 11, high: 22, low: 34 }) }
+        if change == 3 { basis.directory = .None }
+        if change == 4 { p.path = "/private/copy.freemix" }
+        if change != 5 { p.srt_edit = .Some(move basis) }
+        d.state.launcher.chosen = .Some(move p)
+        let _ = pick_press(mut d, .Launch)
+        assert d.end.is_none() && d.state.note == .Some(permission_changed())
+    }
+}
+
+test "Studio launch permissions: only the supervisor adds a single checked identity and private failures stay private" {
+    let original = freemix.process.ProcSpec { program: "/fixed/freemixd", args: ["serve", "show.freemix", "--sim", "--rejoin",
+        "--alerts", "/private/alerts.json"], env: .Some(["PATH=/bin", "LD_LIBRARY_PATH=/bad"]) }
+    let project = freemix.types.StudioProjectCheck { project: 80, directory: std.sys.FileId { dev: 11, high: 22, low: 33 } }
+    let .Some(spec) = guarded_child_spec(original, project, []) else { return assert false }
+    assert !spec.stdin && spec.env == .Some(["PATH=/bin"].to_vec()) && spec.args[6] == "--studio-project-check=80:11:22:33"
+    assert !std.text.show(spec).contains("80:11:22:33") && guarded_child_spec(spec, project, []).is_none()
+    let plan = LaunchPlan { http_port: 1, control_port: 2, keys: freemix.studio.StudioDaemonKeys { admin: "a", operator: "o", viewer: "v" },
+        studio_project: .Some(project.clone()) }
+    assert launch_words(plan, sst_tail("/private/alerts.json", 0)).is_empty()
+    assert launch_words(plan, sst_tail("secret ${freemix.types.STUDIO_PROJECT_REFUSAL} more", 0)).is_empty()
+    for bad in ["--studio-project-check=80:11:22:33", "--studio-project-check=0:11:22:33", "--studio-project-check=80:11:22:18446744073709551616",
+        "--studio-project-check-80:11:22:33"] {
+        let .Err(error) = try parse_args(["--project", "show.freemix", bad.clone()].to_vec()) else { return assert false }
+        assert !error.message.contains("11:22:")
+    }
+}

@@ -1,0 +1,155 @@
+namespace freemix_studio_main
+
+test "replay pair: a link snapshots both players and cannot race a new cue or take" {
+    let status = check_status(td_server())
+    let view = DeckView { online: true, revision: 5, status: .Some(status.clone()) }
+    let link = DeckAction.Replay(.Link { input: deck_wire(5), linked: .Some(deck_wire(6)) })
+    let job = deck_job(view, link, 1)
+    assert deck_job_current(view, job, 2)
+    view.program = 6
+    assert !deck_job_current(view, job, 2)
+    view.program = 1
+    deck_overlay(mut view.tally, 3, .Some(deck_wire(6)), true)
+    assert !deck_job_current(view, job, 2)
+    deck_overlay(mut view.tally, 3, .None, false)
+    status.players[1].event = .Some(2)
+    view.status = .Some(status.clone())
+    assert !deck_job_current(view, job, 2)
+    let next = deck_job(view, link, 3)
+    view.revision += 1
+    assert !deck_job_current(view, next, 4)
+    status.players[1].linked = .Some(deck_wire(5))
+    view.status = .Some(status.clone())
+    assert deck_pair(view).is_none() && !deck_job_current(view, deck_job(view, link, 5), 6)
+    status.players[0].linked = .Some(deck_wire(6))
+    view.status = .Some(status.clone())
+    let play = deck_job(view, .Replay(.Play { input: deck_wire(5), speed: .Half }), 7)
+    let pause = deck_job(view, .Replay(.Pause { input: deck_wire(5) }), 7)
+    status.players[1].angle = .Some(deck_wire(1))
+    view.status = .Some(status)
+    assert !deck_job_current(view, play, 8) && deck_job_current(view, pause, 8)
+}
+
+test "replay pair: duplicate playlist entries keep their cursor and bin identity" {
+    let status = check_status(td_server())
+    let row = freemix.protocol.ReplayPlaylistEntry { event: 3, angle: .None, speed: .Half }
+    status.players[0].playlist = [row, row]
+    status.players[0].playlist_index = .Some(0)
+    let view = DeckView { online: true, revision: 5, status: .Some(status.clone()) }
+    let press = deck_job(view, .Replay(.PlaylistNext { input: deck_wire(5) }), 1)
+    status.players[0].frame = .Some(155)
+    view.status = .Some(status.clone())
+    assert deck_job_current(view, press, 2)
+    status.players[0].playlist_index = .Some(1)
+    view.status = .Some(status.clone())
+    assert !deck_job_current(view, press, 2)
+    status.players[0].playlist_index = .Some(0)
+    status.players[0].playlist_bin = .Some(17)
+    view.status = .Some(status)
+    assert !deck_job_current(view, press, 2)
+}
+
+test "replay pair: Highlights requires the visible link prompt and guards either deck" {
+    let data = hbt_data(.Replay, hbt_spec())
+    let picture = hbt_picture(hbt_spec())
+    picture.tally.program = 5
+    data.picture = .Some(picture.clone())
+    let s = hbt_state(data)
+    let _ = hbt_press(mut s, data, HB_DECK)
+    let seen = hb_seen(s)
+    assert hb_press(mut s, data, HB_LINK, seen).is_none()
+    assert hb_confirm_cue(s, HB_LINK) && !hb_confirm_cue(s)
+    assert hb_hint(s, data).en.contains("on-air") && hb_title(s, HB_LINK).es.contains("directo")
+    assert hb_press(mut s, data, HB_LINK, seen).is_none()
+    picture.decks[0].event = .Some(12)
+    data.picture = .Some(picture)
+    hb_sync(mut s, data, 1_100)
+    assert !hb_confirm_cue(s, HB_LINK) && hbt_press(mut s, data, HB_LINK).is_none()
+    assert hbt_deck_op(hbt_press(mut s, data, HB_LINK)) == .Some(.Link { input: deck_wire(6), linked: .Some(deck_wire(5)) })
+}
+
+test "replay pair: the wire carries the reviewed revision on a link from each Studio surface" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let session = td_start(.Replay)?
+        let link = DeckAction.Replay(.Link { input: deck_wire(5), linked: .Some(deck_wire(6)) })
+        assert session.act(link, 4)
+        assert td_command()?.expected_revision == .Some(5)
+        session.close()
+        let r = hbt_open(.Replay)?
+        td_inject(td_program(6, 6))?
+        assert hbt_serve(mut r)?.is_empty()
+        hbt_push(mut r, HB_LINK)
+        assert hbt_serve(mut r)?.is_empty() && hb_confirm_cue(r.page.state, HB_LINK)
+        hbt_push(mut r, HB_LINK)
+        let sent = hbt_one(hbt_serve(mut r)?)?
+        assert sent.expected_revision == .Some(6) && sent.payload is .Replay { operation: .Link { .. } }
+    }
+}
+
+test "Studio AppKit: Replay cue and delete wait for another input cycle and a linked cue watches both players" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_deck()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let status = check_status(td_server())
+            status.players[0].linked = .Some(deck_wire(6))
+            status.players[1].linked = .Some(deck_wire(5))
+            status.players[1].event = .Some(3)
+            let row = freemix.protocol.ReplayPlaylistEntry { event: 3, angle: .None, speed: .Half }
+            status.players[1].playlist = [row, row]
+            status.players[1].playlist_index = .Some(0)
+            let view = DeckView { online: true, program: 6, status: .Some(status.clone()) }
+            paint_deck(mut b, view, 1)
+            assert !OutputKit.visible(b.win) && OutputKit.enabled(b.players[0].cue)
+            OutputKit.click(b.players[0].cue, .None)
+            OutputKit.click(b.players[0].cue, .None)
+            assert take_deck(mut b, view, 2).actions.is_empty()
+            assert press_deck(mut b, view, TAG_PLAYER + OP_CUE, 3) is .Armed
+            paint_deck(mut b, view, 4)
+            assert b.cue_shown
+            status.players[1].playlist_index = .Some(1)
+            view.status = .Some(status)
+            paint_deck(mut b, view, 5)
+            assert !b.cue_shown && press_deck(mut b, view, TAG_PLAYER + OP_CUE, 6) is .Armed
+            paint_deck(mut b, view, 7)
+            assert press_deck(mut b, view, TAG_PLAYER + OP_CUE, 8) is .Act(.Replay(.Cue { event: 3, .. }))
+            OutputKit.click(b.drop_event, .None)
+            OutputKit.click(b.drop_event, .None)
+            assert take_deck(mut b, view, 9).actions.is_empty()
+            paint_deck(mut b, view, 10)
+            assert press_deck(mut b, view, TAG_DROP_EVENT, 11) is .Act(.Replay(.DeleteEvent { event: 3 }))
+        }
+    }
+}
+
+test "Studio AppKit: Replay linking waits for a painted confirmation and expires on a changed picture" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_deck()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let status = check_status(td_server())
+            let view = DeckView { online: true, program: 6, status: .Some(status.clone()) }
+            paint_deck(mut b, view, 1)
+            assert !OutputKit.visible(b.win) && OutputKit.enabled(b.join)
+            OutputKit.click(b.join, .None)
+            OutputKit.click(b.join, .None)
+            assert take_deck(mut b, view, 2).actions.is_empty()
+            paint_deck(mut b, view, 3)
+            assert b.link_shown
+            status.players[1].event = .Some(2)
+            view.status = .Some(status)
+            paint_deck(mut b, view, 4)
+            assert !b.link_shown && press_deck(mut b, view, TAG_LINK, 5) is .Armed
+            paint_deck(mut b, view, 6)
+            assert press_deck(mut b, view, TAG_LINK, 7) is .Act(.Replay(.Link { .. }))
+        }
+    }
+}

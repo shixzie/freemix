@@ -46,6 +46,34 @@ test "grants: unusable or incomplete grants are refused before launch" {
     ] { assert (try t_grants(bad)).is_err() }
 }
 
+test "studio launch guard: the same ID is allowed once per capability, up to the daemon limit" {
+    let grants: Vec<str> = []
+    for option in ["--allow-stream", "--allow-capture", "--allow-network-input"] {
+        for repeated in ["7", "07"] {
+            assert (try t_grants([option.clone(), "7", option.clone(), repeated.clone()].to_vec())).is_err()
+        }
+        for id in 1..33 {
+            grants.push(option.clone())
+            grants.push("${id}")
+        }
+        assert t_grants(grants)?.args == grants
+        let excess = grants.clone()
+        excess.push(option.clone())
+        excess.push("33")
+        assert (try t_grants(excess)).is_err()
+    }
+}
+
+test "studio launch guard: refusing a malformed permission leaves the launch unchanged" {
+    let grants = t_grants(["--orphan-stop-after", "600"].to_vec())?
+    let before = grants.clone()
+    for args in [["--allow-stream", "0"].to_vec(), ["--record-program", "-V"].to_vec(), ["--srt-output", "private"].to_vec()] {
+        assert (try grants.take(args, 0)).is_err()
+        assert grants == before && !grants.native_media
+    }
+    assert grants.take(Vec.new(), 0)? is .None && grants == before
+}
+
 test "grants: launch keys replace inherited credentials and stay out of arguments" {
     let keys = StudioDaemonKeys { operator: "op-key", viewer: "view-key", admin: "admin-key" }
     let env = studio_daemon_env([("PATH", "/bin"), ("FREEMIX_ADMIN_TOKEN", "old"), ("FREEMIX_VIEWER_TOKEN", "old"),

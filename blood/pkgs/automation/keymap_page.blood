@@ -1,0 +1,42 @@
+namespace freemix.automation
+
+// This package does not depend on the protocol. The session checks the
+// limit against MAX_PAGED_PAGES before it sends a command.
+pub const KEYMAP_MAX_PAGE: u32 = 16_384
+
+/// A paged source or chapter. Only the operator's spelling counts from one.
+@derive(Copy, Eq, Show)
+pub enum KeymapPageTurn { Next, Previous, First, Last, Goto(u32) }
+
+pub fn KeymapPageTurn.word(turn: KeymapPageTurn) -> str {
+    match turn {
+        .Next => "next",
+        .Previous => "previous",
+        .First => "first",
+        .Last => "last",
+        .Goto(page) => "${page.to_u64() + 1}",
+    }
+}
+
+pub fn KeymapPageTurn.label(turn: KeymapPageTurn, input: str) -> str {
+    match turn {
+        .Goto(_) => "Go to page ${turn.word()} of ${input}",
+        _ => "Go to the ${turn.word()} page of ${input}",
+    }
+}
+
+/// A page number from the operator, as the zero-based index used by a cue
+/// or a live turn. Controls, padding, signs and overflow are never trimmed.
+pub fn page_number_index(text: str) -> Option<u32> {
+    .Some(surface_number(text, 1, KEYMAP_MAX_PAGE.to_u64())?.to_u32() - 1)
+}
+
+priv fn keymap_page_turn(word: str) -> Option<KeymapPageTurn> {
+    match word {
+        "next" => .Some(.Next),
+        "previous" => .Some(.Previous),
+        "first" => .Some(.First),
+        "last" => .Some(.Last),
+        _ => .Some(.Goto(page_number_index(word)?)),
+    }
+}

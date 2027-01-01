@@ -19,10 +19,10 @@ priv const TAG_STILL: i64 = 7
 priv const TAG_PAGE: i64 = 3001
 priv const TAG_PAGE_LAST: i64 = 3049
 // Closed intervals in page order for the independently connected desks.
-priv const PAGE_TAG_RANGES: [(i64, i64); 29] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
+priv const PAGE_TAG_RANGES: [(i64, i64); 30] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
     (VS_FIRST, VS_LAST), (PD_FIRST, PD_LAST), (DP_FIRST, DP_LAST), (CK_FIRST, CK_LAST), (MB_FIRST, MB_LAST), (SB_FIRST, SB_LAST),
     (SX_FIRST, SX_PAGE_LAST), (GB_FIRST, GB_LAST), (DB_FIRST, DB_LAST), (TB_FIRST, TB_LAST), (OB_FIRST, OB_LAST),
-    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST), (DF_FIRST, DF_LAST), (SP_FIRST, SP_LAST), (RN_FIRST, RN_LAST), (ST_FIRST, ST_LAST), (SR_FIRST, SR_LAST), (KY_FIRST, KY_LAST), (IR_FIRST, IR_LAST), (SV_FIRST, SV_LAST), (AM_FIRST, AM_LAST), (HP_FIRST, HP_LAST)]
+    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST), (DF_FIRST, DF_LAST), (SP_FIRST, SP_LAST), (RN_FIRST, RN_LAST), (ST_FIRST, ST_LAST), (SR_FIRST, SR_LAST), (KY_FIRST, KY_LAST), (IR_FIRST, IR_LAST), (SV_FIRST, SV_LAST), (AM_FIRST, AM_LAST), (HP_FIRST, HP_LAST), (WARP_FIRST, WARP_LAST)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_GROUP_START: i64 = 13
 priv const TAG_GROUP_STOP: i64 = 14
@@ -50,6 +50,7 @@ priv struct Board {
     // Empty pages, from Shortcuts on. `build_native_panes` fills them.
     priv natives: Vec<Ref>
     priv panel: RoutePanel
+    priv warp: WarpPane
     priv mixes: MixPage
     priv stingers: StingerPage
     priv sheet: PlaylistPage
@@ -205,6 +206,7 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
         OutputKit.hide(empty, true)
         natives.push(empty)
     }
+    let warp = build_warp_pane(natives[page_index(.Projection) - NATIVE_FIRST], picks)
     let header = text_line(parent, 20.0, 12.0, 430.0, true)
     let pages = pop_up(parent, "Outputs page", spot(458.0, 8.0, 205.0, 26.0))
     for title in page_titles() { OutputKit.add_choice(pages, words(title)) }
@@ -252,11 +254,10 @@ priv fn build_board() -> Board needs { OutputKit, StudioWords } fails { OutputsE
     let redo = push_button(parent, picks, "Redo Show Edit", TAG_REDO, spot(166.0, 620.0, 150.0, 28.0))
     let note = text_line(parent, 20.0, 654.0, 640.0)
     Board { win, picks, header, link, lan, address, enable, source, viewers, load, missed, pin, clear, hint, apply, revert, still,
-        recorders, streams, group, more, undo, redo, note, controls: root, pages, panel, mixes, stingers, sheet, roster, natives, faces }
+        recorders, streams, group, more, undo, redo, note, controls: root, pages, panel, warp, mixes, stingers, sheet, roster, natives, faces }
 }
 
-priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit, StudioWords } {
-    b.page = page
+priv fn disarm_board(mut b: Board) {
     b.armed = 0
     b.panel.routes.edit.armed_until = 0
     b.panel.screens.edit.armed_until = 0
@@ -264,7 +265,13 @@ priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit, StudioWords 
     b.stingers.edit.armed_until = 0
     b.sheet.confirm = 0
     b.roster.confirm = 0
-    if page != .Mixes { let_go(mut b.mixes.hand) }
+    let_go(mut b.mixes.hand)
+    warp_cancel(mut b.warp)
+}
+
+priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit, StudioWords } {
+    b.page = page
+    disarm_board(mut b)
     OutputKit.choose(b.pages, page_index(page).to_i64())
     OutputKit.hide(b.controls, page != .Controls)
     OutputKit.hide(b.panel.root, page != .Routing)
@@ -276,10 +283,12 @@ priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit, StudioWords 
     // Leaving the page removes physical selectors from the window. The
     // session requests a new authorized inventory when returning.
     if page != .Routing { forget_screens(mut b.panel) }
+    if page != .Projection { b.warp.ready = false }
 }
 
 priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: Option<Ref>, tag: i64) needs { OutputKit, StudioWords } {
-    let entry = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name(action), words(key))
+    // A catalog can change a caption, never the keyboard equivalent.
+    let entry = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name(action), given(key))
     OutputKit.key_mask(entry, flags)
     OutputKit.set_tag(entry, tag)
     // Without a target, the focused text field answers.
@@ -301,7 +310,7 @@ priv fn board_menu_rows(menu: Ref, picks: Ref, locale: freemix.ui.GuideLocale, a
     for row in rows { item(menu, guide_menu_text(locale, row.title, row.tag, actions), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
 }
 
-priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { OutputKit, StudioWords } {
+priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { Companion, OutputKit, StudioWords } {
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
     let command = 0x100000u64
     let actions = guide_actions()
@@ -312,7 +321,8 @@ priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { O
         match name {
             "FreeMix Studio" => {
                 item(menu, guide_menu_title(locale, "Minimize", TAG_MINIMIZE), "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
-                item(menu, guide_menu_title(locale, "Quit FreeMix Studio", TAG_QUIT), "addObject:", "q", command, .Some(picks), TAG_QUIT)
+                if Companion.active() { companion_close(menu, picks, TAG_QUIT) }
+                else { item(menu, guide_menu_title(locale, "Quit FreeMix Studio", TAG_QUIT), "addObject:", "q", command, .Some(picks), TAG_QUIT) }
             }
             "Edit" => {
                 item(menu, guide_menu_title(locale, "Undo Show Edit", TAG_UNDO), "addObject:", "z", command, .Some(picks), TAG_UNDO)
@@ -354,13 +364,7 @@ priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { O
 priv fn field_text(view: Ref) -> str needs { OutputKit } {
     let buffer: [u8; 64] = [0; 64]
     // Longer text is not a PIN. Report it as invalid, not as empty.
-    if !OutputKit.copy_text(OutputKit.text(view), mut buffer, 64, 4) { return "invalid" }
-    let text = std.bytes.Bytes.new()
-    for b in buffer {
-        if b == 0 { break }
-        text.push_byte(b)
-    }
-    match (try text.to_str()) { .Ok(value) => value.clone(), .Err(_) => "invalid" }
+    guarded_field_text(view, mut buffer) ?? "invalid"
 }
 
 priv fn read_draft(b: Board) -> LanDraft needs { OutputKit } {
@@ -579,28 +583,55 @@ priv fn press_lan(mut b: Board, view: freemix.studio_admin.OutputView, tag: i64,
     b.applied = true
 }
 
-priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit, StudioWords } {
+// Choose a single destination before dispatching any of the burst. A
+// shortcut on another page reveals that page, never its hidden action.
+priv fn board_destination(page: WindowPage, tag: i64) -> Option<WindowPage> {
+    if tag_page(tag) is .Some(dest) { return .Some(dest) }
+    if native_tag_page(tag) is .Some(owner) && tag != KM_LEAVE && page != owner { return .Some(owner) }
+    if tag == TAG_STILL && page != .Controls { return .Some(.Controls) }
+    if tag >= IN_FIRST && tag <= IN_LAST && page != .Inputs { return .Some(.Inputs) }
+    if bar_tag(tag) && page != .Mixes { return .Some(.Mixes) }
+    .None
+}
+
+priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64,
+    requested: Option<u64> = .None, paused: bool = false) -> BoardInput needs { OutputKit, StudioWords } {
     let out = BoardInput {}
     let tags: Vec<i64> = []
     for i in 0..OutputKit.count(b.picks) { tags.push(OutputKit.tag(OutputKit.object(b.picks, i))) }
     if tags.len() > 0 { OutputKit.remove_all(b.picks) }
+    out.quit = tags.contains(TAG_QUIT)
+    let minimize = tags.contains(TAG_MINIMIZE)
+    if minimize { OutputKit.minimize(b.win, .None) }
+    // A request from the switcher has priority over a pending popup or
+    // button on the previous page, even when the requested page is open.
+    if requested is .Some(index) && index < WINDOW_PAGES.len() {
+        set_page(mut b, page_at(index))
+        return out
+    }
     let page = page_at(picked(b.pages))
-    if b.page != page { set_page(mut b, page) }
+    if paused || minimize || out.quit {
+        if b.page != page { OutputKit.choose(b.pages, page_index(b.page).to_i64()) }
+        disarm_board(mut b)
+        return out
+    }
+    if b.page != page {
+        set_page(mut b, page)
+        return out
+    }
     for tag in tags {
-        if tag == TAG_QUIT { out.quit = true }
-        if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
-        if tag_page(tag) is .Some(chosen) {
+        if board_destination(b.page, tag) is .Some(chosen) {
             set_page(mut b, chosen)
-            continue
+            return out
         }
+    }
+    for tag in tags {
         if guide_tag(tag) {
             out.guides.push(tag)
             continue
         }
-        if native_tag_page(tag) is .Some(owner) {
-            // From another page, a menu item only shows its page. Leaving a
-            // text field works everywhere.
-            if b.page == owner || tag == KM_LEAVE { out.natives.push(tag) } else { set_page(mut b, owner) }
+        if native_tag_page(tag).is_some() {
+            out.natives.push(tag)
             continue
         }
         if tag == TAG_UNDO || tag == TAG_REDO { b.roster.sent = .None }
@@ -612,19 +643,11 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
         if tag == TAG_UNDO && view.online && view.undo_refusal is .None { out.actions.push(.Undo) }
         if tag == TAG_REDO && view.online && view.redo_refusal is .None { out.actions.push(.Redo) }
         if tag == TAG_STILL {
-            if b.page != .Controls { set_page(mut b, .Controls) }
-            else { press_still(mut b, view, mut out) }
+            press_still(mut b, view, mut out)
             continue
         }
         if tag >= IN_FIRST && tag <= IN_LAST {
-            // From another page, an Inputs menu item only shows the inputs.
-            if b.page != .Inputs { set_page(mut b, .Inputs) }
-            else if input_button(mut b.roster, view, tag, now) is .Some(action) { out.actions.push(move action) }
-            continue
-        }
-        if bar_tag(tag) && b.page != .Mixes {
-            // Never move a T-bar the operator cannot see.
-            set_page(mut b, .Mixes)
+            if input_button(mut b.roster, view, tag, now) is .Some(action) { out.actions.push(move action) }
             continue
         }
         if b.page == .Inputs || native_page(b.page) { continue }
@@ -846,6 +869,7 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
                         native_delivered(mut link, shown.native)
                         shown.native.answers.clear()
                         shown.native.picture = .None
+                        shown.native.visual = .None
                     }
                 }
             }
@@ -866,7 +890,7 @@ priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
 // bandage-ignore-next-line high-complexity -- one loop for every board action and its native controls
 priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, mut guide: GuideDesk, mut tongue: LanguageDesk, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
     views: std.sync.Channel<BoardFrame>, wires: MediaWires) -> freemix.studio_admin.OutputView
-    needs { OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.Notifications, freemix.desktop.AppKit, std.sys.Clock } {
+    needs { Companion, OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.Notifications, freemix.desktop.AppKit, std.sys.Clock } {
     let frame = BoardFrame {}
     let routing = false
     let mode = given("kCFRunLoopDefaultMode")
@@ -880,8 +904,9 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         defer OutputKit.drain(pool)
         let draining = b.closing.until != 0
         let author_before = author_progress(native.author)
-        let wait = if draining { 0.01 } else { 0.05 }
+        let wait = if draining || Companion.active() { 0.012 } else { 0.05 }
         let quiet = false
+        let blurred = false
         // What saved shortcuts ask for, and why one did not fire.
         let fired: Vec<freemix.studio_admin.OutputAction> = []
         let unfired = ""
@@ -895,6 +920,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
                 break
             }
             wait = 0.0
+            if Companion.handle(event) { continue }
             // Continue to service the run loop without admitting edits after
             // its final barrier. The close attempt ends within two seconds.
             if draining { continue }
@@ -902,16 +928,24 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
                 asks.push(ask)
                 continue
             }
+            // Only explicit system-wide shortcuts and releases run behind
+            // another window. The first click returns focus to this one.
+            if !offscreen && !producer_window_focused(app, b.win) {
+                blurred = true
+                OutputKit.send(app, event)
+                continue
+            }
             // Recording takes a key before the page that would use it.
             if !offscreen && native.console.recording_until > 0 &&
-                keys_window_event(mut native.console, mut wheel, b.win, event, keys_scope(b.page), .None, chosen, std.sys.Clock.now(), mut asks) { continue }
+                keys_window_event(mut native.console, mut wheel, b.win, event, keys_scope(b.page), .None, chosen, std.sys.Clock.now(), mut asks, frame.view.revision) { continue }
+            if !offscreen && b.page == .Projection && KeyKit.is_key(b.win) && warp_event(mut b.warp, b.win, event) { continue }
             if !offscreen && b.page == .Mixes && bar_event(mut b.mixes, b.win, app, frame.view, event) { continue }
             if !offscreen {
                 if native_event(mut panes, mut native, b.page, frame.view, b.win, app, event) { continue }
                 if author_event(mut panes.author, mut native.author, b.page, b.win, app, event) { continue }
                 // The page with the show's shortcuts records its own keys.
                 if panes.keymap.form.recording_until == 0 &&
-                    keys_window_event(mut native.console, mut wheel, b.win, event, keys_scope(b.page), .None, chosen, std.sys.Clock.now(), mut asks) { continue }
+                    keys_window_event(mut native.console, mut wheel, b.win, event, keys_scope(b.page), .None, chosen, std.sys.Clock.now(), mut asks, frame.view.revision) { continue }
                 match native_key(mut panes, native, b.page, frame.view, b.roster.loaded, b.win, event, std.sys.Clock.now()) {
                     .Pass => {}
                     .Used => continue,
@@ -927,19 +961,29 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             }
             OutputKit.send(app, event)
         }
+        let turn = companion_turn(b.win)
+        if turn.menu { OutputKit.main_menu(app, build_menus(b.picks, guide.locale)) }
+        let paused = blurred || (!offscreen && !producer_window_focused(app, b.win))
+        if paused || turn.page.is_some() {
+            fired.clear()
+            if native_held(panes, native) { native_let_go(mut panes, mut native) }
+        }
         board_held(mut native.console, b.win, draining, mut asks)
         // The system can swallow a release, for example during an app switch.
         // Wait for two quiet passes so a queued release is not overtaken.
-        let held = b.mixes.hand.dragging || native_held(panes, native)
+        let held = b.mixes.hand.dragging || b.warp.drag.is_some() || native_held(panes, native)
         if held && quiet && (OutputKit.pressed(OutputKit.event_class()) & 1) == 0 {
             released += 1
             if released >= 2 {
                 let_go(mut b.mixes.hand)
+                warp_cancel(mut b.warp)
                 native_let_go(mut panes, mut native)
             }
         } else { released = 0 }
         let now = std.sys.Clock.now()
-        let input = if draining { BoardInput {} } else { take_input(mut b, frame.view, now) }
+        let old_page = b.page
+        let input = if draining { BoardInput {} } else { take_input(mut b, frame.view, now, turn.page, paused) }
+        if old_page != b.page || input.quit { fired.clear() }
         let missed = false
         if clip_request(mut b.roster.clip) is .Some(request) && jobs.try_send(.Clip(request)) is .Err(_) {
             clip_unsent(mut b.roster.clip)
@@ -951,6 +995,12 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         media_voice_turn(mut native, b.page, sight, now / 1_000_000, wires)
         guest_mount_pull(mut native.guests, frame.view, seen && !offscreen && b.page == .Guests, wires.guest_jobs, wires.guest_frames)
         for tag in input.natives {
+            if tag >= WARP_FIRST && tag <= WARP_LAST {
+                if b.page == .Projection && warp_button_press(mut b.warp, frame, tag, now) is .Some(action) {
+                    input.actions.push(move action)
+                }
+                continue
+            }
             if author_tag_page(tag).is_some() {
                 author_pressed(mut panes.author, mut native.author, frame.view, b.page, tag, now, wires.author)
                 continue
@@ -973,11 +1023,12 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         for tag in input.guides {
             if guidance_press(mut guide, mut b, mut panes, tag) {
                 language_chosen(mut tongue, guide.locale.language)
-                if !offscreen { OutputKit.main_menu(app, build_menus(b.picks, guide.locale)) }
+                if !offscreen { companion_language(app, b, guide.locale) }
             }
         }
         for action in fired { input.actions.push(action.clone()) }
-        for ask in asks { input.actions.push(.Keymap(ask.clone())) }
+        let local_keys = !paused && turn.page.is_none() && old_page == b.page && !input.quit && sight.focused
+        board_send_keys(mut native.console, mut wheel, asks.view_of(), local_keys, mut input)
         // The pointer never waits for the worker. What does not fit is
         // replaced by the next position or offered again.
         while bar_request(b.mixes.hand) is .Some(request) {
@@ -985,7 +1036,10 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             bar_sent(mut b.mixes.hand)
         }
         for action in input.actions {
-            if jobs.try_send(.Act { epoch: native.feed.epoch, action: action.clone() }) is .Err(_) { missed = true }
+            if jobs.try_send(.Act { epoch: native.feed.epoch, action: action.clone() }) is .Err(_) {
+                if b.page == .Projection && action is .Display { .. } { warp_unsent(mut b.warp) }
+                missed = true
+            }
         }
         let closed = !offscreen && !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app)
         if !draining && (input.quit || closed) {
@@ -996,7 +1050,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
                 OutputKit.activate(app, true)
             }
         }
-        let inspect = b.page == .Routing
+        let inspect = b.page == .Routing || b.page == .Projection
         if inspect != routing && jobs.try_send(.Routing(inspect)) is .Ok(_) { routing = inspect }
         while views.try_recv() is .Ok(next) {
             native_take(mut native, next.view, next.native)
@@ -1013,7 +1067,8 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         }
         let view = frame.view
         sync_bar(mut b.mixes.hand, view)
-        paint_board(mut b, view, now, frame.inventory, if native_page(b.page) { frame.native.problem } else { frame.problem })
+        warp_turn(mut b.warp, frame, b.page == .Projection, now)
+        paint_board(mut b, view, now, frame.inventory, if native_page(b.page) && !inspect { frame.native.problem } else { frame.problem })
         if !offscreen && !draining { alert_row_say(mut b.link, b.win, view.alerts, b.lang) }
         native_pass(mut panes, mut native, b.page, view, b.roster.loaded, now)
         media_pass(mut panes.media, mut native, b.page, view, b.win, sight, now, wires)
@@ -1026,7 +1081,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         if language_unsaved(mut tongue) is .Some(next) && settings_mount_remember(mut native.settings, next) { tongue.asked = true }
         settings_mount_turn(mut panes.settings, mut native.settings, view, native.feed.epoch, seen && b.page == .Settings, now / 1_000_000, wires.settings, jobs)
         if settings_mount_fresh(mut native.settings) is .Some(saved) && language_heard(mut tongue, saved) is .Some(language) {
-            if guidance_language(mut guide, mut b, mut panes, language) && !offscreen { OutputKit.main_menu(app, build_menus(b.picks, guide.locale)) }
+            if guidance_language(mut guide, mut b, mut panes, language) && !offscreen { companion_language(app, b, guide.locale) }
         }
         paint_guidance(mut guide, b, panes, native, view, now)
         native_flush(mut native, b.page, jobs)
@@ -1042,7 +1097,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         }
         OutputKit.update(app)
         if offscreen {
-            let reported = if b.page == .Routing {
+            let reported = if inspect {
                 view.online && (!view.can_inspect || frame.inventory.is_some() || !frame.problem.is_empty())
             } else if b.page != .Controls {
                 view.online && !view.busy && media_reported(native, b.page)
@@ -1066,7 +1121,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
 priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>, quad: Result<QuadTarget, str>, picture: Option<str>,
     locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls, preferences: Option<str> = .None, chosen: bool = false,
     move files: GuideFiles = GuideFiles {}, keys_path: Option<str> = .None)
-    needs { freemix.vetting.FileTrial, OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, freemix.devices.Notifications, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { OutputsError } {
+    needs { Companion, freemix.vetting.FileTrial, OutputKit, StudioWords, ProjectPanelKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, freemix.devices.Notifications, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
@@ -1076,7 +1131,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
         let offscreen = picture is .Some(_)
         if offscreen {
             if !check_board()? || !check_routes()? || !check_output_page(page)? { fail OutputsError.CheckFailed }
-        } else {
+        } else if !Companion.active() {
             let _ = OutputKit.policy(app, 0)
             OutputKit.launch(app)
         }

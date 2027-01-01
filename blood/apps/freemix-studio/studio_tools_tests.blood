@@ -1,0 +1,89 @@
+namespace freemix_studio_main
+
+test "catalogs: switcher loan remembers Help language over a launch file without changing grants" {
+    let .Run(opts) = parse_args(["--project", "evening.freemix", "--window", "--allow-stream", "7"])? else { return assert false }
+    let original = opts.clone()
+    original.language_tag = .Some("ar")
+    let .Some(first) = tool_options(original, .Page(1)) else { return assert false }
+    assert first.language_tag == .Some("ar") && first.language.is_none()
+    for spanish in [false, true] {
+        let .Some(next) = tool_options(original, .Page(1), .Some(spanish)) else { return assert false }
+        assert next.language_tag.is_none() && next.language == .Some(freemix.ui.guide_locale(if spanish { .Es } else { .En }))
+        assert next.page == first.page && next.project == first.project && next.grants == first.grants
+    }
+}
+
+test "catalogs: switcher and companion titles share a loaded file and preserve keys" {
+    let files = loaded_files([("Replay", "الإعادة"), ("Projection Mapping", "تخطيط الإسقاط"), ("Cut", "قطع"), ("r", "تغيير")])
+    let english = studio_tools(false)
+    provide { StudioWords.Loaded(studio_speech(files)) } {
+        provide { StudioSwitcherWords } {
+            assert freemix.desktop.SwitcherWords.say("Cut") == "قطع"
+            let tools = studio_tool_titles(false)
+            assert tools.len() == english.len()
+            let found = 0u64
+            for i in 0..tools.len() {
+                let item = tools[i]
+                assert item.tool == english[i].tool && item.station == english[i].station
+                assert item.key == english[i].key && item.flags == english[i].flags
+                if item.tool == .Replay {
+                    assert item.title == "الإعادة" && item.key == "r"
+                    found += 1
+                }
+                if item.station == .Some(.Mapping) {
+                    assert item.title == "تخطيط الإسقاط"
+                    found += 1
+                }
+            }
+            assert found == 2
+        }
+    }
+}
+
+test "studio tools: every supervised window and page has a distinct localized shortcut and keeps the same show" {
+    for spanish in [false, true] {
+        let lang = if spanish { "es" } else { "en" }
+        let .Run(opts) = parse_args(["--project", "evening.freemix", "--window", "--devices", "--lang", lang, "--allow-stream", "7"])? else { return assert false }
+        let tools = studio_tools(spanish)
+        assert tools.len() == WINDOW_PAGES.len() + 3
+        for i in 0..tools.len() {
+            let item = tools[i]
+            assert !item.title.is_empty() && !item.key.is_empty() && item.flags & 0x100000 != 0
+            if item.flags == 0x100000 { for reserved in ["q", "w", "d", "h", "m"] { assert item.key != reserved } }
+            if item.flags == 0x140000 { assert item.key != "f" }
+            for j in 0..i {
+                assert tools[j].tool != item.tool
+                assert item.flags != tools[j].flags || item.key != tools[j].key
+            }
+            let .Some(next) = tool_options(opts, item.tool) else { return assert false }
+            assert next.project == opts.project && next.language == opts.language && next.grants == opts.grants
+            assert !next.window && !next.devices && next.snapshot.is_none()
+            assert next.multiview == (item.tool == .Multiview) && next.replay == (item.tool == .Replay)
+            assert next.ptz_window == (item.tool == .Cameras) && next.outputs == (i >= 3)
+            if item.tool is .Page(index) {
+                assert index == i - 3 && page_at(index) == window_page(next.page)
+                assert item.title == guide_page_name(page_at(index)).pick(if spanish { .Es } else { .En })
+                match next.page {
+                    .Designer => assert item.station == .Some(.Editor),
+                    .Clocks => assert item.station == .Some(.Vj),
+                    .Projection => assert item.station == .Some(.Mapping),
+                    .Grades => assert item.station == .Some(.Color),
+                    _ => assert item.station.is_none(),
+                }
+            }
+        }
+        assert tool_options(opts, .Page(WINDOW_PAGES.len())).is_none()
+    }
+}
+
+test "studio tools: snapshots and remote sessions cannot open supervised controls" {
+    let .Run(remote) = parse_args(["--window", "--url", "http://127.0.0.1:8900"])? else { return assert false }
+    let .Run(picture) = parse_args(["--project", "evening.freemix", "--window-snapshot", "unused.png"])? else { return assert false }
+    for item in studio_tools(false) {
+        assert tool_options(remote, item.tool).is_none() && tool_options(picture, item.tool).is_none()
+    }
+    provide { StandaloneWindow } {
+        assert !Companion.active() && !Companion.handle(Ref { raw: 0 })
+        assert Companion.advance() == freemix.desktop.ToolTurn {}
+    }
+}

@@ -1,0 +1,166 @@
+namespace freemix_studio_main
+
+// The channels that carry commands, pictures and status can advance
+// independently. Count a disconnected interval even when it was too brief
+// for the window to see it. Keep the last owner to recognize its drafts.
+@derive(Eq)
+priv struct WallFeed {
+    owner: Option<freemix.protocol.ServerIdentity> = .None
+    up: bool = false
+    epoch: u64 = 0
+    done: u64 = 0
+    refused: u64 = 0
+    refused_grid: u64 = 0
+}
+
+priv fn wall_follow(mut feed: WallFeed, server: Option<freemix.protocol.ServerIdentity>) {
+    if server.is_none() {
+        if !feed.up { return }
+        feed.up = false
+    } else {
+        if feed.up && feed.owner == server { return }
+        feed.owner = server.clone()
+        feed.up = true
+    }
+    feed.epoch += 1
+}
+
+priv fn wall_fresh(at: u64, now: u64) -> bool {
+    at > 0 && at <= now && now - at < STALE_NS
+}
+
+priv fn wall_picture_current(feed: WallFeed, epoch: u64, at: u64, now: u64) -> bool {
+    feed.up && feed.epoch == epoch && wall_fresh(at, now)
+}
+
+priv fn wall_new_show(before: WallFeed, after: WallFeed) -> bool {
+    before.owner.is_some() && before.owner != after.owner
+}
+
+// A release stops a camera. It may arrive late, but only the session
+// that started the motion may receive it.
+priv fn wall_release(action: freemix.studio_admin.OutputAction) -> bool {
+    action is .Keymap(ask) && ask.hold is .Up(_) && freemix.automation.keymap_holds(ask.action)
+}
+
+// Count a refused command too, so later receipts keep the window's serial.
+// Remember a refused grid separately. A coincidental matching edit cannot
+// discard a draft in place of the refused command.
+priv fn wall_admit(mut feed: WallFeed, epoch: u64, at: u64, action: freemix.studio_admin.OutputAction, now: u64) -> bool {
+    feed.done += 1
+    let timely = at > 0 && at <= now && now - at < NATIVE_WAIT_MS * 1_000_000
+    if feed.up && epoch == feed.epoch && (timely || wall_release(action)) { return true }
+    feed.refused += 1
+    if action is .Grid { .. } { feed.refused_grid = feed.done }
+    false
+}
+
+priv fn wall_apply(mut s: freemix.studio_admin.OutputSession, mut feed: WallFeed, epoch: u64, at: u64,
+    action: freemix.studio_admin.OutputAction, now: u64) needs { freemix.client.ClientTransport } {
+    if !wall_admit(mut feed, epoch, at, action, now) { return }
+    // A conflicting base or a lost permission also leaves the draft intact.
+    // Keep the session's specific reason for that refusal.
+    if !s.act(action, now / 1_000_000) && action is .Grid { .. } { feed.refused_grid = feed.done }
+}
+
+priv fn wall_result(feed: WallFeed, order: WallOrder, view: freemix.studio_admin.OutputView) -> WallOrderEnd {
+    if feed.refused_grid == order.serial { return .Settled }
+    wall_order_end(order, view, feed.done)
+}
+
+priv fn wall_armed(b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) -> bool {
+    now < b.armed_until && b.armed_revision == view.revision && view.online &&
+        view.edit_refusal.is_none() && !view.busy && b.order.is_none()
+}
+
+priv fn wall_blur(mut b: WallBoard, mut keys: KeysPage, mut wheel: WheelRest) {
+    b.armed_until = 0
+    keys.hand.calm()
+    wheel.x = 0.0
+    wheel.y = 0.0
+}
+
+priv fn wall_receive(mut b: WallBoard, mut keys: KeysPage, mut wheel: WheelRest, next: WallNews) needs { OutputKit } {
+    let lang = b.lang
+    if next.feed.epoch != b.feed.epoch {
+        wall_blur(mut b, mut keys, mut wheel)
+        keys.held.clear()
+        b.leave = .None
+        b.leave_until = 0
+        for pane in mut b.panes {
+            pane.at = 0
+            pane.grid = .None
+            OutputKit.set_image(pane.view, .None)
+        }
+    }
+    if wall_new_show(b.feed, next.feed) {
+        // Input numbers and identical-looking grids still belong to the
+        // old project. Reload the new show's controls on the next paint.
+        b.slot = 0
+        b.base = .None
+        b.guides.base = .None
+        b.shelf.clear()
+        b.order = .None
+        wall_local(mut b, next.view, wall_say(lang, "The show changed. Check the new grids before editing.",
+            "El proyecto cambió. Revisa las nuevas cuadrículas antes de editar."))
+    } else if next.feed.refused != b.feed.refused {
+        wall_local(mut b, next.view, wall_say(lang, "A command was not sent. Check the connection and the current grid.",
+            "No se envió una orden. Revisa la conexión y la cuadrícula actual."))
+    }
+    b.feed = next.feed.clone()
+}
+
+priv fn wall_submit(mut b: WallBoard, view: freemix.studio_admin.OutputView, actions: [freemix.studio_admin.OutputAction],
+    jobs: std.sync.Channel<WallJob>, focused: bool, at: u64) {
+    for action in actions {
+        if !focused && !wall_release(action) { continue }
+        b.local = ""
+        if jobs.try_send(.Act { epoch: b.feed.epoch, at, action: action.clone() }) is .Err(_) {
+            let text = wall_say(b.lang, "Not sent: the session is busy; try again", "No enviado: la sesión está ocupada; inténtalo de nuevo")
+            wall_local(mut b, view, text)
+            continue
+        }
+        b.sent += 1
+        if action is .Grid { slot, definition, .. } { b.order = .Some(WallOrder { slot, serial: b.sent, definition: definition.clone() }) }
+    }
+}
+
+priv fn check_wall_name(b: WallBoard, saved: str) -> bool needs { OutputKit } {
+    let full = std.text.repeat("á", 64)
+    OutputKit.set_text(b.name, given(full))
+    if wall_name(b) != full { return false }
+    for bad in ["Camera\u{0}left", "${full}a"] {
+        OutputKit.set_text(b.name, given(bad))
+        let draft = read_grid(b)
+        if draft.is_valid() || wall_issue(draft).is_none() { return false }
+    }
+    OutputKit.set_text(b.name, given(saved))
+    wall_name(b) == saved
+}
+
+// Continue the offscreen control check with its unsaved grid. A brief loss
+// cancels the confirmation but belongs to the same draft on reconnect.
+priv fn check_wall_session(mut b: WallBoard, view: freemix.studio_admin.OutputView, server: freemix.protocol.ServerIdentity)
+    -> bool needs { OutputKit, StudioWords } {
+    let mine = read_grid(b)
+    if view.grid(1) == .Some(mine.clone()) { return false }
+    let keys = KeysPage {}
+    let wheel = WheelRest { x: 0.5, y: 0.5 }
+    let now = 4 + STALE_NS
+    OutputKit.click(b.wipe, .None)
+    if !take_wall(mut b, view, now).actions.is_empty() || !wall_armed(b, view, now) { return false }
+    let feed = b.feed.clone()
+    wall_follow(mut feed, .None)
+    wall_follow(mut feed, .Some(server.clone()))
+    wall_receive(mut b, mut keys, mut wheel, WallNews { view: view.clone(), feed: feed.clone() })
+    paint_wall(mut b, view, now + 1)
+    if wall_armed(b, view, now + 1) || wheel.x != 0.0 || wheel.y != 0.0 || read_grid(b) != mine { return false }
+    OutputKit.click(b.wipe, .None)
+    if !take_wall(mut b, view, now + 2, false).actions.is_empty() || wall_armed(b, view, now + 2) { return false }
+    let replacement = server.clone()
+    replacement.project_id = "2"
+    wall_follow(mut feed, .Some(move replacement))
+    wall_receive(mut b, mut keys, mut wheel, WallNews { view: view.clone(), feed: move feed })
+    paint_wall(mut b, view, now + 3)
+    b.slot == 1 && b.shelf.is_empty() && view.grid(1) == .Some(read_grid(b))
+}

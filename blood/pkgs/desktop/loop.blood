@@ -1,6 +1,7 @@
 namespace freemix.desktop
 
-priv struct Lanes {
+/// The switcher keeps exclusive ownership of its bounded worker queues.
+pub struct SwitcherLanes {
     priv writer: ViewWriter
     priv sources: SourceLane
     priv status: std.sync.Channel<Job>
@@ -11,6 +12,32 @@ priv struct Lanes {
     priv audio: std.sync.Channel<Job>
     priv devices: std.sync.Channel<freemix.protocol.WebAccessAction>
     priv replies: std.sync.Channel<Reply>
+}
+
+priv fn new_switcher_lanes() -> SwitcherLanes {
+    SwitcherLanes {
+        writer: view_writer(),
+        sources: source_lane(),
+        status: std.sync.Channel.new<Job>(1), command: std.sync.Channel.new<Job>(1),
+        preview: std.sync.Channel.new<Job>(1), program: std.sync.Channel.new<Job>(1),
+        guides: std.sync.Channel.new<Job>(1),
+        audio: std.sync.Channel.new<Job>(1), devices: std.sync.Channel.new<freemix.protocol.WebAccessAction>(1),
+        replies: std.sync.Channel.new<Reply>(8),
+    }
+}
+
+priv fn release_switcher_lanes(move lanes: SwitcherLanes) {
+    let SwitcherLanes { status, command, preview, program, guides, audio, devices: device_jobs, replies, sources, writer } = move lanes
+    release_writer(move writer)
+    source_release(move sources)
+    std.sync.Channel.release(move status)
+    std.sync.Channel.release(move command)
+    std.sync.Channel.release(move preview)
+    std.sync.Channel.release(move program)
+    std.sync.Channel.release(move guides)
+    std.sync.Channel.release(move audio)
+    std.sync.Channel.release(move device_jobs)
+    std.sync.Channel.release(move replies)
 }
 
 @derive(Copy, Eq)
@@ -58,9 +85,15 @@ priv const STALE: u64 = 2_000 * MS
 
 // Menu shortcuts follow the keyboard layout. Physical Q and W are A and
 // Z on AZERTY, so their key codes alone must never close the show.
-priv fn command_shortcut(event: Obj, flags: u64) -> Action needs { AppKit } {
-    if AppKit.repeating(event) || flags & 0xa0000 != 0 { return .Idle }
+priv fn command_shortcut(event: Obj, flags: u64, items: [Entry]) -> Action needs { AppKit } {
+    if AppKit.repeating(event) { return .Idle }
     let .Some(text) = AppKit.plain_key(event) else { return .Idle }
+    for item in items {
+        if item.action is .Tool(_) && item.flags == (flags & 0x1e0000) && !item.key.is_empty() && AppKit.equal(text, ns(item.key)) {
+            return item.action
+        }
+    }
+    if flags & 0xa0000 != 0 { return .Idle }
     if flags & 0x40000 != 0 { return if AppKit.equal(text, ns("f")) { Action.FullScreen } else { Action.Idle } }
     if AppKit.equal(text, ns("q")) || AppKit.equal(text, ns("w")) { return .Quit }
     if AppKit.equal(text, ns("d")) { return .Devices }
@@ -69,14 +102,14 @@ priv fn command_shortcut(event: Obj, flags: u64) -> Action needs { AppKit } {
     .Idle
 }
 
-priv fn event_action(win: Obj, event: Obj, tiles: Vec<Tile>) -> Action needs { AppKit } {
+priv fn event_action(win: Obj, event: Obj, tiles: Vec<Tile>, items: [Entry] = []) -> Action needs { AppKit } {
     let kind = AppKit.kind(event)
     if kind == 1 || kind == 10 {
         if AppKit.owner(event) is .Some(owner) {
             if owner.raw == win.raw {
                 if kind == 10 {
                     let flags = AppKit.modifiers(event)
-                    if flags & 0x100000 != 0 { return command_shortcut(event, flags) }
+                    if flags & 0x100000 != 0 { return command_shortcut(event, flags, items) }
                     return shortcut(AppKit.key(event), flags, AppKit.repeating(event))
                 }
                 return hit(tiles, AppKit.point(event))
@@ -86,24 +119,40 @@ priv fn event_action(win: Obj, event: Obj, tiles: Vec<Tile>) -> Action needs { A
     .Idle
 }
 
-// Wait up to one frame for the first event.
-priv fn pump(app: Obj, win: Obj, mode: Obj, tiles: Vec<Tile>, spots: Spots, divider: Rect, wait: f64) -> Option<Action> needs { AppKit } {
-    let until = AppKit.until(AppKit.date_class(), wait)
-    let .Some(event) = AppKit.next_event(app, std.u64.MAX, until, mode, true) else { return .None }
-    let action = event_action(win, event, tiles)
+// Used by both the switcher's own loop and a companion's event loop.
+// Resolve hits against the last painted rectangles, never a pending layout.
+priv fn switcher_event(desk: Desk, w: SwitcherFace, event: Obj) -> Action needs { AppKit } {
+    let action = event_action(w.win, event, w.tiles, w.menu.entries.view_of())
     if action == .Idle {
-        let ours = match AppKit.owner(event) { .Some(owner) => owner.raw == win.raw, .None => false }
+        let ours = match AppKit.owner(event) { .Some(owner) => owner.raw == w.win.raw, .None => false }
         let kind = AppKit.kind(event)
-        // A press or a drag on a picture places the sampler or the split.
         if ours && (kind == 1 || kind == 6) {
             let point = AppKit.point(event)
-            action = pick(spots, point)
-            if action == .Idle { action = slide(divider, point) }
+            action = pick(sample_spots(desk, w.pictures.preview, w.pictures.program), point)
+            if action == .Idle { action = slide(divider_spot(desk, w.pictures), point) }
         }
-        // Unused keys would only make AppKit beep.
-        if action == .Idle && (kind != 10 || !ours) { AppKit.send(app, event) }
+        if action == .Idle && (kind != 10 || !ours) { AppKit.send(w.app, event) }
     }
-    .Some(action)
+    action
+}
+
+priv fn pump(desk: Desk, mut w: SwitcherFace) needs { AppKit } {
+    let wait = 0.012
+    for _ in 0..32 {
+        let until = AppKit.until(AppKit.date_class(), wait)
+        let .Some(event) = AppKit.next_event(w.app, std.u64.MAX, until, w.mode, true) else { break }
+        wait = 0.0
+        if !w.offscreen && !AppKit.is_key(w.win) {
+            w.lost_focus = true
+            // An activation click only returns the window to the front.
+            // Let AppKit route events for other windows as usual.
+            if AppKit.owner(event) is .Some(owner) && owner.raw == w.win.raw && AppKit.kind(event) == 10 { continue }
+            AppKit.send(w.app, event)
+            continue
+        }
+        let action = switcher_event(desk, w, event)
+        if action != .Idle { w.actions.push(action) }
+    }
 }
 
 priv fn buses(desk: Desk) -> Buses {
@@ -324,7 +373,7 @@ priv fn publish_monitor(mut desk: Desk, mut traffic: Traffic, canvas: Surface, p
     shown != on
 }
 
-priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: Lanes, reference: Reference, now: u64) -> bool
+priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: SwitcherLanes, reference: Reference, now: u64) -> bool
     needs { AppKit } {
     let dirty = false
     while lanes.replies.try_recv() is .Ok(reply) {
@@ -371,11 +420,21 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
 
 // `looked`: the operator pressed with this Preview on the screen. A key that waited for its
 // Preview was pressed before that, so its take is never sent a second time.
-priv fn dispatch(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, command: Option<Command>, looked: bool = true) {
+priv fn dispatch(mut desk: Desk, mut traffic: Traffic, lanes: SwitcherLanes, command: Option<Command>, looked: bool = true) {
     if command is .Some(value) {
         let seen: Option<Sight> = .None
         if looked && desk.status is .Some(status) { seen = sight(status, value) }
         if lanes.command.try_send(.Send(value, move seen)) is .Ok(_) { traffic.sending = true }
+        else {
+            // There can be no receipt for a command the worker never got.
+            // In particular a later status poll cannot make a queued take safe.
+            desk.pending = .None
+            desk.follow = .None
+            desk.follow_input = .None
+            conclude(mut desk, Outcome { command: value, accepted: false, fate: .Unsent,
+                detail: if desk.spanish { "Control ocupado. Comprueba el estado antes de reintentar." }
+                    else { "Control busy. Check tally before trying again." } })
+        }
     }
 }
 
@@ -412,7 +471,7 @@ priv fn advance_admin(mut admin: Admin, mut shown_left: u64, rows: u64, now: u64
     changed
 }
 
-priv fn schedule_requests(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, reference: Reference, watching: bool, now: u64) {
+priv fn schedule_requests(mut desk: Desk, mut traffic: Traffic, lanes: SwitcherLanes, reference: Reference, watching: bool, now: u64) {
     if !traffic.polling && now >= traffic.poll_at {
         if lanes.status.try_send(.Status(desk.role.len == 0)) is .Ok(_) { traffic.polling = true }
     }
@@ -429,7 +488,7 @@ priv fn schedule_requests(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, re
     }
 }
 
-priv fn advance_trial(mut desk: Desk, mut traffic: Traffic, lanes: Lanes, trial: Trial, mut step: u64, elapsed: u64) -> bool {
+priv fn advance_trial(mut desk: Desk, mut traffic: Traffic, lanes: SwitcherLanes, trial: Trial, mut step: u64, elapsed: u64) -> bool {
     let settled = desk.online && desk.pending is .None && desk.follow is .None && !traffic.sending
     let listed = !desk.admin.open || !desk.admin.enabled || (desk.admin.gateway is .Some(_) && !desk.admin.busy)
     if !settled || !listed || mixing(desk) { return false }
@@ -511,11 +570,37 @@ priv fn advance_countdown(mut desk: Desk, now: u64) -> bool {
     changed
 }
 
-// Returns whether the desk went live and, offscreen, finished `trial`.
-priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, mut desk: Desk) -> bool
-    needs { AppKit, std.sys.Clock, GraphicsLink } {
+// No AppKit object or credential crosses a worker boundary.
+priv struct SwitcherFace {
+    priv app: Obj, priv win: Obj, priv root: Obj, priv mode: Obj
+    priv area: Rect, priv canvas: Surface, priv tiles: Vec<Tile>
+    priv thumb_cache: ThumbCache, priv menu: Menu, priv traffic: Traffic
+    priv pictures: Spots, priv reference: Reference, priv veil_box: Rect
+    priv painted: Look, priv marked: Look, priv marks: Vec<Mark>
+    priv shown_left: u64 = 0
+    priv ticked: bool = false
+    priv linked: bool, priv offscreen: bool
+    priv key: bool = false
+    priv lost_focus: bool = false
+    priv paused: bool = false
+    priv dirty: bool = false
+    priv requested: Option<StudioTool> = .None
+    priv actions: Vec<Action> = []
+}
+
+/// Opaque live state lent to a companion on the window thread.
+pub struct SwitcherWindow {
+    priv desk: Desk, priv face: SwitcherFace
+    // None keeps the original launch choice, including a loaded file.
+    priv language: Option<bool> = .None
+}
+
+priv fn switcher_face(app: Obj, win: Obj, offscreen: bool, mut desk: Desk) -> SwitcherFace
+    needs { AppKit, SwitcherWords, std.sys.Clock, GraphicsLink, ToolWindows } {
     let linked = !offscreen && GraphicsLink.enabled()
     if linked { desk.graphics = GraphicsLink.turn(false, std.sys.Clock.now(), .None) }
+    let tools: Vec<ToolItem> = if offscreen { [] } else { ToolWindows.choices(desk.spanish) }
+    connect_tools(mut desk.work, tools.view_of())
     let root = AppKit.content(win)
     let area = AppKit.bounds(root)
     let tiles = layout(desk, area)
@@ -529,7 +614,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         AppKit.show(win, .None)
         AppKit.activate(app, true)
     }
-    let menu = build_menu(desk.spanish)
+    let menu = build_menu(desk.spanish, tools.view_of())
     if !offscreen { AppKit.main_menu(app, menu.bar) }
     let traffic = Traffic { preview: Feed {}, program: Feed {} }
     let pictures = Spots { preview: no_box(), program: no_box() }
@@ -540,143 +625,184 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     let marked = desk.look
     let marks = look_marks(desk.look, pictures)
     paint_marks(canvas, [], marks)
+    SwitcherFace { app, win, root, mode, area, canvas: move canvas, tiles: move tiles, thumb_cache: move thumb_cache,
+        menu: move menu, traffic: move traffic, pictures, reference: move reference, veil_box, painted, marked, marks: move marks, linked, offscreen }
+}
+
+// Drain one burst before painting. A navigation request consumes the rest of
+// the burst so the next click cannot land on a newly exposed control.
+priv fn switcher_turn(mut desk: Desk, mut w: SwitcherFace, lanes: SwitcherLanes, attached: bool) -> bool
+    needs { AppKit, SwitcherWords, std.sys.Clock, GraphicsLink } {
+    let changed = w.dirty
+    w.dirty = false
+    let quit = !w.offscreen && !AppKit.visible(w.win) && !AppKit.minimized(w.win) && !AppKit.hidden(w.app)
+    // A burst may include a resign and a reactivation. Drop hits against
+    // that old layout even if this window already has the key back.
+    let paused = w.lost_focus || (!w.offscreen && !AppKit.is_key(w.win))
+    w.lost_focus = false
+    for action in take_choices(w.menu) { w.actions.push(action) }
+    let rows = panel_rows(w.area)
+    let painted_page = desk.page
+    let inspection = desk.look.inspect
+    let graphics_was_open = desk.graphics_open
+    for action in w.actions {
+        if quit || w.requested.is_some() { break }
+        if paused && action != .Quit && action != .Minimize && action != .Hide { continue }
+        if action is .Tool(tool) {
+            pause_controls(mut desk)
+            w.requested = .Some(tool)
+            changed = true
+            continue
+        }
+        if consume_graphics(mut desk, action, graphics_was_open, w.linked, quit, mut changed) { continue }
+        if action == .Wall(.Full) {
+            if desk.work.active == .Wall && !desk.admin.open { AppKit.full_screen(w.win, .None) }
+            continue
+        }
+        if consume_workspace(mut desk, mut w.reference, w.traffic, action, rows, mut w.ticked) {
+            changed = true
+            continue
+        }
+        match action {
+            .Idle => (),
+            .Quit => { quit = true },
+            .Minimize => {
+                paused = true
+                AppKit.minimize(w.win, .None)
+            },
+            .FullScreen => AppKit.full_screen(w.win, .None),
+            .Hide => {
+                paused = true
+                AppKit.hide(w.app, .None)
+            },
+            .Refresh => {
+                w.traffic.poll_at = 0
+                w.traffic.preview.due = 0
+                w.traffic.program.due = 0
+            },
+            other => {
+                dispatch(mut desk, mut w.traffic, lanes, painted_command(mut desk, other, painted_page, inspection))
+                changed = true
+            },
+        }
+    }
+    if advance_view_writer(mut desk.work, lanes.writer) { changed = true }
+    w.actions.clear()
+    // Cancel an unsent follow-up BEFORE accepting the Preview receipt
+    // which would otherwise release it. Keep draining replies while idle.
+    if paused && !w.paused {
+        pause_controls(mut desk)
+        changed = true
+    }
+    w.paused = paused
+    if quit {
+        if !attached && (!w.linked || !GraphicsLink.keep_open(std.sys.Clock.now())) { return true }
+        if !attached { graphics_open(mut desk, true) }
+        focus_switcher(w.app, w.win)
+        changed = true
+    }
+    let now = std.sys.Clock.now()
+    if w.linked && graphics_turn(mut desk, now, .None) { changed = true }
+    if advance_countdown(mut desk, now) { changed = true }
+    if advance_admin(mut desk.admin, mut w.shown_left, rows, now) { changed = true }
+    if receive(mut desk, mut w.traffic, w.canvas, lanes, w.reference, now) { changed = true }
+    if !paused && desk.follow is .Some(_) && desk.pending is .None {
+        dispatch(mut desk, mut w.traffic, lanes, follow_up(mut desk), false)
+        changed = true
+    }
+    let preview = expire(mut w.traffic.preview, w.canvas.preview, desk.preview_image, desk, now, desk.look.inspect)
+    let program = expire(mut w.traffic.program, w.canvas.program, desk.program_image, desk, now)
+    if preview != desk.preview_image || program != desk.program_image { changed = true }
+    desk.preview_image = preview
+    desk.program_image = program
+    if retire(mut desk, mut w.traffic, w.canvas, w.reference) { changed = true }
+
+    if desk.work.active == .Wall && desk.work.wall.clock {
+        let ns = std.sys.Clock.wall().ns
+        let seconds = if ns > 0 { ns.to_u64() / 1_000_000_000 } else { 0u64 }
+        if seconds != desk.work.utc_seconds {
+            desk.work.utc_seconds = seconds
+            changed = true
+        }
+    }
+    paint_switcher(mut desk, mut w, lanes, changed, now)
+    // One application update per burst. A companion updates both windows
+    // together after it finishes its own paint pass.
+    if !attached { AppKit.update(w.app) }
+    quit && attached
+}
+
+priv fn paint_switcher(mut desk: Desk, mut w: SwitcherFace, lanes: SwitcherLanes, changed: bool, now: u64) needs { AppKit, SwitcherWords } {
+    let current = AppKit.bounds(w.root)
+    if changed || current.w != w.area.w || current.h != w.area.h {
+        w.area = current
+        let next = layout(desk, w.area)
+        paint(w.root, w.canvas, w.tiles, next, desk.look, w.painted, desk.spanish)
+        w.painted = desk.look
+        w.tiles = move next
+        paint_bars(w.canvas, meter_bars(desk, w.area))
+    }
+    let watching = w.offscreen || AppKit.occlusion(w.win) & 2 != 0
+    source_tick(desk, w.tiles, watching && !desk.graphics_open, lanes.sources, mut w.thumb_cache)
+    paint_thumbs(w.canvas.thumbs, desk, w.tiles, mut w.thumb_cache)
+    // Picture sizes can change without any other change.
+    let boxes = Spots {
+        preview: picture_box(monitor_box(desk.look, w.tiles[0].rect, false), w.traffic.preview.png, desk.preview_image),
+        program: picture_box(monitor_box(desk.look, w.tiles[3].rect, true), w.traffic.program.png, desk.program_image),
+    }
+    paint_layer(mut desk, w.traffic, w.canvas, boxes)
+    if boxes != w.pictures || desk.look != w.marked || menu_needs_update(w.menu, desk, w.ticked) {
+        w.pictures = boxes
+        w.marked = desk.look
+        let next_marks = look_marks(desk.look, w.pictures)
+        paint_marks(w.canvas, w.marks, next_marks)
+        w.marks = move next_marks
+        tick_menu(mut w.menu, desk)
+        w.ticked = true
+    }
+    let over = if !w.traffic.veil.shown { no_box() } else if w.traffic.veil.program { w.pictures.program } else { w.pictures.preview }
+    if over != w.veil_box {
+        w.veil_box = over
+        AppKit.frame(w.canvas.veil, over)
+    }
+    schedule_requests(mut desk, mut w.traffic, lanes, w.reference, watching, now)
+}
+
+// Keep the usual loop free of locks. Only a companion needs to borrow the
+// switcher through a service, and that loan ends before pumping again.
+priv fn drive(app: Obj, win: Obj, lanes: SwitcherLanes, offscreen: bool, trial: Trial, move desk: Desk) -> (bool, Desk)
+    needs { AppKit, SwitcherWords, std.sys.Clock, GraphicsLink, ToolWindows } {
+    let face = switcher_face(app, win, offscreen, mut desk)
+    let live = SwitcherWindow { desk: move desk, face: move face }
     let started = std.sys.Clock.now()
     let step = 0u64
-    let shown_left = 0u64
-    let ticked = false
     let done = false
     loop {
         let pool = AppKit.pool()
         defer AppKit.drain(pool)
-        // Drain a burst of input before painting once.
-        let changed = false
-        if !offscreen && !AppKit.visible(win) && !AppKit.minimized(win) && !AppKit.hidden(app) {
-            if !linked || !GraphicsLink.keep_open(std.sys.Clock.now()) { break }
-            graphics_open(mut desk, true)
-            AppKit.show(win, .None)
-            changed = true
-        }
-        let wait = 0.012
-        let quit = false
-        let actions: Vec<Action> = []
-        for _ in 0..32 {
-            let .Some(action) = pump(app, win, mode, tiles, sample_spots(desk, pictures.preview, pictures.program),
-                divider_spot(desk, pictures), wait) else { break }
-            wait = 0.0
-            // A click is resolved against the tiles that were on screen.
-            actions.push(action)
-        }
-        for action in take_choices(menu) { actions.push(action) }
-        let rows = panel_rows(area)
-        let painted_page = desk.page
-        let inspection = desk.look.inspect
-        let graphics_was_open = desk.graphics_open
-        for action in actions {
-            if consume_graphics(mut desk, action, graphics_was_open, linked, quit, mut changed) { continue }
-            if action == .Wall(.Full) {
-                if desk.work.active == .Wall && !desk.admin.open { AppKit.full_screen(win, .None) }
-                continue
-            }
-            if consume_workspace(mut desk, mut reference, traffic, action, rows, mut ticked) {
-                changed = true
-                continue
-            }
-            match action {
-                .Idle => (),
-                .Quit => { quit = true },
-                .Minimize => AppKit.minimize(win, .None),
-                .FullScreen => AppKit.full_screen(win, .None),
-                .Hide => AppKit.hide(app, .None),
-                .Refresh => {
-                    traffic.poll_at = 0
-                    traffic.preview.due = 0
-                    traffic.program.due = 0
-                },
-                other => {
-                    dispatch(mut desk, mut traffic, lanes, painted_command(mut desk, other, painted_page, inspection))
-                    changed = true
-                },
-            }
-        }
-        if advance_view_writer(mut desk.work, lanes.writer) { changed = true }
-        if quit {
-            if !linked || !GraphicsLink.keep_open(std.sys.Clock.now()) { break }
-            graphics_open(mut desk, true)
-            if AppKit.hidden(app) { AppKit.unhide(app, .None) }
-            if AppKit.minimized(win) { AppKit.restore(win, .None) }
-            AppKit.show(win, .None)
-            AppKit.activate(app, true)
-            changed = true
-        }
-        let now = std.sys.Clock.now()
-        if linked && graphics_turn(mut desk, now, .None) { changed = true }
-        if advance_countdown(mut desk, now) { changed = true }
-        if advance_admin(mut desk.admin, mut shown_left, rows, now) { changed = true }
-        if receive(mut desk, mut traffic, canvas, lanes, reference, now) { changed = true }
-        if desk.follow is .Some(_) && desk.pending is .None {
-            dispatch(mut desk, mut traffic, lanes, follow_up(mut desk), false)
-            changed = true
-        }
-        let preview = expire(mut traffic.preview, canvas.preview, desk.preview_image, desk, now, desk.look.inspect)
-        let program = expire(mut traffic.program, canvas.program, desk.program_image, desk, now)
-        if preview != desk.preview_image || program != desk.program_image { changed = true }
-        desk.preview_image = preview
-        desk.program_image = program
-        if retire(mut desk, mut traffic, canvas, reference) { changed = true }
-
-        if desk.work.active == .Wall && desk.work.wall.clock {
-            let ns = std.sys.Clock.wall().ns
-            let seconds = if ns > 0 { ns.to_u64() / 1_000_000_000 } else { 0u64 }
-            if seconds != desk.work.utc_seconds {
-                desk.work.utc_seconds = seconds
-                changed = true
-            }
-        }
-        let current = AppKit.bounds(root)
-        if changed || current.w != area.w || current.h != area.h {
-            area = current
-            let next = layout(desk, area)
-            paint(root, canvas, tiles, next, desk.look, painted, desk.spanish)
-            painted = desk.look
-            tiles = move next
-            paint_bars(canvas, meter_bars(desk, area))
-        }
-        let watching = offscreen || AppKit.occlusion(win) & 2 != 0
-        source_tick(desk, tiles, watching && !desk.graphics_open, lanes.sources, mut thumb_cache)
-        paint_thumbs(canvas.thumbs, desk, tiles, mut thumb_cache)
-        // Picture sizes can change without any other change.
-        let boxes = Spots {
-            preview: picture_box(monitor_box(desk.look, tiles[0].rect, false), traffic.preview.png, desk.preview_image),
-            program: picture_box(monitor_box(desk.look, tiles[3].rect, true), traffic.program.png, desk.program_image),
-        }
-        paint_layer(mut desk, traffic, canvas, boxes)
-        if boxes != pictures || desk.look != marked || menu_needs_update(menu, desk, ticked) {
-            pictures = boxes
-            marked = desk.look
-            let next_marks = look_marks(desk.look, pictures)
-            paint_marks(canvas, marks, next_marks)
-            marks = move next_marks
-            tick_menu(mut menu, desk)
-            ticked = true
-        }
-        let over = if !traffic.veil.shown { no_box() } else if traffic.veil.program { pictures.program } else { pictures.preview }
-        if over != veil_box {
-            veil_box = over
-            AppKit.frame(canvas.veil, over)
-        }
-        AppKit.update(app)
-
-        schedule_requests(mut desk, mut traffic, lanes, reference, watching, now)
+        pump(live.desk, mut live.face)
+        if switcher_turn(mut live.desk, mut live.face, lanes, false) { break }
         if offscreen {
-            done = advance_trial(mut desk, mut traffic, lanes, trial, mut step, now - started)
-            if done || now - started > trial.hold + 6_000 * MS { break }
+            let elapsed = std.sys.Clock.now() - started
+            done = advance_trial(mut live.desk, mut live.face.traffic, lanes, trial, mut step, elapsed)
+            if done || elapsed > trial.hold + 6_000 * MS { break }
+        } else if live.face.requested is .Some(tool) {
+            let (returned, ok) = lend_switcher(move live, tool, lanes)
+            live = move returned
+            AppKit.main_menu(app, live.face.menu.bar)
+            if !AppKit.hidden(app) && !AppKit.minimized(win) { AppKit.show(win, .None) }
+            if !ok {
+                say(mut live.desk, .Bad, if live.desk.spanish { "Falló la ventana de Studio. Comprueba la conexión." }
+                    else { "Studio window failed. Check the connection." })
+            }
+            live.face.dirty = true
         }
     }
-    done
+    (done, move live.desk)
 }
 
 priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, picture: str,
-    devices: bool = false, storage: Option<str> = .None, spanish: bool = false) -> Desk needs { AppKit, GraphicsLink, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
+    devices: bool = false, storage: Option<str> = .None, spanish: bool = false) -> Desk needs { AppKit, SwitcherWords, GraphicsLink, ToolWindows, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
@@ -687,20 +813,12 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
     }
     let win = make_window(size)?
     defer AppKit.release(win)
-    let lanes = Lanes {
-        writer: view_writer(),
-        sources: source_lane(),
-        status: std.sync.Channel.new<Job>(1), command: std.sync.Channel.new<Job>(1),
-        preview: std.sync.Channel.new<Job>(1), program: std.sync.Channel.new<Job>(1),
-        guides: std.sync.Channel.new<Job>(1),
-        audio: std.sync.Channel.new<Job>(1), devices: std.sync.Channel.new<freemix.protocol.WebAccessAction>(1),
-        replies: std.sync.Channel.new<Reply>(8),
-    }
-    let desk = Desk { spanish, admin: Admin { enabled: freemix.studio_admin.AdminLink.enabled(), open: devices } }
+    let lanes = new_switcher_lanes()
+    let initial = Desk { spanish, admin: Admin { enabled: freemix.studio_admin.AdminLink.enabled(), open: devices } }
     let file: Option<str> = if offscreen { .None } else { storage.clone() }
-    restore_views(mut desk.work, file)
+    restore_views(mut initial.work, file)
     let saved = true
-    let ok = scope {
+    let (ok, desk) = scope {
         let a = fork { worker(endpoint, lanes.status, lanes.replies) }
         let b = fork { worker(endpoint, lanes.command, lanes.replies) }
         let c = fork { worker(endpoint, lanes.preview, lanes.replies) }
@@ -710,7 +828,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         let g = fork { source_worker(endpoint, lanes.sources) }
         let h = fork { write_views(file, lanes.writer) }
         let i = fork { worker(endpoint, lanes.guides, lanes.replies) }
-        let done = drive(app, win, lanes, offscreen, trial, mut desk)
+        let done = drive(app, win, lanes, offscreen, trial, move initial)
         if picture.len > 0 { saved = capture(win, picture) }
         if offscreen || AppKit.visible(win) || AppKit.minimized(win) { AppKit.close(win) }
         lanes.status.close()
@@ -733,18 +851,8 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         i.join_ok()
         done
     }
-    let Lanes { status, command, preview, program, guides, audio, devices: device_jobs, replies, sources, writer } = move lanes
-    let stored = flush_views(mut desk.work, writer, file)
-    release_writer(move writer)
-    source_release(move sources)
-    std.sync.Channel.release(move status)
-    std.sync.Channel.release(move command)
-    std.sync.Channel.release(move preview)
-    std.sync.Channel.release(move program)
-    std.sync.Channel.release(move guides)
-    std.sync.Channel.release(move audio)
-    std.sync.Channel.release(move device_jobs)
-    std.sync.Channel.release(move replies)
+    let stored = flush_views(mut desk.work, lanes.writer, file)
+    release_switcher_lanes(move lanes)
     if !saved { fail DesktopError.SnapshotFailed }
     if !stored { fail DesktopError.ViewSaveFailed }
     if offscreen && !ok { fail DesktopError.NotLive }
@@ -754,7 +862,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
 /// Call on the process main thread, with a single-hop http.ClientFetch and PoolTasks.
 /// The caller owns transport policy, daemon lifetime and credentials.
 pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool = false, storage: Option<str> = .None, spanish: bool = false)
-    needs { AppKit, GraphicsLink, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
+    needs { AppKit, SwitcherWords, GraphicsLink, ToolWindows, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
         let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "", devices, storage, spanish)?
     } else {
@@ -765,10 +873,10 @@ pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool
 /// Connect offscreen, write the operator window as a PNG and return. Sends no command.
 /// If the daemon does not go live in time, the offline window is still written.
 pub fn snapshot(base: str, token: Option<str>, path: str, width: u64, height: u64, devices: bool = false, spanish: bool = false)
-    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
+    needs { AppKit, SwitcherWords, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { DesktopError } {
     if std.os.target() is .MacOs {
         let size = Size { w: width.to_f64(), h: height.to_f64() }
-        provide { GraphicsLink.Off } {
+        provide { GraphicsLink.Off, ToolWindows.Off } {
             let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path, devices, .None, spanish)?
         }
     } else {

@@ -28,7 +28,8 @@ priv fn group_command(line: freemix.protocol.OutputGroupLine, view: freemix.stud
 
 /// What is known of the SRT link. FFmpeg reports no round trip time or loss.
 priv fn srt_text(link: freemix.protocol.StreamSrtStatus) -> str {
-    let out = ", SRT ${link.role.token()} ${link.latency_ms} ms"
+    let codec = match link.video_codec { .H264 => "H.264", .Hevc => "HEVC" }
+    let out = ", ${codec}, SRT ${link.role.token()} ${link.latency_ms} ms"
     if link.encrypted { out.push(" encrypted") }
     if link.audio_tracks > 1 { out.push(", ${link.audio_tracks} audio tracks") }
     if link.queued_ms > 0 { out.push(", ${link.queued_ms} ms queued") }

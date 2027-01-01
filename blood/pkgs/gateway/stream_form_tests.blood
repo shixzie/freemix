@@ -1,0 +1,55 @@
+namespace freemix.gateway
+
+test "web streams: the dashboard preserves exact target IDs on start, confirmation and stop" {
+    for n in [1u64, 255, 256, 4_294_967_295, 9_007_199_254_740_993, std.u64.MAX] {
+        let target = freemix.protocol.WireStreamTargetId { value: n }
+        let form = "page=%2Foperator&revision=0&live=1&csrf=key&slot=${n}"
+        assert dashboard_stream("${form}&op=stream")? == .StreamStart { target }
+        assert dashboard_stream("${form}&op=stop-stream&confirm=yes")? == .StreamStop { target }
+        assert freemix.api.require_stream_target(n)? == target
+    }
+    assert (try slot("slot=256")).is_err()
+    assert (try freemix.api.require_stream_target(0)).is_err()
+}
+
+test "web streams: ambiguous or malformed forms never select a default target" {
+    for bad in ["", "0", "00", "01", "+1", "-2", "1.0", "1e3", "%31", "2%00", "18446744073709551616",
+        "4&slot=3", "4&s%6cot=3", "4&op=stream-stop", "4&held=3", "4&revision=9", "4&csrf=%ff", "4&"] {
+        let form = "op=stream&revision=9&slot=${bad}"
+        assert (try dashboard_stream(form)).is_err()
+        assert stream_press(form, true).is_none()
+    }
+    assert single_operation("page=%2Foperator&op=stream&slot=6")
+    assert !single_operation("op=cut&op=stream&slot=6")
+    assert !single_operation("op=cut&%6fp=stream&slot=6")
+    assert !single_operation("slot=6")
+    assert stream_press("slot=6&op=stream-retry", true).is_none()
+    assert stream_press("slot=6&op=stream-stop&revision=4", false).is_none()
+    assert stream_press("slot=6&op=stop-stream&revision=4", true).is_none()
+}
+
+test "web streams: a waiting press cannot change target, revision or operation on a retry" {
+    let who = freemix.ingress.CallerContext { principal_id: 2, session_id: 2, role: .Operator }
+    let own = RoomPressed { session: "one", id: "p", caller: who, since_ms: 1_000, seen_ms: 1_000 }
+    let first = "aux=0&music=1&op=stream-stop&revision=9007199254740993&slot=4294967295&once=a&csrf=k"
+    assert hold_stream_press(mut own, "stream-stop", "${first}&held=0", true)
+    assert hold_stream_press(mut own, "stream-stop", "${first}&held=1", false)
+    assert !hold_stream_press(mut own, "cut", "op=cut", false)
+    assert !hold_stream_press(mut own, "stream", "op=stream&revision=9007199254740993&slot=4294967295", false)
+    assert !hold_stream_press(mut own, "stream-stop", "op=stream-stop&revision=9007199254740993&slot=1", false)
+    assert !hold_stream_press(mut own, "stream-stop", "op=stream-stop&revision=9007199254740992&slot=4294967295", false)
+    assert own.stream == .Some(StreamPress { op: .Stop, target: 4_294_967_295, revision: 9_007_199_254_740_993 })
+}
+
+test "web streams: only redacted SRT settings and an exact target accompany the stream" {
+    let sink = RoomSink { kind: "stream", id: std.u64.MAX, srt: .Some(freemix.protocol.StreamSrtStatus {
+        role: .Rendezvous, latency_ms: 2000, encrypted: true, queued_ms: 128, audio_tracks: 4, video_codec: .Hevc, send_stalls: 9,
+    }) }
+    let .Some(row) = room_out(sink) else { return assert false }
+    assert row.slot_text == "18446744073709551615" && row.latency_ms == 2000 && row.stalls == 9
+    assert row.srt == .Some(RoomSrt { role: "rendezvous", video_codec: "hevc", encrypted: true, queued_ms: 128, audio_tracks: 4 })
+    let sent = std.json.encode(row)
+    assert !sent.contains("stream_id") && !sent.contains("passphrase") && !sent.contains("endpoint")
+    sink.kind = "recorder"
+    assert room_out(sink) is .Some(other) && other.srt.is_none() && other.stalls == 0 && other.latency_ms == 0
+}

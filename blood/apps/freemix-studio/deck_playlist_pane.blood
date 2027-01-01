@@ -1,0 +1,188 @@
+namespace freemix_studio_main
+
+priv const OP_EDIT_LIST: i64 = 12
+priv const DPL_EARLIER: i64 = 600
+priv const DPL_LATER: i64 = 601
+priv const DPL_REMOVE: i64 = 602
+priv const DPL_CLEAR: i64 = 603
+priv const DPL_APPEND: i64 = 604
+priv const DPL_REPLACE: i64 = 605
+priv const DPL_SPEED: i64 = 606
+priv const DPL_APPLY: i64 = 607
+priv const DPL_LOAD: i64 = 608
+priv const DPL_CLOSE: i64 = 609
+
+priv struct DeckPlaylistPane {
+    heading: TextLine
+    rows: IdMenu
+    names: IdMenu
+    guide: TextLine
+    note: TextLine
+    buttons: Vec<(i64, Ref)>
+    titles: DeckTitles = DeckTitles {}
+    draft: Option<DeckPlaylist> = .None
+    select: Option<u64> = .None
+    named_at: Option<(u64, u64)> = .None
+    shown: bool = false
+}
+
+priv fn deck_playlist_menu() -> Vec<MenuRow> {
+    [
+        menu_row("Move the entry earlier", DPL_EARLIER), menu_row("Move the entry later", DPL_LATER),
+        menu_row("Remove the selected playlist entry", DPL_REMOVE), menu_row("Clear the playlist draft", DPL_CLEAR),
+        menu_row("Append the selected event", DPL_APPEND), menu_row("Replace with the selected event", DPL_REPLACE),
+        menu_row("Use the player's speed for this entry", DPL_SPEED), menu_row("Apply the manual playlist", DPL_APPLY),
+        menu_row("Load the saved event list", DPL_LOAD), menu_row("Close the playlist editor", DPL_CLOSE),
+    ].to_vec()
+}
+
+priv fn deck_playlist_visible(p: DeckPlaylistPane, visible: bool) needs { OutputKit } {
+    for control in [p.heading.view, p.rows.view, p.names.view, p.guide.view, p.note.view] { OutputKit.hide(control, !visible) }
+    for (_, button) in p.buttons { OutputKit.hide(button, !visible) }
+}
+
+priv fn deck_playlist_pane(root: Ref, picks: Ref) -> DeckPlaylistPane needs { OutputKit, StudioWords } {
+    let heading = deck_line(root, 20.0, 465.0, 218.0, "", true)
+    let names = id_menu(root, "Saved event lists", 242.0, 460.0, 393.0)
+    let rows = id_menu(root, "Playlist entry to change", 17.0, 492.0, 451.0)
+    let guide = deck_line(root, 20.0, 555.0, 960.0)
+    let note = deck_line(root, 20.0, 579.0, 960.0)
+    let buttons: Vec<(i64, Ref)> = []
+    let labels = ["Earlier", "Later", "Remove", "Clear draft", "Append", "Replace entry", "Use speed", "Apply playlist", "Load list", "Close"]
+    let layout: [(f64, f64, f64); 10] = [
+        (473.0, 491.0, 120.0), (593.0, 491.0, 110.0), (703.0, 491.0, 131.0), (834.0, 491.0, 150.0),
+        (14.0, 523.0, 199.0), (213.0, 523.0, 266.0), (479.0, 523.0, 190.0), (669.0, 523.0, 315.0),
+        (640.0, 459.0, 181.0), (821.0, 459.0, 163.0),
+    ]
+    for row in deck_playlist_menu() {
+        let at = (row.tag - DPL_EARLIER).to_u64()
+        let (x, top, width) = layout[at]
+        buttons.push((row.tag, deck_button(root, picks, labels[at], row.title, row.tag, x, top, width)))
+    }
+    let pane = DeckPlaylistPane { heading, rows, names, guide, note, buttons: move buttons }
+    deck_playlist_visible(pane, false)
+    move pane
+}
+
+priv fn deck_playlist_lists(mut menu: IdMenu, view: DeckView) needs { OutputKit, StudioWords } {
+    let ids: Vec<u64> = [0]
+    let titles: Vec<str> = ["Choose a saved event list."]
+    if view.status is .Some(status) {
+        for list in status.lists {
+            let id = list.id.to_u64()
+            if id == 0 || ids.contains(id) { continue }
+            ids.push(id)
+            titles.push("${id}: ${list.name} (${list.entries.len()})")
+        }
+    }
+    if ids.len() == 1 { titles[0] = "No saved lists in this report" }
+    menu_fill(mut menu, ids, titles, true)
+}
+
+priv fn deck_playlist_rows(mut p: DeckPlaylistPane, d: DeckPlaylist) needs { OutputKit, StudioWords } {
+    let ids: Vec<u64> = []
+    let titles: Vec<str> = []
+    for i in 0..d.entries.len() {
+        let item = d.entries[i]
+        let angle = if item.angle is .Some(id) { "${StudioWords.say("Angle")} ${id.value}" } else { StudioWords.say("Automatic angle") }
+        ids.push(i + 1)
+        titles.push("${i + 1}. ${StudioWords.say("Event ${item.event}")} · ${angle} · ${item.speed.percent()}%")
+    }
+    if ids.is_empty() { ids.push(0); titles.push("Empty") }
+    menu_fill(mut p.rows, ids, titles, true)
+    if p.select.take() is .Some(slot) { menu_pick(p.rows, slot) }
+    p.shown = true
+}
+
+priv fn deck_playlist_enabled(d: DeckPlaylist, tag: i64, slot: u64, have_event: bool, list: u64) -> bool {
+    let count = d.entries.len()
+    let selected = slot > 0 && slot <= count
+    match tag {
+        DPL_LOAD => list > 0 && !deck_playlist_dirty(d),
+        DPL_APPLY => deck_playlist_dirty(d),
+        DPL_CLEAR => count > 0 || !deck_playlist_ready(d),
+        DPL_APPEND => have_event && deck_playlist_ready(d) && count < freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES,
+        DPL_REPLACE => selected && have_event,
+        DPL_EARLIER => selected && slot > 1,
+        DPL_LATER => selected && slot < count,
+        DPL_REMOVE | DPL_SPEED => selected,
+        _ => false,
+    }
+}
+
+priv fn deck_playlist_hint(d: DeckPlaylist, state: Option<DeckFormResult>, current: bool) -> str {
+    if state == .Some(.Unknown) { return "Playlist change unconfirmed. Review the player before editing again." }
+    if d.pending.is_some() { return "Waiting for the server to confirm the playlist." }
+    if !current { return "The player or playlist changed. Close and reopen the editor." }
+    if d.prompt is .Some(review) {
+        if review.choice is .Named(_) { return "Confirm to replace this player's playlist with the saved list, including its marks." }
+        return "Confirm to replace this player's playlist. Manual entries use full events without saved list marks."
+    }
+    if !deck_playlist_ready(d) { return "Clear the bin from this player before building a manual playlist." }
+    "Loading a saved list keeps its marks. Manual entries use full events. Saved lists and bins stay unchanged."
+}
+
+// The same button must be visible after the first press. Never let a
+// queued second click confirm a changed selection or a new report.
+priv fn deck_playlist_review(mut d: DeckPlaylist, view: DeckView, list: u64, now: u64) {
+    let .Some(review) = d.prompt.take() else { return }
+    if now >= review.until || !deck_playlist_current(d, view) { return }
+    if review.choice is .Named(saved) {
+        if saved.id.to_u64() != list || !(deck_named_list(view, list) is .Some(row) && row == saved) { return }
+    }
+    review.shown = true
+    d.prompt = .Some(move review)
+}
+
+priv fn paint_playlist_controls(mut p: DeckPlaylistPane, d: DeckPlaylist, open: bool, event: u64, list: u64) needs { OutputKit, StudioWords } {
+    if !p.shown { deck_playlist_rows(mut p, d) }
+    let slot = menu_id(p.rows)
+    OutputKit.enable(p.rows.view, open && !d.entries.is_empty())
+    OutputKit.enable(p.names.view, open && p.names.ids.len() > 1 && !deck_playlist_dirty(d))
+    for (tag, button) in p.buttons {
+        OutputKit.enable(button, tag == DPL_CLOSE || (open && deck_playlist_enabled(d, tag, slot, event != 0, list)))
+        if tag == DPL_LOAD {
+            let confirm = d.prompt is .Some(review) && review.choice is .Named(_)
+            deck_title(mut p.titles, button, if confirm { "Confirm" } else { "Load list" }, "Load the saved event list")
+        }
+        if tag == DPL_APPLY {
+            let confirm = d.prompt is .Some(review) && review.choice is .Manual
+            deck_title(mut p.titles, button, if confirm { "Confirm" } else { "Apply playlist" }, "Apply the manual playlist")
+        }
+    }
+}
+
+priv fn deck_playlist_show(mut b: DeckBoard, move next: Option<DeckPlaylist>) needs { OutputKit, StudioWords } {
+    let show = next.is_some()
+    b.armed = ""
+    b.playlist.draft = move next
+    b.playlist.shown = false
+    b.playlist.select = .None
+    b.playlist.named_at = .None
+    menu_fill(mut b.playlist.names, [], [])
+    menu_fill(mut b.playlist.rows, [], [])
+    deck_cover_reels(b, show)
+    deck_playlist_visible(b.playlist, show)
+}
+
+priv fn paint_deck_playlist(mut b: DeckBoard, view: DeckView, event: u64, now: u64) -> bool needs { OutputKit, StudioWords } {
+    let .Some(d) = b.playlist.draft.take() else { return false }
+    let result = deck_form_result(d.pending, view.playlist_reply)
+    if result == .Some(.Accepted) { deck_playlist_show(mut b, .None); return false }
+    if result == .Some(.Refused) { d.pending = .None }
+    let current = deck_playlist_current(d, view)
+    let open = current && !view.busy && d.pending.is_none()
+    if current && view.status is .Some(status) && b.playlist.named_at != .Some((status.sequence, view.revision)) {
+        deck_playlist_lists(mut b.playlist.names, view)
+        b.playlist.named_at = .Some((status.sequence, view.revision))
+    }
+    let list = menu_id(b.playlist.names)
+    deck_playlist_review(mut d, view, list, now)
+    paint_playlist_controls(mut b.playlist, d, open, event, list)
+    for button in [b.setup.open, b.recorded.open, b.bins.first, b.bins.second] { OutputKit.enable(button, false) }
+    tool_line(mut b.playlist.heading, "Player ${d.at + 1} playlist")
+    tool_line(mut b.playlist.guide, "Choose the event, angle and speed above. To change only the selected entry's speed, press Use speed.")
+    tool_line(mut b.playlist.note, deck_playlist_hint(d, result, current))
+    b.playlist.draft = .Some(move d)
+    true
+}

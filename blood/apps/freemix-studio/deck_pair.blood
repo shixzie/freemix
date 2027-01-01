@@ -1,0 +1,77 @@
+namespace freemix_studio_main
+
+// A link copies the first player's cued picture onto the second player.
+// Validate both sides, including a peer that was not linked at click time.
+priv fn deck_peer(tally: DeckTally, players: Vec<freemix.protocol.ReplayPlayerStatus>, input: u64) -> Option<DeckSeen> {
+    if players.len() != 2 || players[0].input == players[1].input { return .None }
+    for p in players { if p.input.value != input { return .Some(deck_seen(tally, p)) } }
+    .None
+}
+
+priv fn deck_pair_valid(player: DeckSeen, peer: DeckSeen) -> bool {
+    if player.input == 0 || peer.input == 0 || player.input == peer.input { return false }
+    if player.linked == 0 { return peer.linked == 0 }
+    player.linked == peer.input && peer.linked == player.input
+}
+
+priv fn deck_link_on_air(player: DeckSeen, peer: DeckSeen) -> bool {
+    player.linked == 0 && peer.air
+}
+
+priv fn deck_peer_current(op: freemix.protocol.ReplayOperation, player: DeckSeen, was: Option<DeckSeen>, now: Option<DeckSeen>) -> bool {
+    if player.linked == 0 && !(op is .Link { .. }) { return true }
+    let .Some(peer) = now else { return false }
+    if !deck_pair_valid(player, peer) { return false }
+    if op is .Link { linked: .Some(to), .. } && (player.linked != 0 || to.value != peer.input) { return false }
+    if op is .Link { linked: .None, .. } && player.linked == 0 { return false }
+    if op is .Pause { .. } { return true }
+    now == was
+}
+
+// Check the same revision again at the server. In particular, an edit
+// between the local check and send cannot direct a link to live Program.
+priv fn deck_guard_revision(op: freemix.protocol.ReplayOperation) -> bool {
+    op is .Cue { .. } | .Return { .. } | .CaptureRecorded { .. } | .Link { .. } | .Live { .. } |
+        .PlaylistSet { .. } | .PlaylistFromList { .. } | .PlaylistFromBin { .. } | .PlaylistNext { .. } | .PlaylistPrev { .. }
+}
+
+@derive(Copy, Eq)
+priv struct DeckPair {
+    first: DeckSeen
+    other: DeckSeen
+    connection: u64
+    revision: u64
+}
+
+priv fn deck_pair(view: DeckView) -> Option<DeckPair> {
+    let .Some(report) = view.status else { return .None }
+    if report.players.len() != 2 { return .None }
+    let first = deck_view_seen(view, report.players[0])
+    let other = deck_view_seen(view, report.players[1])
+    if !deck_pair_valid(first, other) { return .None }
+    .Some(DeckPair { first, other, connection: view.connection, revision: view.revision })
+}
+
+priv fn deck_link_title(mut b: DeckBoard, pair: Option<DeckPair>, run: bool) -> str {
+    b.link_shown = run && b.armed == "link" && pair.is_some() && pair == b.armed_link
+    if b.link_shown { return "Link ON AIR?" }
+    if b.armed == "link" { b.armed = "" }
+    if pair is .Some(p) && p.first.linked != 0 { "Unlink Players" } else { "Link Players" }
+}
+
+priv fn deck_link_press(mut b: DeckBoard, view: DeckView, now: u64) -> Press {
+    let .Some(pair) = deck_pair(view) else { return .Not("linking needs two Replay inputs") }
+    if deck_link_on_air(pair.first, pair.other) {
+        // Two queued button events before a repaint are one request.
+        if !b.link_shown || b.armed_link != .Some(pair) { b.armed = "" }
+        b.link_shown = false
+        if !deck_confirm(mut b, "link", now) {
+            b.armed_link = .Some(pair)
+            return .Armed
+        }
+    }
+    b.armed = ""
+    b.armed_link = .None
+    let linked: Option<freemix.protocol.WireInputId> = if pair.first.linked != 0 { .None } else { .Some(deck_wire(pair.other.input)) }
+    .Act(.Replay(.Link { input: deck_wire(pair.first.input), linked }))
+}

@@ -1,0 +1,138 @@
+namespace freemix_studio_main
+
+// A saved route is a choice, never a permission. Only explicitly confirmed
+// settings in 'allowed' make it to launch. The uncommitted form stays local.
+@derive(Eq)
+priv struct PickerTrack { name: str = "", buses: str = "" }
+
+@derive(Eq)
+priv struct PickerRoute {
+    mode: str = ""
+    latency: str = ""
+    key: str = ""
+    media: str = "av"
+    channels: str = "2"
+    video: str = "h264"
+    audio: str = "aac"
+    tracks: Vec<PickerTrack> = []
+    qualified: bool = false
+}
+
+@derive(Eq)
+priv struct PickerPermit {
+    target: freemix.types.SrtGrantTarget
+    route: PickerRoute
+    session: Option<freemix.types.SrtSession> = .None
+}
+
+@derive(Eq)
+priv struct PickerSrt {
+    open: bool = false
+    allowed: Vec<PickerPermit> = []
+    // Both indices are one-based. Zero means no route or a new track.
+    selected: u64 = 0
+    // Zero creates a target. A positive index identifies a saved output.
+    editor: Option<u64> = .None
+    draft: PickerRoute = PickerRoute {}
+    confirmation: str = ""
+    track: u64 = 0
+    sound: PickerTrack = PickerTrack {}
+}
+
+impl std.Show for PickerSrt {
+    fn show(_s: Self, mut out: str) { out.push("[private launch settings]") }
+}
+
+priv fn srt_pick(project: freemix.studio.LauncherProject, at: u64) -> Option<freemix.types.SrtGrantTarget> {
+    if at == 0 { return .None }
+    project.srt.get_cloned(at - 1)
+}
+
+priv fn srt_choose_track(mut s: PickerSrt, at: u64) {
+    s.track = if at > s.draft.tracks.len() { 0 } else { at }
+    s.sound = if s.track == 0 { PickerTrack {} } else { s.draft.tracks[s.track - 1].clone() }
+}
+
+priv fn srt_choose(mut s: PickerSrt, project: freemix.studio.LauncherProject, at: u64) {
+    s.selected = 0
+    s.confirmation = ""
+    s.draft = PickerRoute {}
+    srt_choose_track(mut s, 0)
+    let .Some(target) = srt_pick(project, at) else { return }
+    s.selected = at
+    if s.allowed.find_index({ a => a.target == target }) is .Some(i) {
+        s.draft = s.allowed[i].route.clone()
+        return
+    }
+    if target.input_mode is .Some(mode) { s.draft.mode = mode.clone() }
+    if target.encrypted { s.draft.key = "256" }
+    s.draft.latency = "${target.latency_ms}"
+}
+
+priv fn srt_no_choice() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Choose a saved SRT route first.", "Elige primero una ruta SRT guardada.")
+}
+
+priv fn srt_cannot_grant(issue: freemix.types.SrtGrantIssue) -> freemix.ui.GuideText {
+    match issue {
+        .Address => freemix.ui.guide_text("Save one numeric IP and port without a query or login.", "Guarda una IP numérica y un puerto sin consulta ni credenciales."),
+        .NamedLogin => freemix.ui.guide_text("A named login needs a separate network permission.", "La credencial con nombre necesita un permiso de red independiente."),
+        .Backup => freemix.ui.guide_text("This permission covers one address. Remove the backup first.", "Este permiso cubre una dirección. Quita primero la de respaldo."),
+        .StreamId => freemix.ui.guide_text("Only a caller can send a stream ID.", "Solo quien inicia la llamada puede enviar un ID de flujo."),
+        .Latency => freemix.ui.guide_text("Set input latency to at least 20 ms in the project.", "Ajusta la latencia de entrada a 20 ms o más en el proyecto."),
+    }
+}
+
+priv fn srt_check_route(target: freemix.types.SrtGrantTarget, r: PickerRoute) -> Option<freemix.ui.GuideText> {
+    if target.issue is .Some(issue) { return .Some(srt_cannot_grant(issue)) }
+    let .Some((mode, address)) = freemix.types.srt_grant_route("${r.mode}:${target.address}") else {
+        return .Some(freemix.ui.guide_text("Choose the connection mode.", "Elige el modo de conexión."))
+    }
+    if mode != r.mode || (target.input_mode is .Some(saved) && saved != mode) {
+        return .Some(freemix.ui.guide_text("Use the input mode saved in the project.", "Usa el modo de entrada guardado en el proyecto."))
+    }
+    if mode == "rendezvous" && !r.qualified {
+        return .Some(freemix.ui.guide_text("Confirm that this FFmpeg supports rendezvous.", "Confirma que este FFmpeg admite rendezvous."))
+    }
+    if mode == "listener" && !target.encrypted && !freemix.types.srt_grant_loopback(address.ip()) {
+        return .Some(freemix.ui.guide_text("A listener outside this computer needs encryption.", "La escucha fuera de este equipo necesita cifrado."))
+    }
+    if target.encrypted != !r.key.is_empty() {
+        return .Some(freemix.ui.guide_text("Check the saved encryption settings.", "Comprueba los ajustes de cifrado guardados."))
+    }
+    if target.input_mode.is_none() && freemix.types.srt_output_latency_ms(r.latency).is_none() {
+        return .Some(freemix.ui.guide_text("Enter a latency from 20 to 60000 ms.", "Indica una latencia de 20 a 60000 ms."))
+    }
+    .None
+}
+
+priv fn srt_add_pair(mut args: Vec<str>, name: str, id: u64, value: str) {
+    args.push(name.clone())
+    args.push("${id}=${value}")
+}
+
+priv fn srt_route_args(mut args: Vec<str>, target: freemix.types.SrtGrantTarget, r: PickerRoute) {
+    let id = target.id
+    let route = "${r.mode}:${target.address}"
+    if target.input_mode.is_some() {
+        srt_add_pair(mut args, "--srt-input", id, route)
+        if !r.key.is_empty() { srt_add_pair(mut args, "--srt-input-key", id, r.key) }
+        srt_add_pair(mut args, "--srt-input-media", id, r.media)
+        if r.media != "video" {
+            if r.channels.starts_with("pairs:") { srt_add_pair(mut args, "--srt-input-pairs", id, r.channels[6..].clone()) }
+            else { srt_add_pair(mut args, "--srt-input-channels", id, r.channels) }
+        }
+        return
+    }
+    args.push("--allow-stream")
+    args.push("${id}")
+    srt_add_pair(mut args, "--srt-output", id, route)
+    if !r.key.is_empty() { srt_add_pair(mut args, "--srt-output-key", id, r.key) }
+    srt_add_pair(mut args, "--srt-output-codec", id, r.video)
+    srt_add_pair(mut args, "--srt-output-latency", id, r.latency)
+    for track in r.tracks {
+        args.push("--stream-track")
+        args.push("${id}:${track.name}=${track.buses}")
+    }
+    if !r.tracks.is_empty() { srt_add_pair(mut args, "--stream-track-codec", id, r.audio) }
+}

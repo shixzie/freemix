@@ -48,11 +48,12 @@ priv fn grid_tag(tag: i64) -> bool {
     tag == CK_GRID_APPLY || tag == CK_GRID_FADER || grid_cell(tag).is_some()
 }
 
-priv fn cell_has(cell: GridCell, pad: freemix.types.ClipPad) -> bool {
-    pad.column == cell.column && (cell.layer.is_none() || cell.layer == .Some(pad.layer))
-}
-
 priv fn grid_apply(s: ClockPageState) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    if s.grid_motion is .Some(d) {
+        grid_motion_check(s, d)?
+        if d.parsed is .Some(edit) { return .Ok(.Grid { edit: edit.clone() }) }
+    }
+    if s.grid_text.len() > freemix.routing.GRID_MOTION_BYTES { return .Err(clock_page_reason("invalid_grid")) }
     let words = std.text.split_whitespace(s.grid_text)
     if (try freemix.routing.parse_clip_grid(words)) is .Ok(request) {
         match request {
@@ -68,29 +69,23 @@ priv fn grid_apply(s: ClockPageState) -> Result<freemix.protocol.ClockDeskComman
     .Err(freemix.ui.guide_text("Try output 4, bind 1 3 7, mix 1 a screen or stop 1.", "Prueba output 4, bind 1 3 7, mix 1 a screen o stop 1."))
 }
 
-priv fn grid_release(status: freemix.types.ClipStatus, cell: GridCell) -> Option<u64> {
-    let layer = cell.layer?
-    let pad = status.grid.pad_index(layer, cell.column)?
-    if status.grid.pads[pad].trigger != .Hold { return .None }
-    for v in status.voices { if v.layer == layer && v.column == cell.column { return .Some(v.press) } }
-    .None
-}
-
-priv fn grid_check_cell(status: freemix.types.ClipStatus, cell: GridCell) -> Result<(), freemix.ui.GuideText> {
-    let found = false
-    for pad in status.grid.pads {
-        if !cell_has(cell, pad) { continue }
-        for issue in status.issues {
-            if issue.input == pad.input { return .Err(grid_issue(issue)) }
-        }
-        found = true
+priv fn grid_button_fault(fault: freemix.automation.ClockButtonFault) -> freemix.ui.GuideText {
+    match fault {
+        .BadPad => clock_page_reason("invalid_grid"),
+        .MissingGrid => freemix.ui.guide_text("Choose a colour input as output first.", "Elige una entrada de color como salida."),
+        .Empty => freemix.ui.guide_text("Bind an input here first.", "Asigna primero una entrada."),
+        .Pending => clock_page_reason("already_armed"),
+        .Stopped => clock_page_reason("beat_stopped"),
+        .Unavailable { input, reason } => grid_issue(freemix.types.ClipIssue { input, reason }),
     }
-    if !found { return .Err(freemix.ui.guide_text("Bind an input here first.", "Asigna primero una entrada.")) }
-    .Ok(())
 }
 
 priv fn grid_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
     if s.sheet != .Grid { return .Err(freemix.ui.guide_text("Open Clips first.", "Abre Clips primero.")) }
+    if s.grid_setup is .Some(d) {
+        if tag == CK_GRID_APPLY { return grid_setup_plan(d, s) }
+        return .Err(freemix.ui.guide_text("Choose Launch to play clips.", "Elige Lanzar para reproducir clips."))
+    }
     if tag == CK_GRID_APPLY { return grid_apply(s) }
     if grid_cell(tag) is .Some(cell) { return grid_play(s, .Press { column: cell.column, layer: cell.layer }) }
     grid_play(s, .Crossfade { position: s.grid_position })
@@ -101,9 +96,7 @@ priv fn grid_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockD
 priv fn grid_play(s: ClockPageState, action: freemix.types.ClipAction) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
     if !clock_page_runs(s.role) { return .Err(clock_page_reason("permission_denied")) }
     let .Some(p) = s.picture else { return .Err(freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.")) }
-    let .Some(status) = p.clip_grid else {
-        return .Err(freemix.ui.guide_text("Choose a colour input as output first.", "Elige una entrada de color como salida."))
-    }
+    let .Some(status) = p.clip_grid else { return .Err(grid_button_fault(.MissingGrid)) }
     if action is .Seek { layer, press, .. } && !(status.voices.any { v => v.layer == layer && v.press == press }) {
         return .Err(freemix.ui.guide_text("Use this layer’s current press ID.", "Usa el identificador de pulsación actual de esta capa."))
     }
@@ -111,17 +104,12 @@ priv fn grid_play(s: ClockPageState, action: freemix.types.ClipAction) -> Result
         clock_not_armed(s)?
         return .Ok(.PlayGrid { action })
     }
-    let cell = GridCell { column, layer }
-    let target = freemix.types.BeatTarget.Pad { column, layer }
-    if clock_armed(s) == .Some(target) { return .Ok(.Beat { action: .Cancel }) }
-    clock_not_armed(s)?
-    if grid_release(status, cell) is .Some(press) { return .Ok(.PlayGrid { action: .Release { press } }) }
-    grid_check_cell(status, cell)?
-    if s.grid_quantum is .Some(quantum) {
-        clock_armable(s)?
-        return .Ok(.Beat { action: .Arm { quantum, target } })
+    let button = freemix.automation.ClockButton.Pad { column, layer, quantum: s.grid_quantum }
+    match (try button.press(p.clip_grid, p.launches, p.tempo)) {
+        .Ok(.Beat(beat)) => .Ok(.Beat { action: beat }),
+        .Ok(.Grid(play)) => .Ok(.PlayGrid { action: play }),
+        .Err(fault) => .Err(grid_button_fault(fault)),
     }
-    .Ok(.PlayGrid { action })
 }
 
 priv fn grid_issue(issue: freemix.types.ClipIssue) -> freemix.ui.GuideText {
@@ -135,6 +123,13 @@ priv fn grid_readout(s: ClockPageState) -> freemix.ui.GuideText {
     if s.picture is .Some(p) && p.clip_grid is .Some(status) {
         let id = status.grid.output
         let n = status.position
+        if status.grid.modulation is .Some(m) {
+            let active = 0u64
+            for r in m.routes { if r.on { active += 1 } }
+            let total = m.routes.len()
+            return freemix.ui.guide_text("Output ${id}   Base ${n}/255   Routes ${active}/${total}",
+                "Salida ${id}   Base ${n}/255   Rutas ${active}/${total}")
+        }
         return freemix.ui.guide_text("Output ${id}   A  ${n}/255  B", "Salida ${id}   A  ${n}/255  B")
     }
     freemix.ui.guide_text("Choose a colour input for output", "Elige una salida de color")
@@ -152,6 +147,8 @@ priv fn grid_seek_tip(text: str, voices: [freemix.types.ClipVoice]) -> freemix.u
 }
 
 priv fn grid_tip(s: ClockPageState) -> freemix.ui.GuideText {
+    if s.grid_setup is .Some(form) { return grid_setup_tip(form, s) }
+    if s.grid_motion is .Some(d) { return grid_motion_tip(s, d) }
     if s.picture is .Some(p) && p.clip_grid is .Some(status) {
         if !status.issues.is_empty() { return grid_issue(status.issues[0]) }
         if !status.voices.is_empty() { return grid_seek_tip(s.grid_text, status.voices.view_of()) }
@@ -197,8 +194,8 @@ priv fn grid_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
 
 priv fn grid_help(tag: i64) -> freemix.ui.GuideText {
     if tag == CK_GRID { return freemix.ui.guide_text("Show the live clip grid.", "Ver la cuadrícula de clips.") }
-    if tag == CK_GRID_APPLY { return freemix.ui.guide_text("Send the typed grid command.", "Enviar el comando de la cuadrícula.") }
-    if tag == CK_GRID_FADER { return freemix.ui.guide_text("Fade from group A to group B.", "Fundir del grupo A al B.") }
+    if tag == CK_GRID_APPLY { return freemix.ui.guide_text("Apply clip settings or send the typed grid command.", "Aplica los ajustes de clips o envía el comando escrito.") }
+    if tag == CK_GRID_FADER { return freemix.ui.guide_text("Fade from A to B. Fader motion adds to this base.", "Funde de A a B. El movimiento se suma a esta base.") }
     if grid_cell(tag) is .Some(cell) {
         if cell.layer is .Some(layer) {
             return freemix.ui.guide_text("Layer ${layer}, column ${cell.column}. Press again to release Hold or cancel this launch.",

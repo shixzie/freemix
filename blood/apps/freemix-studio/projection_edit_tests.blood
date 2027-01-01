@@ -1,0 +1,145 @@
+namespace freemix_studio_main
+
+test "projection editor: resizing and subdivision preserve corners, arbitrary points and orientation" {
+    let d = warp_load(.Primary, warp_fixture())?
+    let form = warp_form(d.edit)
+    form.size = "1280 720"
+    form.mesh = "3 3"
+    form.crop = "2, 4, 320, 180"
+    form.mask = "0 0, 1000 0, 1000 1000, 0 1000"
+    form.invert = true
+    form.turns = 3
+    form.flip = 3
+    form.edges = "20 10 40 30"
+    form.levels = "1200 2200 10"
+    form.grid = true
+    warp_press(mut d, WARP_UPDATE, form)?
+    assert d.changed && d.edit.map.test_grid
+    let layer = d.edit.map.slices[0]
+    assert layer.points.len() == 9 && layer.points[4] == freemix.types.ProjectionPoint { x: 640, y: 360 }
+    assert layer.points[8] == freemix.types.ProjectionPoint { x: 1280, y: 720 }
+    assert layer.turns == 3 && layer.flip_x && layer.flip_y && layer.mask is .Some(m) && m.invert
+    assert layer.blend is .Some(b) && b.gamma_milli == 2200 && b.curve_milli == 1200 && b.left == 20 && b.bottom == 30
+    assert warp_apply(d.edit, warp_form(d.edit))? == d.edit
+    let selected = d.edit.clone()
+    selected.point = 4
+    let shifted = warp_form(selected)
+    shifted.position = "625 338"
+    let bent = warp_apply(selected, shifted)?
+    assert bent.map.slices[0].points[4].x == 625
+    let finer = warp_form(bent)
+    finer.mesh = "9 9"
+    let dense = warp_apply(bent, finer)?
+    assert dense.map.slices[0].points.len() == 81
+    assert dense.map.slices[0].points[40] == bent.map.slices[0].points[4]
+    assert dense.map.slices[0].crop == bent.map.slices[0].crop && dense.map.slices[0].mask == bent.map.slices[0].mask
+}
+
+test "projection editor: invalid fields, collapsed cells and excess work never change the draft" {
+    let d = warp_load(.Primary, warp_fixture())?
+    let original = d.edit.clone()
+    for i in 0..13 {
+        let form = warp_form(d.edit)
+        match i {
+            0 => form.size = "0 90",
+            1 => form.mesh = "10 5",
+            2 => form.position = "640 0",
+            3 => form.position = "90 400",
+            4 => form.crop = "8000 1 500 10",
+            5 => form.edges = "1 361 2 1",
+            6 => form.levels = "1000 5001 1000",
+            7 => form.mask = "10 20 20 40 40 80",
+            8 => form.mask = "20 50 10",
+            9 => form.size = "8192 8192",
+            10 => form.position = "-1 0",
+            11 => form.crop = "18446744073709551616 0 1 1",
+            _ => form.invert = true,
+        }
+        assert (try warp_press(mut d, WARP_UPDATE, form)) is .Err(_)
+        assert d.edit == original && d.undo.is_empty() && !d.changed
+    }
+}
+
+test "projection editor: slice ordering, selection and bounded undo stay local" {
+    let d = warp_load(.Primary, warp_fixture())?
+    for _ in 1..freemix.types.PROJECTION_SLICES {
+        let current = warp_form(d.edit)
+        warp_press(mut d, WARP_ADD, current)?
+    }
+    assert !warp_available(d, WARP_ADD) && d.edit.layer == 7
+    let form = warp_form(d.edit)
+    form.turns = 2
+    warp_press(mut d, WARP_UPDATE, form)?
+    for tag in [WARP_LOWER, WARP_PREV, WARP_NEXT] {
+        let current = warp_form(d.edit)
+        warp_press(mut d, tag, current)?
+    }
+    assert d.edit.layer == 6 && d.edit.map.slices[6].turns == 2 && d.edit.map.slices[7].turns == 0
+    let row = warp_form(d.edit)
+    warp_press(mut d, WARP_DROP, row)?
+    assert d.edit.map.slices.len() == 7
+    warp_travel(mut d, true)
+    assert d.edit.map.slices.len() == 8 && d.edit.layer == 6
+    warp_travel(mut d, false)
+    assert d.edit.map.slices.len() == 7
+    for _ in 0..40 {
+        let current = warp_form(d.edit)
+        current.grid = !current.grid
+        warp_press(mut d, WARP_UPDATE, current)?
+    }
+    assert d.undo.len() == WARP_HISTORY && d.redo.is_empty() && d.base.projection.is_none()
+}
+
+test "projection editor: only a matching display, role, revision and readback can settle a map" {
+    let inv = warp_fixture()
+    let view = warp_test_view()
+    let d = warp_load(.Primary, inv)?
+    let f = warp_form(d.edit)
+    f.grid = true
+    warp_press(mut d, WARP_UPDATE, f)?
+    let .Display { slot, revision, config: .Some(c) } = warp_save(d, view, inv)? else { return assert false }
+    assert slot == .Primary && revision == 10 && c.display == .Id("a") && c.source == .Program
+    assert c.projection is .Some(map) && map.test_grid && c.show_guides == d.base.show_guides
+    for i in 0..7 {
+        let other = inv.clone()
+        let who = view.clone()
+        let .Some(settings) = other.settings.clone() else { return assert false }
+        match i {
+            0 => other.displays[0].id = "replacement",
+            1 => who.revision += 1,
+            2 => who.can_inspect = false,
+            3 => settings.saved[0].config.source = .Preview,
+            4 => who.edit_refusal = .Some("locked"),
+            5 => who.busy = true,
+            _ => other.displays.push(inv.displays[0].clone()),
+        }
+        other.settings = .Some(settings)
+        assert (try warp_save(d, who, other)) is .Err(_)
+    }
+    d.sent = .Some(revision)
+    assert (try warp_save(d, view, inv)) == .Err(.Pending)
+    let .Some(settings) = inv.settings.clone() else { return assert false }
+    settings.revision += 1
+    assert !warp_readback(mut d, settings) && d.sent.is_some()
+    settings.saved[0].config = c.clone()
+    assert warp_readback(mut d, settings) && d.sent.is_none() && !d.changed
+    assert d.base == c
+    warp_travel(mut d, true)
+    assert d.changed && !d.edit.map.test_grid
+}
+
+test "projection editor: the fitted preview picks the drawn vertex on landscape and portrait displays" {
+    for size in [(1920u32, 1080u32), (720, 1280), (8192, 23)] {
+        let e = WarpEdit { map: freemix.types.DisplayProjection.full(size.0, size.1) }
+        let box = warp_box(e.map)
+        for i in 0..4 {
+            let point = e.map.slices[0].points[i]
+            let (x, y) = warp_xy(box, point)
+            assert warp_pick(e, x, y) == .Some(i)
+            assert warp_place(e.map, x, y) == point
+        }
+        assert warp_place(e.map, -800.0, WARP_H + 50.0) == e.map.slices[0].points[2]
+        let pic = warp_picture(e, .None)
+        assert pic.w == 696 && pic.h == 408 && pic.pixels.len() == pic.w * pic.h * 4
+    }
+}

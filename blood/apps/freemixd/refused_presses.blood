@@ -30,10 +30,11 @@ pub struct PressNotice {
 }
 
 fn RefusedPresses.note(mut r: RefusedPresses, sender: str, why: PressMiss, now_ms: u64, count: u64 = 1) {
-    r.count += count
+    if count == 0 { return }
+    r.count = r.count.saturating_add(count)
     let next = PressNotice { count, sender: .Some(sender.clone()), why, last_ms: now_ms }
     if r.notice is .Some(now) && now_ms.saturating_sub(now.last_ms) < PRESS_NOTICE_GAP_MS {
-        next.count += now.count
+        next.count = next.count.saturating_add(now.count)
         // The one that is true of all of them.
         if now.why != why { next.why = if now.why == .Queue || why == .Queue { .Queue } else { .Show } }
         if now.sender != next.sender { next.sender = .None }
@@ -44,6 +45,12 @@ fn RefusedPresses.note(mut r: RefusedPresses, sender: str, why: PressMiss, now_m
 fn RefusedPresses.age(mut r: RefusedPresses, now_ms: u64) {
     let old = r.notice is .Some(now) && now_ms.saturating_sub(now.last_ms) >= PRESS_NOTICE_MS
     if old { r.notice = .None }
+}
+
+/// Snapshot just the active count. The ticker ages notices in show time before polling health.
+fn RefusedPresses.reading(r: RefusedPresses) -> freemix.control.HealthReading {
+    let n = if r.notice is .Some(now) { now.count } else { 0 }
+    freemix.control.HealthReading { rule: .ShowPressRefused, milli: milli_of(n) }
 }
 
 priv fn press_notice_words(n: PressNotice) -> str {

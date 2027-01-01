@@ -1,0 +1,136 @@
+namespace freemix_studio_main
+
+// Built only when this pane is opened. File names never enter translated
+// messages. They stay on a selectable, literal line for the operator to check.
+priv struct PermissionWindow {
+    root: Ref
+    kind: Picker<u64>
+    project: TextLine
+    purpose: TextLine
+    caption: TextLine
+    file: TextLine
+    device: Ref
+    mode: TextLine
+    faces: Vec<Face>
+    rows: Vec<TextLine>
+    named: Option<freemix.ui.GuideLanguage> = .None
+    buttons: Vec<(ProjectPickerPress, Ref)>
+    message: TextLine
+    shown: u64 = 0
+    reviewed: str = ""
+}
+
+priv fn permission_window(parent: Ref, picks: Ref) -> PermissionWindow needs { OutputKit, StudioWords } {
+    let root = board_page(parent)
+    let faces: Vec<Face> = []
+    picker_face(root, mut faces, 20.0, 14.0, 640.0, true, "Launch permissions", "Permisos de inicio")
+    let project = text_line(root, 20.0, 40.0, 640.0)
+    picker_face(root, mut faces, 20.0, 66.0, 640.0, false, "Only for this launch and its restarts. Choose trusted files and devices.",
+        "Solo para este inicio y sus reinicios. Elige archivos y dispositivos de confianza.")
+    let kind = picker<u64>(root, "", "", 17.0, 98.0, 646.0)
+    let purpose = text_line(root, 20.0, 132.0, 640.0)
+    let caption = text_line(root, 20.0, 164.0, 640.0, true)
+    let file = text_line(root, 20.0, 191.0, 640.0)
+    OutputKit.selectable(file.view, true)
+    let device = input_field(root, "", "", 19.0, 187.0, 642.0)
+    let buttons: Vec<(ProjectPickerPress, Ref)> = []
+    picker_button(root, picks, mut buttons, .Permissions(.Browse), 14.0, 222.0, 200.0)
+    picker_button(root, picks, mut buttons, .Permissions(.Allow), 218.0, 222.0, 244.0)
+    picker_button(root, picks, mut buttons, .Permissions(.Revoke), 466.0, 222.0, 200.0)
+    let mode = text_line(root, 20.0, 263.0, 640.0)
+    picker_face(root, mut faces, 20.0, 303.0, 640.0, true, "Access for this launch", "Acceso para este inicio")
+    let rows: Vec<TextLine> = []
+    for i in 0..LAUNCH_PERMISSIONS.len() {
+        let y = 331.0 + i.to_f64() * 24.0
+        let name = text_line(root, 20.0, y, 370.0)
+        faces.push(Face { view: name.view, text: permission_name(LAUNCH_PERMISSIONS[i]) })
+        rows.push(text_line(root, 398.0, y, 262.0))
+    }
+    picker_button(root, picks, mut buttons, .Permissions(.Clear), 14.0, 561.0, 316.0)
+    picker_button(root, picks, mut buttons, .Permissions(.Back), 334.0, 561.0, 332.0)
+    picker_face(root, mut faces, 20.0, 607.0, 640.0, false, "Use Allow before going back. Unapproved edits are discarded.",
+        "Pulsa Permitir antes de volver. Se descartan los cambios sin aprobar.")
+    PermissionWindow { root, kind: move kind, project, purpose, caption, file, device, mode, rows: move rows, faces: move faces,
+        buttons: move buttons, message: text_line(root, 20.0, 636.0, 640.0) }
+}
+
+priv fn permission_labels(mut w: PermissionWindow, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    if w.named == .Some(lang) { return }
+    w.named = .Some(lang)
+    for face in w.faces { OutputKit.set_text(face.view, words(face.text.pick(lang))) }
+    for (press, button) in w.buttons {
+        let (label, hint) = picker_press_words(press)
+        OutputKit.title(button, words(label.pick(lang)))
+        picker_describe(button, label, hint, lang)
+    }
+    let choices: Vec<(u64, str)> = [(0, freemix.ui.guide_text("Choose a permission…", "Elige un permiso…").pick(lang))]
+    for i in 0..LAUNCH_PERMISSIONS.len() { choices.push((i + 1, permission_name(LAUNCH_PERMISSIONS[i]).pick(lang))) }
+    fill_picker(mut w.kind, choices)
+    picker_describe(w.kind.view, freemix.ui.guide_text("Permission", "Permiso"),
+        freemix.ui.guide_text("Choose which feature to review.", "Elige la función que quieres revisar."), lang)
+    picker_describe(w.device, freemix.ui.guide_text("MIDI device name", "Nombre del dispositivo MIDI"), permission_invalid(true), lang)
+}
+
+priv fn permission_read(w: PermissionWindow, mut state: ProjectPicker) needs { OutputKit } {
+    let at = selected(w.kind) ?? 0
+    if at != state.permissions.selected {
+        permission_select(mut state.permissions, at)
+        state.note = .None
+    } else if permission_kind(at) is .Some(kind) && permission_device(kind) {
+        let value = exact_text(w.device)
+        if state.permissions.draft != value { state.note = .None; state.permissions.draft = move value }
+    }
+}
+
+// A newly returned panel selection or changed menu cannot be approved by a
+// button already waiting in the same batch of events. Paint it first.
+priv fn permission_reviewed(shown: u64, reviewed: str, s: PickerPermissions) -> bool {
+    let .Some(kind) = permission_kind(s.selected) else { return false }
+    s.open && s.selected == shown && (permission_device(kind) || reviewed == s.draft)
+}
+
+priv fn permission_paint(mut w: PermissionWindow, state: ProjectPicker) needs { OutputKit, StudioWords } {
+    let s = state.permissions
+    let lang = state.form.lang
+    permission_labels(mut w, lang)
+    let chosen = permission_kind(s.selected)
+    let device = chosen is .Some(kind) && permission_device(kind)
+    let blocked = !state.native_media && chosen is .Some(kind) && permission_native(kind)
+    let allowed = chosen is .Some(kind) && s.allowed.any({ a => a.kind == kind })
+    w.shown = s.selected
+    w.reviewed = s.draft.clone()
+    pick_value(w.kind, s.selected)
+    given_line(mut w.project, picker_project_text(state).0)
+    let purpose = if chosen is .Some(kind) { permission_purpose(kind).pick(lang) } else { "" }
+    tool_line(mut w.purpose, purpose)
+    let caption = if device { freemix.ui.guide_text("MIDI device name", "Nombre del dispositivo MIDI") }
+        else { freemix.ui.guide_text("Configuration file", "Archivo de configuración") }
+    put(mut w.caption, if chosen.is_some() { caption.pick(lang) } else { "" })
+    OutputKit.hide(w.device, !device)
+    OutputKit.enable(w.device, !blocked && device)
+    OutputKit.hide(w.file.view, device || chosen.is_none())
+    put_field(w.device, if device { s.draft.clone() } else { "" })
+    given_line(mut w.file, if !device { s.draft.clone() } else { "" })
+    let mode = if blocked { permission_needs_native() }
+        else if device { permission_invalid(true) }
+        else { freemix.ui.guide_text("Use a separate file outside your projects for each permission.",
+            "Usa un archivo distinto fuera de tus proyectos para cada permiso.") }
+    tool_line(mut w.mode, mode.pick(lang))
+    for i in 0..w.rows.len() {
+        let on = s.allowed.any({ a => a.kind == LAUNCH_PERMISSIONS[i] })
+        let label = if on { freemix.ui.guide_text("Allowed", "Permitido") } else { freemix.ui.guide_text("Off", "Desactivado") }
+        put(mut w.rows[i], label.pick(lang))
+    }
+    for (press, button) in w.buttons {
+        let enabled = picker_refusal(state, press).is_none()
+        if press == .Permissions(.Allow) {
+            enabled = enabled && !s.draft.is_empty()
+            let title = if allowed { freemix.ui.guide_text("Replace permission", "Reemplazar permiso") } else { permission_words(.Allow).0 }
+            OutputKit.title(button, words(title.pick(lang)))
+            OutputKit.speak(button, words(title.pick(lang)))
+        }
+        if press == .Permissions(.Clear) { enabled = enabled && !s.allowed.is_empty() }
+        OutputKit.enable(button, enabled)
+    }
+    tool_line(mut w.message, picker_notice_text(state).pick(lang))
+}

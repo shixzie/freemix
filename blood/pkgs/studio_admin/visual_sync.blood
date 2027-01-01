@@ -1,0 +1,110 @@
+namespace freemix.studio_admin
+
+// The helper may reload without advancing the show's revision. Poll only
+// while the relevant inspector is open and expire an unanswered inventory.
+priv const VISUAL_REFRESH_MS: u64 = 2_000
+priv const VISUAL_EXPIRE_MS: u64 = 5_000
+
+@derive(Copy, Eq, Show)
+pub struct VisualWish {
+    pub scene: u64
+    pub layer: u32
+    pub input: u64
+}
+
+@derive(Eq)
+pub struct VisualSnapshot {
+    pub version: u64
+    pub wish: Option<VisualWish>
+    pub inventory: Option<freemix.protocol.VisualInventory>
+}
+
+priv struct VisualSync {
+    wish: Option<VisualWish> = .None
+    flight: Option<DsFlight> = .None
+    inventory: Option<freemix.protocol.VisualInventory> = .None
+    version: u64 = 0
+    poll: u64 = 0
+    expires: u64 = 0
+}
+
+priv fn visual_clear(mut v: VisualSync) {
+    if v.inventory.is_some() { v.version += 1 }
+    v.inventory = .None
+    v.expires = 0
+}
+
+priv fn visual_reset(mut v: VisualSync, wish: Option<VisualWish> = .None) {
+    visual_clear(mut v)
+    v.wish = wish
+    v.flight = .None
+    v.poll = 0
+}
+
+priv fn ds_watch_visual(mut s: DesignerSync, wish: Option<VisualWish>) {
+    let next = wish
+    if wish is .Some(w) && (!s.online || w.scene != s.scene || w.scene == 0 || w.layer == 0 || w.input == 0) { next = .None }
+    if s.visuals.wish != next { visual_reset(mut s.visuals, next) }
+}
+
+pub fn OutputSession.wish_visual(mut s: OutputSession, wish: Option<VisualWish>) {
+    let allowed = s.editors.scenes_shown && s.editor_refusal(.Scenes).is_none()
+    ds_watch_visual(mut s.editors.scenes, if allowed { wish } else { .None })
+}
+
+/// The main thread only copies the list when an answer changed the names.
+pub fn DesignerSync.visual_snapshot(s: DesignerSync, version: u64) -> Option<VisualSnapshot> {
+    let v = s.visuals
+    if v.version == version { return .None }
+    .Some(VisualSnapshot { version: v.version, wish: v.wish, inventory: v.inventory.clone() })
+}
+
+priv fn visual_expire(mut v: VisualSync, now: u64) {
+    if v.inventory.is_some() && now >= v.expires { visual_clear(mut v) }
+    if v.flight is .Some(f) && now.saturating_sub(f.at) >= DS_ANSWER_MS {
+        v.flight = .None
+        v.poll = now.saturating_add(DS_RETRY_MS)
+    }
+}
+
+// A slow helper lookup cannot hold up a scene list or layout request.
+priv fn ds_ask_visual(mut s: DesignerSync, now: u64) -> Option<freemix.protocol.SceneLayoutRequest> {
+    let w = s.visuals.wish?
+    if s.visuals.flight.is_some() || now < s.visuals.poll || s.due || w.scene != s.scene { return .None }
+    if !(s.view is .Some(view) && view.layout.is_some()) { return .None }
+    s.serial += 1
+    let id = "${s.nonce}-scene${s.serial}"
+    let scene = freemix.protocol.WireSceneId { value: w.scene }
+    let layer = freemix.protocol.WireSceneLayerId { value: w.layer }
+    let query = freemix.protocol.SceneQuery.Visual { scene, layer }
+    s.visuals.flight = .Some(DsFlight { id: id.clone(), query, at: now, base: s.revision })
+    s.visuals.poll = now.saturating_add(VISUAL_REFRESH_MS)
+    .Some(freemix.protocol.SceneLayoutRequest { request_id: id, query })
+}
+
+priv fn visual_refused(mut v: VisualSync, retryable: bool, now: u64) {
+    visual_clear(mut v)
+    v.flight = .None
+    v.poll = now.saturating_add(if retryable { VISUAL_REFRESH_MS } else { DS_REFUSED_MS })
+}
+
+priv fn ds_receive_visual(mut s: DesignerSync, message: freemix.protocol.SceneLayoutMessage, now: u64) -> DesignerReceipt {
+    if !s.online || s.server != .Some(message.server.clone()) { return .Ignored }
+    let .Some(f) = s.visuals.flight.take() else { return .Ignored }
+    let .Some(w) = s.visuals.wish else { return .Overtaken }
+    if message.revision < f.base || message.revision > s.revision || now.saturating_sub(f.at) >= DS_ANSWER_MS {
+        visual_clear(mut s.visuals)
+        return .Overtaken
+    }
+    if message.reply is .Visual { scene, layer, inventory } && scene.value == w.scene && layer.value == w.layer &&
+        (try message.validate()).is_ok() && !(inventory is .Some(v) && v.input.value != w.input) {
+        if inventory != s.visuals.inventory {
+            s.visuals.inventory = inventory.clone()
+            s.visuals.version += 1
+        }
+        s.visuals.expires = now.saturating_add(VISUAL_EXPIRE_MS)
+        return .Applied
+    }
+    visual_refused(mut s.visuals, true, now)
+    .Rejected
+}

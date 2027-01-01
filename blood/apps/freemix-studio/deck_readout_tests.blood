@@ -1,0 +1,49 @@
+namespace freemix_studio_main
+
+test "replay readout: catalog captions leave event, input, note, bin, tag and export names literal" {
+    let files = loaded_files([
+        ("Preview", "معاينة"), ("Program", "البرنامج"), ("ON PROGRAM", "على الهواء"),
+        ("RUNNING", "قيد التنفيذ"), ("Blue", "أزرق"), ("Tags", "الوسوم"), ("Storage unknown", "التخزين غير معروف"),
+    ])
+    let status = check_status(td_server())
+    status.events[1].name = "Preview / Program"
+    status.events[1].tags = ["Preview", "Program"]
+    status.events[1].colour = .Some(.Blue)
+    status.events[1].bins = [7]
+    status.events[1].angle_texts = [freemix.protocol.ReplayAngleText { angle: deck_wire(2), text: "Program" }]
+    status.bins = [freemix.protocol.ReplayBin { id: 7, name: "Program / Preview" }]
+    let view = DeckView {
+        online: true, program: 5, status: .Some(status.clone()),
+        inputs: [freemix.studio_admin.OutputChoice { id: 2, name: "Preview / Program" }],
+    }
+    let job = freemix.protocol.ReelExportStatus {
+        job: 1, reel: 3, destination: "Preview / Program.mp4", state: .Running, completed_frames: 5, total_frames: .Some(10), bytes: .None, failure: .None,
+    }
+    provide { StudioWords.Loaded(studio_speech(files)) } {
+        assert deck_native_input(view, 2) == "2: Preview / Program"
+        let player = deck_native_player(view, status.players[0])
+        assert player.starts_with("على الهواء") && player.contains("3 Preview / Program")
+        let event = deck_native_event(view, status, status.events[1])
+        assert event.contains("الوسوم: Preview / Program") && event.contains("أزرق")
+        assert event.contains("Program / Preview") && event.ends_with("2 Program")
+        let text = deck_native_export(job)
+        assert text.contains("قيد التنفيذ 50%") && text.ends_with("Preview / Program.mp4")
+        assert deck_native_storage(status).ends_with("التخزين غير معروف")
+    }
+}
+
+test "replay readout: the playlist monitor follows the cursor and handles a stale index" {
+    let status = check_status(td_server())
+    let player = status.players[0].clone()
+    for i in 1..=20 { player.playlist.push(freemix.protocol.ReplayPlaylistEntry { event: i.to_u32(), angle: .Some(deck_wire(2)), speed: .Half }) }
+    player.playlist_index = .Some(17)
+    provide { StudioWords.BuiltIn } {
+        assert deck_native_playlist(player) == "Playlist 18/20 … 17:2@50 >18:2@50 19:2@50 …"
+        assert deck_playlist_text(player).ends_with(">18:2@50 19:2@50 20:2@50")
+        player.playlist_index = .Some(20)
+        assert deck_native_playlist(player) == "Playlist 1:2@50 2:2@50 3:2@50 …"
+        player.playlist = []
+        player.playlist_bin = .Some(9)
+        assert deck_native_playlist(player) == "Bin 9 · Empty"
+    }
+}

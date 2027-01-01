@@ -6,13 +6,13 @@ namespace freemix_studio_main
 
 @derive(Copy, Eq, Show)
 priv enum CaKind {
-    Take, Cut, Fade, TitleOn, TitleOff, TitleText, TitleSet, TitleAdd, Media, Stream, Overlay, Mute, Gain, Visual, Wait, Delay, Cue, Preview, OverlayOff, ToBlack, FromBlack
-    /// A script or page step from the project. It stays as it is.
+    Take, Cut, Fade, TitleOn, TitleOff, TitleText, TitleSet, TitleAdd, Media, Page, Stream, Overlay, Mute, Gain, Visual, Wait, Delay, Cue, Preview, OverlayOff, ToBlack, FromBlack
+    /// A script or an out-of-range page from the project. Keep it intact.
     Kept
 }
 
 /// The kinds that can be added, in menu order.
-priv const CA_KINDS: [CaKind; 21] = [.Take, .Cut, .Fade, .Preview, .Overlay, .OverlayOff, .ToBlack, .FromBlack, .Media, .Wait, .Delay, .TitleOn, .TitleOff, .TitleText, .TitleSet, .TitleAdd, .Mute, .Gain, .Visual, .Stream, .Cue]
+priv const CA_KINDS: [CaKind; 22] = [.Take, .Cut, .Fade, .Preview, .Overlay, .OverlayOff, .ToBlack, .FromBlack, .Media, .Page, .Wait, .Delay, .TitleOn, .TitleOff, .TitleText, .TitleSet, .TitleAdd, .Mute, .Gain, .Visual, .Stream, .Cue]
 
 @derive(Copy, Eq, Show)
 priv enum CaPlay { Play, Pause, Stop, Restart, Next, Previous, Seek }
@@ -76,7 +76,7 @@ priv fn ca_targeted(kind: CaKind) -> bool { !(kind is .Cut | .Stream | .Wait | .
 priv fn ca_firsted(step: CaStep) -> bool {
     match step.kind {
         .Fade | .TitleText | .TitleSet | .TitleAdd | .Stream | .Overlay | .Gain | .Visual | .Wait | .Delay | .Cue
-            | .OverlayOff | .ToBlack | .FromBlack => true,
+            | .OverlayOff | .ToBlack | .FromBlack | .Page => true,
         .Media => step.play == .Seek,
         _ => false,
     }
@@ -95,7 +95,7 @@ priv fn ca_turned(step: CaStep, kind: CaKind) -> CaStep {
     let next = CaStep { kind, target: step.target }
     match kind {
         .Fade | .Wait | .ToBlack | .FromBlack => next.first = "30",
-        .Delay => next.first = "1",
+        .Delay | .Page => next.first = "1",
         .Overlay | .OverlayOff => next.first = "1",
         // Preview is there already.
         .Preview => if next.target == .Preview { next.target = .Program },
@@ -199,6 +199,10 @@ priv fn ca_step_form(step: freemix.protocol.CueEditStep) -> CaStep {
             out.kind = if active { .ToBlack } else { .FromBlack }
             out.first = "${duration_frames}"
         }
+        .Page { page, .. } if page < freemix.protocol.MAX_PAGED_PAGES => {
+            out.kind = .Page
+            out.first = "${page + 1}"
+        }
         .Script { .. } | .Page { .. } => {
             out.kind = .Kept
             out.kept = .Some(step.clone())
@@ -247,20 +251,40 @@ priv fn ca_overlay_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, fr
     .Ok(.OverlayOff { channel, cut: !step.on })
 }
 
-priv fn ca_visual_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
-    let parts = step.first.trim().split("/")
+priv fn ca_page_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
+    let .Some(page) = freemix.automation.page_number_index(step.first) else {
+        return ca_need("Enter a slideshow page from 1 to 16384.", "Escribe una página de la presentación entre 1 y 16384.")
+    }
+    .Ok(.Page { input: step.target, page })
+}
+
+priv fn ca_fade_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
+    let frames = ca_count(step.first) ?? 0
+    if frames < 1 || frames > 3_600 { return ca_need("A fade takes 1 to 3600 frames.", "Un fundido dura de 1 a 3600 fotogramas.") }
+    if step.kind == .Fade { return .Ok(.Fade { input: step.target, duration_frames: frames.to_u32() }) }
+    .Ok(.FadeToBlack { active: step.kind == .ToBlack, duration_frames: frames.to_u32() })
+}
+
+// Both the Cue Editor and Show Shortcuts use this address and decimal value.
+// Reject a truncated field before trimming any of its parts.
+priv fn visual_step_value(address: str, value: str) -> Result<freemix.types.VisualParameter, freemix.ui.GuideText> {
+    if address.len() > 96 || value.len() > 64 || !freemix.protocol.no_control_bytes(address) || !freemix.protocol.no_control_bytes(value) {
+        return .Err(freemix.ui.guide_text("Check scene/layer/key/index and enter 0 to 1 with up to six decimals.",
+            "Revisa escena/capa/clave/índice e introduce de 0 a 1 con hasta seis decimales."))
+    }
+    let parts = address.trim().split("/")
     if parts.len() != 4 {
-        return ca_need("Use scene/layer/key/index, for example 1/3/tint/0.", "Usa escena/capa/clave/índice, por ejemplo 1/3/tint/0.")
+        return .Err(freemix.ui.guide_text("Use scene/layer/key/index, for example 1/3/tint/0.", "Usa escena/capa/clave/índice, por ejemplo 1/3/tint/0."))
     }
     let control = freemix.types.VisualParameter {
         scene: ca_count(parts[0]) ?? 0, layer: ca_count(parts[1]) ?? 0, key: parts[2].clone(),
-        index: ca_count(parts[3]) ?? freemix.types.MAX_VISUAL_VALUES, millionths: designer_parse(step.second, 6) ?? -1,
+        index: ca_count(parts[3]) ?? freemix.types.MAX_VISUAL_VALUES, millionths: designer_parse(value, 6) ?? -1,
     }
     if !control.is_valid() {
-        return ca_need("Check scene/layer/key/index and enter 0 to 1 with up to six decimals.",
-            "Revisa escena/capa/clave/índice e introduce de 0 a 1 con hasta seis decimales.")
+        return .Err(freemix.ui.guide_text("Check scene/layer/key/index and enter 0 to 1 with up to six decimals.",
+            "Revisa escena/capa/clave/índice e introduce de 0 a 1 con hasta seis decimales."))
     }
-    .Ok(.Visual { control })
+    .Ok(control)
 }
 
 priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
@@ -275,17 +299,9 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
             let .Some(kept) = step.kept else { return ca_need("Choose what the step does.", "Elige qué hace el paso.") }
             kept.clone()
         }
-        .Fade => {
-            let frames = ca_count(step.first) ?? 0
-            if frames < 1 || frames > 3_600 { return ca_need("A fade takes 1 to 3600 frames.", "Un fundido dura de 1 a 3600 fotogramas.") }
-            .Fade { input, duration_frames: frames.to_u32() }
-        }
+        .Fade | .ToBlack | .FromBlack => ca_fade_read(step)?,
         .Preview => .Preview { input },
-        .ToBlack | .FromBlack => {
-            let frames = ca_count(step.first) ?? 0
-            if frames < 1 || frames > 3_600 { return ca_need("A fade takes 1 to 3600 frames.", "Un fundido dura de 1 a 3600 fotogramas.") }
-            .FadeToBlack { active: step.kind == .ToBlack, duration_frames: frames.to_u32() }
-        }
+        .Page => ca_page_read(step)?,
         .TitleText | .TitleSet | .TitleAdd => ca_title_read(step)?,
         .Media => ca_media_read(step)?,
         .Stream => {
@@ -299,7 +315,7 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
             if gain_millidb < -96_000 || gain_millidb > 12_000 { return ca_need("The gain is -96 to 12 dB.", "La ganancia es de -96 a 12 dB.") }
             .AudioGain { input, gain_millidb }
         }
-        .Visual => ca_visual_read(step)?,
+        .Visual => .Visual { control: visual_step_value(step.first, step.second)? },
         .Wait => {
             let frames = ca_count(step.first) ?? 0
             if frames < 1 || frames > freemix.protocol.MAX_CUE_WAIT_FRAMES.to_u64() { return ca_need("A wait is 1 to 216000 frames.", "Una espera es de 1 a 216000 fotogramas.") }

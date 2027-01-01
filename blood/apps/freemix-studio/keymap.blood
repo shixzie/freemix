@@ -154,9 +154,9 @@ priv fn key_text(key: freemix.protocol.WireShortcutKey) -> str {
 
 /// Reads `Cmd+Shift+Option+K`. Empty text is no key.
 priv fn read_key(text: str) -> Result<Option<freemix.protocol.WireShortcutKey>, str> {
-    if text.trim().is_empty() { return .Ok(.None) }
     let help = "Write the key as Cmd+Shift+Option+K, with only the parts you need, or press Record Key."
-    if text.len() > 64 { return .Err(help) }
+    if text.len() > 64 || !freemix.protocol.no_control_bytes(text) { return .Err(help) }
+    if text.trim().is_empty() { return .Ok(.None) }
     let parts = text.split("+")
     let key = freemix.protocol.WireShortcutKey { key: key_spelling(parts[parts.len() - 1].trim()), command: false, shift: false, alt: false, scope: .None }
     for i in 0..parts.len() - 1 {
@@ -237,25 +237,26 @@ priv fn focus_key(key: freemix.protocol.WireShortcutKey) -> bool {
     }
 }
 
-/// The panel a page stands for in a shortcut's scope.
-priv fn keymap_scope(page: OutputPage) -> Option<str> {
-    if page == .Mixes { return .Some("transitions") }
-    if page == .Stingers { return .Some("stingers") }
-    if page == .Playlist { return .Some("playlist") }
-    if page == .Inputs { return .Some("inputs") }
-    if page == .Controls || page == .Routing { return .Some("outputs") }
-    .None
+priv fn keymap_scope(page: OutputPage) -> Option<str> { native_scope(window_page(page)) }
+
+/// Only offer the panels where this window receives a key. A shortcut
+/// saved for another window still keeps its key on an unrelated edit.
+priv fn show_scope_rows(saved: str, lang: freemix.ui.GuideLanguage) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = [("", freemix.ui.guide_text("Everywhere", "En todas las páginas").pick(lang))]
+    for page in WINDOW_PAGES {
+        let .Some(scope) = native_scope(page) else { continue }
+        if rows.any({ row => row.0 == scope }) { continue }
+        let title = if scope == "outputs" { keys_scope_word(scope) } else { guide_page_name(page) }
+        rows.push((scope.clone(), title.pick(lang)))
+    }
+    if !(rows.any { row => row.0 == saved }) {
+        rows.push((saved.clone(), freemix.ui.guide_text("Saved scope (inactive here)", "Ámbito guardado (inactivo aquí)").pick(lang)))
+    }
+    rows
 }
 
-priv fn scope_title(scope: str) -> str {
-    match scope {
-        "" => "Everywhere", "transitions" => "Transitions (Mixes page)", "outputs" => "Outputs and Routing pages",
-        "inputs" => "Inputs page", "stingers" => "Stingers page", "playlist" => "Playlist page",
-        "preview" => "Preview panel", "program" => "Program panel", "mixer" => "Audio mixer panel", "overlays" => "Overlays panel",
-        "titles" => "Titles panel", "media" => "Media panel", "cues" => "Cues panel", "replay" => "Replay panel",
-        "color" => "Color panel", "animation" => "Animation panel", "designer" => "Designer panel", "scopes" => "Scopes panel",
-        _ => "Saved panel: ${scope}",
-    }
+priv fn show_scope_active(scope: str) -> bool {
+    WINDOW_PAGES.any { page => native_scope(page) is .Some(name) && name == scope }
 }
 
 /// The snapshot leaves the rows out when they do not fit. Then nothing can be
@@ -302,7 +303,9 @@ priv fn resolve_key(s: KeymapSource, press: KeyPress, scope: Option<str>, menus:
         let .Some(saved) = row.key else { continue }
         if !row.enabled || !freemix.protocol.WireShortcutKey.same_stroke(spelled(saved), key) { continue }
         if saved.scope is .Some(panel) {
-            if scope is .Some(now) && freemix.protocol.shortcut_scopes_overlap(.Some(panel.clone()), .Some(now.clone())) { here.push(row.id) }
+            // Overlapping keys conflict at edit time. A window-specific
+            // binding still requires that exact window when dispatching.
+            if scope is .Some(now) && panel == now { here.push(row.id) }
         } else { general.push(row.id) }
     }
     let found = if here.is_empty() { move general } else { move here }

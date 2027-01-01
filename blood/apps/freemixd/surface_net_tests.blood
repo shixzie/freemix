@@ -47,7 +47,7 @@ test "net tally: real datagrams carry both protocols and OSC over loopback" {
         let text = "{\"version\":1,\"devices\":[{\"id\":\"wall\",\"send_to\":[\"127.0.0.1:${sn_port(osc)?}\"]}],\"lamps\":[{\"device\":\"wall\",\"output\":\"/program/2\",\"shows\":\"program.2\"}],\"tally\":[{\"protocol\":\"tsl-3.1\",\"send_to\":[\"127.0.0.1:${sn_port(old)?}\"],\"displays\":[{\"address\":7,\"input\":1,\"label\":\"ONE\"},{\"address\":8,\"input\":2,\"label\":\"TWO\"}]},{\"protocol\":\"tsl-5.0\",\"send_to\":[\"127.0.0.1:${sn_port(new)?}\"],\"ascii\":true,\"displays\":[{\"address\":9,\"input\":2,\"label\":\"TWO\"}]}]}"
         let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(text)?), run: 9 }
         provide { SuAuthority(core) } {
-            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, SurfaceClock.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 1
                 su_turn(1)
                 let first = SuStage.view()
@@ -81,7 +81,7 @@ test "net tally: each address leaves through its own kind of socket, and names f
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuPostBox, SuAuthority(core) } { provide { SuNet } {
-            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, SurfaceClock.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 0
                 su_turn(1)
                 let sent = SuPost.take()
@@ -128,7 +128,7 @@ test "net tally: a group is reached through the interface that the file names" {
         let text = "{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"group\":true,\"from\":\"127.0.0.1\",\"send_to\":[\"239.77.88.99:${sn_port(member)?}\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"
         let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(text)?), run: 9 }
         provide { SuAuthority(core) } {
-            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, SurfaceClock.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 0
                 su_turn(1)
                 assert sn_read(member) == [b"\x81\x31Camera 1        ".to_vec()].to_vec()
@@ -273,7 +273,7 @@ test "net tally: the system's own word for a missing address is understood" {
         // 192.0.2.0/24 is for documents, so no computer has it.
         let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(std.text.replace(SN_AWAY, "10.0.0.9", "127.0.0.1"))?), run: 9 }
         provide { SuAuthority(core) } {
-            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, SurfaceClock.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 1
                 assert ControlSurface.news().len() == 1
                 ControlSurface.close()

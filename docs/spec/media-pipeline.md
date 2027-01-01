@@ -266,8 +266,10 @@ deletes media still referenced by an event without a confirmed policy.
 
 Each destination owns reconnection state and statistics. Encoded renditions are
 shared only when codec settings, resolution, frame rate, color, GOP, audio map,
-and timing match exactly. Stream keys and passphrases are secret references, not
-project fields.
+and timing match exactly. New SRT outputs in Studio save a credential policy.
+The operator enters the stream ID and passphrase for each launch.
+[Credential handling](security-reliability.md#2-secure-defaults) describes the
+remaining exposure for projects that already contain credentials.
 
 Congestion must not block the compositor. The sink reports send queue,
 round-trip time, loss/retransmission, bitrate, encoder latency, and last
@@ -293,7 +295,7 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
 | Part | How it is done | Limits |
 |---|---|---|
 | Files, most streams, encoding | FFmpeg child processes (`freemix.live_source`, `freemix.live_sink`) | The children have no sandbox of their own |
-| SRT | FFmpeg | Rendezvous mode is refused. FFmpeg gives no round-trip time |
+| SRT | FFmpeg with libsrt | Rendezvous needs a qualified FFmpeg build. FFmpeg supplies no round-trip time or packet loss counters |
 | RTMP ingest | Written in Blood | No RTMPS. Tried with FFmpeg as the publisher, not with hardware encoders |
 | OMT with VMX | Written in Blood | Tried on one machine only |
 | Guests (WebRTC) | Written in Blood, with FFmpeg for the codecs | No simulcast. Safari untested. The cryptography was not audited |
@@ -304,6 +306,67 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
 | Windows capture | Missing | |
 | Hardware codecs and zero-copy paths | No evidence | Pictures go through main memory |
 
+- **Set up an SRT output in Studio.** In `freemix-studio --projects`, open
+  or create a show. Select **Allow native media**, **SRT settings…**, then
+  **New target…**. Choose the video output, enter the numeric IP and port
+  twice (for example `192.0.2.5:9001` or `[2001:db8::5]:9001`), and set
+  latency and video bitrate. The ranges are 20–60000 ms and 1000–100000 kbps.
+  Encryption is on by default. **Save target** leaves the stream stopped
+  and clears all SRT permissions. Five stream destinations fit in a project.
+- **Replace an SRT destination.** Select one stopped output without a
+  backup and choose **Edit target…**. Confirm the address and replacement.
+  If this target has stored credentials, separately confirm removing them.
+  Older copies and the journal can still contain those values. The project
+  must be unlocked, offline and private. A different bundle, a changed
+  revision or changed destination settings invalidate the edit.
+- **Allow a route for this launch.** Return to **SRT settings…** and
+  select a saved route. An input keeps its project mode. For an output,
+  choose a connection mode, video codec and any extra audio tracks.
+  Apply each track before approving the route. Repeat the displayed address
+  exactly. For a new or converted output, enter the stream ID for caller mode
+  (1–512 printable ASCII characters) and a passphrase if encrypted (10–79
+  visible ASCII characters without spaces). Select **Allow route**, then
+  **Back to project** and **Start Project**. Start the stopped stream on
+  the Outputs page. **Revoke route** removes its approval and credentials.
+  Rejoining a running daemon cannot give it new credentials or permissions.
+- **SRT launch permissions on the command line.** Use `freemixd serve` with `--native-media` or
+  `freemix-studio --project` with the same SRT options. Studio selects native media
+  for these grants. A dedicated input uses `--srt-input ID=MODE:IP:PORT`, matching
+  its project mode and numeric address. Leave that ID out of `--allow-network-input`.
+  Choose `--srt-input-media ID=av|video|audio` and `--srt-input-channels ID=N`
+  for one to eight channels on the first audio track. The defaults are both media
+  and two channels. Select `--srt-input-pairs ID=N` for one to four separate stereo
+  tracks instead. This requires audio and cannot be combined with
+  `--srt-input-channels` on the same input. In Studio, use **Input channels** and
+  select a number for a single track or **N × 2** for separate stereo tracks.
+  An output uses `--allow-stream ID` and `--srt-output ID=MODE:IP:PORT`. This
+  permission covers one matching SRT endpoint and excludes a backup. The mode is
+  `caller` or `listener`. Use `rendezvous` only with `--srt-rendezvous-ffmpeg`
+  on a build verified to bind a local address. A listener outside loopback requires a
+  passphrase. Keep passphrases and stream IDs out of arguments.
+  `--srt-input-key ID=BITS` and `--srt-output-key ID=BITS` select 128, 192 or 256
+  bits, with 256 as the default. Selecting a key length requires a passphrase.
+  For outputs using per-launch credentials, route flags alone cannot start
+  a stream. Studio supplies the private input separately.
+- **SRT video and latency.** `--srt-output-codec ID=h264|hevc` selects video per
+  approved destination. The default is H.264. If an encoder is missing the destination
+  fails and the other outputs continue. The SRT status shows the requested codec
+  even when that destination cannot start. `--srt-output-latency ID=MS` sets 20 to
+  60000 ms for one launch, overriding the project's `srt_latency_ms` (default 200).
+  Set it at least as high as the receiver requests so the sender reserves enough
+  buffer for that delay. The status shows the local value. Each peer uses the larger
+  of the two values. `--stream-depth 10` needs `--linear-video` and encoders that
+  support the requested depth for all affected streams.
+- **Split audio.** The MPEG-TS stream carries the main stereo mix in AAC-LC first.
+  Add `--stream-track 5:English=aux:A --stream-track 5:Spanish=aux:B --stream-track 5:French=aux:C`
+  to send eight channels as four stereo pairs on stream 5. The labels identify
+  tracks in the show. Receivers get the tracks in that order without the labels.
+  `--stream-track-codec 5=aac` is the default. `ac3` selects AC-3 for the extra
+  tracks only, up to six channels each. Only buses can supply these tracks.
+  To receive that example on input 3, select `--srt-input-pairs 3=4`. The first two
+  channels of each track become channels 1–2, 3–4, 5–6 and 7–8 in the mixer.
+  Each track follows its own timestamps from the same origin. A missing track
+  causes the connection to fail. It cannot silently retry with video alone.
 - **SRT and RTMP inputs whose sound comes before its pictures.** The sound waits for its
   own picture, up to about five seconds. Meanwhile the input is silent and keeps its last
   picture, or shows nothing if it has had none, and its status is `buffering`. After that
@@ -334,13 +397,12 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   less often than every five seconds loses sound each time. An SRT sender may be heard only
   after about eight seconds if the daemon joins long before its next key frame, because
   FFmpeg looks at the stream first (8.0 s in one measurement). An SRT caller input that has
-  given nothing for `timeout_ms` (0 is ten seconds) is connected anew. Until its first media
-  it gets three seconds more in every attempt, the longest that it may be calling, because
-  FFmpeg does not say when it reached the sender; the daemon does not count from the
-  connection itself. A rendezvous gets the same three seconds, though it may call for up to
-  thirty: if the other side comes late, its attempt is still dropped and made again. So
-  for a sender with key frames more than five seconds apart leave it at 0 or set 10,000 or
-  more.
+  given nothing for `timeout_ms` (0 is ten seconds) is connected anew. Until the first
+  media on each attempt, a caller gets three more seconds and a qualified rendezvous
+  gets thirty. FFmpeg does not report when the sender accepted the connection.
+  A rendezvous output gets the same thirty seconds until FFmpeg first reports progress.
+  The ordinary stall limit applies after that. For a sender with key frames more than
+  five seconds apart, leave `timeout_ms` at 0 or set it to at least 10000.
 - **How long a network input may give nothing.** After `timeout_ms` without media it is connected
   anew, or fails if it has no attempts left. 0 is ten seconds, and 600,000 is the most. An input that
   FFmpeg reads, and a recording by `--record-direct`, count 1 to 99 as 100; an SRT input
@@ -378,6 +440,11 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   for good on a stream with losses if it is the first (seen on 9.1). Older releases, and one
   that does not tell its version, keep it first: they would end the input's sound on
   pictures without an early key frame, and 7.1.5 was not seen to stop.
+  For audio-only reception of two or more separate stereo tracks, the decoder
+  joins tracks through a complex filter. FFmpeg connects that filter after all
+  counting copies, so the receiver skips the copy to prevent a stall. In that
+  mode `media_bytes` and `bitrate_kbps` stay zero. Sample counts, packet damage
+  warnings and connection health remain available.
 - **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
   path. Both run on the CPU ([gpu-and-rendering.md](gpu-and-rendering.md) section 5).
 - **Replay** stores uncompressed RGBA8 and stereo sound, in one folder for all

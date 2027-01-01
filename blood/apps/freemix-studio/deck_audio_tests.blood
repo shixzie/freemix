@@ -1,0 +1,98 @@
+namespace freemix_studio_main
+
+// The music directory is a grant on the daemon. These tests exercise
+// only the text in the editor, status records and the memory transport.
+
+priv fn da_view(spec: freemix.protocol.ReelSpec) -> DeckView {
+    let report = dr_recent()
+    report.reels = [hbt_row(spec)]
+    DeckView { online: true, status: .Some(check_status(td_server())), reels: .Some(report) }
+}
+
+test "replay audio: native music fields cover level, ducking, trims, fades and repeat without exposing the file" {
+    let form = DeckMusicText {
+        file: "themes/Break time.wav", level: "72", duck: "35", start: "125", end: "9000",
+        fade_in: "350", fade_out: "0", repeat: true
+    }
+    let .Ok(cue) = deck_music_cue(.None, form) else { assert false; return }
+    assert cue == freemix.protocol.ReelMusic {
+        path: "/music/themes/Break time.wav", level_percent: 72, duck_percent: 35, in_ms: .Some(125), out_ms: .Some(9000),
+        fade_in_ms: .Some(350), fade_out_ms: .Some(0), repeat: .Some(true)
+    }
+    let stored = freemix.protocol.ReelMusic { id: .Some(43), ..cue.clone() }
+    let loaded = deck_music_text(.Some(stored.clone()))
+    assert loaded.file.is_empty() && loaded.fade_out == "0" && loaded.repeat && loaded.level == "72" && loaded.duck == "35"
+    assert deck_music_cue(.Some(stored.clone()), loaded) == .Ok(cue.clone())
+    loaded.level = "41"
+    let .Ok(edited) = deck_music_cue(.Some(stored), loaded) else { assert false; return }
+    assert edited.path == cue.path && edited.id.is_none() && edited.level_percent == 41 && edited.in_ms == .Some(125)
+}
+
+test "replay audio: invalid cue fields and paths outside the grant send nothing and never appear in a message" {
+    for path in ["", "/private/bed.wav", "../bed.wav", "/music/../bed.wav", "tunes//bed.wav", ".hidden/file.wav",
+        "/music/.private", "C:/private/file.wav", "music\\bed.wav", "\n", "a\nb.wav", "https://example.test/file"] {
+        let .Err(why) = deck_music_cue(.None, DeckMusicText { file: path.clone() }) else { assert false; return }
+        assert !why.contains("private") && !why.contains("bed.wav") && !why.contains("example.test")
+    }
+    let old = hbt_scored()
+    let form = deck_music_text(old.music)
+    assert form.file.is_empty() && deck_music_cue(old.music, form) is .Err(_)
+    for bad in [DeckMusicText { level: "101" }, DeckMusicText { duck: "-1" }, DeckMusicText { start: "4", end: "4" },
+        DeckMusicText { start: "1.5" }, DeckMusicText { fade_in: "100000000" }, DeckMusicText { fade_out: "none" }] {
+        assert deck_music_cue(.None, DeckMusicText { file: "bed.wav", ..bad.clone() }) is .Err(_)
+    }
+}
+
+test "replay audio: music edits on another page name that reel and are never sent twice" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Graphics)?
+        dr_first(mut s)?
+        let .Ok(draft) = deck_audio_open(s.view, 17, .Music) else { assert false; return }
+        let .Ok(cue) = deck_music_cue(.None, DeckMusicText { file: "theme.wav", fade_out: "1000", fade_in: "0" }) else { assert false; return }
+        let .Act(action) = deck_audio_apply(mut draft, s.view, .Music(.Some(cue.clone())), 100) else { assert false; return }
+        assert deck_audio_state(draft, s.view) == .Sending
+        assert deck_audio_apply(mut draft, s.view, .Music(.Some(cue.clone())), 101) is .Not(_)
+        assert s.act(action, 7)
+        let command = td_command()?
+        assert command.payload == .Reel { operation: .Music { edit: freemix.protocol.ReelMusicEdit {
+            reel: 17, fingerprint: hbt_spec(17).fingerprint(), music: .Some(cue.clone()) } } }
+        let .Some(page) = s.view.reel_page.take() else { assert false; return }
+        page.rows[1].spec.music = .Some(freemix.protocol.ReelMusic { id: .Some(63), fade_in_ms: .None, fade_out_ms: .None, ..cue.clone() })
+        s.view.reel_page = .Some(page)
+        assert deck_audio_state(draft, s.view) == .Applied && td_sent()?.is_empty()
+    }
+}
+
+test "replay audio: removing music and selecting one commentary input preserve clips and do not send the old path" {
+    let old = hbt_scored()
+    let view = da_view(old)
+    let .Ok(music) = deck_audio_open(view, old.id, .Music) else { assert false; return }
+    let .Act(remove) = deck_audio_apply(mut music, view, .Music(.None), 1) else { assert false; return }
+    assert remove == .Reel(.Music { edit: freemix.protocol.ReelMusicEdit { reel: old.id, fingerprint: old.fingerprint(), music: .None } })
+    assert deck_audio_state(music, da_view(hbt_spec())) == .Applied
+    for source in [freemix.protocol.ReelSound.Input { input: deck_wire(2) }, .Off] {
+        let .Ok(sound) = deck_audio_open(view, old.id, .Sound) else { assert false; return }
+        assert sound.sources.contains(.Angle) && sound.sources.contains(source)
+        let .Act(change) = deck_audio_apply(mut sound, view, .Sound(source), 1) else { assert false; return }
+        assert change == .Reel(.Sound { edit: freemix.protocol.ReelSoundEdit { reel: old.id, fingerprint: old.fingerprint(), sound: source } })
+        let now = freemix.protocol.ReelSpec { sound: .Some(source), ..old.clone() }
+        assert deck_audio_state(sound, da_view(now)) == .Applied
+    }
+}
+
+test "replay audio: a changed reel, another show, a lost role or a stale menu choice cannot redirect an edit" {
+    let old = hbt_spec()
+    let view = da_view(old)
+    let .Ok(draft) = deck_audio_open(view, 3, .Sound) else { assert false; return }
+    assert deck_audio_apply(mut draft, view, .Sound(.Angle), 1) is .Not(_)
+    assert deck_audio_apply(mut draft, view, .Sound(.Input { input: deck_wire(999) }), 2) is .Armed
+    let changed = da_view(hbt_scored())
+    assert deck_audio_state(draft, changed) == .Changed && deck_audio_apply(mut draft, changed, .Sound(.Off), 3) is .Not(_)
+    let .Some(report) = view.reels.take() else { assert false; return }
+    report.server.state_epoch = 2
+    view.reels = .Some(report)
+    assert deck_audio_state(draft, view) == .Lost && deck_audio_apply(mut draft, view, .Sound(.Off), 4) is .Not(_)
+    view.edit_refusal = .Some("needs the graphics or admin role")
+    assert deck_audio_open(view, 3, .Music) is .Err(_) && deck_audio_open(view, 3, .Sound) is .Err(_)
+    assert draft.pending.is_none()
+}

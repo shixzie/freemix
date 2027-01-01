@@ -86,7 +86,13 @@ priv fn keys_studio_menus() -> Vec<MenuRow> {
 }
 
 /// The scope of a page for the keys of this console.
-priv fn keys_scope(page: WindowPage) -> Option<str> { if page == .Shortcuts || page == .ConsoleKeys { .Some("keymap") } else { native_scope(page) } }
+priv fn keys_scope(page: WindowPage) -> Option<str> {
+    match page {
+        .Shortcuts | .ConsoleKeys => .Some("keymap"),
+        .Clocks => .Some("clocks"),
+        _ => native_scope(page),
+    }
+}
 
 // ---------------------------------------------------------- system-wide keys
 
@@ -103,11 +109,13 @@ priv fn keys_code(key: str) -> Option<u32> {
 }
 
 /// The keys to ask the system for, each once.
-priv fn keys_system_wanted(map: freemix.automation.Keymap, on: freemix.automation.KeymapPlatform) -> Vec<KeysSystemKey> {
+priv fn keys_system_wanted(s: KeysPage) -> Vec<KeysSystemKey> {
     let out: Vec<KeysSystemKey> = []
-    for b in map.bindings {
+    for i in 0..s.map.bindings.len() {
+        let b = s.map.bindings[i]
         if !b.enabled || b.scope != .System || b.chord.strokes.len() != 1 { continue }
-        let stroke = freemix.automation.keymap_on(b.chord.strokes[0], on)
+        if keys_row_problem(s, i) is .Some(issue) && !issue.problem.warns_only() { continue }
+        let stroke = freemix.automation.keymap_on(b.chord.strokes[0], s.platform)
         let .Some(code) = keys_code(stroke.key) else { continue }
         let mods: u32 = 0
         if stroke.modifiers.has(freemix.automation.MOD_META) { mods |= 0x100 }

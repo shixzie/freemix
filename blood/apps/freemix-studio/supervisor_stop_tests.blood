@@ -26,6 +26,8 @@ priv struct SstScript {
     crash: freemix.process.ProcExit = .Code { code: 7 }
     /// The system runs no child at all, for this reason.
     refused: Option<i32> = .None
+    /// Reply to the supervisor's approval check. This script has no files.
+    approval: bool = false
     ready: bool = true
     /// The turn after which the window closes, a signal comes or the task is cancelled.
     close_at: u64 = 1_000_000
@@ -73,8 +75,8 @@ priv const SST_VIEWER: str = "viewer-credential-bbbbbbbbbbbbbb"
 priv fn sst_plan() -> LaunchPlan {
     let keys = freemix.studio.StudioDaemonKeys { operator: SST_OPERATOR, viewer: SST_VIEWER, admin: SST_ADMIN }
     LaunchPlan {
-        spec: freemix.process.ProcSpec { program: "freemixd", env: .Some(freemix.studio.studio_daemon_env([("HOME", "/home/ana"),
-            ("SOCIAL_SECRET", "social-value-1"), ("https_proxy", "http://ana:pw@proxy:1"), ("STREAM_KEY", "abc")].to_vec(), keys)) },
+        spec: .Some(freemix.process.ProcSpec { program: "freemixd", env: .Some(freemix.studio.studio_daemon_env([("HOME", "/home/ana"),
+            ("SOCIAL_SECRET", "social-value-1"), ("https_proxy", "http://ana:pw@proxy:1"), ("STREAM_KEY", "abc")].to_vec(), keys)) }),
         keys: move keys, http_port: 9, control_port: 9,
     }
 }
@@ -97,6 +99,7 @@ priv layer SstWorld(script: SstScript, door: std.sync.Channel<bool>): LaunchHost
     }
     fn interrupted() -> bool { world.with { w => w.turns >= script.signal_at } }
     fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec { spec.clone() }
+    fn approved_sibling(_program: str, _project: str, _directory: std.sys.FileId, _expected: Option<std.sys.Stat>) -> bool { script.approval }
     fn begin_probe() { world.with { mut w => { w.probes_open = true } } }
     fn probe(_now_ms: u64) -> Option<u64> { if script.ready { .Some(7) } else { .None } }
     fn end_probe() { world.with { mut w => { w.probes_open = false } } }
@@ -170,11 +173,18 @@ priv fn sst_tail(text: str, dropped: u64) -> freemix.process.StderrTail {
 
 priv struct SstRun { outcome: LaunchOutcome, seen: SstSeen, reports: Vec<LaunchReport> }
 
-priv fn sst_run(script: SstScript) -> SstRun {
+priv fn sst_run(script: SstScript, guard: Option<freemix.types.StudioProjectCheck> = .None) -> SstRun {
+    let plan = sst_plan()
+    if guard is .Some(check) && plan.spec.take() is .Some(spec) {
+        spec.args.push("--rejoin")
+        spec.args.push(check.option() ?? "")
+        plan.spec = .Some(move spec)
+        plan.studio_project = guard.clone()
+    }
     let stop = std.sync.Channel.new<bool>(1)
     let reports = std.sync.Channel.new<LaunchReport>(4)
     let (outcome, seen) = provide { SstWorld(script, stop) } {
-        let outcome = supervise_child(sst_plan(), stop, reports)
+        let outcome = supervise_child(plan, stop, reports)
         (outcome, SstLook.seen())
     }
     let got: Vec<LaunchReport> = []
@@ -316,8 +326,31 @@ test "supervisor stop: words lose every secret before they are cut" {
 
 test "supervisor stop: a longer secret is removed before one inside it" {
     let plan = LaunchPlan {
-        spec: freemix.process.ProcSpec { program: "freemixd", env: .Some(["API_TOKEN=${SST_ADMIN}-and-more", "BROKEN"].to_vec()) },
+        spec: .Some(freemix.process.ProcSpec { program: "freemixd", env: .Some(["API_TOKEN=${SST_ADMIN}-and-more", "BROKEN"].to_vec()) }),
         keys: freemix.studio.StudioDaemonKeys { operator: SST_OPERATOR, viewer: "", admin: SST_ADMIN }, http_port: 9, control_port: 9,
     }
     assert launch_redact(plan, "x ${SST_ADMIN}-and-more y ${SST_ADMIN}") == "x [key] y [key]"
+}
+
+test "Studio launch permissions: a permanent refusal stops after one attempt and publishes only fixed guidance" {
+    let check = freemix.types.StudioProjectCheck { project: 7, directory: std.sys.FileId { dev: 11, high: 0, low: 33 } }
+    for issue in [freemix.types.StudioStartIssue.Project, .Locked, .Files, .Srt, .Media, .Recovery] {
+        let exit = freemix.process.ProcExit.Code { code: issue.status() }
+        assert guarded_start_issue(sst_plan(), exit).is_none()
+        let r = sst_run(SstScript { approval: true, crashes: 1, crash: exit, ready: false, close_at: 80 }, .Some(check.clone()))
+        assert r.outcome == .GaveUp && r.seen.children.len() == 1 && r.seen.alive() == 0
+        assert r.reports == [LaunchReport.Failed(LaunchFailure { what: guarded_start_words(issue) })].to_vec()
+        assert sst_no_secret(r.seen) && !r.seen.probes_open
+    }
+}
+
+test "Studio launch permissions: first readiness must identify the approved project" {
+    let check = freemix.types.StudioProjectCheck { project: 8, directory: std.sys.FileId { dev: 11, high: 0, low: 33 } }
+    let script = SstScript { approval: true, close_at: 25 }
+    let refused = sst_run(script, .Some(check.clone()))
+    assert refused.outcome == .GaveUp && refused.seen.children.len() == 1 && refused.seen.alive() == 0
+    assert refused.reports == [LaunchReport.Failed(LaunchFailure { what: guarded_start_words(.Project) })].to_vec()
+    check.project = 7
+    let started = sst_run(script, .Some(check))
+    assert started.outcome == .Clean && started.reports == [LaunchReport.Ready].to_vec()
 }

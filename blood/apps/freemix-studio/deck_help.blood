@@ -1,0 +1,77 @@
+namespace freemix_studio_main
+
+// Only annotate the controls that benefit from more than their spoken
+// name. In particular, explain live changes before a button is pressed.
+priv fn deck_hint_detail(tag: i64) -> str {
+    if tag >= TAG_PLAYER && tag < TAG_PLAYER + 200 {
+        return match (tag - TAG_PLAYER) % 100 {
+            OP_CUE => "Choose an event and angle. Confirm again if this player or its linked partner is on air.",
+            OP_LIVE => "Switch this player between live video and replay. This can change the picture on air.",
+            OP_RETURN => "Return Program to the selected input. This needs an operator and the player on Program.",
+            OP_ADD => "Choose an event, angle and speed. The first entry goes directly to the player. Review further changes in Edit Playlist.",
+            OP_EDIT_LIST => "Edit the entry order, angle and speed or load a saved list on this player.",
+            OP_REEL => "Enter a name for the new reel. The complete playlist is included.",
+            _ => "",
+        }
+    }
+    match tag {
+        TAG_LINK => "Linking can replace the picture on Player 2. Press Link again if it is on air.",
+        DPL_LOAD => "Use the server's saved event list, including its marks. Saved lists stay unchanged.",
+        DPL_APPLY => "Replace this player's playlist with full events. Marks from saved lists are omitted.",
+        DPL_REPLACE | DPL_APPEND => "Choose an event above and set this player's angle and speed.",
+        TAG_DROP_EVENT | TAG_DROP_REEL => "Press twice to confirm deletion of the selected item.",
+        TAG_SETUP => "Choose recording sources and retention. Applying changes needs project editing access.",
+        TAG_RECORDED => "Use the session ID and timecodes from a server recording. No local file is opened.",
+        TAG_RECORDED_COPY => "Start with an empty form and select a recorded event to copy its session, times and angles.",
+        TAG_RECORDED_APPLY => "Create an event without changing either player. Out is the first frame after the event.",
+        TAG_EXPORT => "Choose a reel and enter a file name ending in .mp4 or .mkv.",
+        TAG_RENAME => "Choose an event and enter its new name in Name.",
+        TAG_DECK_MUSIC => "Use a track in the server's music folder. The current file stays private.",
+        TAG_DECK_SOUND => "Use each clip's angle, one input for all clips, or no clip audio.",
+        _ => "",
+    }
+}
+
+priv fn deck_hint(row: MenuRow) -> str needs { StudioWords } {
+    let key = guide_row_key(row)
+    let detail = deck_hint_detail(row.tag)
+    if key.is_empty() && detail.is_empty() { return "" }
+    let text = StudioWords.say(row.title)
+    if !detail.is_empty() { text.push("\n${StudioWords.say(detail)}") }
+    if !key.is_empty() { text.push("\n${StudioWords.say("Keyboard shortcut")}: ${key}") }
+    text
+}
+
+priv fn deck_bind_hints(b: DeckBoard) needs { OutputKit, StudioWords } {
+    let views: Vec<(i64, Ref)> = []
+    for view in deck_targets(b) {
+        let tag = OutputKit.tag(view)
+        if tag > 0 { views.push((tag, view)) }
+    }
+    for menu in ["Replay", "Events", "Player 1", "Player 2", "Playlist", "Reels"] {
+        for row in deck_menu_rows(menu) {
+            for (tag, view) in views {
+                if tag != row.tag { continue }
+                let text = deck_hint(row)
+                if !text.is_empty() { OutputKit.tip(view, given(text)) }
+                break
+            }
+        }
+    }
+}
+
+// The label of a changing action must track its visible title. Give each
+// player and export its own spoken identity, even when two buttons say the
+// same thing. Only redraw changed titles, never include a path in their help.
+priv struct DeckTitles { shown: std.Map<u64, (str, str)> = std.Map.new() }
+
+priv fn deck_title(mut cache: DeckTitles, view: Ref, title: str, context: str = "", update_tip: bool = false) needs { OutputKit, StudioWords } {
+    if cache.shown.get_view(view.raw) is .Some(was) && was.0 == title && was.1 == context { return }
+    let _ = cache.shown.insert(view.raw, (title.clone(), context.clone()))
+    let caption = StudioWords.say(title)
+    OutputKit.title(view, given(caption))
+    if !context.is_empty() { caption.push("  ·  ${StudioWords.say(context)}") }
+    let accessible = given(caption)
+    OutputKit.speak(view, accessible)
+    if update_tip { OutputKit.tip(view, accessible) }
+}

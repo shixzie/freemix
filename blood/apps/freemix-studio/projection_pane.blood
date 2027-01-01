@@ -1,0 +1,163 @@
+namespace freemix_studio_main
+
+// The Projection page shares the display inventory and guarded command
+// lane with Routing. It opens no file and never starts a presenter.
+priv struct WarpPane {
+    slot: Ref
+    canvas: Ref
+    fields: Vec<Ref>
+    turns: Ref
+    flip: Ref
+    grid: Ref
+    invert: Ref
+    labels: Vec<TextLine>
+    buttons: Vec<PluginDeskButton>
+    summary: TextLine
+    layer: TextLine
+    point: TextLine
+    note: TextLine
+    status: TextLine
+    lang: freemix.ui.GuideLanguage = .En
+    desk: Option<WarpDesk> = .None
+    // The last form written by this page, not text still under the caret.
+    shown: WarpForm = WarpForm {}
+    typing: bool = false
+    drag: Option<freemix.types.ProjectionPoint> = .None
+    moving: bool = false
+    redraw: bool = false
+    ready: bool = false
+    conflict: bool = false
+    problem: Option<WarpFault> = .None
+    armed: i64 = 0
+    revision: u64 = 0
+    until: u64 = 0
+    sent_at: u64 = 0
+    epoch: u64 = 0
+}
+
+priv fn build_warp_pane(root: Ref, picks: Ref) -> WarpPane needs { OutputKit, StudioWords } {
+    let buttons: Vec<PluginDeskButton> = []
+    let slot = pop_up(root, "Display slot", spot(16.0, 66.0, 130.0, 26.0))
+    plugin_desk_button(mut buttons, root, picks, WARP_RELOAD, 149.0, 65.0, 110.0)
+    plugin_desk_button(mut buttons, root, picks, WARP_UNDO, 260.0, 65.0, 111.0)
+    plugin_desk_button(mut buttons, root, picks, WARP_REDO, 372.0, 65.0, 111.0)
+    plugin_desk_button(mut buttons, root, picks, WARP_SAVE, 484.0, 65.0, 181.0)
+    let summary = text_line(root, 20.0, 99.0, 640.0, true)
+    let canvas = kf_picture_view(root, "Projection mesh", WARP_X, WARP_Y, WARP_W, WARP_H)
+    for i in 0..8 {
+        plugin_desk_button(mut buttons, root, picks, WARP_PREV + i.to_i64(), 376.0 + (i % 2).to_f64() * 145.0,
+            WARP_Y + (i / 2).to_f64() * 31.0, 144.0)
+    }
+    let layer = text_line(root, 380.0, 256.0, 282.0)
+    let point = text_line(root, 380.0, 278.0, 282.0)
+    let fields: Vec<Ref> = []
+    let labels: Vec<TextLine> = []
+    let names = ["Canvas W H", "Mesh columns rows", "Point X Y", "Source X Y W H", "Feather L T R B", "Curve gamma black", "Source polygon"]
+    let positions: [(f64, f64, f64); 7] = [(20.0, 341.0, 132.0), (380.0, 300.0, 135.0), (526.0, 300.0, 134.0),
+        (162.0, 341.0, 205.0), (20.0, 394.0, 204.0), (235.0, 394.0, 244.0), (20.0, 447.0, 459.0)]
+    for i in 0..positions.len() {
+        let (x, y, w) = positions[i]
+        if i != 1 && i != 2 { labels.push(text_line(root, x, y, w)) }
+        let top = if i == 1 || i == 2 { y + 4.0 } else { y + 20.0 }
+        fields.push(input_field(root, names[i], names[i], x, top, w))
+    }
+    let turns = pop_up(root, "Rotation", spot(376.0, 358.0, 118.0, 26.0))
+    let flip = pop_up(root, "Reflection", spot(496.0, 358.0, 168.0, 26.0))
+    let grid = pop_up(root, "Alignment grid", spot(487.0, 411.0, 177.0, 26.0))
+    let invert = pop_up(root, "Mask side", spot(487.0, 464.0, 177.0, 26.0))
+    plugin_desk_button(mut buttons, root, picks, WARP_UPDATE, 15.0, 499.0, 205.0)
+    plugin_desk_button(mut buttons, root, picks, WARP_RESET, 221.0, 499.0, 178.0)
+    let note = text_line(root, 20.0, 541.0, 640.0)
+    let status = text_line(root, 20.0, 575.0, 640.0, true)
+    let p = WarpPane { slot, canvas, fields, turns, flip, grid, invert, labels, buttons, summary, layer, point, note, status }
+    warp_language(mut p, .En)
+    move p
+}
+
+priv fn warp_list(view: Ref, values: [str]) needs { OutputKit, StudioWords } {
+    let old = OutputKit.chosen(view)
+    OutputKit.clear_choices(view)
+    for value in values { OutputKit.add_choice(view, words(value)) }
+    OutputKit.choose(view, if old < 0 { 0 } else { old })
+}
+
+priv fn warp_language(mut p: WarpPane, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    p.lang = lang
+    if lang == .Es {
+        warp_list(p.slot, ["Pantalla 1", "Pantalla 2"])
+        warp_list(p.flip, ["Sin reflejo", "Reflejo X", "Reflejo Y", "Reflejo X e Y"])
+        warp_list(p.grid, ["Imagen", "Cuadrícula"])
+        warp_list(p.invert, ["Interior", "Exterior"])
+    } else {
+        warp_list(p.slot, ["Display 1", "Display 2"])
+        warp_list(p.flip, ["No reflection", "Flip X", "Flip Y", "Flip X and Y"])
+        warp_list(p.grid, ["Picture", "Alignment grid"])
+        warp_list(p.invert, ["Keep inside", "Keep outside"])
+    }
+    warp_list(p.turns, ["0°", "90°", "180°", "270°"])
+    let labels = [freemix.ui.guide_text("Canvas W H", "Lienzo ancho alto"), freemix.ui.guide_text("Source X Y W H", "Origen X Y ancho alto"),
+        freemix.ui.guide_text("Blend L T R B", "Mezcla izq. sup. der. inf."), freemix.ui.guide_text("Curve gamma black · ×1000", "Curva gamma negro · ×1000"),
+        freemix.ui.guide_text("Source mask · X Y pairs from 0 to 1000", "Máscara de origen · pares X Y de 0 a 1000")]
+    for i in 0..labels.len() { tool_line(mut p.labels[i], labels[i].pick(lang)) }
+    for b in p.buttons {
+        let (title, help) = warp_button(b.tag)
+        OutputKit.title(b.view, words(title.pick(lang)))
+        OutputKit.speak(b.view, words(title.pick(lang)))
+        OutputKit.tip(b.view, words(help.pick(lang)))
+    }
+    tool_line(mut p.note, if lang == .Es { "Arrastra un punto de la malla. Solo Guardar mapa cambia la pantalla." }
+        else { "Drag a mesh point or enter coordinates. Only Save map changes the display." })
+}
+
+priv fn warp_slot_chosen(p: WarpPane) -> freemix.protocol.DisplayOutputSlot needs { OutputKit } {
+    if OutputKit.chosen(p.slot) == 1 { .Secondary } else { .Primary }
+}
+
+priv fn warp_typed(p: WarpPane) -> WarpForm needs { OutputKit } {
+    WarpForm { size: exact_text(p.fields[0]), mesh: exact_text(p.fields[1]), position: exact_text(p.fields[2]),
+        crop: exact_text(p.fields[3]), edges: exact_text(p.fields[4]), levels: exact_text(p.fields[5]), mask: exact_text(p.fields[6]),
+        turns: picked(p.turns), flip: picked(p.flip), grid: picked(p.grid) == 1, invert: picked(p.invert) == 1 }
+}
+
+priv fn warp_put(mut p: WarpPane, move form: WarpForm) needs { OutputKit } {
+    let values = [form.size.clone(), form.mesh.clone(), form.position.clone(), form.crop.clone(), form.edges.clone(), form.levels.clone(), form.mask.clone()]
+    for i in 0..values.len() { put_field(p.fields[i], values[i]) }
+    OutputKit.choose(p.turns, form.turns.to_i64())
+    OutputKit.choose(p.flip, form.flip.to_i64())
+    OutputKit.choose(p.grid, if form.grid { 1 } else { 0 })
+    OutputKit.choose(p.invert, if form.invert { 1 } else { 0 })
+    p.shown = move form
+    p.typing = false
+    p.redraw = true
+    p.problem = .None
+    p.armed = 0
+}
+
+priv fn warp_dirty(p: WarpPane) -> bool needs { OutputKit } {
+    p.desk is .Some(d) && (d.changed || d.sent.is_some() || p.shown != warp_typed(p))
+}
+
+priv fn warp_clear(mut p: WarpPane) needs { OutputKit, StudioWords } {
+    if p.desk.is_some() {
+        p.desk = .None
+        warp_put(mut p, WarpForm {})
+        OutputKit.set_image(p.canvas, .None)
+        tool_line(mut p.layer, "")
+        tool_line(mut p.point, "")
+        tool_line(mut p.summary, "")
+    }
+    p.conflict = false
+    p.ready = false
+    p.drag = .None
+    p.moving = false
+    p.problem = .None
+    p.armed = 0
+}
+
+priv fn guide_bind_warp(mut g: GuideDesk, l: GuideLists, p: WarpPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Projection)
+    let views = p.fields.clone()
+    for v in [p.slot, p.turns, p.flip, p.invert, p.grid, p.canvas] { views.push(v) }
+    guide_pair(mut g, l, page, WARP_FIELDS, views.view_of())
+    for b in p.buttons { guide_bind(mut g, l, page, [b.view]) }
+}

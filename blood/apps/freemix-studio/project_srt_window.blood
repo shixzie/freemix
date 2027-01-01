@@ -1,0 +1,132 @@
+namespace freemix_studio_main
+
+// A second pane in the project picker. It uses the picker's event queue and
+// tag table. No service starts a daemon, opens media or rewrites a project here.
+priv struct PickerSrtWindow {
+    root: Ref
+    labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)>
+    target: Picker<u64>
+    address: TextLine
+    mode: Picker<str>
+    aes: Picker<str>
+    latency: Ref
+    media: Picker<str>
+    channels: Picker<str>
+    video: Picker<str>
+    audio: Picker<str>
+    tracks: Picker<u64>
+    new_track: str = ""
+    name: Ref
+    buses: Ref
+    presets: Picker<str>
+    confirm: Ref
+    count: TextLine
+    detail: TextLine
+    message: TextLine
+    policy: TextLine
+    warning: TextLine
+    secret_id: Ref
+    secret_password: Ref
+    secret_labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)>
+    owner: Option<(u64, str)> = .None
+    buttons: Vec<(ProjectPickerPress, Ref)>
+    named: Option<freemix.ui.GuideLanguage> = .None
+    shown: Vec<freemix.types.SrtGrantTarget> = []
+    approved: Vec<freemix.types.SrtGrantTarget> = []
+}
+
+priv fn srt_pick_label(root: Ref, mut labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)>, view: Ref,
+    x: f64, y: f64, w: f64, name: freemix.ui.GuideText, tip: freemix.ui.GuideText) needs { OutputKit } {
+    let line = text_line(root, x, y, w)
+    labels.push((line.view, view, name.clone(), tip.clone()))
+}
+
+priv fn srt_picker_build(parent: Ref, picks: Ref) -> PickerSrtWindow needs { OutputKit, StudioWords } {
+    let root = board_page(parent)
+    let labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)> = []
+    let buttons: Vec<(ProjectPickerPress, Ref)> = []
+    let target = picker<u64>(root, "", "", 17.0, 42.0, 646.0)
+    srt_pick_label(root, mut labels, target.view, 20.0, 18.0, 640.0,
+        freemix.ui.guide_text("SRT permissions for this launch", "Permisos SRT para este inicio"),
+        freemix.ui.guide_text("Choose a saved address. Changing routes discards unfinished edits.",
+            "Elige una dirección guardada. Cambiar de ruta descarta las ediciones sin confirmar."))
+    let address = text_line(root, 20.0, 77.0, 640.0, true)
+    OutputKit.selectable(address.view, true)
+    let mode = picker<str>(root, "", "", 105.0, 104.0, 193.0)
+    srt_pick_label(root, mut labels, mode.view, 20.0, 108.0, 84.0,
+        freemix.ui.guide_text("Mode", "Modo"),
+        freemix.ui.guide_text("Inputs use their saved mode. Choose how this computer connects for an output.",
+            "Las entradas usan el modo guardado. Elige cómo se conecta este equipo para una salida."))
+    let aes = picker<str>(root, "", "", 348.0, 104.0, 121.0)
+    srt_pick_label(root, mut labels, aes.view, 308.0, 108.0, 40.0,
+        freemix.ui.guide_text("AES", "AES"),
+        freemix.ui.guide_text("Choose the AES key length in bits. Both ends must agree.",
+            "Elige la longitud de clave AES en bits. Ambos extremos deben coincidir."))
+    let latency = input_field(root, "", "", 579.0, 106.0, 81.0)
+    srt_pick_label(root, mut labels, latency, 477.0, 108.0, 102.0,
+        freemix.ui.guide_text("Latency (ms)", "Latencia (ms)"),
+        freemix.ui.guide_text("Outputs accept 20 to 60000 ms. Input latency comes from the project.",
+            "Las salidas admiten de 20 a 60000 ms. La latencia de entrada se guarda en el proyecto."))
+    picker_check(root, picks, mut buttons, .Srt(.Qualify), 20.0, 139.0, 333.0)
+    picker_button(root, picks, mut buttons, .Srt(.NewTarget), 356.0, 135.0, 155.0)
+    picker_button(root, picks, mut buttons, .Srt(.EditTarget), 511.0, 135.0, 155.0)
+    let media = picker<str>(root, "", "", 105.0, 174.0, 193.0)
+    srt_pick_label(root, mut labels, media.view, 20.0, 178.0, 84.0,
+        freemix.ui.guide_text("Receive", "Recibir"),
+        freemix.ui.guide_text("Choose pictures, audio or both for this input.", "Elige vídeo, audio o ambos para esta entrada."))
+    let channels = picker<str>(root, "", "", 510.0, 174.0, 153.0)
+    srt_pick_label(root, mut labels, channels.view, 318.0, 178.0, 188.0,
+        freemix.ui.guide_text("Input channels", "Canales de entrada"),
+        freemix.ui.guide_text("Choose one track with 1 to 8 channels or up to four stereo tracks (× 2) in stream order.",
+            "Elige una pista de 1 a 8 canales o hasta cuatro pistas estéreo (× 2) en el orden del flujo."))
+    let video = picker<str>(root, "", "", 122.0, 210.0, 176.0)
+    srt_pick_label(root, mut labels, video.view, 20.0, 214.0, 102.0,
+        freemix.ui.guide_text("Send video", "Enviar vídeo"),
+        freemix.ui.guide_text("Choose the video encoder for this output.", "Elige el codificador de vídeo de esta salida."))
+    let audio = picker<str>(root, "", "", 510.0, 210.0, 153.0)
+    srt_pick_label(root, mut labels, audio.view, 318.0, 214.0, 188.0,
+        freemix.ui.guide_text("Extra track codec", "Códec de pistas extra"),
+        freemix.ui.guide_text("AAC or AC-3 for all extra tracks on this output.", "AAC o AC-3 para todas las pistas adicionales de esta salida."))
+    let tracks = picker<u64>(root, "", "", 17.0, 279.0, 646.0)
+    srt_pick_label(root, mut labels, tracks.view, 20.0, 253.0, 640.0,
+        freemix.ui.guide_text("Extra audio tracks · Program stays first", "Pistas de audio extra · Programa sigue primero"),
+        freemix.ui.guide_text("Choose a track to edit it or start a new track. Up to 31 extra tracks and 64 channels total.",
+            "Elige una pista para editarla o añade una nueva. Hasta 31 pistas adicionales y 64 canales en total."))
+    let name = input_field(root, "", "", 95.0, 316.0, 182.0)
+    srt_pick_label(root, mut labels, name, 20.0, 318.0, 73.0,
+        freemix.ui.guide_text("Name", "Nombre"),
+        freemix.ui.guide_text("Use a unique name up to 64 bytes long. Program is reserved.", "Usa un nombre único de hasta 64 bytes. Program está reservado."))
+    let buses = input_field(root, "", "", 350.0, 316.0, 310.0)
+    srt_pick_label(root, mut labels, buses, 287.0, 318.0, 60.0,
+        freemix.ui.guide_text("Buses", "Buses"),
+        freemix.ui.guide_text("Combine buses with + and select .l, .r or .mono, e.g. aux:A.l+aux:B.r.",
+            "Combina buses con + y elige .l, .r o .mono, por ejemplo aux:A.l+aux:B.r."))
+    let presets = picker<str>(root, "", "", 114.0, 353.0, 164.0)
+    srt_pick_label(root, mut labels, presets.view, 20.0, 357.0, 92.0,
+        freemix.ui.guide_text("Use bus", "Usar bus"),
+        freemix.ui.guide_text("Replace the bus field with this stereo source.", "Sustituye el campo de buses por esta fuente estéreo."))
+    picker_button(root, picks, mut buttons, .Srt(.SaveTrack), 295.0, 352.0, 169.0)
+    picker_button(root, picks, mut buttons, .Srt(.DropTrack), 469.0, 352.0, 197.0)
+    let detail = text_line(root, 20.0, 395.0, 640.0)
+    let confirm = input_field(root, "", "", 20.0, 459.0, 640.0)
+    srt_pick_label(root, mut labels, confirm, 20.0, 434.0, 640.0,
+        freemix.ui.guide_text("Confirm the exact IP and port shown above", "Confirma la IP y el puerto exactos que aparecen arriba"),
+        freemix.ui.guide_text("Enter the address with its port, without srt:// or a passphrase.", "Indica la dirección y su puerto sin srt:// ni contraseña."))
+    picker_button(root, picks, mut buttons, .Srt(.Allow), 14.0, 495.0, 172.0)
+    picker_button(root, picks, mut buttons, .Srt(.Remove), 186.0, 495.0, 172.0)
+    picker_button(root, picks, mut buttons, .Srt(.Clear), 358.0, 495.0, 134.0)
+    picker_button(root, picks, mut buttons, .Srt(.Back), 492.0, 495.0, 174.0)
+    let count = text_line(root, 20.0, 539.0, 640.0, true)
+    let message = text_line(root, 20.0, 570.0, 640.0)
+    let policy = text_line(root, 20.0, 600.0, 640.0)
+    let warning = text_line(root, 20.0, 630.0, 640.0)
+    let secret_labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)> = []
+    let secret_id = srt_secret(root, 598.0)
+    let secret_password = srt_secret(root, 628.0)
+    srt_pick_label(root, mut secret_labels, secret_id, 20.0, 600.0, 169.0, freemix.ui.guide_text("Stream ID", "ID de emisión"), srt_problem(.StreamId))
+    srt_pick_label(root, mut secret_labels, secret_password, 20.0, 630.0, 169.0, freemix.ui.guide_text("SRT passphrase", "Contraseña SRT"), srt_problem(.Passphrase))
+    PickerSrtWindow {
+        root, labels: move labels, target, address, mode, aes, latency, media, channels, video, audio, tracks,
+        name, buses, presets, confirm, count, detail, message, policy, warning, buttons: move buttons, secret_id, secret_password, secret_labels: move secret_labels
+    }
+}

@@ -26,6 +26,7 @@ priv struct Tile {
     priv spoken: str = ""
     // A tooltip and VoiceOver help, in English and Spanish.
     priv hint: str = ""
+    priv words: TileWords = .Literal
 }
 
 priv fn box_at(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -52,7 +53,7 @@ priv fn hit(tiles: Vec<Tile>, point: Point) -> Action {
 priv fn same(a: Tile, b: Tile) -> bool {
     a.action == b.action && a.bg == b.bg && a.ink == b.ink && a.size == b.size
         && a.left == b.left && a.bold == b.bold && a.radius == b.radius
-        && a.title == b.title && a.subtitle == b.subtitle && a.spoken == b.spoken && a.hint == b.hint
+        && a.title == b.title && a.subtitle == b.subtitle && a.spoken == b.spoken && a.hint == b.hint && a.words == b.words
         && a.rect.x == b.rect.x && a.rect.y == b.rect.y && a.rect.w == b.rect.w && a.rect.h == b.rect.h
 }
 
@@ -126,7 +127,7 @@ priv fn mix_title(desk: Desk) -> str {
 }
 
 priv fn auto_tile(desk: Desk, r: Rect) -> Tile {
-    let item = studio_tile(r, .Mix, mix_title(desk), .Button)
+    let item = control_tile(r, .Mix, mix_title(desk), .Button)
     let spanish = desk.spanish
     let name = favorite_name(current_favorite(desk), spanish)
     item.spoken = "AUTO, ${name}"
@@ -156,7 +157,7 @@ priv fn transport_output(desk: Desk, rect: Rect, record: bool) -> Tile {
     let title = if confirm { "Confirm" }
         else if record { if on { "● REC" } else { "Record" } }
         else if on { "● LIVE" } else { "Stream" }
-    let item = studio_tile(rect, action, switcher_text(title, desk.spanish), if on || confirm { .Danger } else { .Button })
+    let item = control_tile(rect, action, switcher_text(title, desk.spanish), if on || confirm { .Danger } else { .Button })
     if confirm { item.ink = GOLD }
     item
 }
@@ -166,7 +167,7 @@ priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool)
     let unit = r.w / 14.0
     let y = r.y
     if !editor {
-        let cut = studio_tile(box_at(r.x, y, unit * 0.9 - 4.0, r.h), .Cut, "CUT", .Button)
+        let cut = control_tile(box_at(r.x, y, unit * 0.9 - 4.0, r.h), .Cut, "CUT", .Button)
         cut.hint = switcher_text("Take Preview immediately   ·   Space / Pasar el previo al aire de inmediato   ·   Espacio", desk.spanish)
         let mix = auto_tile(desk, box_at(r.x + unit * 0.9, y, unit * 1.25 - 4.0, r.h))
         if !can_control(desk) { cut.ink = DIM; mix.ink = DIM }
@@ -183,7 +184,7 @@ priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool)
         }
         while tiles.len() < first + 25 { tiles.push(blank()) }
         let black = desk.online && desk.status is .Some(s) && s.fade_to_black_active
-        tiles.push(studio_tile(box_at(r.x + unit * 10.7, y, unit, r.h), .Black, if black { "BLACK" } else { "FTB" }, .Danger))
+        tiles.push(control_tile(box_at(r.x + unit * 10.7, y, unit, r.h), .Black, if black { "BLACK" } else { "FTB" }, .Danger))
         for i in 0..2 {
             let rect = box_at(r.x + unit * (11.8 + 1.12 * i.to_f64()), y, unit * 1.08, r.h)
             tiles.push(transport_output(desk, rect, i == 0))
@@ -308,7 +309,9 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     monitor_tiles(mut tiles, desk, scene, editor, half, base, h)
     let brand = box_at(8.0, h + 7.0, 134.0, 28.0)
     if station == .Wall && desk.work.wall_locked && desk.admin.open {
-        tiles.push(studio_tile(brand, .Wall(.Lock), "Locked  ·  Unlock", .Selected))
+        tiles.push(control_tile(brand, .Wall(.Lock), "Locked  ·  Unlock", .Selected))
+    } else if station_link(desk, brand) is .Some(link) {
+        tiles.push(move link)
     } else { tiles.push(studio_caption(brand, " ◈  FreeMix Studio", WHITE, true)) }
     let status_box = box_at(8.0, 2.0, w * 0.40, 24.0)
     if station == .Switcher && live && (desk.look.sampler || desk.look.check > 0 || desk.look.compare) {
@@ -317,8 +320,8 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         reading.hint.push("   ·   ${operating(desk)}")
         tiles.push(move reading)
     } else { tiles.push(studio_caption(status_box, operating(desk), if live { WHITE } else { GOLD })) }
-    tiles.push(studio_tile(box_at(w - 65.0, 2.0, 73.0, 24.0), .Refresh, if live { "Refresh" } else { "Retry" }, .Tab))
-    tiles.push(studio_tile(box_at(w - 136.0, 2.0, 68.0, 24.0), .Devices, "Devices", .Tab))
+    tiles.push(control_tile(box_at(w - 65.0, 2.0, 73.0, 24.0), .Refresh, if live { "Refresh" } else { "Retry" }, .Tab))
+    tiles.push(control_tile(box_at(w - 136.0, 2.0, 68.0, 24.0), .Devices, "Devices", .Tab))
     transport_strip(mut tiles, desk, box_at(8.0, transport, w, 28.0), editor)
     source_tiles(mut tiles, desk, w, source, bank, nav)
     footer_tiles(mut tiles, desk, w)
@@ -339,7 +342,7 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     else { for _ in 0..SCENE_TILES { tiles.push(blank()) } }
     if framing_available(desk) {
         let slot = tiles.len() - SCENE_TILES
-        let tool = studio_tile(box_at(w + 8.0 - 126.0, 68.0, 126.0, 22.0), .CropAdjust, switcher_text("Adjust crop / Ajustar recorte", desk.spanish), .Button)
+        let tool = control_tile(box_at(w + 8.0 - 126.0, 68.0, 126.0, 22.0), .CropAdjust, switcher_text("Adjust crop / Ajustar recorte", desk.spanish), .Button)
         tool.spoken = switcher_text("Adjust crop position and size / Ajustar posición y tamaño del recorte", desk.spanish)
         tool.hint = switcher_text("Move or resize the crop on the monitors. Outputs stay unchanged. / Mueve el recorte o cambia su tamaño en los monitores. Las salidas no cambian.", desk.spanish)
         tiles[slot] = move tool
@@ -352,7 +355,7 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
             tiles[6] = studio_caption(brand, "Graphics  ·  Wait", DIM)
             tiles[6].hint = "Graphics becomes available after the switcher answers."
         } else {
-            tiles[6] = studio_tile(brand, .GraphicsOpen, "Graphics  ›", .Button)
+            tiles[6] = control_tile(brand, .GraphicsOpen, "Graphics  ›", .Button)
         }
     }
     tiles

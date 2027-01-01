@@ -1,0 +1,78 @@
+namespace freemix.live_replay
+
+// Pure event metadata. No store, files, capture service or playback worker.
+priv fn playlist_admission_db(include_last: bool) -> freemix.replay.EventDatabase {
+    let db = freemix.replay.EventDatabase.new()
+    let timeline = freemix.replay.TimelineRange { start_ns: 10, end_ns: 100 }
+    db.events.push(freemix.replay.ReplayEvent {
+        id: ev(1), name: "Goal", timeline, angles: [cam(1), cam(2)], preferred_angle: cam(2), tags: [], note: "", folders: []
+    })
+    if include_last {
+        db.events.push(freemix.replay.ReplayEvent {
+            id: ev(3), name: "Save", timeline, angles: [cam(1)], preferred_angle: cam(1), tags: [], note: "", folders: []
+        })
+    }
+    move db
+}
+
+test "playlist admission: a stale event or angle anywhere leaves the bin, rows and cursor untouched" {
+    let db = playlist_admission_db(true)
+    let valid = ReplayPlaylistItem { event: ev(1), angle: .Some(cam(2)), permille: 500 }
+    let before = ReplayPlayer { playlist: [valid, valid], playlist_bin: .Some(9), playlist_index: .Some(1), permille: 500 }
+    let p = before.clone()
+    let outside = freemix.replay.TimelineRange { start_ns: 9, end_ns: 40 }
+    for (bad, reason) in [
+        (ReplayPlaylistItem { event: ev(2) }, "unknown_event"),
+        (ReplayPlaylistItem { event: ev(3), angle: .Some(cam(2)) }, "unknown_angle"),
+        (ReplayPlaylistItem { event: ev(3), permille: 100 }, "invalid_value"),
+        (ReplayPlaylistItem { event: ev(3), marks: .Some(outside) }, "invalid_value"),
+    ] {
+        let result = try install_playlist(db, mut p, [valid, bad], .Some(ev(1)))
+        assert result is .Err(.Refused { code, .. }) && code == reason
+        assert p == before
+    }
+    let too_many: Vec<ReplayPlaylistItem> = []
+    for _ in 0..=REPLAY_MAX_PLAYLIST { too_many.push(valid) }
+    let result = try install_playlist(db, mut p, too_many, .None)
+    assert result is .Err(.Refused { code, .. }) && code == "limit_reached" && p == before
+}
+
+test "playlist admission: preserve marks and repeated entries, skip a later deletion and allow clear" {
+    let db = playlist_admission_db(true)
+    let first = ReplayPlaylistItem { event: ev(1) }
+    let marks = freemix.replay.TimelineRange { start_ns: 10, end_ns: 60 }
+    let second = ReplayPlaylistItem { event: ev(3), angle: .Some(cam(1)), marks: .Some(marks), permille: 750 }
+    let entries: Vec<ReplayPlaylistItem> = [first, second, first]
+    let p = ReplayPlayer { playlist_bin: .Some(9), playlist_index: .Some(1), permille: 500 }
+    install_playlist(db, mut p, entries, .Some(ev(1)))?
+    assert p.playlist == entries && p.playlist_bin.is_none() && p.playlist_index == .Some(0) && p.permille == 500
+    assert next_entry(db, p, true) == .Some(1)
+    let later = playlist_admission_db(false)
+    assert next_entry(later, p, true) == .Some(2)
+    install_playlist(later, mut p, [], .Some(ev(1)))?
+    assert p.playlist.is_empty() && p.playlist_index.is_none() && p.playlist_bin.is_none()
+}
+
+test "playlist admission: check the saved list limit before resolving any events and retain its angle, marks and speed" {
+    let db = playlist_admission_db(true)
+    let short = freemix.replay.ListId { value: 1 }
+    let long = freemix.replay.ListId { value: 2 }
+    let ids: Vec<freemix.replay.EventId> = []
+    for i in 0..=REPLAY_MAX_PLAYLIST { ids.push(ev(400u64 + i)) }
+    db.lists.push(freemix.replay.EventList { id: long, name: "Round", events: move ids })
+    let result = try saved_playlist_rows(db, long)
+    assert result is .Err(.Refused { code, .. }) && code == "limit_reached"
+    let missing = try saved_playlist_rows(db, short)
+    assert missing is .Err(.Refused { code, .. }) && code == "unknown_list"
+    db.lists.push(freemix.replay.EventList { id: short, name: "Goals", events: [ev(1), ev(3)] })
+    let marks = freemix.replay.TimelineRange { start_ns: 20, end_ns: 50 }
+    db.overrides.push(freemix.replay.ListOverrideEntry { list_id: short, event_id: ev(1),
+        overrides: freemix.replay.EventListOverride {
+            angle: .Some(cam(1)), marks: .Some(marks), speed: .Some(freemix.replay.PlaybackRate { permille: 500 })
+        }
+    })
+    let rows = saved_playlist_rows(db, short)?
+    assert rows.len() == 2
+    assert rows[0] == ReplayPlaylistItem { event: ev(1), angle: .Some(cam(1)), marks: .Some(marks), permille: 500 }
+    assert rows[1] == ReplayPlaylistItem { event: ev(3), angle: .Some(cam(1)) }
+}

@@ -35,6 +35,9 @@ priv struct VisualBinding {
     sent: u64 = 0
     elapsed: u64 = 0
     reloads: u64 = 0
+    restarts: u64 = 0
+    /// Bounded labels from the currently approved helper. Never file paths.
+    controls: Option<Vec<freemix.types.VisualControlName>> = .None
     refused: u64 = 0
     notice: Option<str> = .None
 }
@@ -49,7 +52,7 @@ priv struct VisualRack {
     more: u64 = 0
 }
 
-priv fn VisualBinding.matches(b: VisualBinding, show: freemix.engine.ShowState, layer: freemix.model.Layer,
+priv fn visual_binding_matches(b: VisualBinding, show: freemix.engine.ShowState, layer: freemix.model.Layer,
     fx: freemix.types.VisualEffect, audio: Option<freemix.types.AnalysisSettings>) -> bool {
     if b.key != fx.key || !visual_input_current(b.source, show) { return false }
     if b.link.point == .Input && !generator_target(show, b.source.id) { return false }
@@ -68,10 +71,10 @@ priv fn VisualRack.bind(mut rack: VisualRack, show: freemix.engine.ShowState, sc
         if b.link.target.scene != scene || b.link.target.layer != layer.id { continue }
         if !fx.on {
             // An unrelated edit must never restart a disabled worker.
-            if b.matches(show, layer, fx, .None) { b.rearm = true }
+            if visual_binding_matches(b, show, layer, fx, .None) { b.rearm = true }
             return
         }
-        if !b.matches(show, layer, fx, audio) { break }
+        if !visual_binding_matches(b, show, layer, fx, audio) { break }
         b.cue = .Some(VisualCue { values: fx.values.clone(), audio })
         return
     }

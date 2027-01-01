@@ -1,0 +1,82 @@
+namespace freemix.studio
+
+// Check audio grants before starting the supervised daemon. Only a bus can
+// supply an SRT track. A dry strip would bypass its mute and fader.
+priv struct SrtTrackSet {
+    id: u64
+    codec: Option<str> = .None
+    names: Vec<str> = []
+    channels: u64 = 2
+    widest: u64 = 0
+}
+
+priv fn srt_bus(text: str) -> bool {
+    if text is "master" | "program" { return true }
+    if text.starts_with("aux:") && text.len() == 5 { return text.byte(4) >= 'A' && text.byte(4) <= 'G' }
+    let parts = text.split(":")
+    if parts.len() != 2 { return false }
+    let n = std.num.parse_u64(parts[1]) ?? 0
+    if n == 0 || parts[1] != "${n}" { return false }
+    parts[0] == "output" || (parts[0] == "mix" && n <= 16)
+}
+
+priv fn srt_channels(text: str) -> u64 {
+    let picks: Vec<str> = []
+    for source in text.split("+") {
+        let bus = source.trim()
+        let sides = [".l", ".r"].to_vec()
+        for side in [".l", ".r", ".mono"] {
+            if !bus.ends_with(side) { continue }
+            bus = bus[0..bus.len() - side.len()].clone()
+            sides = [side.clone()]
+            break
+        }
+        if !srt_bus(bus) { return 0 }
+        for side in sides {
+            let pick = "${bus}${side}"
+            if picks.contains(pick) || picks.len() >= 8 { return 0 }
+            picks.push(pick)
+        }
+    }
+    if picks.len() == 7 { 0 } else { picks.len() }
+}
+
+/// Return only the target, case-folded channel name and its width.
+priv fn srt_track_grant(value: str) -> Option<(u64, str, u64)> {
+    let at = std.text.find(value, ":") ?? 0
+    let id = std.num.parse_u64(value[0..at]) ?? 0
+    if id == 0 || value[0..at] != "${id}" { return .None }
+    let track = value[at + 1..].clone()
+    let end = std.text.find(track, "=") ?? 0
+    let name = std.text.ascii_lower_str(track[0..end].trim())
+    if name.is_empty() || name.len() > 64 || name == "program" { return .None }
+    for b in std.bytes.of_str(name) { if b < 32 || b == 127 { return .None } }
+    let width = srt_channels(track[end + 1..])
+    if width == 0 { return .None }
+    .Some((id, move name, width))
+}
+
+priv fn add_srt_sound(mut tracks: Vec<SrtTrackSet>, option: str, value: str) fails { StudioGrantError } {
+    let codec = option == "--stream-track-codec"
+    let (id, name, width) = if codec {
+        let .Some((target, choice)) = freemix.types.srt_grant_pair(value) else { fail StudioGrantError { message: "invalid stream track codec" } }
+        (target, move choice, 0u64)
+    } else {
+        srt_track_grant(value) ?? { fail StudioGrantError { message: "invalid SRT audio track" } }
+    }
+    let i = tracks.find_index({ set => set.id == id }) ?? tracks.len()
+    if i == tracks.len() {
+        if i >= freemix.protocol.MAX_STREAM_TARGETS { fail StudioGrantError { message: "too many stream targets" } }
+        tracks.push(SrtTrackSet { id })
+    }
+    if codec {
+        if tracks[i].codec.is_some() { fail StudioGrantError { message: "duplicate --stream-track-codec" } }
+        tracks[i].codec = .Some(name)
+        return
+    }
+    if tracks[i].names.contains(name) { fail StudioGrantError { message: "two SRT audio tracks share a name" } }
+    if tracks[i].names.len() >= 31 || tracks[i].channels + width > 64 { fail StudioGrantError { message: "too many SRT audio tracks or channels" } }
+    tracks[i].names.push(name)
+    tracks[i].channels += width
+    tracks[i].widest = std.num.max<u64>(tracks[i].widest, width)
+}

@@ -147,6 +147,7 @@ priv fn surface_used_by_layout(layout: SurfaceLayout, device: u64, control: Cont
     }
     for row in layout.buttons { if row.device == device && surface_same_control(row.control, control) { return true } }
     for row in layout.bars { if row.device == device && surface_same_control(row.control, control) { return true } }
+    for axis in layout.axes { if axis.device == device && surface_same_control(axis.control, control) { return true } }
     false
 }
 
@@ -157,23 +158,32 @@ priv fn surface_used_by_plan(plan: SurfacePlan, device: u64, control: ControlId)
     false
 }
 
+priv enum SurfaceDial { Level(SurfaceEncoderRow), Visual(SurfaceAxis) }
+
 priv fn surface_encoder(saved: SurfaceFileEncoder, row: u64, devices: [SurfaceFileDevice], plan: SurfacePlan)
-    -> SurfaceEncoderRow fails { SurfacePlanError } {
+    -> SurfaceDial fails { SurfacePlanError } {
     let .Some(device) = surface_device_index(devices, saved.device) else { fail SurfacePlanError.Encoder { row, problem: .Device } }
     if !plan.layout.devices[device].link.is_midi() { fail SurfacePlanError.Encoder { row, problem: .Device } }
-    if !plan.layout.devices[device].may_mix() { fail SurfacePlanError.Encoder { row, problem: .Permission } }
     let .Some(control) = surface_control(saved.control) else { fail SurfacePlanError.Encoder { row, problem: .Control } }
     if !(control is .MidiCc { .. }) { fail SurfacePlanError.Encoder { row, problem: .Control } }
-    if surface_used_by_layout(plan.layout, device, control) { fail SurfacePlanError.Encoder { row, problem: .Taken } }
-    for other in plan.encoders { if other.device == device && other.control == control { fail SurfacePlanError.Encoder { row, problem: .Taken } } }
-    let .Some(target) = surface_fader(std.text.split(saved.target, ".").view_of()) else { fail SurfacePlanError.Encoder { row, problem: .Target } }
+    if surface_used_by_plan(plan, device, control) { fail SurfacePlanError.Encoder { row, problem: .Taken } }
     let .Some(style) = surface_style(saved.style) else { fail SurfacePlanError.Style { row } }
+    if saved.target.starts_with("visual.") {
+        if !plan.layout.devices[device].graphics { fail SurfacePlanError.Encoder { row, problem: .Permission } }
+        if saved.low_millidb != -60_000 || saved.high_millidb != 12_000 || saved.step_millidb != 500 {
+            fail SurfacePlanError.Encoder { row, problem: .Range }
+        }
+        let .Some(target) = freemix.types.visual_axis(saved.target) else { fail SurfacePlanError.Encoder { row, problem: .Target } }
+        return .Visual(SurfaceAxis { device, control, target, style: .Some(style) })
+    }
+    if !plan.layout.devices[device].may_mix() { fail SurfacePlanError.Encoder { row, problem: .Permission } }
+    let .Some(target) = surface_fader(std.text.split(saved.target, ".").view_of()) else { fail SurfacePlanError.Encoder { row, problem: .Target } }
     if saved.step_millidb < SURFACE_MIN_STEP_MILLIDB || saved.step_millidb > SURFACE_MAX_STEP_MILLIDB { fail SurfacePlanError.Step { row } }
     if !surface_range_ok(saved.low_millidb, saved.high_millidb) { fail SurfacePlanError.Encoder { row, problem: .Range } }
-    SurfaceEncoderRow {
+    .Level(SurfaceEncoderRow {
         device, control, target, style, step_millidb: saved.step_millidb.to_i32(),
         low_millidb: saved.low_millidb, high_millidb: saved.high_millidb,
-    }
+    })
 }
 
 /// Reads the whole file with its optional `encoders`, `wheels` and `tally`, or
@@ -223,8 +233,10 @@ pub fn parse_surface_plan(text: str) -> SurfacePlan fails { SurfacePlanError } {
         plan.layout = parse_surface(base) catch { why => fail SurfacePlanError.File(why) }
     }
     for i in 0..saved.len() {
-        let made = surface_encoder(saved[i], i + 1, file.devices, plan)?
-        plan.encoders.push(move made)
+        match surface_encoder(saved[i], i + 1, file.devices, plan)? {
+            .Level(knob) => plan.encoders.push(move knob)
+            .Visual(axis) => plan.layout.axes.push(move axis)
+        }
     }
     for i in 0..wheels.len() {
         let made = surface_wheel(wheels[i], i + 1, file.devices, plan)?
@@ -238,11 +250,14 @@ pub fn parse_surface_plan(text: str) -> SurfacePlan fails { SurfacePlanError } {
         let made = surface_pad(pads[i], i + 1, file.devices, plan)?
         plan.pads.push(move made)
     }
-    // A lamp for a wheel's own controller would come back as a turn.
+    // A lamp for a wheel or visual encoder would come back as a turn.
     for i in 0..file.lamps.len() {
         let device = plan.layout.lamps[i].device
         if !plan.layout.devices[device].link.is_midi() { continue }
         let .Some(control) = surface_control(file.lamps[i].output) else { continue }
+        for axis in plan.layout.axes {
+            if axis.device == device && surface_same_control(axis.control, control) { fail SurfacePlanError.File(.Lamp { row: i + 1, problem: .Taken }) }
+        }
         for wheel in plan.wheels {
             if wheel.device == device && surface_same_control(wheel.control, control) { fail SurfacePlanError.File(.Lamp { row: i + 1, problem: .Taken }) }
         }

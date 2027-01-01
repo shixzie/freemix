@@ -14,6 +14,8 @@ pub extern service KeyKit {
     priv fn is_key(win: Ref) -> bool;
     @objc("firstResponder")
     priv fn responder(win: Ref) -> Option<Ref>;
+    @objc("delegate")
+    priv fn text_delegate(text: Ref) -> Option<Ref>;
     @objc("makeFirstResponder:")
     priv fn focus(win: Ref, view: Option<Ref>) -> bool;
     // Any event.
@@ -80,13 +82,7 @@ priv fn leave_text_field(win: Ref) -> bool needs { OutputKit, KeyKit } {
 priv fn event_text(text: Option<Ref>) -> str needs { OutputKit } {
     let .Some(from) = text else { return "" }
     let buffer: [u8; 32] = [0; 32]
-    if !OutputKit.copy_text(from, mut buffer, 32, 4) { return "" }
-    let out = std.bytes.Bytes.new()
-    for b in buffer {
-        if b == 0 { break }
-        out.push_byte(b)
-    }
-    match (try out.to_str()) { .Ok(value) => value.clone(), .Err(_) => "" }
+    guarded_string(from, mut buffer) ?? ""
 }
 
 /// The press an event holds, if it is one that a shortcut can use.
@@ -99,6 +95,15 @@ priv fn event_press(event: Ref) -> Option<KeyPress> needs { OutputKit, KeyKit } 
     }
 }
 
+// A sheet may own the event even while its parent window is visible.
+priv fn show_key_focus(win: Ref, owner: Option<Ref>, key: bool, visible: bool, minimized: bool) -> bool {
+    win.raw != 0 && key && visible && !minimized && owner is .Some(target) && target.raw == win.raw
+}
+
+priv fn show_key_event(win: Ref, event: Ref) -> bool needs { OutputKit, KeyKit } {
+    show_key_focus(win, OutputKit.owner(event), KeyKit.is_key(win), OutputKit.visible(win), OutputKit.minimized(win))
+}
+
 /// Give this every event from `next_event` before `OutputKit.send`, on every
 /// page. Send the event on only for `Pass`. The focus is read here, so
 /// `source.focus` may be from the last paint.
@@ -107,9 +112,7 @@ priv fn keymap_event(mut p: KeymapPage, win: Ref, page: OutputPage, source: Keym
     if std.os.target() is .MacOs {
         if win.raw == 0 || event.raw == 0 || OutputKit.main_thread() == 0 { return .Pass }
         if event_reading(OutputKit.kind(event)) == .Nothing { return .Pass }
-        // Another window, sheet or panel keeps its own keys.
-        let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
-        if !ours || !KeyKit.is_key(win) { return .Pass }
+        if !show_key_event(win, event) { return .Pass }
         let .Some(press) = event_press(event) else { return .Pass }
         let s = source.clone()
         s.focus = focus_for(window_responder(win))

@@ -182,7 +182,7 @@ priv fn keyframes_collect(p: KeyframesPane, mut s: KeyframesState) needs { Outpu
 }
 
 priv fn kf_show(view: Ref, move picture: KfPicture) needs { OutputKit } {
-    let source = image.Image { w: picture.w.to_u32(), h: picture.h.to_u32(), pixels: picture.pixels.clone() }
+    let source = image.Image { w: picture.w.to_u32(), h: picture.h.to_u32(), pixels: move picture.pixels }
     if (try image.bmp_encode(source)) is .Ok(bitmap) {
         let data = OutputKit.data(OutputKit.data_class(), bitmap, bitmap.len())
         if OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), data) is .Some(made) {

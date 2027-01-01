@@ -1,0 +1,70 @@
+namespace freemix.studio_admin
+
+priv fn dy_visual(layer: u32 = 1, input: u64 = 1, label: str = "Ink") -> freemix.protocol.SceneReply {
+    let v = freemix.protocol.VisualInventory { input: freemix.protocol.WireInputId { value: input }, key: "lava",
+        controls: [freemix.types.VisualControlName { index: 255, name: label.clone() }] }
+    .Visual { scene: dy_id(2), layer: freemix.protocol.WireSceneLayerId { value: layer }, inventory: .Some(move v) }
+}
+
+test "visual names: Studio polls one visible layer, hands off changes once and expires stale labels" {
+    let s = dy_ready()?
+    let watch = VisualWish { scene: 2, layer: 1, input: 1 }
+    ds_watch_visual(mut s, .Some(watch))
+    let query = freemix.protocol.SceneQuery.Visual { scene: dy_id(2), layer: freemix.protocol.WireSceneLayerId { value: 1 } }
+    assert dy_serve(mut s, 0, query, 5, dy_visual()) == .Some(.Applied)
+    let .Some(v) = s.visual_snapshot(0) else { return assert false }
+    assert v.wish == .Some(watch) && v.inventory is .Some(names) && names.controls[0].name == "Ink"
+    ds_watch_visual(mut s, .Some(watch))
+    assert s.next(1_999).is_none()
+    assert dy_serve(mut s, 2_000, query, 5, dy_visual()) == .Some(.Applied)
+    assert s.visual_snapshot(v.version).is_none()
+    let .Some(late) = s.next(4_000) else { return assert false }
+    assert s.next(6_999).is_none() && s.visual_snapshot(v.version).is_none()
+    assert s.next(7_000).is_none()
+    assert s.visual_snapshot(v.version) is .Some(empty) && empty.inventory.is_none()
+    assert s.receive(dy_answer(late, 5, dy_visual()), 9_000) == .Overtaken
+    ds_watch_visual(mut s, .None)
+    assert s.next(40_000).is_none() && s.problem().is_empty() && !s.refreshing()
+}
+
+test "visual names: Studio rejects stale, foreign, malformed and misdirected replies" {
+    let s = dy_ready()?
+    let watch = VisualWish { scene: 2, layer: 1, input: 1 }
+    ds_watch_visual(mut s, .Some(watch))
+    let .Some(old) = s.next(0) else { return assert false }
+    ds_watch_visual(mut s, .Some(VisualWish { layer: 2, ..watch }))
+    assert s.receive(dy_answer(old, 5, dy_visual()), 1) == .Ignored
+    let .Some(request) = s.next(2) else { return assert false }
+    let other = freemix.protocol.SceneLayoutMessage { server: dy_server(2), ..dy_answer(request, 5, dy_visual(2)) }
+    assert s.receive(other, 3) == .Ignored
+    assert s.receive(dy_answer(request, 4, dy_visual(2)), 4) == .Overtaken
+    let now = 2_100u64
+    for bad in [dy_visual(), dy_visual(2, 3), dy_visual(2, 1, "/tmp/plugin"), dy_page(0, 0, [])] {
+        let .Some(ask) = s.next(now) else { return assert false }
+        assert s.receive(dy_answer(ask, 5, bad), now) == .Rejected
+        assert s.visual_snapshot(0).is_none() && s.problem().is_empty()
+        now += 2_000
+    }
+    let .Some(valid) = s.next(now) else { return assert false }
+    assert s.receive(dy_answer(valid, 5, dy_visual(2)), now) == .Applied
+    let .Some(held) = s.visual_snapshot(0) else { return assert false }
+    s.disconnect()
+    assert s.visual_snapshot(held.version) is .Some(empty) && empty.inventory.is_none()
+    assert s.receive(dy_answer(valid, 5, dy_visual(2)), now) == .Ignored
+}
+
+test "visual names: no helper, a refusal or a slow reply never blocks layout refresh" {
+    let s = dy_ready()?
+    ds_watch_visual(mut s, .Some(VisualWish { scene: 2, layer: 1, input: 1 }))
+    let .Some(ask) = s.next(0) else { return assert false }
+    let empty = freemix.protocol.SceneReply.Visual { scene: dy_id(2), layer: freemix.protocol.WireSceneLayerId { value: 1 }, inventory: .None }
+    assert s.receive(dy_answer(ask, 5, empty), 0) == .Applied && s.visual_snapshot(0).is_none()
+    let .Some(refused) = s.next(2_000) else { return assert false }
+    assert s.refuse(refused.request_id, "permission", false, 2_000)
+    assert s.next(31_999).is_none() && s.problem().is_empty()
+    let .Some(delayed) = s.next(32_000) else { return assert false }
+    assert s.commit(dy_server(), 6, [.Inputs]) == .Applied
+    assert s.next(32_001) is .Some(index) && index.query is .Index { .. }
+    assert s.receive(dy_answer(delayed, 5, dy_visual()), 32_002) == .Ignored
+    assert s.visual_snapshot(0).is_none() && dy_shown(s).is_some()
+}

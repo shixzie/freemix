@@ -44,10 +44,11 @@ pub fn parse_keymap_cli(args: [str]) -> KeymapCli fails { CliUsageError } {
     let fps: u64 = 30
     let replace = false
     let on: freemix.automation.KeymapPlatform = .Mac
-    let used = 0u64
     for word in args[1..] {
-        used += 1
-        if word.starts_with("page=") { page = word[5..].clone() }
+        if word.starts_with("page=") {
+            if !page.is_empty() || word.len() == 5 { fail keymap_usage("give page= once, or omit it for all pages") }
+            page = word[5..].clone()
+        }
         else if word.starts_with("name=") { name = word[5..].clone() }
         else if word.starts_with("fps=") { fps = remote_number(word[4..], "fps", 1, 240)? }
         else if word.starts_with("on=") {
@@ -58,7 +59,7 @@ pub fn parse_keymap_cli(args: [str]) -> KeymapCli fails { CliUsageError } {
         else if word == "--off" { off = true }
         else if word == "--replace" { replace = true }
         else if word.starts_with("--") { fail keymap_usage("unknown option") }
-        else { words.push(word.clone()); used -= 1 }
+        else { words.push(word.clone()) }
     }
     if words.len() < 2 { fail keymap_usage("give the file, then list, set, remove, template, import, import-vmix or export") }
     let count = words.len()
@@ -109,6 +110,14 @@ priv fn keymap_help() -> str {
     out.push("  camera recall PRESET INPUT, camera stop INPUT and camera home INPUT act at once. camera store and camera go keep a position in a virtual input and return to it.\n")
     out.push("  A USB camera has no home and no presets. camera store waits until the camera rests, for 1.5 seconds at most.\n")
     out.push("  press taps a camera key. With hold=MS it is held for that long, up to 60000.\n")
+    out.push("  replay play|pause|speed.25|speed.50|speed.75|speed.100|step.-10|step.-1|step.1|step.10 id:ID controls a cued, off-air deck.\n")
+    out.push("  These replay keys need the replay grant. They cannot run system-wide, while typing or behind a pending change.\n")
+    out.push("  page next|previous|first|last|NUMBER INPUT turns a slide or chapter. Use a number from 1 to 16384, for example page 3 id:5.\n")
+    out.push("  Page keys need operator access and a fresh local press. They never repeat or wait behind a pending change.\n")
+    out.push("  beat tap|slower|faster|halve|double|resync|start|stop|continue runs the beat clock. Slower and faster change tempo by 0.1 BPM.\n")
+    out.push("  pad LAYER COLUMN [beat|bar|phrase] or column COLUMN [beat|bar|phrase] launches clips. Press again to release a Hold pad or cancel its pending launch.\n")
+    out.push("  Use page=clocks for the Clocks page. Clock and clip keys require operator access, ignore repeat and expire after 400 ms.\n")
+    out.push("  Use page=color for Grades, page=media for Media Lists or page=overlays for Overlays. Omit page= for all pages.\n")
     out.push("  Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused.\n")
     out
 }
@@ -126,15 +135,16 @@ priv fn keymap_issue_text(map: freemix.automation.Keymap, i: freemix.automation.
     "${freemix.automation.keymap_chord_text(map.bindings[i.binding].chord)}${other}: ${i.problem.message()}"
 }
 
-/// The map after an edit, or why it stays as it is. A conflict that was there
-/// before does not stand in the way.
+/// Check the rows being edited. A conflict on another page can have
+/// identical diagnostic text but must never authorize a new conflict.
 pub fn keymap_edited(old: freemix.automation.Keymap, edit: KeymapEdit, on: freemix.automation.KeymapPlatform) -> Result<freemix.automation.Keymap, str> {
     let map = old.clone()
+    let first = map.bindings.len()
+    let count = 1u64
     match edit {
         .Set(b) => {
-            let at: Option<u64> = .None
-            for i in 0..map.bindings.len() { if keymap_same(map.bindings[i], b, on) { at = .Some(i); break } }
-            if at is .Some(i) { map.bindings[i] = b.clone() }
+            for i in 0..map.bindings.len() { if keymap_same(map.bindings[i], b, on) { first = i; break } }
+            if first < map.bindings.len() { map.bindings[first] = b.clone() }
             else if map.bindings.len() >= freemix.automation.KEYMAP_MAX_BINDINGS { return .Err("the file has as many keys as it can hold") }
             else { map.bindings.push(b.clone()) }
         }
@@ -143,14 +153,19 @@ pub fn keymap_edited(old: freemix.automation.Keymap, edit: KeymapEdit, on: freem
             let before = map.bindings.len()
             map.bindings.retain { b => !keymap_same(b, want, on) }
             if map.bindings.len() == before { return .Err("no such key here") }
+            return .Ok(map)
         }
-        .Add(other) => match map.merge(other, on) { .Ok(_) => {}, .Err(why) => return .Err(why.message()) }
+        .Add(other) => {
+            if map.merge(other, on) is .Err(why) { return .Err(why.message()) }
+            // merge appends the incoming rows after the ones it kept.
+            count = other.bindings.len()
+            first = map.bindings.len() - count
+        }
     }
-    let known: Vec<str> = []
-    for i in freemix.automation.keymap_issues(old, on, []) { known.push(keymap_issue_text(old, i)) }
     for i in freemix.automation.keymap_issues(map, on, []) {
-        let text = keymap_issue_text(map, i)
-        if !i.problem.warns_only() && !known.contains(text) { return .Err(text) }
+        if i.problem.warns_only() { continue }
+        let edited = i.binding >= first && i.binding < first + count
+        if edited || (i.other is .Some(j) && j >= first && j < first + count) { return .Err(keymap_issue_text(map, i)) }
     }
     .Ok(map)
 }
@@ -215,20 +230,18 @@ pub fn run_keymap(call: KeymapCli) -> CliOutcome needs { freemix.vetting.FileTri
 
 // -------------------------------------------------------------------- agents
 
-priv const AGENT_KEYS_WHERE: str = "Page of Studio, system for a key that works in every program, or empty for all of Studio."
-
 priv fn agent_keys_specs(mut out: Vec<AgentSpec>) {
     let version = agent_param("version", .Text { bytes: 64 }, "version from keys.list. The edit is refused if the file changed since.")
     let keys = agent_param("keys", .Text { bytes: 128 }, "Such as F9, Primary+Shift+K, WheelUp, or G 2 for a sequence.")
-    let page = agent_param("page", .Text { bytes: 16 }, AGENT_KEYS_WHERE, true)
+    let page = agent_param("page", .Text { bytes: 16 }, "Choose ${std.text.join(freemix.automation.KEYMAP_PAGES.to_vec(), ", ")}, system for every program, or empty for all Studio pages.", true)
     let tile = agent_param("tile", .Flag, "Only with the pointer on an input of the multiview.", true)
-    let does = agent_param("does", .Text { bytes: freemix.automation.KEYMAP_MAX_ACTION_BYTES }, "Such as cut, take 3, fade 30 preview, overlay 1 selected, level -1 master, mute input 2, camera left 300 2 or shortcut 5.")
+    let does = agent_param("does", .Text { bytes: freemix.automation.KEYMAP_MAX_ACTION_BYTES }, "Such as cut, take 3, fade 30 preview, overlay 1 selected, level -1 master, mute input 2, camera left 300 2, shortcut 5 or replay step.-1 id:5. Deck keys require replay, beat tap needs clocks, and page next id:5, pad 2 5 or column 4 bar need media. Deck, page, beat and clip keys cannot be system-wide.")
     out.push(agent_spec("keys.list", "Keys, clicks and wheel turns of this one console, with what they do and any conflict. The show's own shortcuts are in shortcuts.list. Needs --keymap at launch.", .Viewer, "inspect", false))
     out.push(agent_console_spec("keys.set", "Binds keys of this console, or changes what they do. A conflict is refused and named. It sends nothing to the show. The action needs the launch grant that it needs by itself, and vMix functions cannot be set.",
         [version.clone(), keys.clone(), does.clone(), page.clone(), tile.clone(), agent_param("name", .Text { bytes: freemix.automation.KEYMAP_MAX_NAME_BYTES }, "Shown in the list.", true),
             agent_param("repeats", .Flag, "Goes on while the key is held.", true), agent_param("enabled", .Flag, "False keeps it without effect.", true)]))
     out.push(agent_console_spec("keys.remove", "Removes a key of this console.", [version, keys, page, tile]))
-    out.push(agent_spec("keys.test", "Says what an action would do in the show right now. It sends nothing. A level step needs the mixer and is not worked out here.", .Viewer, "inspect", false,
+    out.push(agent_spec("keys.test", "Says what an action would do in the show right now. It sends nothing. Level steps and deck transport need live reports and cannot be determined from the show alone.", .Viewer, "inspect", false,
         [does, agent_param("selected", .Id, "Input that counts as selected.", true), agent_param("pointed", .Id, "Input that counts as under the pointer.", true)]))
 }
 
@@ -332,6 +345,8 @@ priv fn agent_keys_test(args: std.json.Value, s: freemix.protocol.SnapshotMessag
         pointed: if agent_has(args, "pointed") { .Some(agent_id(args, "pointed")?) } else { .None }, black: s.desired_fade_to_black.target_active,
     }
     let answer = match freemix.automation.keymap_order(action, show) {
+        .Ok(.Deck { .. }) => AgentKeyTest { sends: false, would: "Check the cued deck and its link against live replay status in Studio" }
+        .Ok(.Clock { button: .Pad { .. }, .. }) => AgentKeyTest { sends: false, would: "Check the pad, Hold press and pending launch against the current clip grid" }
         .Ok(order) => AgentKeyTest { sends: true, would: freemix.automation.keymap_order_text(order, show) }
         .Err(why) => AgentKeyTest { sends: false, would: why.message() }
     }

@@ -77,6 +77,7 @@ priv struct WallBoard {
     priv desk: WallMeterDesk
     priv size: Extents = Extents {}
     priv armed_until: u64 = 0
+    priv armed_revision: u64 = 0
     // A message about a choice that was not sent, until the session's changes.
     priv local: str = ""
     priv local_for: str = ""
@@ -86,19 +87,25 @@ priv struct WallBoard {
     priv order: Option<WallOrder> = .None
     // Commands given to the worker, and those it had handled at the last view.
     priv sent: u64 = 0
-    priv done: u64 = 0
+    priv feed: WallFeed = WallFeed {}
     // Why the window stayed open. Closing again before then leaves.
     priv leave: Option<freemix.ui.GuideText> = .None
     priv leave_until: u64 = 0
 }
 
-priv enum WallJob { Act(freemix.studio_admin.OutputAction), Watch(Vec<freemix.studio_admin.WallTarget>), Mixer(bool) }
+priv enum WallJob {
+    Act { epoch: u64, at: u64, action: freemix.studio_admin.OutputAction }
+    Watch(Vec<freemix.studio_admin.WallTarget>)
+    Mixer(bool)
+}
 
-// `done` counts the commands handled before `view` was made.
-priv struct WallNews { priv view: freemix.studio_admin.OutputView, priv done: u64 }
+// `feed.done` counts the commands handled before `view` was made.
+priv struct WallNews { priv view: freemix.studio_admin.OutputView, priv feed: WallFeed }
 
 // One decoded picture, as a bitmap file that AppKit can load.
 priv struct WallShot {
+    priv epoch: u64
+    priv at: u64
     priv target: freemix.studio_admin.WallTarget
     priv grid: freemix.protocol.WireMultiviewDefinition
     priv bitmap: Vec<u8>
@@ -214,7 +221,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
         meters, meters_all, meters_none, hint, save, revert, keep, wipe, undo, redo, note, guides, lang, desk: wall_meter_desk(new_grid(1)) }
 }
 
-priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref needs { OutputKit, StudioWords } {
+priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref needs { Companion, OutputKit, StudioWords } {
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given("")))
     let command = 0x100000u64
     let option = 0x180000u64
@@ -229,7 +236,8 @@ priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref need
             "FreeMix Studio" => {
                 item(menu, wall_say(lang, "Close Window", "Cerrar ventana"), "addObject:", "w", command, .Some(picks), WALL_SHUT)
                 item(menu, wall_say(lang, "Minimize", "Minimizar"), "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
-                item(menu, wall_say(lang, "Quit FreeMix Studio", "Salir de FreeMix Studio"), "addObject:", "q", command, .Some(picks), TAG_QUIT)
+                if Companion.active() { companion_close(menu, picks, TAG_QUIT, false) }
+                else { item(menu, wall_say(lang, "Quit FreeMix Studio", "Salir de FreeMix Studio"), "addObject:", "q", command, .Some(picks), TAG_QUIT) }
             }
             "Edit" => {
                 item(menu, guide_label("Undo Show Edit", lang), "addObject:", "z", command, .Some(picks), TAG_UNDO)
@@ -270,17 +278,10 @@ priv fn picked(view: Ref) -> u64 needs { OutputKit } {
 }
 
 priv fn wall_name(b: WallBoard) -> str needs { OutputKit } {
-    let buffer: [u8; 512] = [0; 512]
-    let text = std.bytes.Bytes.new()
-    // Text beyond the buffer is also beyond the limit for a name.
-    if !OutputKit.copy_text(OutputKit.text(b.name), mut buffer, 512, 4) {
-        for _ in 0..200 { text.push_byte('x') }
-    }
-    for c in buffer {
-        if c == 0 { break }
-        text.push_byte(c)
-    }
-    match (try text.to_str()) { .Ok(value) => value.clone(), .Err(_) => "" }
+    // The 128 bytes of a wire name and the native terminator. A single
+    // line break is never valid, even when the prefix before a NUL was.
+    let buffer: [u8; 129] = [0; 129]
+    guarded_field_text(b.name, mut buffer) ?? "\n"
 }
 
 priv fn read_cells(b: WallBoard) -> Vec<freemix.protocol.WireMultiviewSource> needs { OutputKit } {
@@ -424,7 +425,7 @@ priv fn follow_cells(mut b: WallBoard) needs { OutputKit } {
 priv fn follow_show(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit, StudioWords } {
     let confirmed: Option<WallOrder> = .None
     if b.order.clone() is .Some(order) {
-        let end = wall_order_end(order, view, b.done)
+        let end = wall_result(b.feed, order, view)
         if end is .Saved { confirmed = .Some(order.clone()) }
         if !(end is .Open) { b.order = .None }
     }
@@ -586,7 +587,7 @@ priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now:
     OutputKit.enable(b.revert, loaded && view.online && (conflict || draft != (b.base.clone() ?? new_grid(slot))))
     OutputKit.hide(b.keep, !conflict || !view.online)
     OutputKit.enable(b.keep, editable && !waiting)
-    if now >= b.armed_until { b.armed_until = 0 }
+    if !wall_armed(b, view, now) { b.armed_until = 0 }
     OutputKit.title(b.wipe, words(if b.armed_until > 0 { wall_say(lang, "Confirm Clear", "Confirmar") } else { wall_say(lang, "Clear Grid", "Vaciar") }))
     OutputKit.enable(b.wipe, editable && saved is .Some(_) && !conflict && !waiting)
     OutputKit.enable(b.undo, view.online && view.undo_refusal is .None)
@@ -594,7 +595,7 @@ priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now:
     // A picture leaves when it is old or shows another grid.
     for i in 0..2 {
         let missing = if saved is .Some(d) { i == 1 && d.confidence == .None } else { true }
-        let keep = view.online && !missing && b.panes[i].at > 0 && now < b.panes[i].at + STALE_NS && b.panes[i].grid == saved
+        let keep = view.online && !missing && wall_fresh(b.panes[i].at, now) && b.panes[i].grid == saved
         if !keep && b.panes[i].at > 0 {
             b.panes[i].at = 0
             OutputKit.set_image(b.panes[i].view, .None)
@@ -632,6 +633,7 @@ priv fn watched(b: WallBoard, view: freemix.studio_admin.OutputView) -> Vec<free
 }
 
 priv fn show_shot(mut b: WallBoard, shot: WallShot, now: u64) needs { OutputKit } {
+    if !wall_picture_current(b.feed, shot.epoch, shot.at, now) { return }
     let slot = (picked(b.slots) + 1).to_u8()
     for i in 0..2 {
         if shot.target != pane_target(slot, i) { continue }
@@ -640,7 +642,7 @@ priv fn show_shot(mut b: WallBoard, shot: WallShot, now: u64) needs { OutputKit 
             OutputKit.set_image(b.panes[i].view, .Some(picture))
             OutputKit.release(picture)
             b.panes[i].grid = .Some(shot.grid.clone())
-            b.panes[i].at = now
+            b.panes[i].at = shot.at
         }
     }
 }
@@ -655,46 +657,49 @@ priv fn pixel_at(pane: u64, at: Spot) -> Option<(u16, u16)> {
     .Some((x.to_u16(), y.to_u16()))
 }
 
-// A click counts only on a picture that is on screen now.
-priv fn wall_click(b: WallBoard, event: Ref) -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
-    if OutputKit.kind(event) != 1 { return .None }
+// The first click on an inactive window only raises it. Recheck the age at
+// the event too, since an AppKit menu may have delayed the next paint.
+priv fn wall_pointer(b: WallBoard, event: Ref, focused: bool, now: u64) -> Option<(u64, u16, u16)> needs { OutputKit } {
+    if !focused || b.slot.to_u64() != picked(b.slots) + 1 { return .None }
     let .Some(owner) = OutputKit.owner(event) else { return .None }
     if owner.raw != b.win.raw { return .None }
     for i in 0..2 {
-        if b.panes[i].at == 0 { continue }
-        let .Some(grid) = b.panes[i].grid.clone() else { continue }
-        if pixel_at(i, OutputKit.point(event)) is .Some((x, y)) { return .Some(.Point { target: pane_target(b.slot, i), x, y, grid }) }
+        if !wall_fresh(b.panes[i].at, now) { continue }
+        if pixel_at(i, OutputKit.point(event)) is .Some((x, y)) { return .Some((i, x, y)) }
     }
     .None
+}
+
+priv fn wall_click(b: WallBoard, event: Ref, focused: bool, now: u64) -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    if OutputKit.kind(event) != EVENT_LEFT { return .None }
+    let (i, x, y) = wall_pointer(b, event, focused, now)?
+    let grid = b.panes[i].grid.clone()?
+    .Some(.Point { target: pane_target(b.slot, i), x, y, grid })
 }
 
 /// The input under the pointer, on a picture that is on screen now.
-priv fn wall_tile(b: WallBoard, event: Ref) -> Option<u64> needs { OutputKit } {
+priv fn wall_tile(b: WallBoard, event: Ref, now: u64) -> Option<u64> needs { OutputKit } {
     if !(OutputKit.kind(event) is EVENT_LEFT | EVENT_RIGHT | EVENT_OTHER | EVENT_WHEEL) { return .None }
-    let .Some(owner) = OutputKit.owner(event) else { return .None }
-    if owner.raw != b.win.raw { return .None }
-    for i in 0..2 {
-        if b.panes[i].at == 0 { continue }
-        let .Some(grid) = b.panes[i].grid.clone() else { continue }
-        if pixel_at(i, OutputKit.point(event)) is .Some((x, y)) { return tile_input(grid, x, y) }
-    }
-    .None
+    let (i, x, y) = wall_pointer(b, event, true, now)?
+    let .Some(grid) = b.panes[i].grid else { return .None }
+    tile_input(grid, x, y)
 }
 
-priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit, StudioWords } {
+priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64, focused: bool = true) -> BoardInput needs { OutputKit, StudioWords } {
     let out = BoardInput {}
     let tags: Vec<i64> = []
     for i in 0..OutputKit.count(b.picks) { tags.push(OutputKit.tag(OutputKit.object(b.picks, i))) }
     if tags.len() > 0 { OutputKit.remove_all(b.picks) }
     let slot = (picked(b.slots) + 1).to_u8()
-    if tags.len() > 0 {
+    let current = focused && view.online && b.slot == slot
+    if !tags.is_empty() {
         b.local = ""
-        if view.online && b.slot == slot { follow_cells(mut b) }
+        if current { follow_cells(mut b) }
     }
     for tag in tags {
         if tag == TAG_QUIT || tag == WALL_SHUT { out.quit = true }
         if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
-        if !view.online || b.slot != slot { continue }
+        if !current { continue }
         if tag == TAG_LOAD { load_grid(mut b, view, slot) }
         if tag == WALL_GUIDES_LOAD { load_guides(mut b.guides, view.project_guides) }
         if tag == WALL_GUIDES_SET && guides_action(b.guides, view) is .Some(action) { out.actions.push(action) }
@@ -787,11 +792,12 @@ priv fn edit_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot:
     }
     if saved is .None { return .None }
     // The first press only arms it. The draft stays until the daemon confirms.
-    if now < b.armed_until {
+    if wall_armed(b, view, now) {
         b.armed_until = 0
         return .Some(.Grid { slot, definition: .None, base: saved })
     }
-    b.armed_until = now + CONFIRM_NS
+    b.armed_until = now.saturating_add(CONFIRM_NS)
+    b.armed_revision = view.revision
     .None
 }
 
@@ -816,18 +822,23 @@ priv fn check_wall() -> bool needs { OutputKit, StudioWords } fails { OutputsErr
     }
     paint_wall(mut b, view, 1)
     if read_grid(b) != grid || OutputKit.enabled(b.save) || OutputKit.visible(b.win) || watched(b, view).len() != 1 { return false }
+    if !check_wall_name(b, grid.name) { return false }
     let cls = OutputKit.event_class()
     let number = OutputKit.number(b.win)
     // The right cell, 30 points below the top of the picture.
     let spot = Spot { x: 500.0, y: WALL_H - 126.0 }
     let .Some(press) = OutputKit.mouse(cls, 1, spot, 0, 0.0, number, .None, 1, 1, 1.0) else { return false }
-    if wall_click(b, press) is .Some(_) { return false }
+    if wall_click(b, press, true, 1) is .Some(_) { return false }
     let pixels = image.Image { w: 640, h: 360, pixels: Vec.filled(640 * 360 * 4, 255u8) }
     let bitmap = image.bmp_encode(pixels) catch { _ => return false }
-    show_shot(mut b, WallShot { target: pane_target(1, 0), grid: grid.clone(), bitmap }, 2)
+    let server = freemix.protocol.ServerIdentity { engine_id: "check", project_id: "1", state_epoch: 1, log_id: "check" }
+    wall_follow(mut b.feed, .Some(server.clone()))
+    let epoch = b.feed.epoch
+    show_shot(mut b, WallShot { epoch, at: 2, target: pane_target(1, 0), grid: grid.clone(), bitmap }, 2)
     paint_wall(mut b, view, 3)
     let wanted = freemix.studio_admin.OutputAction.Point { target: pane_target(1, 0), x: 480, y: 30, grid: grid.clone() }
-    if wall_click(b, press) != .Some(wanted) { return false }
+    if wall_click(b, press, false, 3).is_some() || wall_click(b, press, true, 3) != .Some(wanted) { return false }
+    if wall_click(b, press, true, 2 + STALE_NS).is_some() || wall_tile(b, press, 2 + STALE_NS).is_some() { return false }
     // Grow to 2x2: the new cells hold unused sources, so the grid stays valid.
     OutputKit.choose(b.rows, 1)
     paint_wall(mut b, view, 4)
@@ -862,7 +873,8 @@ priv fn check_wall() -> bool needs { OutputKit, StudioWords } fails { OutputsErr
     if !check_guide_panel(mut b, view, 9) { return false }
     // An old picture is removed and cannot be clicked.
     paint_wall(mut b, view, 3 + STALE_NS)
-    b.panes[0].at == 0 && wall_click(b, press) is .None
+    if b.panes[0].at != 0 || wall_click(b, press, true, 3 + STALE_NS).is_some() { return false }
+    check_wall_session(mut b, view, server)
 }
 
 priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: std.sync.Channel<WallJob>,
@@ -873,37 +885,33 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
         defer s.close()
         let shown = freemix.studio_admin.OutputView {}
         let tick = 0u64
-        let acts = 0u64
-        let told = 0u64
+        let feed = WallFeed {}
+        let told = WallFeed {}
         loop {
-            let now = std.sys.Clock.now() / 1_000_000
-            s.step(target, now)
+            if jobs.is_closed() { return }
+            let at = std.sys.Clock.now()
+            s.step(target, at / 1_000_000)
+            wall_follow(mut feed, s.server_identity())
             let acted = false
             match jobs.try_recv() {
-                .Ok(.Act(action)) => {
-                    let _ = s.act(action, now)
+                .Ok(.Act { epoch, at: pressed, action }) => {
+                    let now = std.sys.Clock.now()
+                    if jobs.is_closed() { return }
+                    wall_apply(mut s, mut feed, epoch, pressed, action, now)
                     acted = true
-                    acts += 1
                 }
                 .Ok(.Watch(targets)) => s.watch(targets),
                 .Ok(.Mixer(on)) => s.show_mixer(on),
                 .Err(.Closed) => return,
                 .Err(.Empty) => (),
             }
-            if s.picture() is .Some(picture) {
-                // A picture that cannot be decoded is dropped; the pane then goes stale.
-                if decode_picture(picture) is .Some(pixels) {
-                    if (try image.bmp_encode(pixels)) is .Ok(bitmap) {
-                        let _ = shots.try_send(WallShot { target: picture.target, grid: picture.grid.clone(), bitmap })
-                    }
-                }
-            }
+            if feed.up { wall_frame(mut s, feed.epoch, at, shots) }
             tick += 1
-            if acted || tick % 5 == 0 {
+            if acted || feed.epoch != told.epoch || tick % 5 == 0 {
                 let view = s.view()
-                if (view != shown || acts != told) && views.try_send(WallNews { view: view.clone(), done: acts }) is .Ok(_) {
+                if (view != shown || feed != told) && views.try_send(WallNews { view: view.clone(), feed: feed.clone() }) is .Ok(_) {
                     shown = move view
-                    told = acts
+                    told = feed.clone()
                 }
             }
             std.tasks.sleep(std.time.millis(4)) catch { _ => return }
@@ -911,28 +919,37 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
     }
 }
 
-priv fn wall_keys(b: WallBoard, mut keys: KeysPage, mut wheel: WheelRest, event: Ref, mut input: BoardInput) -> bool needs { OutputKit, KeyKit, std.sys.Clock } {
+// Count decoding and the wait for the main thread against the picture's age.
+priv fn wall_frame(mut s: freemix.studio_admin.OutputSession, epoch: u64, at: u64, shots: std.sync.Channel<WallShot>) {
+    let .Some(picture) = s.picture() else { return }
+    let .Some(pixels) = decode_picture(picture) else { return }
+    let .Ok(bitmap) = (try image.bmp_encode(pixels)) else { return }
+    let _ = shots.try_send(WallShot { epoch, at, target: picture.target, grid: picture.grid.clone(), bitmap })
+}
+
+priv fn wall_keys(b: WallBoard, mut keys: KeysPage, mut wheel: WheelRest, event: Ref, mut input: BoardInput, now: u64, revision: u64) -> bool needs { OutputKit, KeyKit } {
     let asks: Vec<freemix.studio_admin.KeymapAsk> = []
     if keys_released(mut keys, event) is .Some(ask) {
         input.actions.push(.Keymap(ask))
         return true
     }
-    let used = keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks)
+    let used = keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event, now), .None, now, mut asks, revision)
     for ask in asks { input.actions.push(.Keymap(ask.clone())) }
     used
 }
 
 /// Keys that move a camera and are still held, or no longer.
-priv fn wall_held(b: WallBoard, mut keys: KeysPage, mut input: BoardInput, now: u64) needs { OutputKit, KeyKit } {
+priv fn wall_held(b: WallBoard, mut keys: KeysPage, mut input: BoardInput, now: u64, focused: bool) needs { OutputKit, KeyKit } {
     let asks: Vec<freemix.studio_admin.KeymapAsk> = []
-    keys_held_turn(mut keys, b.win, now, mut asks)
+    if focused { keys_held_turn(mut keys, b.win, now, mut asks) }
+    else { asks = keys_keep(mut keys, false, [], now / 1_000_000) }
     for ask in asks { input.actions.push(.Keymap(ask.clone())) }
 }
 
 // Returns why the live view was incomplete, or empty text.
 priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.Channel<WallJob>,
     views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>, mut keys: KeysPage, key_jobs: std.sync.Channel<KeysJob>, key_replies: std.sync.Channel<KeysReply>)
-    -> str needs { OutputKit, StudioWords, KeyKit, std.sys.Clock } {
+    -> str needs { Companion, OutputKit, StudioWords, KeyKit, std.sys.Clock } {
     let view = freemix.studio_admin.OutputView {}
     let mode = given("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
@@ -943,31 +960,31 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
         let input = BoardInput {}
+        let started_press = std.sys.Clock.now()
+        let blurred = false
         // A picture that has come waits for this turn: it is a part of the time from a cut to its tally.
         let wait = 0.01
         for _ in 0..32 {
             let until = OutputKit.until(OutputKit.date_class(), wait)
             let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
             wait = 0.0
+            if Companion.handle(event) { continue }
             // The keys of this console come before a click's own meaning.
-            if !offscreen && wall_keys(b, mut keys, mut wheel, event, mut input) { continue }
-            if wall_click(b, event) is .Some(action) { input.actions.push(action) }
+            let focused = !offscreen && producer_window_focused(app, b.win)
+            if !focused { blurred = true }
+            let at = std.sys.Clock.now()
+            if focused && wall_keys(b, mut keys, mut wheel, event, mut input, at, view.revision) { continue }
+            if wall_click(b, event, focused, at) is .Some(action) { input.actions.push(action) }
             OutputKit.send(app, event)
         }
+        if companion_turn(b.win).menu { OutputKit.main_menu(app, build_wall_menus(b.picks, b.lang)) }
         let now = std.sys.Clock.now()
-        if !offscreen { wall_held(b, mut keys, mut input, now) }
-        let pressed = take_wall(mut b, view, now)
+        let focused = !blurred && !offscreen && producer_window_focused(app, b.win)
+        if !offscreen { wall_held(b, mut keys, mut input, now, focused) }
+        let pressed = take_wall(mut b, view, now, focused)
+        if !focused { wall_blur(mut b, mut keys, mut wheel) }
         for action in pressed.actions { input.actions.push(action.clone()) }
-        for action in input.actions {
-            b.local = ""
-            if jobs.try_send(.Act(action.clone())) is .Err(_) {
-                let text = wall_say(b.lang, "Not sent: the session is busy; try again", "No enviado: la sesión está ocupada; inténtalo de nuevo")
-                wall_local(mut b, view, text)
-                continue
-            }
-            b.sent += 1
-            if action is .Grid { slot, definition, .. } { b.order = .Some(WallOrder { slot, serial: b.sent, definition: definition.clone() }) }
-        }
+        wall_submit(mut b, view, input.actions.view_of(), jobs, focused, started_press)
         if pressed.quit {
             if !wall_keep_open(mut b, now) { break }
             // Quit also works while nobody could see why the window stays.
@@ -975,13 +992,13 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
             OutputKit.activate(app, true)
         }
         while views.try_recv() is .Ok(next) {
+            wall_receive(mut b, mut keys, mut wheel, next)
             view = next.view.clone()
-            b.done = next.done
         }
         keys_pull(mut keys, key_jobs, key_replies)
         if keys_want_levels(keys) != mixing && jobs.try_send(.Mixer(!mixing)) is .Ok(_) { mixing = !mixing }
-        while shots.try_recv() is .Ok(shot) { show_shot(mut b, shot, now) }
-        paint_wall(mut b, view, now)
+        while shots.try_recv() is .Ok(shot) { show_shot(mut b, shot, std.sys.Clock.now()) }
+        paint_wall(mut b, view, std.sys.Clock.now())
         OutputKit.update(app)
         let away = !offscreen && (OutputKit.minimized(b.win) || OutputKit.hidden(app))
         // Nothing is requested while nobody can see it.
@@ -1009,8 +1026,8 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
 
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
-pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>)
-    needs { freemix.vetting.FileTrial, OutputKit, StudioWords, KeyKit, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>, choice: Option<freemix.ui.GuideLocale> = .None)
+    needs { Companion, freemix.vetting.FileTrial, OutputKit, StudioWords, KeyKit, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
@@ -1020,11 +1037,11 @@ pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option
         let offscreen = picture is .Some(_)
         if offscreen {
             if !check_wall()? { fail OutputsError.CheckFailed }
-        } else {
+        } else if !Companion.active() {
             let _ = OutputKit.policy(app, 0)
             OutputKit.launch(app)
         }
-        let lang = guidance_start(.None).language
+        let lang = guidance_start(choice).language
         let b = build_wall(lang)?
         defer OutputKit.release(b.win)
         if !offscreen {

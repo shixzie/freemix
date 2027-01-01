@@ -108,8 +108,24 @@ test "project picker: the arguments are accepted and grant nothing by themselves
             }
             assert options.project == .Some("/s/a b.freemix")
             assert options.window == (surface == .Switcher) && options.outputs == (surface == .Outputs) && options.multiview == (surface == .Multiview)
-            assert options.language.is_some() == (surface == .Outputs)
+            assert options.replay == (surface == .Replay) && options.ptz_window == (surface == .Cameras)
+            assert options.language is .Some(choice) && choice.language == .Es
             assert options.grants.is_empty() == !native && args.contains("--native-media") == native
+        }
+    }
+}
+
+test "project picker: every control page opens on its own option without granting media access" {
+    for lang in freemix.ui.GUIDE_LANGUAGES {
+        let rows = picker_pages(lang)
+        assert rows.len() == WINDOW_PAGES.len()
+        for i in 0..rows.len() {
+            let (page, title) = rows[i]
+            assert window_page(page) == page_at(i) && !title.is_empty()
+            let args = picker_arguments("/s/show.freemix", .Outputs, false, lang, page)
+            let .Run(opts) = parse_args(args)? else { return assert false }
+            assert opts.outputs && opts.page == page && opts.grants.is_empty()
+            assert opts.language is .Some(choice) && choice.language == lang
         }
     }
 }
@@ -219,7 +235,7 @@ test "project picker: missing media is reviewed by file and holds back the start
     assert !d.state.accept_missing && picker_selected_missing(d.state).is_none()
     let _ = pick_press(mut d, .Accept)
     let _ = pick_press(mut d, .Launch)
-    assert d.end == .Some(ProjectPickerEnd { launch: .Some(pick_line("--project /s/a.freemix --window")) })
+    assert d.end == .Some(ProjectPickerEnd { launch: .Some(pick_line("--project /s/a.freemix --window --lang en")) })
 }
 
 test "project picker: consent to native media ends with the project it was given for" {
@@ -236,7 +252,7 @@ test "project picker: consent to native media ends with the project it was given
     assert !d.state.native_media
     d.state.form.surface = .Multiview
     let _ = pick_press(mut d, .Launch)
-    assert d.end == .Some(ProjectPickerEnd { launch: .Some(pick_line("--project /s/b.freemix --multiview")) })
+    assert d.end == .Some(ProjectPickerEnd { launch: .Some(pick_line("--project /s/b.freemix --multiview --lang en")) })
 }
 
 test "project picker: one operation at a time, and only it can be cancelled" {
@@ -273,6 +289,27 @@ test "project picker: quit waits for the disk and its recent entry" {
     assert d.end == .Some(ProjectPickerEnd { launch: .None })
 }
 
+test "catalogs: Studio names keep paths, slot characters and the selected project separate from captions" {
+    let d = pick_drive(true)
+    let project = pick_project("/Preview / Program.freemix", 1)
+    project.name = "Preview / Program {name}"
+    project.missing[0].uri = "asset://Preview / Program.png"
+    d.state.launcher.recent = [freemix.studio.LauncherRecent {
+        path: project.path.clone(), name: project.name.clone(), opened_at_unix_ms: 1, presence: .Missing,
+    }]
+    d.state.launcher.chosen = .Some(project.clone())
+    let files = loaded_files([("Preview", "معاينة"), (" (not found)", " (مفقود)"), ("{name}: {inputs}, revision {rev}", "{name}، {inputs}، المراجعة {rev}")])
+    provide { StudioWords.Loaded(studio_speech(files)) } {
+        let (title, path) = picker_project_text(d.state)
+        assert title.contains(project.name) && title.contains("المراجعة") && path == project.path
+        let rows = picker_recent_rows(d.state)
+        assert rows.len() == 1 && rows[0].0 == path
+        assert rows[0].1.contains(project.name) && rows[0].1.contains("مفقود") && rows[0].1.contains(path)
+        let missing = picker_missing_rows(d.state)
+        assert missing[0].0 == project.missing[0].uri && missing[0].1.contains(project.missing[0].uri)
+    }
+}
+
 test "project picker: recent projects are listed, opened and forgotten by path" {
     let d = pick_drive(true)
     let _ = pick_do(mut d, .Begin)
@@ -281,7 +318,7 @@ test "project picker: recent projects are listed, opened and forgotten by path" 
         freemix.studio.LauncherRecent { path: "/x/a.freemix", name: "Show", opened_at_unix_ms: 1, presence: .Missing },
     ].to_vec()
     pick_answer(mut d, .Ok(.Recent { entries: entries.clone() }))
-    let rows = picker_recent_rows(d.state)
+    let rows = provide { StudioWords.BuiltIn } { picker_recent_rows(d.state) }
     assert rows.len() == 2 && rows[1].0 == "/x/a.freemix" && rows[1].1.contains("not found") && rows[0].1 != rows[1].1
     assert picker_refusal(d.state, .OpenRecent).is_some() && picker_refusal(d.state, .Prune).is_none()
     d.state.form.recent = "/x/a.freemix"
@@ -307,7 +344,7 @@ test "project picker: the worker answers each order and ends with its channel" {
     let sent = orders.try_send(ProjectPickerOrder { ticket: 7, task: .Open { project: "/s/a.freemix" } }).is_ok()
         && orders.try_send(ProjectPickerOrder { ticket: 8, task: .PruneRecent }).is_ok()
     orders.close()
-    provide { PickDesk } { picker_worker(orders, answers) }
+    provide { PickDesk, SrtDisabledWriter } { picker_worker(orders, answers) }
     let first = answers.try_recv() is .Ok(answer) && answer.ticket == 7 && answer.result.is_ok()
     let second = answers.try_recv() is .Ok(answer) && answer.ticket == 8 && answer.result.is_err()
     // Released before the first `assert`, which may end the test.

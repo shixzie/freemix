@@ -1,0 +1,59 @@
+namespace freemix.persistence
+
+// Derive a launch inventory from the already recovered show. The launch
+// grants never enter the model, project.json, recent items or the journal.
+priv fn project_srt_place(mut row: freemix.types.SrtGrantTarget, url: str) {
+    if url.starts_with("srt://") && url.len() <= 64 {
+        if freemix.types.srt_grant_route("caller:${url[6..]}") is .Some((_, address)) {
+            row.address = address.text()
+            return
+        }
+    }
+    if row.issue.is_none() { row.issue = .Some(.Address) }
+}
+
+priv fn project_srt_targets(project: freemix.model.Project) -> Vec<freemix.types.SrtGrantTarget> {
+    let rows: Vec<freemix.types.SrtGrantTarget> = []
+    for input in project.inputs {
+        let .NetworkStream { config } = input.kind else { continue }
+        if !config.url.starts_with("srt://") { continue }
+        let mode = match config.mode { .Caller => "caller", .Listener => "listener", .Rendezvous => "rendezvous" }
+        let row = freemix.types.SrtGrantTarget {
+            id: input.id.value, input_mode: .Some(mode), encrypted: config.passphrase.is_some(),
+            latency_ms: if config.jitter_ms == 0 { 120 } else { config.jitter_ms }
+        }
+        if config.credential.is_some() { row.issue = .Some(.NamedLogin) }
+        else if config.mode != .Caller && config.stream_id.is_some() { row.issue = .Some(.StreamId) }
+        else if row.latency_ms < 20 { row.issue = .Some(.Latency) }
+        project_srt_place(mut row, config.url)
+        rows.push(move row)
+    }
+    for target in project.stream_targets {
+        if target.protocol != .Srt { continue }
+        let row = freemix.types.SrtGrantTarget { id: target.id, session: target.srt_session,
+            encrypted: target.srt_passphrase.is_some() || target.srt_session == .Some(.Encrypted), latency_ms: target.srt_latency_ms ?? 200,
+            output: target.output.value, bitrate_kbps: target.video_bitrate_kbps, running: target.running }
+        if target.backup_endpoint.is_some() { row.issue = .Some(.Backup) }
+        project_srt_place(mut row, target.endpoint)
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn project_srt_basis(project: freemix.model.Project, revision: u64, directory: Option<std.sys.FileId>) -> freemix.types.SrtEditBasis {
+    // Even an offline replacement that reused the revision must not change
+    // the chosen output, its routing or the stream being replaced.
+    let destinations = std.json.encode(project.stream_targets)
+    let outputs = std.json.encode(project.outputs)
+    let routes = std.json.encode(project.logical_outputs)
+    let basis = freemix.types.SrtEditBasis {
+        directory, project_id: project.id.value, revision, targets: sha256_text("${destinations}\n${outputs}\n${routes}"),
+        outputs: project.outputs.map { row => row.id.value }, locked: project.locked,
+    }
+    if project.stream_targets.len() < freemix.model.MAX_STREAM_TARGETS {
+        for n in 1..=freemix.model.MAX_STREAM_TARGETS {
+            if !project.stream_targets.any({ t => t.id == n }) { basis.next_id = .Some(n); break }
+        }
+    }
+    basis
+}

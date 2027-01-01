@@ -137,6 +137,7 @@ priv fn guide_author_reel_reason(m: HighlightsMount, tag: i64, id: str) -> str {
     if tag != 0 { return guide_joined(highlights_off(m, tag)) }
     let known = s.picture.is_some()
     if id == GUIDE_REEL_FIELDS[0] {
+        if s.turning.is_some() { return guide_joined(hb_page_loading()) }
         return guide_joined(if known { freemix.ui.guide_text("The show has no highlight reel.", "El proyecto no tiene ningún resumen.") } else { hb_blocked(s, m.data) })
     }
     if !hb_edits(s.role) { return "Editing reels needs the graphics or admin role. / Editar resúmenes requiere el rol de gráficos o administrador." }

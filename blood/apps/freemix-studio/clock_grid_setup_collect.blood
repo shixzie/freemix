@@ -1,0 +1,64 @@
+namespace freemix_studio_main
+
+priv fn grid_setup_read(item: GridSetupControl, mut at: GridSetupPlace, mut f: GridSetupFields) needs { OutputKit } {
+    if !OutputKit.enabled(item.view) { return }
+    if item.menu is .Some(menu) {
+        if selected(menu) is .Some(choice) { grid_setup_choose(mut at, mut f, choice) }
+        return
+    }
+    if grid_setup_tick(item.key) {
+        let on = OutputKit.state(item.view) == 1
+        match item.key { .Solo => f.solo = on, .Bypass => f.bypass = on, _ => f.remove = on }
+        return
+    }
+    let buffer: [u8; 17] = [0; 17]
+    let text = copied_text(item.view, mut buffer)
+    grid_setup_enter(mut f, item.key, if text == "\n" { "" } else { text })
+}
+
+priv fn collect_grid_setup(mut p: GridSetupPane, mut s: ClockPageState) needs { OutputKit } {
+    let .Some(shown) = p.shown else { return }
+    if shown != grid_setup_mode(s) || !OutputKit.enabled(p.mode.view) { return }
+    let at = p.place ?? GridSetupPlace { mode: .Launch }
+    if s.grid_setup.take() is .Some(d) {
+        if d.accepted.is_none() && p.place == .Some(d.place) {
+            let form = d.fields.clone()
+            for item in p.controls {
+                if item.mode == shown { grid_setup_read(item, mut at, mut form) }
+            }
+            if form != d.fields {
+                d.fields = move form
+                clock_page_calm(mut s)
+                clock_page_say(mut s, "", "")
+            }
+        }
+        s.grid_setup = .Some(move d)
+    }
+    if selected(p.mode) is .Some(mode) { at.mode = mode }
+    if at.mode != shown || (shown != .Launch && p.place != .Some(at)) { p.request = .Some(at) }
+}
+
+// The grid and the input catalogue arrive on different sessions. Recheck
+// them together before submitting, as well as before each paint.
+priv fn grid_setup_update(mut p: GridSetupPane, mut s: ClockPageState, view: freemix.studio_admin.OutputView) -> bool {
+    if s.sheet != .Grid {
+        p.request = .None
+        return false
+    }
+    let changing = p.request.is_some()
+    if p.request.take() is .Some(at) {
+        clock_page_calm(mut s)
+        match grid_setup_switch(s.grid_setup, at, s, view) {
+            .Ok(draft) => {
+                s.grid_setup = move draft
+                clock_page_say(mut s, "", "")
+            }
+            .Err(why) => clock_page_say(mut s, why.en, why.es),
+        }
+    }
+    if s.grid_setup.take() is .Some(d) {
+        grid_setup_follow(mut d, s, view)
+        s.grid_setup = .Some(move d)
+    }
+    changing
+}

@@ -20,7 +20,42 @@ priv fn scripts_page_issue(token: str) -> freemix.ui.GuideText {
         "script_resume_stale" => freemix.ui.guide_text("The held run changed first. Check it and press again.", "La ejecución en espera cambió antes. Compruébala y pulsa otra vez."),
         "script_changed" => freemix.ui.guide_text("Somebody changed the script first. Check it and press again.", "Alguien cambió el guion antes. Compruébalo y pulsa otra vez."),
         "project_locked" | "edit_locked" | "locked" => freemix.ui.guide_text("The project is locked.", "El proyecto está bloqueado."),
-        _ => freemix.ui.guide_text("The server refused it (${token}).", "El servidor lo rechazó (${token})."),
+        _ => scripts_page_action_issue(token),
+    }
+}
+
+priv fn scripts_page_action_issue(token: str) -> freemix.ui.GuideText {
+    match token {
+        "syntax_error" => freemix.ui.guide_text("Check the script syntax in the source file, then save again.", "Revisa la sintaxis del guion en el archivo de origen y vuelve a guardar."),
+        "undeclared_capability" => freemix.ui.guide_text("Check the needs line at the start of the script or remove the undeclared operation.", "Revisa la línea needs al inicio del guion o quita la operación no declarada."),
+        "too_many_runs" => freemix.ui.guide_text("All 8 runs are in use. Wait for a script to finish before starting another.", "Hay 8 ejecuciones en curso. Espera a que termine un guion antes de iniciar otro."),
+        "too_many_scripts" => freemix.ui.guide_text("This project already has 16 scripts. To update one, select it and save to that script.", "Este proyecto ya tiene 16 guiones. Para actualizar uno, selecciónalo y guarda en ese guion."),
+        "unknown_script" => freemix.ui.guide_text("This script is gone. Refresh the list and choose a script.", "Este guion ya no existe. Actualiza la lista y elige un guion."),
+        "unknown_script_run" => freemix.ui.guide_text("This run is gone. Refresh the list and check which scripts are running.", "Esta ejecución ya no existe. Actualiza la lista y revisa qué guiones siguen en marcha."),
+        _ => freemix.ui.guide_text("The server refused this action. Refresh the script list.", "El servidor rechazó esta acción. Actualiza la lista de guiones."),
+    }
+}
+
+/// Only parse the bounded draft after a source refusal. The parser supplies
+/// the position and the closed set of capability names, never a line of text.
+priv fn scripts_page_rejection(work: Option<ScriptsWork>, token: str) -> freemix.ui.GuideText {
+    if token != "syntax_error" && token != "undeclared_capability" { return scripts_page_issue(token) }
+    let .Some(w) = work else { return scripts_page_issue(token) }
+    if !(w.wish is .Save { .. }) { return scripts_page_issue(token) }
+    let .Some(source) = w.source else { return scripts_page_issue(token) }
+    let .Err(why) = freemix.script.parse(source) else { return scripts_page_issue(token) }
+    let line = why.at.line
+    let column = why.at.column
+    match why.kind {
+        .Syntax if token == "syntax_error" => freemix.ui.guide_text(
+            "Check the syntax at line ${line}, column ${column}, then save again.",
+            "Revisa la sintaxis en la línea ${line}, columna ${column}, y vuelve a guardar."),
+        .Undeclared(cap) if token == "undeclared_capability" => {
+            let word = cap.word()
+            freemix.ui.guide_text("Line ${line}, column ${column} requires ${word}. Check the needs line or remove that operation.",
+                "La línea ${line}, columna ${column}, requiere ${word}. Revisa la línea needs o quita esa operación.")
+        }
+        _ => scripts_page_issue(token),
     }
 }
 

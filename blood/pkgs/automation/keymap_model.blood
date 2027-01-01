@@ -76,8 +76,12 @@ pub enum KeymapAction {
     /// Switches to the other state.
     Mute(KeymapFader)
     Media { does: KeymapMedia, input: KeymapInput }
-    /// Marks and captures only: the rest needs a deck, which a controller has.
+    Page { turn: KeymapPageTurn, input: KeymapInput }
+    /// Marks and captures have no deck.
     Replay(SurfaceReplayAction)
+    /// An explicit Replay input, never the selected deck or Program.
+    Deck { input: u64, act: KeymapTransport }
+    Clock(ClockButton)
     /// A shortcut of the show.
     Shortcut(u64)
     /// Functions of vMix, which the daemon runs in order. See `keymap_functions`.
@@ -108,8 +112,8 @@ priv const KEYMAP_KEYS: [str; 29] = ["Enter", "Tab", "Space", "Backspace", "Esca
     "Backslash", "Backquote", "MouseLeft", "MouseRight", "MouseMiddle"]
 priv const KEYMAP_WHEELS: [str; 6] = ["MouseBack", "MouseForward", "WheelUp", "WheelDown", "WheelLeft", "WheelRight"]
 // The scopes that Studio's pages stand for.
-pub const KEYMAP_PAGES: [str; 13] = ["transitions", "outputs", "inputs", "stingers", "playlist", "titles", "mixer", "cues", "replay", "animation",
-    "designer", "multiview", "keymap"]
+pub const KEYMAP_PAGES: [str; 17] = ["transitions", "outputs", "inputs", "stingers", "playlist", "titles", "mixer", "cues", "replay", "animation",
+    "designer", "multiview", "keymap", "clocks", "color", "media", "overlays"]
 
 pub fn keymap_key_is_mouse(key: str) -> bool { key.starts_with("Mouse") || key.starts_with("Wheel") }
 
@@ -311,35 +315,42 @@ priv fn keymap_split(text: str) -> (str, str) {
 pub fn keymap_action(text: str) -> Option<KeymapAction> {
     if text.is_empty() || text.len() > KEYMAP_MAX_ACTION_BYTES { return .None }
     let (verb, rest) = keymap_split(text)
-    let (arg, tail) = keymap_split(rest)
     match verb {
-        "cut" => if rest.is_empty() && text == "cut" { .Some(.Cut) } else { .None }
-        "preview" => match keymap_input(rest) { .Some(input) => .Some(.Preview(input)), .None => .None }
-        "take" => match keymap_input(rest) { .Some(input) => .Some(.Take(input)), .None => .None }
-        "auto" => match surface_number(rest, 1, KEYMAP_MAX_FRAMES) { .Some(n) => .Some(.Auto(n.to_u32())), .None => .None }
-        "black" => match surface_number(rest, 0, KEYMAP_MAX_FRAMES) { .Some(n) => .Some(.Black(n.to_u32())), .None => .None }
-        "fade" => {
-            let .Some(frames) = surface_number(arg, 1, KEYMAP_MAX_FRAMES) else { return .None }
-            match keymap_input(tail) { .Some(input) => .Some(.Fade { frames: frames.to_u32(), input }), .None => .None }
-        }
-        "overlay" => {
-            let .Some(channel) = surface_number(arg, 1, 8) else { return .None }
-            match keymap_input(tail) { .Some(input) => .Some(.Overlay { channel: channel.to_u8(), input }), .None => .None }
-        }
-        "overlay-off" => match surface_number(rest, 1, 8) { .Some(n) => .Some(.OverlayOff(n.to_u8())), .None => .None }
-        "level" => {
-            let .Some(level) = keymap_level(arg) else { return .None }
-            match keymap_fader(tail) { .Some(fader) => .Some(.Level { level, fader }), .None => .None }
-        }
-        "mute" => match keymap_fader(rest) { .Some(fader) => .Some(.Mute(fader)), .None => .None }
+        "cut" => if text == "cut" { .Some(.Cut) } else { .None }
+        "preview" => .Some(.Preview(keymap_input(rest)?))
+        "take" => .Some(.Take(keymap_input(rest)?))
+        "auto" => .Some(.Auto(surface_number(rest, 1, KEYMAP_MAX_FRAMES)?.to_u32()))
+        "black" => .Some(.Black(surface_number(rest, 0, KEYMAP_MAX_FRAMES)?.to_u32()))
+        "fade" | "overlay" | "level" | "page" => keymap_with_target(verb, keymap_split(rest))
+        "overlay-off" => .Some(.OverlayOff(surface_number(rest, 1, 8)?.to_u8()))
+        "mute" => .Some(.Mute(keymap_fader(rest)?))
         "play" | "pause" | "restart" => {
             let does: KeymapMedia = match verb { "play" => .Play, "pause" => .Pause, _ => .Restart }
-            match keymap_input(rest) { .Some(input) => .Some(.Media { does, input }), .None => .None }
+            .Some(.Media { does, input: keymap_input(rest)? })
         }
-        "replay" => match keymap_replay(rest) { .Some(action) => .Some(.Replay(action)), .None => .None }
-        "shortcut" => match surface_number(rest, 1, std.u64.MAX) { .Some(id) => .Some(.Shortcut(id)), .None => .None }
+        "replay" => {
+            if keymap_replay(rest) is .Some(action) { return .Some(.Replay(action)) }
+            let (arg, tail) = keymap_split(rest)
+            keymap_transport(arg, tail)
+        }
+        "beat" | "pad" | "column" => {
+            let words = std.text.split(text, " ")
+            .Some(.Clock(clock_button(words.view_of())?))
+        }
+        "shortcut" => .Some(.Shortcut(surface_number(rest, 1, std.u64.MAX)?))
         "vmix" => if keymap_functions(rest).is_some() { .Some(.Vmix(rest)) } else { .None }
         "camera" => keymap_camera(rest)
+        _ => .None
+    }
+}
+
+priv fn keymap_with_target(verb: str, parts: (str, str)) -> Option<KeymapAction> {
+    let (arg, tail) = parts
+    match verb {
+        "fade" => .Some(.Fade { frames: surface_number(arg, 1, KEYMAP_MAX_FRAMES)?.to_u32(), input: keymap_input(tail)? })
+        "overlay" => .Some(.Overlay { channel: surface_number(arg, 1, 8)?.to_u8(), input: keymap_input(tail)? })
+        "level" => .Some(.Level { level: keymap_level(arg)?, fader: keymap_fader(tail)? })
+        "page" => .Some(.Page { turn: keymap_page_turn(arg)?, input: keymap_input(tail)? })
         _ => .None
     }
 }
@@ -357,7 +368,10 @@ pub fn keymap_action_text(a: KeymapAction) -> str {
         .Level { level, fader } => "level ${keymap_level_text(level)} ${keymap_fader_text(fader)}"
         .Mute(fader) => "mute ${keymap_fader_text(fader)}"
         .Media { does, input } => "${match does { .Play => "play", .Pause => "pause", .Restart => "restart" }} ${keymap_input_text(input)}"
+        .Page { turn, input } => "page ${turn.word()} ${keymap_input_text(input)}"
         .Replay(action) => "replay ${keymap_replay_text(action)}"
+        .Deck { input, act } => "replay ${act.word()} id:${input}"
+        .Clock(button) => button.text()
         .Shortcut(id) => "shortcut ${id}"
         .Vmix(list) => "vmix ${list}"
         .Camera { act, input } => "camera ${camera_act_text(act)} ${keymap_input_text(input)}"
@@ -368,7 +382,8 @@ pub fn keymap_action_text(a: KeymapAction) -> str {
 priv fn keymap_action_input(a: KeymapAction) -> Option<KeymapInput> {
     match a {
         .Preview(i) | .Take(i) => .Some(i.clone())
-        .Fade { input, .. } | .Overlay { input, .. } | .Media { input, .. } | .Camera { input, .. } => .Some(input.clone())
+        .Deck { input, .. } => .Some(.Id(input))
+        .Fade { input, .. } | .Overlay { input, .. } | .Media { input, .. } | .Page { input, .. } | .Camera { input, .. } => .Some(input.clone())
         .Level { fader: .Strip(i), .. } | .Mute(.Strip(i)) => .Some(i.clone())
         _ => .None
     }
@@ -379,6 +394,9 @@ pub fn keymap_holds(a: KeymapAction) -> bool { a is .Camera { act: .Move { .. },
 
 /// Whether the action needs to know levels and mutes.
 pub fn keymap_needs_levels(a: KeymapAction) -> bool { a is .Mute(_) || a is .Level { level: .Step(_), .. } }
+
+/// Transport controls that need a fresh, local press on this console.
+pub fn keymap_needs_press_time(a: KeymapAction) -> bool { a is .Deck { .. } | .Clock(_) | .Page { .. } }
 
 // -------------------------------------------------------------- conflicts
 
@@ -464,35 +482,47 @@ pub fn keymap_reserved(stroke: KeyStroke, on: KeymapPlatform, menus: [KeyStroke]
     }
 }
 
-/// Everything wrong with the enabled bindings, in order. The first of two that
-/// clash is named by the second.
+priv fn keymap_focus_problem(b: KeymapBinding, first: KeyStroke, mouse: bool) -> Option<KeymapProblem> {
+    let function_key = first.key.starts_with("F") && first.key.len() > 1
+    if b.scope == .System {
+        let bare = (first.modifiers.bits & 0x1B) == 0 && !function_key
+        if mouse || bare || b.chord.strokes.len() != 1 || b.spot != .Anywhere || keymap_needs_press_time(b.action) { return .Some(.System) }
+    } else if !mouse && keymap_plain(first) && !function_key { return .Some(.Typing) }
+    .None
+}
+
+priv fn keymap_valid_region(b: KeymapBinding) -> bool {
+    if b.spot != .Tile { return keymap_action_input(b.action) != .Some(.Pointed) }
+    if b.scope is .Page(name) && name != "multiview" { return false }
+    b.scope != .System && b.chord.strokes.len() == 1 && keymap_key_is_mouse(b.chord.strokes[0].key)
+}
+
+priv fn keymap_binding_issues(mut out: Vec<KeymapIssue>, b: KeymapBinding, binding: u64, on: KeymapPlatform, menus: [KeyStroke]) {
+    let first = b.chord.strokes[0]
+    let mouse = keymap_key_is_mouse(first.key)
+    if b.chord.strokes.any({ s => keymap_reserved(s, on, menus) }) { out.push(KeymapIssue { binding, problem: .Reserved }) }
+    if b.chord.strokes.len() > 1 && b.chord.strokes.any({ s => keymap_key_is_wheel(s.key) }) { out.push(KeymapIssue { binding, problem: .Wheel }) }
+    if !keymap_valid_region(b) { out.push(KeymapIssue { binding, problem: .Region }) }
+    if b.spot == .Anywhere && b.chord.strokes.any({ s => (s.key == "MouseLeft" || s.key == "MouseRight") && s.modifiers.bits == 0 }) {
+        out.push(KeymapIssue { binding, problem: .Click })
+    }
+    if keymap_focus_problem(b, first, mouse) is .Some(problem) { out.push(KeymapIssue { binding, problem }) }
+}
+
+/// Resolve platform modifiers once per enabled binding, then compare in file
+/// order. The second binding always names the first one it clashes with.
 pub fn keymap_issues(map: Keymap, on: KeymapPlatform, menus: [KeyStroke]) -> Vec<KeymapIssue> {
     let out: Vec<KeymapIssue> = []
-    for i in 0..map.bindings.len() {
-        let b = map.bindings[i]
+    let checked: Vec<(u64, Chord)> = []
+    for binding in 0..map.bindings.len() {
+        let b = map.bindings[binding]
         if !b.enabled { continue }
-        let first = b.chord.strokes[0]
-        let mouse = keymap_key_is_mouse(first.key)
-        let binding = i
-        if b.chord.strokes.any({ s => keymap_reserved(s, on, menus) }) { out.push(KeymapIssue { binding, problem: .Reserved }) }
-        if b.chord.strokes.len() > 1 && b.chord.strokes.any({ s => keymap_key_is_wheel(s.key) }) { out.push(KeymapIssue { binding, problem: .Wheel }) }
-        let pointed = keymap_action_input(b.action) == .Some(.Pointed)
-        if (pointed && b.spot != .Tile) || (b.spot == .Tile && (!mouse || b.chord.strokes.len() != 1)) {
-            out.push(KeymapIssue { binding, problem: .Region })
-        }
-        if b.spot == .Anywhere && b.chord.strokes.any({ s => (s.key == "MouseLeft" || s.key == "MouseRight") && s.modifiers.bits == 0 }) {
-            out.push(KeymapIssue { binding, problem: .Click })
-        }
-        if b.scope == .System {
-            let bare = (first.modifiers.bits & 0x1B) == 0 && !(first.key.starts_with("F") && first.key.len() > 1)
-            if mouse || bare || b.chord.strokes.len() != 1 || b.spot != .Anywhere { out.push(KeymapIssue { binding, problem: .System }) }
-        } else if !mouse && keymap_plain(first) && !(first.key.starts_with("F") && first.key.len() > 1) {
-            out.push(KeymapIssue { binding, problem: .Typing })
-        }
-        for j in 0..i {
+        keymap_binding_issues(mut out, b, binding, on, menus)
+        let chord = keymap_chord_on(b.chord, on)
+        for (j, earlier) in checked {
             let a = map.bindings[j]
-            if !a.enabled || !a.scope.overlaps(b.scope) { continue }
-            let clash = keymap_chord_on(a.chord, on).conflict(keymap_chord_on(b.chord, on))
+            if !a.scope.overlaps(b.scope) { continue }
+            let clash = earlier.conflict(chord)
             // A page's key goes before the same key for everywhere, by design.
             // A system-wide key is taken before any page sees it.
             let system = a.scope == .System || b.scope == .System
@@ -502,6 +532,7 @@ pub fn keymap_issues(map: Keymap, on: KeymapPlatform, menus: [KeyStroke]) -> Vec
                 .None => ()
             }
         }
+        checked.push((binding, move chord))
     }
     out
 }

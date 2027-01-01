@@ -88,7 +88,11 @@ priv fn est_settle(mut disk: freemix.persistence.JournalWriter) needs { freemix.
 priv fn est_press(sender: str, shortcut: u64, mut heard: OscState) needs { freemix.ingress.Authority, LightingQueue, ControlSurface } {
     let name = match shortcut { 1 => "mute", 2 => "stop", 3 => "cut", 4 => "go", 5 => "next", 6 => "both", _ => "take" }
     match sender {
-        "osc" => { assert osc_fire(mut heard, OscTrigger { name, request: "r1", revision: 1, selected: .None, sequence: .None }, 101) is .None }
+        "osc" => {
+            provide { SurfaceClock.Off } {
+                assert osc_fire(mut heard, OscTrigger { name, request: "r1", revision: 1, selected: .None, sequence: .None }, 101) is .None
+            }
+        }
         "lighting" => {
             ControlSurface.poll_once(101)
             LightingQueue.offer([freemix.automation.SurfaceOrder { device: 1, operator: true, command: .Shortcut { shortcut } }], 102)

@@ -1,0 +1,65 @@
+namespace freemix_studio_main
+
+// Snapshot checks use a private window with no transport. Drive the actual
+// native menus and inspect the typed order before any worker could see it.
+priv fn check_grid_area(p: GridPane, mode: GridSetupMode) -> bool needs { OutputKit } {
+    let views: Vec<Ref> = [p.quantum.view, p.fader, p.setup.mode.view, p.motion.view, p.entry]
+    if OutputKit.covered(p.setup.mode.view) || !OutputKit.enabled(p.setup.mode.view) { return false }
+    for button in p.apply { views.push(button.view) }
+    for button in p.buttons {
+        if OutputKit.covered(button.view) != (mode != .Launch) { return false }
+        views.push(button.view)
+    }
+    for item in p.setup.controls {
+        if OutputKit.covered(item.view) != (item.mode != mode) { return false }
+        views.push(item.view)
+    }
+    targets_fit(spot(14.0, 90.0, 652.0, 208.0), views.view_of())
+}
+
+priv fn check_grid_sources(p: GridPane, source: freemix.studio_admin.InputIdentity) -> bool needs { OutputKit } {
+    for item in p.setup.controls {
+        if item.key != .Input { continue }
+        let .Some(menu) = item.menu else { return false }
+        if !menu.titles.contains("2 · Camera / Cámara") { return false }
+        pick_value(menu, GridChoice.Source(source))
+        return selected(menu) == .Some(.Source(source))
+    }
+    false
+}
+
+priv fn check_clock_grid(mut b: Board) -> bool needs { OutputKit, StudioWords } {
+    let p = build_clock_page_pane(author_root(b, .Clocks), b.picks)
+    let server = freemix.protocol.ServerIdentity { engine_id: "check", project_id: "42", log_id: "local", state_epoch: 1 }
+    let view = freemix.studio_admin.OutputView { online: true, revision: 7, catalogue_server: .Some(server.clone()) }
+    for (id, name) in [(1u64, "Output"), (2u64, "Camera / Cámara")] {
+        view.catalogue.push(input_check_row(id, name))
+        view.inputs.push(freemix.studio_admin.OutputChoice { id, name: name.clone(), source_revision: 7 })
+    }
+    let grid = freemix.types.ClipGrid { output: 1, layers: Vec.filled(4, freemix.types.ClipMix {}) }
+    let clips = freemix.types.ClipStatus { grid, position: 0 }
+    let data = ClockPageData { online: true, current: true, role: .Some(.Admin), epoch: 1,
+        picture: .Some(ClockPagePicture { server, rows: [], revision: 7, clip_grid: .Some(move clips) }) }
+    let s = ClockPageState {}
+    clock_page_sync(mut s, data, 0)
+    s.sheet = .Grid
+    paint_clock_page(mut p, s, data, [], view)
+    if !check_grid_area(p.grid, .Launch) { return false }
+    for mode in [GridSetupMode.Output, .Layer, .Launch, .Pad] {
+        pick_value(p.grid.setup.mode, mode)
+        clock_page_collect(mut p, mut s)
+        if !grid_setup_update(mut p.grid.setup, mut s, view) { return false }
+        paint_clock_page(mut p, s, data, [], view)
+        if !check_grid_area(p.grid, mode) { return false }
+    }
+    if !check_grid_sources(p.grid, grid_setup_source(view, 2)) { return false }
+    clock_page_collect(mut p, mut s)
+    let _ = grid_setup_update(mut p.grid.setup, mut s, view)
+    paint_clock_page(mut p, s, data, [], view)
+    let button = p.grid.apply[0].view
+    if !OutputKit.enabled(button) || OutputKit.covered(button) { return false }
+    OutputKit.click(button, .None)
+    if take_input(mut b, view, 1).natives != [CK_GRID_APPLY] { return false }
+    let .Some(order) = clock_page_press(mut s, data, CK_GRID_APPLY, p.seen) else { return false }
+    order.revision == 7 && order.command is .Grid { edit: .Bind { pad } } && pad.input == 2 && pad.layer == 1 && pad.column == 1
+}

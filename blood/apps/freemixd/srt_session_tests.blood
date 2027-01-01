@@ -1,0 +1,63 @@
+namespace freemixd_main
+
+// The launch packet and recovered project are ordinary values here. No
+// process, descriptors, project files, network or clock are involved.
+priv fn session_project() -> freemix.model.Project {
+    let p = freemix.model.Project { id: freemix.types.ProjectId { value: 7 } }
+    p.stream_targets.push(freemix.model.StreamTarget { id: 5, protocol: .Srt, endpoint: "srt://192.0.2.5:9001",
+        srt_session: .Some(.Encrypted) })
+    p
+}
+
+priv fn session_spec() -> freemix.live_sink.SinkSpec {
+    freemix.live_sink.SinkSpec { target: .Hls { dir: "/unused", seconds: 2, window: 6 }, width: 16, height: 16, fps_num: 30, fps_den: 1 }
+}
+
+test "SRT target editor: a recovered target, direct grant and private packet must all agree" {
+    let args = ["--srt-session-stdin", "--srt-output", "5=caller:192.0.2.5:9001", "--srt-output-key", "5=128", "--srt-output-codec", "5=hevc"].to_vec()
+    let l = srt_args(args)?
+    let p = session_project()
+    let target = p.stream_targets[0]
+    let folder = std.sys.FileId { dev: 11, high: 22, low: 33 }
+    assert l.session_stdin && l.sessions.is_empty() && !bind_srt_sessions(mut l, p, folder, [5u64].to_vec())
+    assert (try stream_target(target, target.endpoint)).is_err()
+    assert (try srt_output_spec(l, target, session_spec(), 7)).is_err()
+    let packet = "7\t11\t22\t33\t5\t1\tcaller\t192.0.2.5:9001\tencrypted\tcam 1\ttest-private\t.\n!\n"
+    let .Some(rows) = freemix.types.read_srt_sessions(packet) else { return assert false }
+    l.sessions = move rows
+    assert (try srt_output_spec(l, target, session_spec(), 7)).is_err()
+    assert !bind_srt_sessions(mut l, p, folder, [])
+    assert !bind_srt_sessions(mut l, p, std.sys.FileId { dev: 11, high: 22, low: 34 }, [5u64].to_vec())
+    assert bind_srt_sessions(mut l, p, folder, [5u64].to_vec())
+    let .Some(spec) = srt_output_spec(l, target, session_spec(), 7)? else { return assert false }
+    let .Srt { mode, stream_id, passphrase, .. } = spec.target else { return assert false }
+    assert mode == .Caller && stream_id == .Some(freemix.live_sink.SinkSecret.new("cam 1"))
+    assert passphrase == .Some(freemix.live_sink.SinkSecret.new("test-private")) && spec.srt_key_bytes == 16
+    assert srt_stream_status(spec) is .Some(status) && status.encrypted && status.video_codec == .Hevc
+    assert !std.json.encode(p).contains("test-private") && !std.json.encode(p).contains("cam 1")
+    assert (try srt_output_spec(l, target, session_spec(), 8)).is_err()
+    for bad in [
+        freemix.model.StreamTarget { endpoint: "srt://192.0.2.5:9002", ..target.clone() },
+        freemix.model.StreamTarget { srt_session: .Some(.Plain), ..target.clone() },
+        freemix.model.StreamTarget { output: freemix.types.OutputId { value: 2 }, ..target.clone() },
+        freemix.model.StreamTarget { srt_session: .None, key: .Some("old"), ..target.clone() },
+        freemix.model.StreamTarget { backup_endpoint: .Some("srt://192.0.2.6:9001"), ..target.clone() },
+    ] {
+        assert (try srt_output_spec(l, bad, session_spec(), 7)) is .Err(e) && !e.message.contains("test-private") && !e.message.contains("cam 1")
+    }
+    l.sessions[0].mode = "listener"
+    l.sessions[0].stream_id = ""
+    assert !bind_srt_sessions(mut l, p, folder, [5u64].to_vec()) && l.session_directory.is_none()
+}
+
+test "SRT target editor: reject an unbound or duplicate pipe and disallow generic output fallback" {
+    assert (try srt_args(["--srt-session-stdin"])).is_err()
+    assert (try srt_args(["--srt-session-stdin=private-value"])) is .Err(e) && !e.message.contains("private-value")
+    assert (try srt_args(["--srt-session-stdin", "--srt-output", "5=listener:127.0.0.1:1008", "--srt-session-stdin"])).is_err()
+    let p = session_project()
+    assert (try srt_output_spec(SrtLaunch {}, p.stream_targets[0], session_spec(), 7)).is_err()
+    let grant = srt_args(["--srt-output", "5=caller:192.0.2.5:9001"])?
+    assert (try srt_output_spec(grant, p.stream_targets[0], session_spec(), 7)).is_err()
+    let existing = freemix.model.StreamTarget { srt_session: .None, key: .Some("old-id"), ..p.stream_targets[0].clone() }
+    assert srt_output_spec(grant, existing, session_spec(), 7)? is .Some(output) && output.target is .Srt { stream_id: .Some(_), .. }
+}

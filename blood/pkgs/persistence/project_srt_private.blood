@@ -1,0 +1,50 @@
+namespace freemix.persistence
+
+// A project being edited may already contain credentials. Require a private
+// bundle and unshared regular files. The journal folder may be 0755 inside a
+// 0700 bundle, but it may not be writable by a group or by the public.
+@derive(Eq)
+priv struct PrivateJournal {
+    root: std.sys.FileId
+    manifest: std.sys.Stat
+    folder: Option<std.sys.FileId> = .None
+    file: Option<std.sys.Stat> = .None
+}
+
+priv fn private_srt_file(mode: u16, single_link: bool) -> bool {
+    single_link && mode & 0o7777 == 0o600
+}
+
+priv fn private_srt_folder(mode: u16, root: bool) -> bool {
+    if root { mode & 0o7777 == 0o700 } else { mode & 0o7022 == 0 && mode & 0o700 == 0o700 }
+}
+
+priv fn private_journal_refusal(path: str) -> PersistenceError {
+    PersistenceError.Io { path: path.clone(), detail: "SRT settings require a private project and unshared project files" }
+}
+
+priv fn private_project_file(st: std.sys.Stat) -> bool {
+    st.kind == .File && st.file_id().is_some() && private_srt_file(st.mode, st.nlink == 1)
+}
+
+priv fn private_journal(root: str, id: std.sys.FileId) -> PrivateJournal needs { std.sys.Fs } fails { PersistenceError } {
+    let bad = private_journal_refusal(root)
+    let folder = std.sys.Fs.lstat(root) catch { _ => fail bad.clone() }
+    if folder.kind != .Dir || !private_srt_folder(folder.mode, true) || folder.file_id() != .Some(id) { fail bad.clone() }
+    let manifest = std.sys.Fs.lstat(manifest_path(root)) catch { _ => fail bad.clone() }
+    if !private_project_file(manifest) { fail bad.clone() }
+    let seen = PrivateJournal { root: id, manifest }
+    let dir = std.sys.Fs.lstat(journal_directory(root)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return seen,
+        _ => fail bad.clone(),
+    }
+    if dir.kind != .Dir || !private_srt_folder(dir.mode, false) || dir.file_id().is_none() { fail bad.clone() }
+    seen.folder = dir.file_id()
+    let entry = std.sys.Fs.lstat(journal_path(root)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return seen,
+        _ => fail bad.clone(),
+    }
+    if !private_project_file(entry) { fail bad }
+    seen.file = .Some(entry)
+    seen
+}

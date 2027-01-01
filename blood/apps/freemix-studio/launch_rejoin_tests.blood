@@ -30,6 +30,7 @@ priv struct RjsScript {
     dies_after: u64 = 1_000_000
     /// The lock is free after so many looks once a stop or death came.
     frees_after: u64 = 3
+    close_during_release: bool = false
     ending: str = "ended 0"
     close_at: u64 = 40
     /// Its control address never answers.
@@ -95,7 +96,10 @@ priv layer RjsWorld(script: RjsScript, door: std.sync.Channel<bool>): DaemonDoor
     }
     fn story(_bundle: str) -> Option<(str, str)> { .Some(("one", script.ending.clone())) }
     fn clock_ms() -> u64 { world.with { w => w.now } }
-    fn pause() { world.with { mut w => { w.now += 50 } } }
+    fn pause() {
+        world.with { mut w => { w.now += 50 } }
+        if script.close_during_release && !door.is_closed() { std.sync.Channel.close(door) }
+    }
     fn tell(line: str) { world.with { mut w => w.said.push(line.clone()) } }
     fn ask(problem: str, can_stop: bool) -> RejoinAnswer {
         world.with { mut w =>
@@ -152,7 +156,8 @@ priv layer RjsWorld(script: RjsScript, door: std.sync.Channel<bool>): DaemonDoor
 priv enum RjsEnd { Started, Quit, Ran(LaunchOutcome) }
 
 /// Joins and, if that works, supervises until the window closes.
-priv fn rjs_run(script: RjsScript) -> (RjsEnd, RjsSeen, Vec<LaunchReport>) {
+priv fn rjs_run(script: RjsScript, program: Option<str> = .Some("/app/freemixd"),
+    grants: freemix.studio.StudioDaemonGrants = freemix.studio.StudioDaemonGrants {}) -> (RjsEnd, RjsSeen, Vec<LaunchReport>) {
     let stop = std.sync.Channel.new<bool>(1)
     let reports = std.sync.Channel.new<LaunchReport>(4)
     let (end, seen) = provide { RjsWorld(script, stop) } {
@@ -160,8 +165,8 @@ priv fn rjs_run(script: RjsScript) -> (RjsEnd, RjsSeen, Vec<LaunchReport>) {
             .Start => RjsEnd.Started,
             .Quit => RjsEnd.Quit,
             .Joined(joined) => {
-                let JoinedDaemon { keys, instance, http_port, control_port, .. } = move joined
-                let plan = LaunchPlan { spec: freemix.process.ProcSpec { program: "freemixd" }, keys: move keys, http_port, control_port, bundle: "a.freemix" }
+                let instance = joined.instance.clone()
+                let plan = joined_plan("a.freemix", move joined, program, grants, Vec.new())
                 RjsEnd.Ran(supervise_joined(plan, instance, stop, reports))
             }
         }
@@ -236,6 +241,51 @@ test "studio rejoin: another daemon starts when the joined one dies and has let 
     assert end is .Ran(.Clean) && seen.starts == 1 && seen.frees >= 3 && reports[0] == .Ready
     let (held, stuck, _) = rjs_run(RjsScript { finds: [.Open], dies_after: 12, frees_after: 1_000_000 })
     assert held is .Ran(.Stranded) && stuck.starts == 0
+}
+
+test "studio launch guard: a missing executable cannot replace a joined show, even before ready" {
+    let (end, seen, reports) = rjs_run(RjsScript { finds: [.Open], dies_after: 0 }, .None)
+    assert end is .Ran(.GaveUp) && seen.starts == 0 && seen.frees >= 3
+    assert reports.len() == 1 && reports[0] is .Failed(_)
+    let (closed, live, ready) = rjs_run(RjsScript { finds: [.Open] }, .None)
+    assert closed is .Ran(.Clean) && live.starts == 0 && ready == [LaunchReport.Ready].to_vec()
+    assert live.asks == ["attach", "hold", "stop"].to_vec()
+}
+
+test "studio launch guard: closing while the project is being released cancels replacement" {
+    for turns in [0u64, 12] {
+        let (end, seen, reports) = rjs_run(RjsScript { finds: [.Open], dies_after: turns, close_during_release: true })
+        assert end is .Ran(.Down) && seen.starts == 0 && seen.frees >= 3
+        assert reports.len() == 1
+        if turns == 0 { assert reports[0] is .Failed(_) } else { assert reports[0] == .Ready }
+    }
+}
+
+test "studio launch guard: rejoining cannot defer new permissions until a crash" {
+    let .Run(opts) = parse_args(["--project", "a.freemix", "--allow-stream", "3", "--srt-output", "3=caller:127.0.0.1:9000"].to_vec())? else {
+        return assert false
+    }
+    let loss = RjsScript { finds: [.Open], dies_after: 12, close_at: 60 }
+    let (end, seen, reports) = rjs_run(loss, .Some("/app/freemixd"), opts.grants)
+    assert end is .Ran(.GaveUp) && seen.starts == 0 && reports == [LaunchReport.Ready].to_vec()
+    assert seen.asks == ["attach", "hold"].to_vec() && seen.frees >= 3
+    for line in seen.said { assert !line.contains(RJS_KEY) && !line.contains("127.0.0.1") }
+    let (resumed, ok, _) = rjs_run(loss)
+    assert resumed is .Ran(.Clean) && ok.starts == 1
+}
+
+test "studio launch guard: a replacement uses the chosen executable, project and joined keys only" {
+    let keys = freemix.studio.StudioDaemonKeys { operator: "op-${RJS_KEY}", viewer: "view-${RJS_KEY}", admin: "admin-${RJS_KEY}" }
+    let joined = JoinedDaemon { keys: move keys, instance: "one", revision: 2, http_port: 9000, control_port: 9001 }
+    let plan = joined_plan("a.freemix", move joined, .Some("/chosen/freemixd"), freemix.studio.StudioDaemonGrants {},
+        [("FREEMIX_ADMIN_TOKEN", "inherited"), ("FREEMIX_OPERATOR_TOKEN", "inherited")].to_vec())
+    assert plan.is_joined() && plan.operator_key() == "op-${RJS_KEY}"
+    let .Some(spec) = plan.spec else { return assert false }
+    assert spec.program == "/chosen/freemixd" && spec.orphan == .Keep
+    assert spec.args == ["serve", "a.freemix", "--headless", "--port", "9000", "--control-listen", "127.0.0.1:9001", "--sim", "--rejoin"].to_vec()
+    let .Some(env) = spec.env else { return assert false }
+    assert env.len() == 3 && env.contains("FREEMIX_ADMIN_TOKEN=admin-${RJS_KEY}")
+    assert env.contains("FREEMIX_OPERATOR_TOKEN=op-${RJS_KEY}") && env.contains("FREEMIX_VIEWER_TOKEN=view-${RJS_KEY}")
 }
 
 test "studio rejoin: only the whole word stops a show" {

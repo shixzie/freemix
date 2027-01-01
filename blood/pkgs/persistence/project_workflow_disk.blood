@@ -51,6 +51,8 @@ pub struct ProjectCheck {
     /// The next writer will drop an interrupted journal write.
     pub interrupted: bool
     pub missing: Vec<MissingMedia> = []
+    pub srt: Vec<freemix.types.SrtGrantTarget> = []
+    pub srt_edit: Option<freemix.types.SrtEditBasis> = .None
 }
 
 pub enum RelinkSource {
@@ -81,6 +83,8 @@ priv fn HeldBundle.release(move held: HeldBundle) needs { std.sys.Fs } {
     let HeldBundle { lock, .. } = move held
     std.sys.Fs.close_quiet(move lock)
 }
+
+priv fn release_project_bundle(move held: HeldBundle) needs { std.sys.Fs } { HeldBundle.release(move held) }
 
 priv fn io_fault(e: std.sys.IoError) -> WorkflowFault {
     match e.kind { .NotFound | .NotDir => .NotFound, _ => .Storage }
@@ -395,7 +399,7 @@ priv fn media_state(root: str, reference: MediaReference) -> MediaState needs { 
 
 /// Reads and validates a project before a daemon opens it. The show and its
 /// journal stay as they are; only the empty lock file may be created.
-pub fn check_project(path: str) -> ProjectCheck needs { std.sys.Fs } fails { WorkflowFault } {
+pub fn check_project(path: str, include_srt: bool = false) -> ProjectCheck needs { std.sys.Fs } fails { WorkflowFault } {
     let held = hold_bundle(path)?
     defer HeldBundle.release(move held)
     let recovered = recover_bundle(held.root, false) catch { error => fail WorkflowFault.Project { error } }
@@ -410,7 +414,8 @@ pub fn check_project(path: str) -> ProjectCheck needs { std.sys.Fs } fails { Wor
     ProjectCheck {
         root: held.root.clone(), name: project.name.clone(), project_id: project.id.value, revision: recovered.last_revision,
         inputs: project.inputs.len(), interrupted: recovered.truncated_tail_bytes > 0 || recovered.skipped_uncommitted_records > 0,
-        missing,
+        missing, srt: if include_srt { project_srt_targets(project) } else { [] },
+        srt_edit: if include_srt { .Some(project_srt_basis(project, recovered.last_revision, .Some(held.id))) } else { .None },
     }
 }
 
@@ -469,13 +474,13 @@ priv fn batch_whole(batch: StagedImports, files: u64) -> bool needs { std.sys.Fs
 /// bundle, or none. A copy may have taken minutes. Check even a same-revision manifest replacement
 /// and a change of the progress that the draft incorporated.
 priv fn commit_staged_edit(held: HeldBundle, head: RecoveredState, key: str, operation: str, files: u64,
-    move delta: ProjectDelta, move batch: StagedImports) -> u64 needs { std.sys.Fs } fails { WorkflowFailure } {
+    move delta: ProjectDelta, move batch: StagedImports, guarded: Option<PrivateJournal> = .None) -> u64 needs { std.sys.Fs } fails { WorkflowFailure } {
     let same = held_intact(held) && (try recover_bundle(held.root, false)) is .Ok(now) && now == head
     if !same || !batch_whole(batch, files) {
         let clean = StagedImports.discard(move batch)
         fail WorkflowFailure { fault: .Changed, clean }
     }
-    match (try append_prepared_delta(held.root, head.last_revision, key, key, operation, 0, head.project, move delta, [])) {
+    match (try append_prepared_delta(held.root, head.last_revision, key, key, operation, 0, head.project, move delta, [], guarded)) {
         .Ok(done) => {
             StagedImports.committed(move batch)
             done.revision

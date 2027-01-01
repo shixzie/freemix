@@ -303,7 +303,7 @@ priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Vide
                     .Ok(chosen) => serve_project(chosen, delivery),
                     .Err(error) => {
                         std.sys.Stdio.eprintln("freemixd: ${boot_error_message(error)}")
-                        1u8
+                        studio_boot_status(options, error)
                     },
                 }
                 OmtWork.close()
@@ -345,14 +345,20 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         return 1
     }
     // Cache FFmpeg device trials before taking the project writer lock.
-    if options.native is .Some(config) && !check_video_backend(config) { return 1 }
+    if options.native is .Some(config) && !check_video_backend(config) { return studio_start_status(options, .Media) }
     let writer = freemix.persistence.lock_project_writer(options.bundle) catch {
         e => {
             std.sys.Stdio.eprintln("freemixd: project writer lock failed: ${e.message()}")
-            return 1
+            return studio_start_status(options, .Locked)
         }
     }
     defer std.sys.Fs.close_quiet(move writer)
+    // Feed workers and other granted services start before control recovery.
+    // Check the actual project under this launch's lock before any of them.
+    if options.studio_project is .Some(check) && (try checked_studio_bundle(check, options.bundle)).is_err() {
+        std.sys.Stdio.eprintln("freemixd: ${STUDIO_PROJECT_REFUSAL}")
+        return studio_start_status(options, .Project)
+    }
     // Its log may end in a pipe of the Studio that started it. Writing there
     // after a Studio crash must fail, not end the show.
     if options.rejoin.enabled { let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN) }
@@ -362,7 +368,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         launch = load_data_feeds(path, options.bundle, options.keys) catch {
             error => {
                 std.sys.Stdio.eprintln("freemixd: data feeds: ${error.message()}")
-                return 1
+                return studio_start_status(options, .Files)
             }
         }
         let .Some(run) = new_desk_run() else {
@@ -477,12 +483,22 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         std.sys.Stdio.eprintln("freemixd: ${error.message}")
         return 1
     }
+    // Read only inside the selected show's writer lock. Keep credentials
+    // out of options copied for vetting, helper processes and the reactor.
+    let srt_rows: Vec<freemix.types.SrtSession> = []
+    if options.srt.session_stdin {
+        let .Some(rows) = receive_srt_sessions() else {
+            std.sys.Stdio.eprintln("freemixd: expected a bounded private SRT launch packet")
+            return studio_start_status(options, .Srt, 2)
+        }
+        srt_rows = move rows
+    }
     let surface = SurfaceConfig { layout: .None, run: 0 }
     if options.surface_file is .Some(file) {
         let layout = load_surface(file, options.bundle, own.view_of()) catch {
             fault => {
                 std.sys.Stdio.eprintln("freemixd: control surface: ${fault.message()}")
-                return 1
+                return studio_start_status(options, .Files)
             }
         }
         let .Some(run) = new_desk_run() else {
@@ -498,7 +514,8 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         }
     }
     let bundle_result: Result<BundleReady, BootError> = try {
-        Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
+        if options.studio_project is .Some(check) { Result.Ok(checked_studio_bundle(check, options.bundle)?) }
+        else { Result.Ok(ensure_daemon_bundle(options.bundle.clone())?) }
     } catch {
         error => Result.Err(error)
     }
@@ -506,7 +523,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         .Ok(value) => value,
         .Err(error) => {
             std.sys.Stdio.eprintln("freemixd: bundle error: ${boot_error_message(error)}")
-            return 1u8
+            return studio_boot_status(options, error)
         },
     }
     let bundle_status: str = match ready.status {
@@ -547,8 +564,14 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         .Ok(value) => value,
         .Err(error) => {
             std.sys.Stdio.eprintln("freemixd: recovery error: ${authority_error_message(error)}")
-            return 1u8
+            return studio_start_status(options, .Recovery)
         },
+    }
+    if options.studio_project is .Some(check) {
+        if check.project != core.project_template.id.value || !studio_folder_matches(check, ready.root) {
+            std.sys.Stdio.eprintln("freemixd: ${STUDIO_PROJECT_REFUSAL}")
+            return studio_start_status(options, .Project)
+        }
     }
     begin_admissions("${ready.project.id.value}", admission_place(options, freemix.live_source.KitFeeds.available())) catch {
         fault => {
@@ -587,7 +610,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         load_input_triggers(mut core, file, ready.root) catch {
             fault => {
                 std.sys.Stdio.eprintln("freemixd: ${fault.message}")
-                return 1u8
+                return studio_start_status(options, .Files)
             }
         }
     }
@@ -692,23 +715,24 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     let lighting = load_lighting(options, core.project_template, own.view_of()) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: ${error.message}")
-            return 1
+            return studio_start_status(options, .Files)
         }
     }
     let visuals = load_visuals(options, core.project_template, freemix.engine.authority_show_view(core.engine)) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: ${error.message}")
-            return 1
+            return studio_start_status(options, .Files)
         }
     }
     let prepared = provide { freemix.live_source.FileBirths.System } {
-        try prepare_media(mut core, options, delivery, relay, delay_run, guest_run, publishers, admitted)
+        try prepare_media(mut core, options, delivery, relay, delay_run, guest_run, publishers, admitted, srt_rows)
     }
+    srt_rows.clear()
     let initial = match prepared {
         .Ok(media) => move media,
         .Err(error) => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
-            return 1u8
+            return studio_start_status(options, .Media)
         }
     }
     report_continued(initial)
@@ -774,7 +798,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         let quad = freemix.live_replay.QuadConfig { cameras: c.store.cameras.clone() }
         provide { freemix.live_replay.ReplayDesk.Live(c.clone()), freemix.live_replay.QuadDesk.Live(move quad) } {
         provide { ReplayDeskWhen(replaying), QuadDeskWhen(replaying), LiveDeckLine } { provide { QuadMonitor.Live, MidiWithDecks } { provide { QuadMonitorWhen(replaying),
-            MediaDriver.Connected, DaemonControlLayer(core, move initial), SurfaceMidi.Live, ControlSurface.Live(surface) } {
+            MediaDriver.Connected, DaemonControlLayer(core, move initial), SurfaceMidi.Live, SurfaceClock.Live, ControlSurface.Live(surface) } {
             // The replay worker owns the store. The monitor renders only
             // completed sets of angles and never blocks a deck request.
             let guests_ending = std.sync.Atomic.new(false)
@@ -1035,7 +1059,8 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
         freemix.session_io.ControlDoor.Live,
         freemix.session_io.SessionIo.Live(socket_config(options.sessions, options.vmix_role)),
-        OscReceiver.Live(OscConfig { listen: options.osc_listen, operator: options.keys.operator }),
+        SurfaceClock.Live,
+        OscReceiver.Live(OscConfig { listen: options.osc_listen, operator: options.keys.operator, clock: options.osc_clock }),
     } {
         // No `defer` here, and no call of a session service: this function also makes the layers, and the
         // compiler then solves each copy of such a call together with all of them. A deferred action is

@@ -1,0 +1,155 @@
+namespace freemix_studio_main
+
+// The two audio changes have separate guards and receipts. The editor
+// holds one draft, for exactly one reel on one server. It never reads a
+// file. Names are relative to the music folder granted to the daemon.
+
+@derive(Copy, Eq)
+priv enum DeckAudioMode { Music, Sound }
+
+@derive(Copy, Eq)
+priv enum DeckAudioState { Editing, Sending, Applied, Changed, Waiting, Lost }
+
+priv enum DeckAudioChange {
+    Music(Option<freemix.protocol.ReelMusic>)
+    Sound(freemix.protocol.ReelSound)
+}
+
+priv struct DeckAudioDraft {
+    server: freemix.protocol.ServerIdentity
+    base: freemix.protocol.ReelSpec
+    mode: DeckAudioMode
+    sources: Vec<freemix.protocol.ReelSound>
+    pending: Option<DeckAudioChange> = .None
+    until: u64 = 0
+}
+
+@derive(Eq)
+priv struct DeckMusicText {
+    file: str = ""
+    level: str = "80"
+    duck: str = "25"
+    start: str = ""
+    end: str = ""
+    fade_in: str = ""
+    fade_out: str = ""
+    repeat: bool = false
+}
+
+priv fn deck_music_number(value: Option<u32>) -> str { if value is .Some(ms) { "${ms}" } else { "" } }
+
+/// File names are not filled back into the text field or into VoiceOver.
+priv fn deck_music_text(music: Option<freemix.protocol.ReelMusic>) -> DeckMusicText {
+    let .Some(m) = music else { return DeckMusicText {} }
+    DeckMusicText {
+        level: "${m.level_percent}", duck: "${m.duck_percent}", start: deck_music_number(m.in_ms), end: deck_music_number(m.out_ms)
+        fade_in: deck_music_number(m.fade_in_ms), fade_out: deck_music_number(m.fade_out_ms), repeat: m.repeat ?? false
+    }
+}
+
+/// The daemon reports no ID until a file has been assigned, and omits
+/// defaults. A cue read back in that form is the requested cue.
+priv fn deck_same_music(first: Option<freemix.protocol.ReelMusic>, second: Option<freemix.protocol.ReelMusic>) -> bool {
+    let .Some(a) = first else { return second.is_none() }
+    let .Some(b) = second else { return false }
+    a.path == b.path && a.level_percent == b.level_percent && a.duck_percent == b.duck_percent
+        && (a.in_ms ?? 0) == (b.in_ms ?? 0) && a.out_ms == b.out_ms && (a.repeat ?? false) == (b.repeat ?? false)
+        && (a.fade_in_ms ?? 0) == (b.fade_in_ms ?? 0) && (a.fade_out_ms ?? 1000) == (b.fade_out_ms ?? 1000)
+}
+
+priv fn deck_music_cue(old: Option<freemix.protocol.ReelMusic>, text: DeckMusicText) -> Result<freemix.protocol.ReelMusic, str> {
+    for b in std.bytes.of_str(text.file) { if b < 32 || b == 127 { return .Err("use a name inside the music folder") } }
+    let file = text.file.trim().clone()
+    if file.is_empty() {
+        let .Some(music) = old else { return .Err("enter a file name from the music folder") }
+        file = music.path.clone()
+    } else if !file.starts_with("/") {
+        file = "/music/${file}"
+    }
+    if file.len() > freemix.protocol.MAX_REEL_MUSIC_PATH_BYTES || file.contains(":") || !freemix.protocol.reel_music_file_is_valid(file) {
+        return .Err("use a name inside the music folder")
+    }
+    // One word for the entire name, including any spaces.
+    let args: Vec<str> = [file, "level=${text.level}", "duck=${text.duck}"]
+    if !text.start.is_empty() { args.push("in-ms=${text.start}") }
+    if !text.end.is_empty() { args.push("out-ms=${text.end}") }
+    if !text.fade_in.is_empty() { args.push("fade-in-ms=${text.fade_in}") }
+    if !text.fade_out.is_empty() { args.push("fade-out-ms=${text.fade_out}") }
+    if text.repeat { args.push("repeat") }
+    let .Ok(.Some(cue)) = freemix.protocol.reel_music_words(args) else {
+        return .Err("check the file name, levels from 0 to 100 and whole milliseconds. End must follow start.")
+    }
+    .Ok(cue.clone())
+}
+
+priv fn deck_sound_sources(view: DeckView, base: freemix.protocol.ReelSpec) -> Vec<freemix.protocol.ReelSound> {
+    let sources: Vec<freemix.protocol.ReelSound> = [.Angle, .Off]
+    if view.status is .Some(status) {
+        for input in status.settings.sources { sources.push(.Input { input }) }
+    }
+    // A recording can still have an angle no longer being recorded.
+    for clip in base.clips {
+        let source = freemix.protocol.ReelSound.Input { input: clip.angle }
+        if !sources.contains(source) { sources.push(source) }
+    }
+    if base.sound is .Some(source) && !sources.contains(source) { sources.push(source) }
+    sources
+}
+
+priv fn deck_audio_open(view: DeckView, id: u64, mode: DeckAudioMode) -> Result<DeckAudioDraft, str> {
+    if view.edit_refusal is .Some(why) { return .Err(why.clone()) }
+    if !view.online || view.busy || view.status.is_none() { return .Err("wait for the replay status") }
+    let .Some(report) = view.reels else { return .Err("the reels are not known yet") }
+    let .Some(row) = deck_shown_reel(view, id) else { return .Err("choose a reel first") }
+    let sources = if mode == .Sound { deck_sound_sources(view, row.spec) } else { [] }
+    .Ok(DeckAudioDraft { server: report.server.clone(), base: row.spec.clone(), mode, sources })
+}
+
+priv fn deck_audio_rows(draft: DeckAudioDraft, rows: Vec<freemix.protocol.ReelStatus>) -> DeckAudioState {
+    for row in rows {
+        if row.id != draft.base.id { continue }
+        if row.spec == draft.base { return if draft.pending.is_some() { .Sending } else { .Editing } }
+        if draft.pending is .Some(change) {
+            let applied = match change {
+                .Music(music) => deck_same_music(music, row.spec.music),
+                .Sound(sound) => (row.spec.sound ?? .Angle) == sound,
+            }
+            if applied { return .Applied }
+        }
+    }
+    .Changed
+}
+
+priv fn deck_audio_state(draft: DeckAudioDraft, view: DeckView) -> DeckAudioState {
+    if !view.online { return .Waiting }
+    if view.edit_refusal.is_some() { return .Lost }
+    let .Some(report) = view.reels else { return .Changed }
+    if report.server != draft.server { return .Lost }
+    if view.turning_reels || view.status.is_none() { return .Changed }
+    if view.reel_page is .Some(page) { deck_audio_rows(draft, page.rows) } else { deck_audio_rows(draft, report.reels) }
+}
+
+priv fn deck_audio_apply(mut draft: DeckAudioDraft, view: DeckView, move change: DeckAudioChange, now: u64) -> Press {
+    if view.busy || draft.pending.is_some() { return .Not("wait for the last command") }
+    if deck_audio_state(draft, view) != .Editing { return .Not("the reel changed. Close the editor and reopen it.") }
+    let reel = draft.base.id
+    let fingerprint = draft.base.fingerprint()
+    let op: freemix.protocol.ReelOperation = match change {
+        .Music(music) => {
+            if draft.mode != .Music { return .Armed }
+            if music is .Some(cue) && (!cue.is_valid() || !freemix.protocol.reel_music_file_is_valid(cue.path)) { return .Not("use a name inside the music folder") }
+            if deck_same_music(music, draft.base.music) { return .Not("the music is unchanged") }
+            .Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint, music: music.clone() } }
+        }
+        .Sound(sound) => {
+            if draft.mode != .Sound || !draft.sources.contains(sound) { return .Armed }
+            if (draft.base.sound ?? .Angle) == sound { return .Not("the clip audio source is unchanged") }
+            .Sound { edit: freemix.protocol.ReelSoundEdit { reel, fingerprint, sound } }
+        }
+    }
+    // Wait for a new status, never retry a write. A dropped press or reply
+    // frees the fields again, with the operator's text still in them.
+    draft.pending = .Some(move change)
+    draft.until = now.saturating_add(8_000_000_000)
+    .Act(.Reel(move op))
+}

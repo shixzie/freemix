@@ -1,0 +1,119 @@
+namespace freemix_studio_main
+
+priv fn cgs_view() -> freemix.studio_admin.OutputView {
+    let view = freemix.studio_admin.OutputView { online: true, catalogue_server: .Some(td_server()), revision: 5 }
+    for n in [4u64, 7, 9, 10, 5_000_000_000] {
+        let name = if n == 10 { "Delete route" } else { "Camera ${n}" }
+        view.catalogue.push(input_check_row(n, name))
+        view.inputs.push(freemix.studio_admin.OutputChoice { id: n, name: name.clone(), source_revision: 4 })
+    }
+    view
+}
+
+priv fn cgs_state() -> ClockPageState {
+    let s = ckt_state(ckt_grid(.Graphics))
+    s.sheet = .Grid
+    s
+}
+
+priv fn cgs_pad() -> GridSetupPlace { GridSetupPlace { mode: .Pad, layer: 1, column: 2 } }
+
+test "grid setup: Studio creates an output, respects locks and confirms clearing a saved grid" {
+    let view = cgs_view()
+    let empty = ckt_state(ckt_data(.Graphics))
+    empty.sheet = .Grid
+    let at = GridSetupPlace { mode: .Output }
+    assert grid_setup_begin(cgs_pad(), empty, view).is_err()
+    let .Ok(d) = grid_setup_begin(at, empty, view) else { return assert false }
+    assert !grid_setup_dirty(d) && grid_setup_plan(d, empty).is_err()
+    d.fields.input = grid_setup_source(view, 5_000_000_000)
+    assert grid_setup_plan(d, empty).is_err()
+    grid_setup_check_inputs(mut d, view)
+    assert grid_setup_plan(d, empty) is .Ok(.Grid { edit: .Output { output } }) && output == 5_000_000_000
+    view.locked_inputs = [5_000_000_000]
+    grid_setup_check_inputs(mut d, view)
+    assert grid_setup_plan(d, empty) == .Err(clock_page_reason("input_locked"))
+    let s = cgs_state()
+    let .Ok(change) = grid_setup_begin(at, s, view) else { return assert false }
+    change.fields.input = grid_setup_source(view, 7)
+    grid_setup_check_inputs(mut change, view)
+    assert grid_setup_plan(change, s) == .Err(clock_page_reason("invalid_grid"))
+    change.fields.remove = true
+    grid_setup_check_inputs(mut change, view)
+    let .Ok(command) = grid_setup_plan(change, s) else { return assert false }
+    assert command == .Grid { edit: .Clear } && clock_page_twice(s, command)
+    view.project_locked = true
+    grid_setup_check_inputs(mut change, view)
+    assert grid_setup_plan(change, s) == .Err(clock_page_reason("project_locked"))
+}
+
+test "grid setup: a saved pad keeps its source, trigger and cycle until the operator edits them" {
+    let view = cgs_view()
+    let s = cgs_state()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, view) else { return assert false }
+    assert d.fields.input.id == 7 && d.fields.trigger == .Hold && !grid_setup_dirty(d)
+    assert grid_setup_plan(d, s) == .Err(grid_setup_saved())
+    d.fields.input = grid_setup_source(view, 10)
+    d.fields.trigger = .OneShot
+    d.fields.cycle = .PingPong
+    d.fields.speed = "-1,25"
+    d.fields.frames = "3600"
+    grid_setup_check_inputs(mut d, view)
+    let .Ok(.Grid { edit: .Bind { pad } }) = grid_setup_plan(d, s) else { return assert false }
+    assert pad.layer == 1 && pad.column == 2 && pad.input == 10 && pad.speed_milli == -1_250 && pad.length == 3_600
+    assert pad.cycle == .PingPong && pad.trigger == .OneShot
+    d.fields.beats = "64"
+    assert grid_setup_plan(d, s).is_err()
+    d.fields.speed = "-1"
+    assert grid_setup_plan(d, s) is .Ok(.Grid { edit: .Bind { pad: next } }) && next.beats == 64 && next.speed_milli == -1_000
+    d.fields.remove = true
+    assert grid_setup_plan(d, s) is .Ok(.Grid { edit: .Unbind { layer, column } }) && layer == 1 && column == 2
+}
+
+test "grid setup: layer fields round trip all nine blends, flags, opacity and colour controls" {
+    let s = cgs_state()
+    let view = cgs_view()
+    let at = GridSetupPlace { mode: .Layer, layer: 4 }
+    let .Ok(d) = grid_setup_begin(at, s, view) else { return assert false }
+    assert grid_setup_plan(d, s) == .Err(grid_setup_saved())
+    d.fields = GridSetupFields { group: .B, opacity: "17", solo: true, bypass: true, brightness: "-100", contrast: "37", saturation: "100", blur: "16" }
+    for selected in [freemix.types.ClipBlend.Normal, .Multiply, .Screen, .Overlay, .Add, .Darken, .Lighten, .Difference, .Exclusion] {
+        d.fields.blend = selected
+        let .Ok(.Grid { edit: .Mix { layer, settings } }) = grid_setup_plan(d, s) else { return assert false }
+        assert layer == 4 && settings == freemix.types.ClipMix { group: .B, blend: selected, opacity: 17, solo: true,
+            bypass: true, brightness: -100, contrast: 37, saturation: 100, blur: 16 }
+        let .Some(g) = d.base.clone() else { return assert false }
+        g.layers[3] = settings
+        assert grid_setup_fields(at, g, view) == d.fields
+    }
+    d.fields.opacity = "256"
+    assert grid_setup_plan(d, s).is_err()
+    d.fields.opacity = "0"
+    d.fields.blur = "17"
+    assert grid_setup_plan(d, s).is_err()
+}
+
+test "grid setup: addresses, pasted numbers, reverse speed and beat length stay bounded" {
+    let view = cgs_view()
+    let s = cgs_state()
+    for at in [GridSetupPlace { mode: .Layer, layer: 0 }, GridSetupPlace { mode: .Pad, layer: 5 },
+        GridSetupPlace { mode: .Pad, column: 9 }, GridSetupPlace { mode: .Pad, column: 0 }] {
+        assert grid_setup_begin(at, s, view).is_err()
+    }
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, view) else { return assert false }
+    assert grid_setup_text(std.text.repeat("1", 17)).is_empty()
+    for speed in ["0", "0.249", "-4.001", "2.0001", "NaN", "1e-1", "+", "0.25\nstop 2"] {
+        d.fields.speed = speed.clone()
+        assert grid_setup_plan(d, s).is_err()
+    }
+    for speed in ["-4", "-0.25", "0.25", "4"] {
+        d.fields.speed = speed.clone()
+        assert grid_setup_plan(d, s).is_ok()
+    }
+    d.fields.speed = "1"
+    d.fields.beats = "65"
+    assert grid_setup_plan(d, s).is_err()
+    d.fields.beats = "0"
+    d.fields.frames = "3601"
+    assert grid_setup_plan(d, s).is_err()
+}

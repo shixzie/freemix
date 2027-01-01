@@ -169,6 +169,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn visual_button(p: freemix.types.VisualParameter, revision: u64) -> Option<freemix.protocol.SceneEdit> {
         state.with { core => surface_visual_edit(core, p, revision) }
     }
+    fn visual_move(axis: freemix.automation.SurfaceAxis, motion: freemix.automation.SurfaceAxisChange, revision: u64) -> VisualMotion {
+        state.with { core => surface_visual_move(core, axis, motion, revision) }
+    }
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
     }
@@ -373,7 +376,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn scene_layout(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest)
         -> Option<freemix.protocol.SceneLayoutMessage> {
-        state.with { core => freemix.control.editor_scene(core, caller, request) }
+        state.with { core =>
+            let reply = freemix.control.editor_scene(core, caller, request)
+            if reply is .Some(page) && request.query is .Visual { scene, layer } {
+                let show = freemix.engine.authority_show_view(core.engine)
+                let inventory = media.with { live => visual_inventory(live.visuals, show, scene, layer) }
+                let result = freemix.protocol.SceneReply.Visual { scene, layer, inventory: move inventory }
+                reply = .Some(freemix.protocol.SceneLayoutMessage { reply: move result, ..page.clone() })
+            }
+            reply
+        }
     }
 
     fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest)
@@ -1011,11 +1023,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn observe_health(first: u64, last: u64, now_ms: u64, timing: Option<FrameTiming>) {
-        let (fenced, left) = state.with { mut core => (core.append_uncertain(), core.bars_left(now_ms).len()) }
-        health.with { mut watch => watch.bars_left = left }
+        let (fenced, left, show_ms, clock) = state.with { mut core =>
+            let left = core.bars_left(now_ms).len()
+            (core.append_uncertain(), left, core.now_ms, midi_clock_facts(freemix.engine.authority_show_view(core.engine)))
+        }
+        health.with { mut watch =>
+            watch.bars_left = left
+            note_midi_clock(mut watch, clock)
+        }
         let wall = StatisticsDesk.wall_ms()
         keep_lighting_rows(media)
-        let show_ms = state.with { core => core.now_ms }
         media.with { mut live => live.refused.age(show_ms) }
         watch_health(media, health, first, last, now_ms, fenced, wall, timing)
     }

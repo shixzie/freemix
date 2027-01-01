@@ -88,6 +88,7 @@ priv fn view_save_button(mut button: Tile, work: Workspaces) {
     } else if work.writes.busy == .Some(i) || work.writes.pending[i] {
         button.title = "Saving…"
     } else if work.writes.errors[i].len > 0 {
+        button.words = .Literal
         button.title = "Save error"
         button.ink = GOLD
         button.hint = "${work.writes.errors[i]} · Save again to retry. Recall uses the copy in this window."

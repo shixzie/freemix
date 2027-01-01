@@ -1,0 +1,230 @@
+namespace freemix_studio_main
+
+// One named input picker instead of eight copies of a large show's input
+// list. Build it only when the operator opens the editor. Stale IDs remain
+// removable, and a new input cannot displace the one under the pointer.
+priv const TAG_SETUP: i64 = 360
+priv const TAG_SETUP_ADD: i64 = 361
+priv const TAG_SETUP_REMOVE: i64 = 362
+priv const TAG_SETUP_APPLY: i64 = 363
+priv const TAG_SETUP_CLOSE: i64 = 364
+
+priv struct DeckSetupPane {
+    open: Ref
+    source: IdMenu
+    add: Ref
+    remove: Ref
+    selected: TextLine
+    retention: Ref
+    back: Ref
+    fade: Ref
+    note: TextLine
+    apply: Ref
+    close: Ref
+    views: Vec<Ref>
+    draft: Option<DeckSetup> = .None
+}
+
+priv fn deck_setup_pane(root: Ref, picks: Ref) -> DeckSetupPane needs { OutputKit, StudioWords } {
+    let open = deck_button(root, picks, "Recording…", "Edit replay recording", TAG_SETUP, 774.0, 604.0, 210.0)
+    let source = id_menu(root, "Replay recording source", 17.0, 492.0, 346.0)
+    let add = deck_button(root, picks, "Add source", "Add replay source", TAG_SETUP_ADD, 363.0, 491.0, 138.0)
+    let remove = deck_button(root, picks, "Remove", "Remove replay source", TAG_SETUP_REMOVE, 497.0, 491.0, 138.0)
+    let selected = deck_line(root, 642.0, 498.0, 338.0)
+    let retention = deck_field(root, "Replay retention in seconds", 222.0, 526.0, 84.0)
+    let back = deck_field(root, "Auto-return in frames", 554.0, 526.0, 84.0)
+    let fade = deck_field(root, "Transition to Program in frames", 896.0, 526.0, 84.0)
+    let note = deck_line(root, 20.0, 580.0, 960.0)
+    let apply = deck_button(root, picks, "Apply", "Apply recording settings", TAG_SETUP_APPLY, 598.0, 459.0, 212.0)
+    let close = deck_button(root, picks, "Close", "Close recording settings", TAG_SETUP_CLOSE, 806.0, 459.0, 178.0)
+    let views: Vec<Ref> = [
+        source.view, add, remove, selected.view, retention, back, fade, note.view, apply, close,
+        deck_line(root, 20.0, 468.0, 570.0, "Replay recording", true).view,
+        deck_line(root, 20.0, 528.0, 198.0, "Retention (seconds)").view,
+        deck_line(root, 330.0, 528.0, 220.0, "Auto-return (frames)").view,
+        deck_line(root, 662.0, 528.0, 230.0, "To Program (frames)").view,
+        deck_line(root, 20.0, 555.0, 960.0, "Leave auto-return empty to stay on Replay. Zero frames means a cut. A positive value means a fade.").view
+    ]
+    for control in views { OutputKit.hide(control, true) }
+    DeckSetupPane { open, source, add, remove, selected, retention, back, fade, note, apply, close, views }
+}
+
+priv fn deck_cover_reels(b: DeckBoard, show: bool) needs { OutputKit } {
+    for control in b.audio.ordinary { OutputKit.hide(control, show) }
+    for control in [b.pages.title.view, b.pages.first, b.pages.back, b.pages.next, b.pages.recent, b.reels.view, b.reel.view] {
+        OutputKit.hide(control, show)
+    }
+    if show { for job in b.jobs { OutputKit.hide(job.button, true) } }
+}
+
+priv fn deck_setup_visible(b: DeckBoard, show: bool) needs { OutputKit } {
+    deck_cover_reels(b, show)
+    for control in b.setup.views { OutputKit.hide(control, !show) }
+}
+
+priv fn deck_setup_start(mut b: DeckBoard, view: DeckView, move draft: DeckSetup) needs { OutputKit, StudioWords } {
+    let .Some(report) = view.status else { return }
+    let fields = deck_setup_text(draft.base)
+    put_field(b.setup.retention, fields.retention)
+    put_field(b.setup.back, fields.back)
+    put_field(b.setup.fade, fields.fade)
+    let ids: Vec<u64> = []
+    let names: Vec<str> = []
+    for row in view.inputs {
+        if row.id == 0 || report.players.any({ p => p.input.value == row.id }) { continue }
+        ids.push(row.id)
+        names.push("${row.id}: ${row.name}")
+    }
+    for source in draft.sources {
+        if !ids.contains(source.value) {
+            ids.push(source.value)
+            names.push(deck_input_name(view, source.value))
+        }
+    }
+    menu_fill(mut b.setup.source, ids, names, true)
+    b.setup.draft = .Some(move draft)
+    b.armed = ""
+    deck_setup_visible(b, true)
+}
+
+priv fn deck_setup_finish(mut b: DeckBoard) needs { OutputKit, StudioWords } {
+    b.setup.draft = .None
+    menu_fill(mut b.setup.source, [], [])
+    b.armed = ""
+    deck_setup_visible(b, false)
+}
+
+priv fn deck_setup_collect(p: DeckSetupPane) -> DeckSetupText needs { OutputKit } {
+    DeckSetupText { retention: exact_text(p.retention), back: exact_text(p.back), fade: exact_text(p.fade) }
+}
+
+priv fn deck_setup_press(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Press needs { OutputKit, StudioWords } {
+    if tag == TAG_SETUP {
+        if b.audio.draft.is_some() { return .Not("close the audio editor first") }
+        if b.setup.draft.is_some() { return .Armed }
+        match deck_setup_open(view) {
+            .Err(why) => return .Not(why.clone()),
+            .Ok(draft) => deck_setup_start(mut b, view, draft.clone()),
+        }
+        return .Armed
+    }
+    if tag == TAG_SETUP_CLOSE {
+        if b.setup.draft.is_some() && !deck_keep_open(mut b, view, now, false) { deck_setup_finish(mut b) }
+        return .Armed
+    }
+    let .Some(draft) = b.setup.draft.take() else { return .Armed }
+    b.armed = ""
+    let press = if tag == TAG_SETUP_APPLY { deck_setup_apply(mut draft, view, deck_setup_collect(b.setup), now) }
+        else if deck_setup_pick(mut draft, view, menu_id(b.setup.source), tag == TAG_SETUP_ADD) { Press.Armed }
+        else { Press.Not("choose an available source first") }
+    b.setup.draft = .Some(move draft)
+    move press
+}
+
+priv fn deck_setup_hint(draft: DeckSetup, state: DeckSetupState) -> str {
+    match state {
+        .Waiting => "Waiting for the replay status",
+        .Lost | .Changed => "The show, role or recording settings changed. Close and reopen this editor.",
+        .Sending => "Waiting for the server to confirm the recording settings.",
+        .Editing if draft.confirm.is_some() && draft.sources.is_empty() => "This stops replay recording. Press Confirm again to stop recording.",
+        .Editing if draft.confirm.is_some() => "Changing sources or retention affects the recording. Confirm only after checking these values.",
+        _ => "Add up to eight inputs. Keep 10–3600 seconds. Auto-return takes 0–300 frames and the transition takes 0–600.",
+    }
+}
+
+/// Returns true while the recording controls occupy the reel area.
+priv fn paint_deck_setup(mut b: DeckBoard, view: DeckView, edit: bool, now: u64) -> bool needs { OutputKit, StudioWords } {
+    OutputKit.enable(b.setup.open, edit && !view.project_locked && !view.busy && b.audio.draft.is_none() && b.setup.draft.is_none())
+    let .Some(draft) = b.setup.draft.take() else { return false }
+    let state = deck_setup_state(draft, view)
+    if state == .Applied { deck_setup_finish(mut b); return false }
+    if now >= draft.until { draft.pending = .None }
+    if now >= draft.until || state != .Editing { draft.confirm = .None }
+    let open = state == .Editing && !view.busy
+    let source = menu_id(b.setup.source)
+    let selected = draft.sources.contains(deck_wire(source))
+    for field in [b.setup.retention, b.setup.back, b.setup.fade, b.setup.source.view, b.setup.apply] { OutputKit.enable(field, open) }
+    OutputKit.enable(b.setup.add, open && !selected && draft.sources.len() < freemix.protocol.MAX_REPLAY_RECORD_SOURCES && deck_setup_source(view, source))
+    OutputKit.enable(b.setup.remove, open && selected)
+    deck_title(mut b.titles, b.setup.apply, if draft.confirm.is_some() { "Confirm" } else { "Apply" }, "Edit replay recording", true)
+    let ids = draft.sources.map { input => "${input.value}" }
+    put(mut b.setup.selected, if ids.is_empty() { "No sources selected" } else { "Sources: ${std.text.join(ids, ", ")}" })
+    put(mut b.setup.note, deck_setup_hint(draft, state))
+    b.setup.draft = .Some(move draft)
+    true
+}
+
+/// Applies to the window close button, its menu and each editor.
+/// Keep local changes visible until a second, deliberate close.
+priv fn deck_keep_open(mut b: DeckBoard, view: DeckView, now: u64, window: bool) -> bool needs { OutputKit } {
+    let pending = false
+    let dirty = false
+    if b.playlist.draft is .Some(playlist) {
+        pending = playlist.pending.is_some()
+        dirty = deck_playlist_dirty(playlist)
+    }
+    if b.recorded.draft is .Some(recorded) {
+        pending = recorded.pending.is_some()
+        dirty = !deck_recorded_blank(b.recorded)
+    }
+    if b.setup.draft is .Some(setup) {
+        pending = setup.pending.is_some()
+        dirty = setup.sources != setup.base.sources || deck_setup_collect(b.setup) != deck_setup_text(setup.base)
+    }
+    if b.audio.draft is .Some(audio) {
+        pending = audio.pending.is_some()
+        if audio.mode == .Music { dirty = deck_audio_collect(b.audio) != deck_music_text(audio.base.music) }
+        else {
+            let i = OutputKit.chosen(b.audio.source)
+            dirty = i >= 0 && i.to_u64() < audio.sources.len() && audio.sources[i.to_u64()] != (audio.base.sound ?? .Angle)
+        }
+    }
+    if !dirty && !pending { return false }
+    if deck_confirm(mut b, if window { "leave window" } else { "leave editor" }, now) { return false }
+    b.local = if pending { "This request may still be applied. Close again to leave without waiting." }
+        else { "You have unsaved edits. Close again to discard them." }
+    b.local_for = view.note.clone()
+    true
+}
+
+/// Only the offscreen window and the simulated view. The resulting
+/// settings are checked here and never handed to a worker.
+priv fn check_deck_setup(mut b: DeckBoard, view: DeckView) -> bool needs { OutputKit, StudioWords } {
+    paint_deck(mut b, view, 20)
+    if !OutputKit.enabled(b.setup.open) { return false }
+    OutputKit.click(b.setup.open, .None)
+    if !take_deck(mut b, view, 21).actions.is_empty() { return false }
+    paint_deck(mut b, view, 22)
+    if !deck_layout(b) { return false }
+    if b.setup.source.ids != [1u64, 2].to_vec() || !OutputKit.enabled(b.setup.remove) || OutputKit.enabled(b.setup.add) { return false }
+    OutputKit.click(b.setup.remove, .None)
+    if !take_deck(mut b, view, 23).actions.is_empty() { return false }
+    put_field(b.setup.retention, "35")
+    put_field(b.setup.back, "0")
+    put_field(b.setup.fade, "12")
+    let gone = view.clone()
+    gone.online = false
+    gone.status = .None
+    paint_deck(mut b, gone, 24)
+    if OutputKit.enabled(b.setup.apply) || !deck_keep_open(mut b, gone, 24, true) { return false }
+    paint_deck(mut b, view, 25)
+    if !OutputKit.enabled(b.setup.add) || !OutputKit.enabled(b.setup.apply) || exact_text(b.setup.fade) != "12" { return false }
+    OutputKit.click(b.setup.apply, .None)
+    if !take_deck(mut b, view, 26).actions.is_empty() { return false }
+    paint_deck(mut b, view, 27)
+    OutputKit.click(b.setup.apply, .None)
+    let sent = take_deck(mut b, view, 28)
+    if sent.actions.len() != 1 { return false }
+    let .Settings { settings, base } = sent.actions[0] else { return false }
+    if base.sources.len() != 2 || settings.sources != [deck_wire(2)].to_vec() || settings.storage_root.is_some() { return false }
+    if settings.retention_seconds != 35 || settings.auto_return != .Some(0) || settings.transition.duration_frames != 12 { return false }
+    let updated = view.clone()
+    let .Some(report) = updated.status.take() else { return false }
+    report.settings = settings.clone()
+    updated.status = .Some(report)
+    paint_deck(mut b, updated, 29)
+    if !deck_layout(b) || b.setup.draft.is_some() || deck_keep_open(mut b, updated, 30, true) { return false }
+    updated.project_locked = true
+    paint_deck(mut b, updated, 31)
+    !OutputKit.enabled(b.setup.open)
+}

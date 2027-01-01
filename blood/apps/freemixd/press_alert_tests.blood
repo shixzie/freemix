@@ -1,0 +1,39 @@
+namespace freemixd_main
+
+/// Run only the show clock, refusal counter and alert state machine.
+priv fn press_observed(mut watch: DiagnosticWatch, mut presses: RefusedPresses, now_ms: u64) -> Option<i64> {
+    presses.age(now_ms)
+    measure_health(mut watch, [], .None, [], now_ms, [presses.reading()])
+    dgd_value(watch, .ShowPressRefused, now_ms)
+}
+
+test "refused press alert: group a burst, acknowledge, age out and warn again with no sender in history" {
+    let watch = new_diagnostics()
+    let presses = RefusedPresses {}
+    assert press_observed(mut watch, mut presses, 0).is_none()
+    presses.note("private-sender", .Preview, 10)
+    presses.note("private-sender", .Show, 995, 2)
+    assert press_observed(mut watch, mut presses, 1_000) == .Some(3_000)
+    assert watch.desk.act(.ShowPressRefused, .Acknowledge { duration_ms: 120_000 }, 1_200)
+    assert press_observed(mut watch, mut presses, 60_994) == .Some(3_000)
+    assert press_observed(mut watch, mut presses, 61_994).is_none()
+    assert presses.count == 3 && presses.rows().len() == 1
+    presses.note("a lighting desk", .Queue, 62_000)
+    assert press_observed(mut watch, mut presses, 63_000) == .Some(1_000)
+    let .Some(alert) = watch.desk.health(63_000).alert(.ShowPressRefused) else { assert false; return }
+    assert alert.acknowledged_until_ms.is_none()
+    let history = watch.desk.history()
+    assert history.len() == 3 && history[0].kind == .Firing && history[1].kind == .Resolved && history[2].kind == .Firing
+    let json = std.json.encode(history)
+    assert !json.contains("private-sender") && !json.contains("lighting desk")
+}
+
+test "refused press alert: zero is a no-op and large grouped counts saturate" {
+    let presses = RefusedPresses {}
+    presses.note("a lighting desk", .Queue, 0, 0)
+    assert presses.reading().milli == 0 && presses.rows().is_empty()
+    presses.note("a lighting desk", .Queue, 1, std.u64.MAX)
+    presses.note("an operator", .Preview, 2)
+    assert presses.count == std.u64.MAX && presses.reading().milli == std.i64.MAX
+    assert presses.notice is .Some(n) && n.count == std.u64.MAX && n.sender.is_none()
+}

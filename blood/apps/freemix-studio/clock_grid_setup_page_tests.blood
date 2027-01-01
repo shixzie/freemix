@@ -1,0 +1,108 @@
+namespace freemix_studio_main
+
+test "grid setup: target areas fit the launch rectangle and have a spoken title and help in each language" {
+    for mode in [GridSetupMode.Output, .Pad, .Layer] {
+        let slots = grid_setup_slots(mode)
+        assert slots.len() == (if mode == .Pad { 9 } else if mode == .Layer { 10 } else { 2 })
+        for i in 0..slots.len() {
+            let slot = slots[i]
+            assert slot.x >= 15 && slot.x + slot.width <= 664 && slot.width >= 100
+            assert slot.top >= 120 && slot.top + 42 < 267
+            for prior in slots[0..i] {
+                assert prior.key != slot.key
+                assert prior.x + prior.width <= slot.x || slot.x + slot.width <= prior.x ||
+                    prior.top + 42 <= slot.top || slot.top + 42 <= prior.top
+            }
+            for lang in freemix.ui.GUIDE_LANGUAGES {
+                assert !grid_setup_title(slot.key).pick(lang).is_empty()
+                assert !grid_setup_help(slot.key).pick(lang).is_empty()
+            }
+        }
+    }
+}
+
+test "grid setup: every visible menu choice and numeric field round trips its typed value" {
+    let s = cgs_state()
+    let view = cgs_view()
+    for mode in [GridSetupMode.Pad, .Layer] {
+        let .Ok(d) = grid_setup_begin(GridSetupPlace { mode }, s, view) else { return assert false }
+        for slot in grid_setup_slots(mode) {
+            if grid_setup_tick(slot.key) || slot.key == .Input { continue }
+            let options = grid_setup_choices(slot.key, .Es)
+            if options.is_empty() {
+                grid_setup_enter(mut d.fields, slot.key, "13")
+                assert grid_setup_show_text(slot.key, d.fields) == "13"
+            } else {
+                for (value, title) in options {
+                    let place = d.place
+                    grid_setup_choose(mut place, mut d.fields, value)
+                    d.place = place
+                    assert !title.is_empty() && grid_setup_choice(slot.key, d) == .Some(value)
+                }
+            }
+        }
+    }
+    assert grid_setup_choices(.Trigger, .En).len() == 4 && grid_setup_choices(.Cycle, .En).len() == 2
+    assert grid_setup_choices(.Blend, .En).len() == 9 && grid_setup_modes(.En).len() == 5
+}
+
+test "grid setup: Studio confirms a replacement and protects the draft until the clock receipt" {
+    let data = ckt_grid(.Graphics)
+    let s = cgs_state()
+    let view = cgs_view()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, view) else { return assert false }
+    d.fields.input = grid_setup_source(view, 10)
+    grid_setup_check_inputs(mut d, view)
+    s.grid_setup = .Some(move d)
+    assert !clock_page_enabled(s, data, CK_GRID_FADER) && !clock_page_enabled(s, data, CK_GRID_COLUMN)
+    assert grid_setup_unsaved(s) && clock_page_keep_open(mut s, 2_000)
+    assert ckt_press(mut s, data, CK_GRID_APPLY).is_none() && s.again == CK_GRID_APPLY
+    assert grid_setup_confirm(s).en.contains("replace")
+    let .Some(job) = ckt_press(mut s, data, CK_GRID_APPLY) else { return assert false }
+    assert job.revision == 5 && job.command is .Grid { edit: .Bind { pad } } && pad.input == 10
+    assert !clock_page_enabled(s, data, CK_GRID_APPLY)
+    assert clock_page_answer(mut s, job.token, .Accepted { revision: 6 })
+    assert s.grid_setup is .Some(saved) && saved.accepted == .Some(6) && !grid_setup_unsaved(s)
+    assert !clock_page_enabled(s, data, CK_GRID_APPLY)
+}
+
+test "grid setup: Launch restores typed actions and rejects an old click when the pad changes" {
+    let data = ckt_grid(.Admin)
+    let s = ckt_state(data)
+    let view = cgs_view()
+    s.sheet = .Grid
+    s.grid_text = "column 2"
+    let .Ok(d) = grid_setup_begin(GridSetupPlace { mode: .Layer }, s, view) else { return assert false }
+    s.grid_setup = .Some(move d)
+    assert !clock_page_enabled(s, data, CK_GRID_APPLY)
+    let .Ok(back) = grid_setup_switch(s.grid_setup, GridSetupPlace { mode: .Launch }, s, view) else { return assert false }
+    s.grid_setup = move back
+    assert grid_setup_mode(s) == .Launch && clock_page_enabled(s, data, CK_GRID_APPLY)
+    assert clock_page_enabled(s, data, CK_GRID_FADER) && clock_page_enabled(s, data, CK_PAD_ROWS[0] + 1)
+    let seen = clock_page_seen(s)
+    cgs_change(mut s, 0, .OneShot)
+    assert clock_page_press(mut s, data, CK_GRID_APPLY, seen).is_none() && s.flight.is_none()
+}
+
+test "grid setup: the mode and its draft are retired on loss of edit permission" {
+    let s = cgs_state()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, cgs_view()) else { return assert false }
+    d.fields.remove = true
+    s.grid_setup = .Some(move d)
+    clock_page_sync(mut s, ckt_grid(.Operator), 2_000)
+    assert s.grid_setup.is_none() && !grid_setup_unsaved(s) && s.note.en.contains("discarded")
+    assert clock_page_enabled(s, ckt_grid(.Operator), CK_GRID_COLUMN + 1)
+}
+
+test "grid setup: matching input IDs never carry a draft to another project" {
+    let s = cgs_state()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, cgs_view()) else { return assert false }
+    d.fields.remove = true
+    s.grid_setup = .Some(move d)
+    let next = ckt_grid(.Graphics)
+    let .Some(p) = next.picture.take() else { return assert false }
+    p.server.project_id = "another-project"
+    next.picture = .Some(move p)
+    clock_page_sync(mut s, next, 2_000)
+    assert s.grid_setup.is_none() && s.note.en.contains("clip settings")
+}

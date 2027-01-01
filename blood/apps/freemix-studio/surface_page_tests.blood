@@ -61,7 +61,7 @@ priv fn spt_press(mut r: SpRig, tag: i64) -> bool needs { freemix.client.ClientT
 }
 
 test "surface profiles: Studio adds a controller, learns a fader and binds it without a file by hand" {
-    provide { freemix.client.ClientTransport.Memory } {
+    provide { freemix.client.ClientTransport.Memory, StudioWords.BuiltIn } {
         let r = spt_open(.Admin)?
         assert surface_mount_reported(r.page) && r.page.state.midi == "X-Touch" && surface_page_line(r.page.state, r.page.data).en == "Not set up yet."
         assert !spt_press(mut r, SP_BIND) && spt_press(mut r, SP_ADD)

@@ -1,0 +1,60 @@
+namespace freemix_studio_main
+
+priv fn srt_session_matches(a: PickerPermit, project: freemix.studio.LauncherProject) -> bool {
+    let .Some(policy) = a.target.session else { return a.session.is_none() }
+    let .Some(basis) = project.srt_edit else { return false }
+    let .Some(row) = a.session else { return false }
+    row.issue().is_none() && row.project == project.project_id && basis.project_id == row.project && basis.revision == project.revision
+        && basis.directory == .Some(row.directory) && a.target.input_mode.is_none() && row.policy == policy
+        && row.target == a.target.id && row.output == a.target.output && row.address == a.target.address && row.mode == a.route.mode
+}
+
+priv fn srt_sessions(s: PickerSrt) -> Vec<freemix.types.SrtSession> {
+    let rows: Vec<freemix.types.SrtSession> = []
+    for a in s.allowed { if a.session is .Some(row) { rows.push(row.clone()) } }
+    rows
+}
+
+priv fn srt_clear_fields(w: PickerSrtWindow) needs { OutputKit } {
+    // Comparing before clearing would read the secret again.
+    OutputKit.set_text(w.secret_id, given(""))
+    OutputKit.set_text(w.secret_password, given(""))
+}
+
+priv fn srt_credential_fields(mut w: PickerSrtWindow, s: PickerSrt, choice: Option<freemix.types.SrtGrantTarget>) needs { OutputKit } {
+    let session = choice is .Some(t) && t.session.is_some() && t.issue.is_none() && !s.draft.mode.is_empty()
+    let caller = session && s.draft.mode == "caller"
+    let encrypted = session && choice is .Some(t) && t.encrypted
+    let owner: Option<(u64, str)> = if session { .Some((s.selected, s.draft.mode.clone())) } else { .None }
+    if w.owner != owner {
+        if w.owner.is_some() { srt_clear_fields(w) }
+        w.owner = move owner
+    }
+    OutputKit.hide(w.policy.view, caller)
+    OutputKit.hide(w.warning.view, encrypted)
+    for i in 0..w.secret_labels.len() {
+        let hide = if i == 0 { !caller } else { !encrypted }
+        OutputKit.hide(w.secret_labels[i].0, hide)
+        OutputKit.hide(w.secret_labels[i].1, hide)
+    }
+}
+
+// Read secure fields on the approval press only. A menu change and an Allow
+// in the same event batch cannot assign the previous draft to a new peer.
+priv fn submit_srt_permission(w: PickerSrtWindow, mut d: ProjectPickerDrive) -> bool needs { OutputKit } {
+    let .Some(project) = d.state.launcher.chosen else { return false }
+    let .Some(row) = srt_pick(project, d.state.srt.selected) else { return false }
+    if row.session.is_none() { return false }
+    if picker_refusal(d.state, .Srt(.Allow)).is_some() { return true }
+    if srt_check_route(row, d.state.srt.draft) is .Some(why) { d.state.note = .Some(why); return true }
+    if w.owner != .Some((d.state.srt.selected, d.state.srt.draft.mode.clone())) {
+        d.state.note = .Some(srt_problem(.Confirm))
+        return true
+    }
+    let key = if d.state.srt.draft.mode == "caller" { srt_field_text(w.secret_id) } else { "" }
+    let password = if row.encrypted { srt_field_text(w.secret_password) } else { "" }
+    let native = d.state.native_media
+    d.state.note = srt_allow(mut d.state.srt, project, native, key, password)
+    if d.state.note.is_none() { srt_clear_fields(w) }
+    true
+}

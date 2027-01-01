@@ -1,0 +1,69 @@
+namespace freemix_studio_main
+
+// The command worker sends a stable reason in the replay field. Never use
+// its free-form text in a window, even for an unrecognized reason.
+priv fn deck_rejection(code: str, word: str) -> freemix.ui.GuideText {
+    match word {
+        "marks_missing" => freemix.ui.guide_text("Mark both In and Out first.", "Marca primero la entrada y la salida."),
+        "marks_reversed" => freemix.ui.guide_text("Set the Out mark after the In mark.", "Marca la salida después de la entrada."),
+        "not_recorded_yet" => freemix.ui.guide_text("Recording has not reached the Out timecode. Wait or choose an earlier time.", "La grabación no ha llegado al código de salida. Espera o elige una hora anterior."),
+        "nothing_recorded" => freemix.ui.guide_text("Wait for more video or capture fewer seconds.", "Espera a que haya más vídeo o captura menos segundos."),
+        "media_missing" => freemix.ui.guide_text("The recording does not cover that range. Check the input and times.", "La grabación no cubre ese intervalo. Revisa la entrada y los tiempos."),
+        "media_gone" => freemix.ui.guide_text("The event recording is gone. Choose another event.", "La grabación del evento ya no está. Elige otro evento."),
+        "event_in_reel" => freemix.ui.guide_text("A reel still uses this event. Remove it from the reel first.", "Un resumen todavía usa este evento. Quítalo primero del resumen."),
+        "event_on_deck" => freemix.ui.guide_text("A deck still has this event cued. Check what is on air before changing it.", "Un reproductor aún tiene este evento preparado. Comprueba qué está en antena antes de cambiarlo."),
+        "playlist_end" => freemix.ui.guide_text("There is no next or previous item there. Check the playlist position.", "No hay otro elemento en esa dirección. Revisa la posición en la lista."),
+        "unknown_list" => freemix.ui.guide_text("This event list is unavailable. Choose another list.", "Esta lista de eventos no está disponible. Elige otra lista."),
+        "unknown_bin" => freemix.ui.guide_text("This bin is gone. Choose another bin.", "Esta carpeta ya no está. Elige otra carpeta."),
+        "library_changed" => freemix.ui.guide_text("The replay library changed. Review the current events and reels.", "La biblioteca de repeticiones cambió. Revisa los eventos y resúmenes actuales."),
+        "no_match" => freemix.ui.guide_text("No event matches. Check the tag or bin.", "No hay eventos que coincidan. Comprueba la etiqueta o la carpeta."),
+        "name_taken" => freemix.ui.guide_text("That bin name is already in use. Choose another name.", "Ya hay una carpeta con ese nombre. Elige otro nombre."),
+        "clip_place" => freemix.ui.guide_text("That clip position is unavailable. Check the reel again.", "Esa posición de clip no está disponible. Revisa el resumen."),
+        "last_clip" => freemix.ui.guide_text("A reel needs at least one clip. Add another clip first.", "Un resumen necesita al menos un clip. Añade primero otro clip."),
+        "reel_exists" => freemix.ui.guide_text("That reel already exists. Refresh the reel list.", "Ese resumen ya existe. Actualiza la lista de resúmenes."),
+        "reel_invalid" => freemix.ui.guide_text("Check the reel name, clips, trims and transitions.", "Revisa el nombre del resumen, los clips, los recortes y las transiciones."),
+        "unknown_music" => freemix.ui.guide_text("The backing track was not found. Check its name in the server music folder.", "No se encontró la pista de fondo. Comprueba su nombre en la carpeta de música del servidor."),
+        "no_music_directory" => freemix.ui.guide_text("The server has no music folder. Configure it before adding a backing track.", "El servidor no tiene carpeta de música. Configúrala antes de añadir una pista de fondo."),
+        "export_path" => freemix.ui.guide_text("Check the export file name and the destination allowed by the server.", "Comprueba el nombre del archivo de exportación y el destino permitido por el servidor."),
+        "export_active" => freemix.ui.guide_text("The export is still running. Wait for it to finish.", "La exportación sigue en curso. Espera a que termine."),
+        "export_ended" => freemix.ui.guide_text("The export has already ended. Check its final status.", "La exportación ya terminó. Comprueba su estado final."),
+        "export_exists" => freemix.ui.guide_text("The export job already exists. Review the export list.", "La tarea de exportación ya existe. Revisa la lista de exportaciones."),
+        "unknown_export" => freemix.ui.guide_text("This export is no longer listed. Choose another export.", "Esta exportación ya no figura en la lista. Elige otra exportación."),
+        "ids_exhausted" => freemix.ui.guide_text("The server cannot assign another replay ID. Contact the administrator.", "El servidor no puede asignar otro identificador de repetición. Contacta con el administrador."),
+        "limit_reached" => freemix.ui.guide_text("A replay limit was reached. Check the selection and pending jobs.", "Se alcanzó un límite de repetición. Revisa la selección y las tareas pendientes."),
+        "invalid_value" => freemix.ui.guide_text("Check the entered values and try again.", "Revisa los valores introducidos y vuelve a intentarlo."),
+        "replay_settings" => freemix.ui.guide_text("Review the inputs and recording settings before applying them again.", "Revisa las entradas y los ajustes de grabación antes de volver a aplicarlos."),
+        "replay_rule" => freemix.ui.guide_text("Check the current deck state and the selected event.", "Revisa el estado del reproductor y el evento elegido."),
+        _ => hb_refusal(code, word, false),
+    }
+}
+
+// The Deck worker is shared with the console. It reports English sentences.
+// Register these pairs with the Spanish catalog once at language selection.
+priv fn deck_rejection_words() -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = [
+        ("The show changed. Check it before trying again.", "El proyecto cambió. Revísalo antes de volver a intentarlo."),
+        ("Replay is not available. Check that replay is enabled on the server.", "La repetición no está disponible. Comprueba que esté activada en el servidor."),
+    ]
+    for word in [
+        "marks_missing", "marks_reversed", "not_recorded_yet", "nothing_recorded", "media_missing",
+        "media_gone", "event_in_reel", "event_on_deck", "playlist_end", "unknown_list",
+        "unknown_bin", "library_changed", "no_match", "name_taken", "clip_place",
+        "last_clip", "reel_exists", "reel_invalid", "unknown_music", "no_music_directory",
+        "export_path", "export_active", "export_ended", "export_exists", "unknown_export",
+        "ids_exhausted", "limit_reached", "invalid_value", "replay_settings", "replay_rule",
+        "export_storage_full", "storage_full", "no_recordings", "session_unusable", "timecode_invalid",
+        "unknown_session", "direct_delay_needed", "direct_uncertain", "input_not_recorded", "sound_missing",
+        "dissolve_too_long", "needs_editor", "nothing_cued", "no_replay_inputs", "reel_changed",
+        "unknown_reel", "unknown_event", "unknown_angle", "trims_leave_nothing", "not_a_deck",
+        "replay_off", "replay_busy", "store_failed",
+    ] {
+        let reason = deck_rejection("conflict", word)
+        pairs.push((reason.en, reason.es))
+    }
+    for code in ["permission_denied", "conflict", "resource_exhausted", "unavailable", "other"] {
+        let reason = hb_reason(code, false)
+        pairs.push((reason.en, reason.es))
+    }
+    pairs
+}

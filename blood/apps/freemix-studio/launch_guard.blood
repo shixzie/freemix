@@ -1,0 +1,43 @@
+namespace freemix_studio_main
+
+// A child log is untrusted. Only a reserved status from the guarded
+// supervisor pair can permanently refuse an approved launch.
+priv fn guarded_start_issue(plan: LaunchPlan, exit: freemix.process.ProcExit) -> Option<freemix.types.StudioStartIssue> {
+    if plan.studio_project.is_none() { return .None }
+    let .Code { code } = exit else { return .None }
+    freemix.types.studio_start_issue(code)
+}
+
+priv fn guarded_ready(plan: LaunchPlan, project: u64) -> bool {
+    let .Some(check) = plan.studio_project else { return true }
+    check.valid() && check.project == project
+}
+
+priv fn guarded_start_words(issue: freemix.types.StudioStartIssue) -> freemix.ui.GuideText {
+    match issue {
+        .Project => permission_changed(),
+        .Locked => freemix.ui.guide_text("Studio could not lock this project. Close any other copy and check write access.",
+            "Studio no pudo bloquear este proyecto. Cierra las demás copias y comprueba el permiso de escritura."),
+        .Files => freemix.ui.guide_text("Check the approved configuration files and their permissions. Revoke any permission you no longer need.",
+            "Comprueba los archivos de configuración aprobados y sus permisos. Revoca los permisos que ya no necesites."),
+        .Srt => freemix.ui.guide_text("The private SRT handoff failed. Reopen the project and enter the SRT credentials again.",
+            "Falló la entrega privada de SRT. Vuelve a abrir el proyecto e introduce otra vez las credenciales de SRT."),
+        .Media => freemix.ui.guide_text("Studio could not start native media. Check the approved routes, codecs and devices.",
+            "Studio no pudo iniciar los medios nativos. Comprueba las rutas, los códecs y los dispositivos permitidos."),
+        .Recovery => freemix.ui.guide_text("Project recovery failed. Check the project and its last save before trying again.",
+            "Falló la recuperación del proyecto. Comprueba el proyecto y su último guardado antes de volver a intentarlo."),
+    }
+}
+
+// Studio joined an existing show, so the requested launch options have not
+// been applied and cannot be replayed after an unexpected exit.
+priv fn joined_notice(plan: LaunchPlan) -> Option<freemix.ui.GuideText> {
+    if !plan.is_joined() || plan.spec.is_some() { return .None }
+    .Some(freemix.ui.guide_text("The running show keeps its settings. Automatic restart is off. Stop and reopen the show to change launch settings.",
+        "La producción en marcha conserva sus ajustes. El reinicio automático está desactivado. Detén la producción y vuelve a abrirla para cambiar los ajustes de inicio."))
+}
+
+priv fn joined_no_restart() -> LaunchFailure {
+    LaunchFailure { what: freemix.ui.guide_text("The running show ended. Automatic restart was off. Reopen the project to start it again.",
+        "La producción en marcha terminó. El reinicio automático estaba desactivado. Vuelve a abrir el proyecto para iniciarla de nuevo.") }
+}

@@ -241,7 +241,7 @@ priv fn transition_tools(mut tiles: Vec<Tile>, desk: Desk, r: Rect, unit: f64) {
         unavailable_favorite(mut button, reason, spanish)
     }
     tiles.push(move button)
-    let style = studio_tile(box_at(r.x + unit * 7.18, r.y, unit * 1.17, r.h), .Style,
+    let style = control_tile(box_at(r.x + unit * 7.18, r.y, unit * 1.17, r.h), .Style,
         "${style_label(desk.style, unit < 101.0)} ›", .Field)
     let label = style_label(desk.style)
     style.spoken = if spanish { "${label}, siguiente estilo de transición" } else { "${label}, next transition style" }
@@ -253,13 +253,13 @@ priv fn transition_tools(mut tiles: Vec<Tile>, desk: Desk, r: Rect, unit: f64) {
     }
     tiles.push(move style)
     if STYLES[desk.style] == .Cut {
-        let instant = studio_tile(box_at(r.x + unit * 8.4, r.y, unit * 2.2, r.h), .Idle, switcher_text("Instant cut / Corte directo", spanish), .Field)
+        let instant = control_tile(box_at(r.x + unit * 8.4, r.y, unit * 2.2, r.h), .Idle, switcher_text("Instant cut / Corte directo", spanish), .Field)
         instant.hint = switcher_text("AUTO cuts immediately. / AUTO corta de inmediato.", spanish)
         tiles.push(move instant)
         return
     }
     let duration = favorite_time(current_favorite(desk))
-    let speed = studio_tile(box_at(r.x + unit * 8.4, r.y, unit, r.h), .Speed,
+    let speed = control_tile(box_at(r.x + unit * 8.4, r.y, unit, r.h), .Speed,
         if unit < 68.0 { "${desk.speed}ms" } else { duration.clone() }, .Field)
     speed.spoken = move duration
     speed.size = size

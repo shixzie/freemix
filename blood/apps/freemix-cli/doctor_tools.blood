@@ -72,7 +72,7 @@ priv const DOCTOR_CODECS: [(str, str, str); 97] = [
     ("-filters", "metadata", "network inputs"), ("-filters", "nullsink", "network inputs"), ("-filters", "showinfo", "network inputs"), ("-filters", "select", "pictures of guests"),
     ("-filters", "bwdif", "interlaced sources"), ("-filters", "transpose", "turned pictures"), ("-filters", "pan", "recordings with several audio tracks"),
     ("-encoders", "pcm_s24le", "recordings with several audio tracks"), ("-encoders", "ac3", "surround sound in streams"),
-    ("-decoders", "hevc", "H.265 files and streams"), ("-encoders", "libx265", "H.265 recording"),
+    ("-decoders", "hevc", "H.265 files and streams"), ("-encoders", "libx265", "H.265 recording and SRT output"),
     ("-decoders", "mpeg2video", "DVD discs and broadcast streams"), ("-demuxers", "mpeg", "DVD discs and broadcast streams"), ("-decoders", "prores", "ProRes files"),
     ("-decoders", "av1,libdav1d,libaom-av1", "video file playback"), ("-decoders", "vp9,libvpx-vp9", "video file playback"),
     ("-decoders", "libvpx", "WebM transparency"), ("-decoders", "libvpx-vp9", "WebM transparency"),

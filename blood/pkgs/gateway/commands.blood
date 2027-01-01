@@ -93,8 +93,7 @@ priv fn command(form: str, state: freemix.api.ApiStatusView) -> freemix.protocol
         }
         "record" => .RecordStart { recorder: freemix.api.require_recorder(slot(form)?)? },
         "stop-record" => .RecordStop { recorder: freemix.api.require_recorder(slot(form)?)? },
-        "stream" => .StreamStart { target: freemix.api.require_stream_target(slot(form)?)? },
-        "stop-stream" => .StreamStop { target: freemix.api.require_stream_target(slot(form)?)? },
+        "stream" | "stop-stream" => dashboard_stream(form)?,
         _ => fail bad_form(),
     }
 }

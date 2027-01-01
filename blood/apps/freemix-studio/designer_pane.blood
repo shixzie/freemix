@@ -40,6 +40,7 @@ priv struct DesignerPane {
     detail: TextLine
     sections: Picker<u64>
     sheets: Vec<DesignerSheet>
+    visual: VisualMenu
     matte: MattePane
     unsaved: TextLine
     hint: TextLine
@@ -156,9 +157,12 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
     buttons.push((DS_KEEP, push_button(root, picks, "Keep mine", DS_KEEP, spot(356.0, 392.0, 104.0, 28.0))))
     let unsaved = text_line(root, 470.0, 397.0, 190.0)
     let sheets: Vec<DesignerSheet> = []
+    // The Visual inspector's last row has three columns after Auto gain.
+    let visual = VisualMenu { menu: picker<u64>(root, "Approved controls", "Choose a control, enter Base %, then save.", 275.0, 526.0, 386.0) }
     let reference = text_line(root, 20.0, 517.0, 640.0, true)
     for section in DESIGNER_SECTIONS {
         let sheet = designer_sheet(root, picks, section)
+        if section == .Visual { sheet.views.push(visual.menu.view) }
         if section == .Position {
             let center = push_button(root, picks, "Center", DS_CENTER, spot(274.0, 483.0, 110.0, 28.0))
             let full = push_button(root, picks, "Full frame", DS_FULL, spot(403.0, 483.0, 110.0, 28.0))
@@ -205,7 +209,7 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
         if row.0 == DS_ZOOM_FIT { OutputKit.speak(row.1, words("Zoom to fit")) }
     }
     DesignerPane { root, canvas, summary, cost, reference, scenes, flatten, lines: move lines, detail, sections, sheets: move sheets, matte: move matte, unsaved, hint,
-        buttons: move buttons }
+        buttons: move buttons, visual: move visual }
 }
 
 /// A state whose canvas has this page's size. `token` must be random.
@@ -300,6 +304,7 @@ priv fn designer_collect(mut p: DesignerPane, mut s: DesignerState) needs { Outp
         if section == .Effects && p.layer != 0 && p.layer == designer_chosen(s) { designer_effect_defaults(designer_shown(s, section), mut values) }
         if section == .Motion && p.layer != 0 && p.layer == designer_chosen(s) { motion_defaults(designer_shown(s, section), mut values) }
         designer_typed(mut s, section, p.layer, values)
+        if section == .Visual { collect_visual_menu(p.visual, mut s, p.layer) }
     }
     let mattes = designer_matte_layers(s, s.lock)
     collect_matte(mut p.matte, mut s.mattes, mattes)
@@ -335,6 +340,7 @@ priv fn paint_designer_fields(mut p: DesignerPane, s: DesignerState, data: Desig
     p.section = .Some(section)
     let open = if section == .Snap { true } else { editable && (!layered || p.layer != 0) }
     enable_inspector(mut p.sheets[at], values, open, p.lang)
+    if section == .Visual { paint_visual_menu(mut p.visual, s, values, open, p.lang) }
     p.painted = read_designer(p, section)
 }
 

@@ -1,0 +1,186 @@
+namespace freemix_studio_main
+
+// Event and bin menus use the selections already visible in Replay.
+// In particular, an angle always means a recorded angle of this event.
+priv const LIB_MAIN: i64 = 370
+priv const LIB_APPEND: i64 = 371
+priv const LIB_ALL: i64 = 372
+priv const LIB_NOTE: i64 = 373
+priv const LIB_CLEAR: i64 = 374
+priv const LIB_COPY: i64 = 375
+priv const LIB_START: i64 = 376
+priv const LIB_END: i64 = 377
+priv const LIB_RATE: i64 = 378
+priv const LIB_COLOUR: i64 = 384
+priv const LIB_RENAME: i64 = 393
+priv const LIB_DELETE: i64 = 394
+priv const LIB_PLACE: i64 = 395
+priv const LIB_TAKE: i64 = 396
+priv const LIB_BUILD: i64 = 397
+
+priv const DECK_COLOURS: [freemix.protocol.ReplayColour; 8] = [.Red, .Orange, .Yellow, .Green, .Blue, .Purple, .Pink, .Grey]
+
+priv fn deck_colour_name(c: freemix.protocol.ReplayColour) -> str {
+    match c {
+        .Red => "Red", .Orange => "Orange", .Yellow => "Yellow", .Green => "Green"
+        .Blue => "Blue", .Purple => "Purple", .Pink => "Pink", .Grey => "Grey"
+    }
+}
+
+priv fn deck_library_menu(name: str) -> Vec<MenuRow> {
+    if name == "Bins" {
+        return [
+            menu_row("First page of bins", BIN_PAGE_FIRST), menu_row("Previous page of bins", BIN_PAGE_BACK, "[", 0x180000),
+            menu_row("Next page of bins", BIN_PAGE_NEXT, "]", 0x180000), menu_row("Recent bins", BIN_PAGE_RECENT),
+            menu_row("New Bin", BIN_NEW), menu_row("Rename Bin from Name", LIB_RENAME), menu_row("Delete Bin", LIB_DELETE),
+            menu_row("Add Event to Bin", BIN_ADD), menu_row("Remove Event from Bin", BIN_REMOVE),
+            menu_row("Add Reel to Bin", LIB_PLACE), menu_row("Remove Reel from Bin", LIB_TAKE), menu_row("Reel of Bin", LIB_BUILD),
+        ].to_vec()
+    }
+    if name == "Events" {
+        return [
+            menu_row("Rename Event", TAG_RENAME), menu_row("Copy Event", LIB_COPY), menu_row("Delete Event", TAG_DROP_EVENT),
+            menu_row("Keep or Unmark Event", TAG_KEEP), menu_row("Add or Remove Tag", TAG_TAG), menu_row("Reel of Tag", TAG_REEL_OF_TAG),
+            menu_row("Set Event Speed", BIN_SPEED), menu_row("Use Only Player 1’s Angle", LIB_MAIN),
+            menu_row("Append Player 1’s Angle", LIB_APPEND), menu_row("Play All Event Angles", LIB_ALL),
+            menu_row("Use Name as Angle Note", LIB_NOTE), menu_row("Clear Angle Note", LIB_CLEAR),
+            menu_row("Start at Paused Player 1", LIB_START), menu_row("End after Paused Player 1", LIB_END),
+        ].to_vec()
+    }
+    if name != "Marks" { return [] }
+    let items = [menu_row("Clear Rating", LIB_RATE)].to_vec()
+    for i in 1..=5i64 { items.push(menu_row("Rating ${i} of 5", LIB_RATE + i)) }
+    items.push(menu_row("Clear Colour", LIB_COLOUR))
+    for i in 0..DECK_COLOURS.len() { items.push(menu_row(deck_colour_name(DECK_COLOURS[i]), LIB_COLOUR + 1 + i.to_i64())) }
+    items
+}
+
+priv fn deck_angle_order(e: freemix.protocol.ReplayEventStatus) -> Vec<freemix.protocol.WireInputId> {
+    if e.angles.is_empty() { return [] }
+    let order = [e.main_angle ?? e.angles[0]].to_vec()
+    for angle in e.more_angles { if !order.contains(angle) && e.angles.contains(angle) { order.push(angle) } }
+    order
+}
+
+/// The cursor is an absolute show frame. The event's Out is exclusive.
+priv fn deck_trim_range(report: freemix.protocol.ReplayStatusMessage, e: freemix.protocol.ReplayEventStatus, start: bool) -> Option<freemix.protocol.ReplayFrames> {
+    let .Some(p) = report.players.get_view(0) else { return .None }
+    let .Some(frame) = p.frame else { return .None }
+    if p.live || p.playing || p.shuttling || p.event != .Some(e.id) || frame < e.in_frame || frame >= e.out_frame { return .None }
+    if start && frame > e.in_frame { return .Some(freemix.protocol.ReplayFrames { in_frame: frame, out_frame: e.out_frame }) }
+    if !start && frame + 1 < e.out_frame { return .Some(freemix.protocol.ReplayFrames { in_frame: e.in_frame, out_frame: frame + 1 }) }
+    .None
+}
+
+priv fn deck_event_plan(report: freemix.protocol.ReplayStatusMessage, e: freemix.protocol.ReplayEventStatus, tag: i64, chosen: u64, name: str)
+    -> Result<freemix.protocol.ReplayLibraryChange, str> {
+    let event = e.id
+    if tag >= LIB_RATE && tag < LIB_COLOUR {
+        return .Ok(.Mark { events: [event], rating: .Some((tag - LIB_RATE).to_u8()), colour: .None, keeper: .None })
+    }
+    if tag >= LIB_COLOUR && tag < LIB_RENAME {
+        let change: freemix.protocol.ReplayColourChange = if tag == LIB_COLOUR { .Clear }
+            else { .Set { colour: DECK_COLOURS[(tag - LIB_COLOUR - 1).to_u64()] } }
+        return .Ok(.Mark { events: [event], rating: .None, colour: .Some(change), keeper: .None })
+    }
+    if tag == LIB_COPY { return .Ok(.Copy { event, range: .None }) }
+    if tag == LIB_START || tag == LIB_END {
+        let .Some(range) = deck_trim_range(report, e, tag == LIB_START) else { return .Err("pause Player 1 inside this event at the new boundary") }
+        return .Ok(.Retime { event, range })
+    }
+    if tag == LIB_ALL && !e.angles.is_empty() { return .Ok(.Angles { event, angles: e.angles.clone() }) }
+    let angle = deck_wire(chosen)
+    if chosen == 0 || !e.angles.contains(angle) { return .Err("choose a recorded angle of this event on Player 1") }
+    match tag {
+        LIB_MAIN => .Ok(.MainAngle { event, angle }),
+        LIB_APPEND => {
+            let angles = deck_angle_order(e)
+            if angles.contains(angle) { return .Err("the event already plays this angle") }
+            angles.push(angle)
+            .Ok(.Angles { event, angles })
+        }
+        LIB_NOTE if freemix.protocol.replay_event_name_is_valid(name) => .Ok(.AngleText { event, angle, text: name.clone() }),
+        LIB_CLEAR => .Ok(.AngleText { event, angle, text: "" }),
+        _ => .Err("enter an angle note of 1 to 64 bytes in Name"),
+    }
+}
+
+priv fn deck_bin_plan(view: DeckView, tag: i64, bin: u32, reel: u64, name: str) -> Press {
+    if deck_chosen_bin(view, bin).is_none() { return .Not("choose a bin") }
+    if tag == LIB_RENAME {
+        if !freemix.protocol.replay_bin_name_is_valid(name) { return .Not("enter a bin name of 1 to 64 bytes in Name") }
+        return .Act(.Replay(.Library { change: .RenameBin { bin, name: name.clone() } }))
+    }
+    if tag == LIB_DELETE { return .Act(.Replay(.Library { change: .DeleteBin { bin } })) }
+    let .Some(reels) = view.reels else { return .Not("the reels are not known yet") }
+    if tag == LIB_BUILD {
+        if !freemix.protocol.reel_name_is_valid(name) { return .Not("enter a name of 1 to 64 bytes") }
+        return .Act(.Reel(.Build { build: freemix.protocol.ReelBuild {
+            reel: deck_new_reel(reels), name: name.clone(), filter: freemix.protocol.ReplayEventFilter { bin: .Some(bin) }, playlist_order: .Some(true)
+        } }))
+    }
+    let .Some(row) = deck_shown_reel(view, reel) else { return .Not("choose a reel first") }
+    if tag == LIB_PLACE && !row.bins.contains(bin) { return .Act(.Replay(.Library { change: .Place { bin, from: .None, events: [], reels: [reel] } })) }
+    if tag == LIB_TAKE && row.bins.contains(bin) { return .Act(.Replay(.Library { change: .Take { bin, events: [], reels: [reel] } })) }
+    .Not("check this reel’s bin membership")
+}
+
+priv fn deck_library_press(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Press needs { OutputKit } {
+    let .Some(status) = view.status else { return .Not("wait for the replay status") }
+    let name = deck_typed(b.name) ?? ""
+    if tag >= LIB_RENAME {
+        let bin = menu_id(b.bins.names).to_u32()
+        let plan = deck_bin_plan(view, tag, bin, menu_id(b.reels), name)
+        if tag == LIB_DELETE && plan is .Act(_) {
+            let .Some(row) = deck_chosen_bin(view, bin) else { return .Not("choose a bin") }
+            if !deck_confirm(mut b, "bin ${view.connection}/${bin}/${row.name}", now) { return .Not("choose Delete Bin again to remove this bin and keep its events and reels") }
+        }
+        return plan
+    }
+    let .Some(e) = deck_event(view, menu_id(b.events)) else { return .Not("choose an event") }
+    let angle = menu_id(b.players[0].angle)
+    let change = match deck_event_plan(status, e, tag, angle, name) {
+        .Err(why) => return .Not(why.clone()),
+        .Ok(edit) => edit.clone(),
+    }
+    if !change.is_valid() { return .Not("review this event before editing") }
+    if change is .Retime { range, .. } {
+        let key = "trim ${view.connection}/${e.id}/${e.in_frame}/${e.out_frame}/${range.in_frame}/${range.out_frame}"
+        if !deck_confirm_event(mut b, key, e, now) { return .Not("repeat to trim event ${e.id} to frames ${range.in_frame}–${range.out_frame - 1}") }
+    }
+    if tag == LIB_CLEAR && !deck_confirm_event(mut b, "note ${view.connection}/${e.id}/${angle}", e, now) { return .Not("choose Clear Angle Note again to remove the note") }
+    .Act(.Replay(.Library { change }))
+}
+
+/// Check menu targets against the real pickers. As with the rest of the
+/// offscreen window check, nothing is sent.
+priv fn check_deck_library(mut b: DeckBoard, view: DeckView) -> bool needs { OutputKit, StudioWords } {
+    let editing = view.clone()
+    let .Some(report) = editing.status.take() else { return false }
+    report.players[0].playing = false
+    report.bins = [freemix.protocol.ReplayBin { id: 12, name: "Goals" }]
+    editing.status = .Some(report)
+    paint_deck(mut b, editing, 32)
+    menu_pick(b.bins.names, 12)
+    menu_pick(b.players[0].angle, 2)
+    put_field(b.name, "Wide")
+    let .Act(note) = press_deck(mut b, editing, LIB_NOTE, 33) else { return false }
+    if note != .Replay(.Library { change: .AngleText { event: 3, angle: deck_wire(2), text: "Wide" } }) { return false }
+    if !(press_deck(mut b, editing, LIB_START, 34) is .Not(_)) { return false }
+    let .Act(trim) = press_deck(mut b, editing, LIB_START, 35) else { return false }
+    let range = freemix.protocol.ReplayFrames { in_frame: 150, out_frame: 200 }
+    if trim != .Replay(.Library { change: .Retime { event: 3, range } }) { return false }
+    if !(press_deck(mut b, editing, LIB_DELETE, 36) is .Not(_)) { return false }
+    let .Act(drop) = press_deck(mut b, editing, LIB_DELETE, 37) else { return false }
+    if drop != .Replay(.Library { change: .DeleteBin { bin: 12 } }) { return false }
+    if !(press_deck(mut b, editing, TAG_DROP_EVENT, 38) is .Armed) { return false }
+    let .Some(changed) = editing.status.take() else { return false }
+    changed.events[1].name = "Corrected"
+    editing.status = .Some(changed)
+    paint_deck(mut b, editing, 39)
+    if !b.armed.is_empty() || !(press_deck(mut b, editing, TAG_DROP_EVENT, 40) is .Armed) { return false }
+    if !(press_deck(mut b, editing, TAG_DROP_EVENT, 41) is .Act(.Replay(.DeleteEvent { event: 3 }))) { return false }
+    if !check_deck_bin_page(mut b, editing) { return false }
+    editing.replay_refusal = .Some("read-only")
+    deck_refusal(editing, drop).is_some() && deck_refusal(editing, trim).is_some() && deck_layout(b)
+}

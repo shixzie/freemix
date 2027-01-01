@@ -8,6 +8,7 @@ priv fn srt_stream_status(spec: freemix.live_sink.SinkSpec) -> Option<freemix.pr
     }
     .Some(freemix.protocol.StreamSrtStatus {
         role, latency_ms: latency_ms.to_u32(), encrypted: passphrase.is_some(),
+        video_codec: if spec.encoder.codec() == .Hevc { .Hevc } else { .H264 },
         audio_tracks: if spec.tracks is .Some(t) { (t.tracks.len() + 1).to_u32() } else { 1 },
     })
 }

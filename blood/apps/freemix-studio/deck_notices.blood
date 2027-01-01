@@ -1,0 +1,67 @@
+namespace freemix_studio_main
+
+priv struct DeckIssue { short: str, help: str }
+
+// Read only the latest replay report. A healthy shared root does not imply
+// that every camera is recording, and a retained frame can predate a stop.
+priv fn deck_source_problem(reason: freemix.protocol.ReplayDiskStop) -> DeckIssue {
+    match reason {
+        .DiskGone => DeckIssue { short: "Drive missing", help: "Recording stopped. Reconnect the drive and restart the server before recording this input." },
+        .DiskHangs => DeckIssue { short: "Drive unresponsive", help: "Recording stopped. Check the connection and wait for the drive to respond." },
+        .DiskFull => DeckIssue { short: "No space left", help: "Recording stopped. Check free space on this input's drive." },
+        .DiskFails => DeckIssue { short: "Write failed", help: "Recording stopped. Check this input's drive and its connection." },
+        .DiskSlow => DeckIssue { short: "Frames missing", help: "This input is losing frames. Check the recording rate and drive speed." },
+        .ClockJumped => DeckIssue { short: "Source clock changed", help: "Recording stopped. Reconnect the source or restart recording." },
+    }
+}
+
+priv fn deck_source_headline(status: freemix.protocol.ReplayStatusMessage) -> str needs { StudioWords } {
+    let first = ""
+    let more = 0u64
+    for source in status.recorded {
+        let .Some(reason) = source.stopped else { continue }
+        if !first.is_empty() { more += 1; continue }
+        let issue = deck_source_problem(reason)
+        first = "${StudioWords.say("Replay input ${source.input.value}")}: ${StudioWords.say(issue.short)}"
+    }
+    if more > 0 { first.push(" (+${more})") }
+    if !first.is_empty() { return first }
+    if status.storage is .Some(root) && root.level == .Full { return StudioWords.say("Replay storage full") }
+    StudioWords.say(deck_recording_text(status))
+}
+
+priv fn deck_source_details(status: freemix.protocol.ReplayStatusMessage, headline: str) -> str needs { StudioWords } {
+    let detail = headline.clone()
+    for source in status.recorded {
+        let .Some(reason) = source.stopped else { continue }
+        let issue = deck_source_problem(reason)
+        detail.push("\n${StudioWords.say("Replay input ${source.input.value}")}: ${StudioWords.say(issue.short)}. ${StudioWords.say(issue.help)}")
+    }
+    detail
+}
+
+priv fn deck_source_warning(status: freemix.protocol.ReplayStatusMessage) -> bool {
+    if status.settings.sources.is_empty() || (status.recorded.any { row => row.stopped.is_some() }) { return true }
+    let .Some(root) = status.storage else { return false }
+    root.level != .Ok || (root.smart is .Some(smart) && smart.health is .Warning | .Failed)
+}
+
+priv fn deck_notice(mut b: DeckBoard, view: DeckView, missing: str, ready: bool, color: Ref) needs { OutputKit, StudioWords } {
+    let detail = ""
+    let warn = !ready
+    if ready && view.status is .Some(status) {
+        let headline = deck_native_storage(status)
+        deck_put(mut b.storage, headline)
+        warn = deck_source_warning(status)
+        detail = deck_source_details(status, headline)
+    } else {
+        put(mut b.storage, missing)
+        detail = b.storage.text.clone()
+    }
+    if detail == b.storage_help { return }
+    let help = given(detail)
+    OutputKit.tip(b.storage.view, help)
+    OutputKit.speak(b.storage.view, help)
+    OutputKit.ink(b.storage.view, if warn { OutputKit.orange(color) } else { OutputKit.plain_color(color) })
+    b.storage_help = move detail
+}

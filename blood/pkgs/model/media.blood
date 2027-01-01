@@ -984,6 +984,7 @@ pub fn shortcut_key_stroke_is_valid(key: str) -> bool {
 pub fn shortcut_scope_is_valid(scope: str) -> bool {
     match scope {
         "program" | "preview" | "audio" | "media" | "titles" | "streaming" | "graphics"
+        | "transitions" | "inputs" | "stingers" | "overlays" | "replay"
         | "playlist" | "cues" | "multiview" | "outputs" | "tools" | "window"
         | "color" | "animation" | "designer" | "scopes" | "tool-color" | "tool-animation"
         | "tool-designer" | "tool-scopes" => true,
@@ -1286,6 +1287,7 @@ pub struct StreamTarget {
     pub reconnect_attempts: u32 = 10
     pub srt_latency_ms: Option<u32> = Option.None
     pub srt_passphrase: Option<str> = Option.None
+    @std.Json(omit_empty: true) pub srt_session: Option<freemix.types.SrtSessionPolicy> = Option.None
 }
 
 impl std.Default for StreamTarget {
@@ -1305,6 +1307,7 @@ impl std.Default for StreamTarget {
             reconnect_attempts: 10,
             srt_latency_ms: Option.None,
             srt_passphrase: Option.None,
+            srt_session: Option.None,
         }
     }
 }
@@ -1326,7 +1329,12 @@ pub fn StreamTarget.validate(target: StreamTarget) -> () fails { ModelError } {
         if b <= 32 || b > 126 { fail ModelError.FormatMismatch { field: "stream_targets.endpoint" } }
         i += 1
     }
-    if StreamProtocol.carries_key(target.protocol) && target.key is .None {
+    if target.srt_session.is_some() {
+        if target.protocol != .Srt || target.key.is_some() || target.srt_passphrase.is_some() || target.backup_endpoint.is_some()
+            || target.startup != .Stopped {
+            fail ModelError.FormatMismatch { field: "stream_targets.srt_session" }
+        }
+    } else if StreamProtocol.carries_key(target.protocol) && target.key is .None {
         fail ModelError.OutOfRange { field: "stream_targets.key" }
     }
     if !StreamProtocol.carries_key(target.protocol) && target.key is .Some(_) {

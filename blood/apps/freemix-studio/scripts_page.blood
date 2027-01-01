@@ -170,9 +170,9 @@ priv fn scripts_edit_off(s: ScriptsPageState, d: ScriptsPageData, tag: i64) -> f
     let none = freemix.ui.guide_text("", "")
     if !(d.role is .Some(r) && r.allows_edit()) { return freemix.ui.guide_text("Needs a graphics or administrator key.", "Requiere una clave de gráficos o de administrador.") }
     if tag != SR_REMOVE && !freemix.protocol.script_name_is_valid(s.name) { return freemix.ui.guide_text("Type a name of 1 to 64 bytes.", "Escribe un nombre de 1 a 64 bytes.") }
-    if tag == SR_NEW {
-        if d.rows.len() >= freemix.protocol.MAX_SCRIPT_DESK_ROWS { return freemix.ui.guide_text("The project has no room for another script.", "El proyecto no admite otro guion.") }
-        return if s.path.trim().is_empty() { freemix.ui.guide_text("Type the path to a script, .wat or .wasm file.", "Escribe la ruta de un guion o un archivo .wat o .wasm.") } else { none }
+    if tag == SR_NEW && d.rows.len() >= freemix.protocol.MAX_SCRIPT_DESK_ROWS { return freemix.ui.guide_text("The project has no room for another script.", "El proyecto no admite otro guion.") }
+    if (tag == SR_NEW || tag == SR_SAVE) && (!freemix.protocol.no_control_bytes(s.path) || (tag == SR_NEW && s.path.trim().is_empty())) {
+        return freemix.ui.guide_text("Type the path to a script, .wat or .wasm file.", "Escribe la ruta de un guion o un archivo .wat o .wasm.")
     }
     none
 }

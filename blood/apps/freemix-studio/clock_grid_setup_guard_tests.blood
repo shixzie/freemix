@@ -1,0 +1,106 @@
+namespace freemix_studio_main
+
+test "grid setup: queued edits require a current desk, role, idle pad and no armed launch" {
+    let view = cgs_view()
+    let s = cgs_state()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, view) else { return assert false }
+    d.fields.trigger = .Toggle
+    assert grid_setup_plan(d, s).is_ok()
+    let busy = ckt_state(ckt_grid(.Graphics, 41))
+    busy.sheet = .Grid
+    assert grid_setup_plan(d, busy) == .Err(clock_page_reason("playing_pad"))
+    let .Ok(out) = grid_setup_begin(GridSetupPlace { mode: .Output }, busy, view) else { return assert false }
+    out.fields.remove = true
+    assert grid_setup_plan(out, busy) == .Err(clock_page_reason("playing_pad"))
+    let armed = ckt_state(ckt_grid(.Graphics, 0, false, true))
+    armed.sheet = .Grid
+    assert grid_setup_plan(d, armed).is_err()
+    s.role = .Some(.Operator)
+    assert grid_setup_plan(d, s) == .Err(clock_page_reason("permission_denied"))
+    s.role = .Some(.Admin)
+    s.epoch += 1
+    assert grid_setup_plan(d, s).is_err()
+    s.epoch -= 1
+    let order = ClockPageOrder { command: .Grid { edit: .Clear }, revision: 5, token: 1 }
+    let _ = clock_page_launch(mut s, order, td_server(), .None)
+    assert grid_setup_plan(d, s).is_err()
+    clock_page_unsure(mut s)
+    assert s.doubt.is_some() && grid_setup_plan(d, s).is_err()
+}
+
+test "grid setup: an input rename is harmless, replacement and another server invalidate the selection" {
+    let view = cgs_view()
+    let s = cgs_state()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, view) else { return assert false }
+    d.fields.input = grid_setup_source(view, 10)
+    let rows = grid_setup_inputs(d, view, .Es)
+    assert rows[0].0.id == 0 && !(rows.any { row => row.0.id == 4 })
+    assert rows.any { row => row.0 == d.fields.input && row.1 == "10 · Delete route" }
+    view.catalogue[3].name = "止める"
+    grid_setup_follow(mut d, s, view)
+    assert grid_setup_plan(d, s).is_ok()
+    view.inputs[3].source_revision = 5
+    grid_setup_follow(mut d, s, view)
+    assert grid_setup_plan(d, s).is_err()
+    let choices = grid_setup_inputs(d, view, .Es)
+    assert choices.any { row => row.0 == d.fields.input && row.1 == "10 · Entrada cambiada" }
+    d.fields.input = grid_setup_source(view, 10)
+    grid_setup_follow(mut d, s, view)
+    assert grid_setup_plan(d, s).is_ok()
+    view.catalogue_server = .None
+    grid_setup_follow(mut d, s, view)
+    assert grid_setup_inputs(d, view, .En).len() == 1 && grid_setup_plan(d, s).is_err()
+    assert grid_setup_input_title(7, "camera\n4 · other") == "7" && grid_setup_input_title(1, "bad\u{202e}") == "1"
+    assert grid_setup_input_title(7, std.text.repeat("a", 257)) == "7"
+}
+
+priv fn cgs_change(mut s: ClockPageState, index: u64, trigger: freemix.types.ClipTrigger) {
+    let .Some(p) = s.picture.take() else { return }
+    let .Some(live) = p.clip_grid.take() else { return }
+    live.grid.pads[index].trigger = trigger
+    p.clip_grid = .Some(move live)
+    p.revision += 1
+    s.picture = .Some(move p)
+}
+
+test "grid setup: another pad can change while editing, replacing the target requires reload" {
+    let view = cgs_view()
+    let s = cgs_state()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, view) else { return assert false }
+    let .Ok(out) = grid_setup_begin(GridSetupPlace { mode: .Output }, s, view) else { return assert false }
+    d.fields.trigger = .OneShot
+    out.fields.remove = true
+    cgs_change(mut s, 1, .Hold)
+    view.revision = 6
+    grid_setup_follow(mut d, s, view)
+    grid_setup_follow(mut out, s, view)
+    assert grid_setup_plan(d, s).is_ok() && grid_setup_plan(out, s) == .Err(grid_setup_error())
+    cgs_change(mut s, 0, .Toggle)
+    view.revision = 7
+    grid_setup_follow(mut d, s, view)
+    assert d.fields.trigger == .OneShot && grid_setup_plan(d, s) == .Err(grid_setup_error())
+    let held: Option<GridSetupDraft> = .Some(move d)
+    assert grid_setup_switch(held, GridSetupPlace { mode: .Layer }, s, view).is_err()
+    let .Ok(.Some(fresh)) = grid_setup_switch(held, GridSetupPlace { mode: .Reload }, s, view) else { return assert false }
+    assert fresh.fields.trigger == .Toggle && !grid_setup_dirty(fresh)
+}
+
+test "grid setup: wait for the accepted page before reloading the edited fields" {
+    let view = cgs_view()
+    let s = cgs_state()
+    let .Ok(d) = grid_setup_begin(cgs_pad(), s, view) else { return assert false }
+    d.fields.trigger = .Toggle
+    d.accepted = .Some(6)
+    grid_setup_follow(mut d, s, view)
+    assert grid_setup_dirty(d) && d.fields.trigger == .Toggle && grid_setup_plan(d, s).is_err()
+    cgs_change(mut s, 0, .Toggle)
+    grid_setup_follow(mut d, s, view)
+    assert d.accepted == .Some(6)
+    view.revision = 6
+    grid_setup_follow(mut d, s, view)
+    assert !grid_setup_dirty(d) && d.fields.trigger == .Toggle && d.accepted.is_none()
+    cgs_change(mut s, 0, .OneShot)
+    view.revision = 7
+    grid_setup_follow(mut d, s, view)
+    assert !grid_setup_dirty(d) && d.fields.trigger == .OneShot
+}

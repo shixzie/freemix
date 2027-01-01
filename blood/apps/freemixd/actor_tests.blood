@@ -102,7 +102,7 @@ test "actor: the vMix, OSC and surface entry points are automation in the journa
         let config = control_config_for(daemon_options("panel.freemix")?, ready.project.clone())
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, "panel.freemix")?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), StaticTokens(act_keys()) } {
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), SurfaceClock.Off, StaticTokens(act_keys()) } {
                 let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
                 assert osc_save(1, "cut-to", .Input(input), true)? > 0
                 let presets = freemix.api.VmixPresets.new()

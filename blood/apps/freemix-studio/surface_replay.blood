@@ -1,0 +1,99 @@
+namespace freemix_studio_main
+
+// A button controls the device's assigned deck, or the shared selection.
+// A lamp names its deck independently, so a single bank can show both.
+priv const SURFACE_DECK_SPEEDS: [u8; 4] = [25, 50, 75, 100]
+
+priv fn surface_replay_choices(mut out: Vec<SurfaceUse>, kind: str) {
+    if kind == "button" {
+        for name in ["deck.a", "deck.b", "deck.other", "play-pause", "play", "pause", "previous", "next", "mark-in", "mark-out", "create"] {
+            out.push(SurfaceUse { kind: "button", target: "replay.${name}" })
+        }
+        for speed in SURFACE_DECK_SPEEDS { out.push(SurfaceUse { kind: "button", target: "replay.speed.${speed}" }) }
+        for seconds in [5u64, 10, 20] { out.push(SurfaceUse { kind: "button", target: "replay.last.${seconds}" }) }
+        out.push(SurfaceUse { kind: "button", target: "replay.program" })
+        out.push(SurfaceUse { kind: "button", target: "replay.exit" })
+        return
+    }
+    if kind != "lamp" { return }
+    for name in ["mark-in", "mark-out", "selected.a", "selected.b"] {
+        out.push(SurfaceUse { kind: "lamp", target: "replay.${name}" })
+    }
+    for deck in ["a", "b", "selected"] {
+        for name in ["playing", "on-air", "position", "speed"] {
+            out.push(SurfaceUse { kind: "lamp", target: "replay.${name}.${deck}" })
+        }
+        for speed in SURFACE_DECK_SPEEDS { out.push(SurfaceUse { kind: "lamp", target: "replay.preset.${deck}.${speed}" }) }
+    }
+}
+
+priv fn surface_replay_button(action: freemix.automation.SurfaceReplayAction) -> freemix.ui.GuideText {
+    match action {
+        .Select(.A) => freemix.ui.guide_text("Select Replay A", "Elegir repetición A"),
+        .Select(.B) => freemix.ui.guide_text("Select Replay B", "Elegir repetición B"),
+        .SelectOther => freemix.ui.guide_text("Switch replay player", "Cambiar de reproductor de repetición"),
+        .PlayPause => freemix.ui.guide_text("Replay play or pause", "Repetición: reproducir o pausar"),
+        .Play => freemix.ui.guide_text("Play replay", "Reproducir repetición"),
+        .Pause => freemix.ui.guide_text("Pause replay", "Pausar repetición"),
+        .Speed(percent) => freemix.ui.guide_text("Play replay at ${percent}%", "Reproducir repetición al ${percent}%"),
+        .MarkIn => freemix.ui.guide_text("Replay mark in", "Repetición: marcar entrada"),
+        .MarkOut => freemix.ui.guide_text("Replay mark out", "Repetición: marcar salida"),
+        .Create => freemix.ui.guide_text("Create replay event", "Crear repetición"),
+        .Last(seconds) => freemix.ui.guide_text("Capture last ${seconds} seconds of replay", "Capturar los últimos ${seconds} segundos de repetición"),
+        .Next => freemix.ui.guide_text("Next replay event", "Repetición siguiente"),
+        .Previous => freemix.ui.guide_text("Previous replay event", "Repetición anterior"),
+        .Program => freemix.ui.guide_text("Put replay on Program", "Llevar la repetición a Programa"),
+        .Exit => freemix.ui.guide_text("Return Program from replay", "Volver de la repetición al directo"),
+    }
+}
+
+priv fn surface_replay_lamp(sign: freemix.automation.SurfaceReplaySign) -> freemix.ui.GuideText {
+    let who = match sign {
+        .Selected(.A) => return freemix.ui.guide_text("Replay A selected", "Repetición A seleccionada"),
+        .Selected(.B) => return freemix.ui.guide_text("Replay B selected", "Repetición B seleccionada"),
+        .MarkIn => return freemix.ui.guide_text("Replay In marked", "Entrada de repetición marcada"),
+        .MarkOut => return freemix.ui.guide_text("Replay Out marked", "Salida de repetición marcada"),
+        .Playing(deck) | .OnAir(deck) | .Position(deck) | .Speed(deck) | .Preset { deck, .. } => deck,
+    }
+    let name = match who {
+        .A => freemix.ui.guide_text("Replay A", "Repetición A"),
+        .B => freemix.ui.guide_text("Replay B", "Repetición B"),
+        .Selected => freemix.ui.guide_text("Selected replay player", "Reproductor elegido"),
+    }
+    let state = match sign {
+        .Playing(_) => freemix.ui.guide_text("Replay is playing", "Repetición en marcha"),
+        .OnAir(_) => freemix.ui.guide_text("On air", "En antena"),
+        .Position(_) => freemix.ui.guide_text("Event progress", "Progreso del evento"),
+        .Speed(_) => freemix.ui.guide_text("Playback speed", "Velocidad de reproducción"),
+        .Preset { percent, .. } => freemix.ui.guide_text("Speed set to ${percent}%", "Velocidad fijada al ${percent}%"),
+        _ => return surface_page_none(),
+    }
+    freemix.ui.guide_text("${name.en} · ${state.en}", "${name.es} · ${state.es}")
+}
+
+priv fn surface_replay_label(kind: str, target: str) -> freemix.ui.GuideText {
+    if kind == "button" && freemix.automation.surface_action(target) is .Some(.Replay(action)) { return surface_replay_button(action) }
+    if kind == "lamp" && freemix.automation.surface_sign(target) is .Some(.Replay(sign)) { return surface_replay_lamp(sign) }
+    freemix.ui.guide_text(target, target)
+}
+
+// The saved role is authoritative. The server also knows whether a device
+// is fixed to A or B, and refuses deck-selection buttons on those devices.
+priv fn surface_replay_access(use: SurfaceUse, role: str) -> Result<(), freemix.ui.GuideText> {
+    let invalid = freemix.ui.guide_text("The typed target is not valid.", "El destino escrito no es válido.")
+    match use.kind {
+        "button" => {
+            let .Some(.Replay(action)) = freemix.automation.surface_action(use.target) else { return .Err(invalid) }
+            if action.needs_operator() && role != "operator" {
+                return .Err(freemix.ui.guide_text("Changing Program requires operator access on this controller.", "Cambiar Programa requiere acceso de operador en este controlador."))
+            }
+        }
+        "lamp" => if !(freemix.automation.surface_sign(use.target) is .Some(.Replay(_))) { return .Err(invalid) },
+        "wheel" => if !(use.target is "jog" | "shuttle") { return .Err(invalid) },
+        _ => return .Err(invalid),
+    }
+    if !(role is "replay" | "operator") {
+        return .Err(freemix.ui.guide_text("Give this controller replay or operator access first.", "Da primero acceso de repetición o de operador a este controlador."))
+    }
+    .Ok(())
+}

@@ -1,0 +1,80 @@
+namespace freemix.types
+
+// The supervisor writes one bounded packet to a dedicated pipe and closes it.
+// It is never a command line, environment entry, model field or log message.
+pub const SRT_SESSION_BYTES: u64 = 4096
+pub const SRT_SESSION_MAX: u64 = 5
+
+@derive(Eq)
+pub struct SrtSession {
+    pub project: u64
+    pub directory: std.sys.FileId
+    pub target: u64
+    pub output: u64
+    pub mode: str
+    pub address: str
+    pub policy: SrtSessionPolicy
+    pub stream_id: str = ""
+    pub passphrase: str = ""
+}
+
+impl std.Show for SrtSession {
+    fn show(_s: Self, mut out: str) { out.push("[private SRT session]") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SrtSessionIssue { Identity, Address, StreamId, Passphrase }
+
+pub fn SrtSession.issue(s: SrtSession) -> Option<SrtSessionIssue> {
+    if s.project == 0 || s.target == 0 || s.target > std.u32.MAX.to_u64() || s.output == 0 { return .Some(.Identity) }
+    let .Some((mode, addr)) = srt_grant_route("${s.mode}:${s.address}") else { return .Some(.Address) }
+    if mode != s.mode || addr.text() != s.address { return .Some(.Address) }
+    if s.mode == "caller" {
+        if s.stream_id.len() > 512 || s.stream_id.trim().is_empty() || s.stream_id == "****" { return .Some(.StreamId) }
+        for b in std.bytes.of_str(s.stream_id) { if b < 32 || b > 126 { return .Some(.StreamId) } }
+    } else if !s.stream_id.is_empty() { return .Some(.StreamId) }
+    if s.policy == .Encrypted {
+        if s.passphrase.len() < 10 || s.passphrase.len() > 79 { return .Some(.Passphrase) }
+        for b in std.bytes.of_str(s.passphrase) { if b < 33 || b > 126 { return .Some(.Passphrase) } }
+    } else if !s.passphrase.is_empty() || (s.mode == "listener" && !srt_grant_loopback(addr.ip())) {
+        return .Some(.Passphrase)
+    }
+    .None
+}
+
+// ASCII fields cannot contain tabs or line endings. A row marker keeps empty
+// credential slots unambiguous. A separate trailer rejects every short write,
+// including a packet cut exactly at the end of a complete row.
+pub fn srt_session_packet(rows: Vec<SrtSession>) -> Option<str> {
+    if rows.is_empty() || rows.len() > SRT_SESSION_MAX { return .None }
+    let out = ""
+    let ids: Vec<u64> = []
+    for row in rows {
+        if row.project != rows[0].project || row.directory != rows[0].directory || ids.contains(row.target) || row.issue().is_some() { return .None }
+        ids.push(row.target)
+        let file = row.directory
+        let cipher = if row.policy == .Encrypted { "encrypted" } else { "plain" }
+        out.push("${row.project}\t${file.dev}\t${file.high}\t${file.low}\t${row.target}\t${row.output}\t${row.mode}\t${row.address}\t${cipher}\t${row.stream_id}\t${row.passphrase}\t.\n")
+    }
+    out.push("!\n")
+    if out.len() > SRT_SESSION_BYTES { .None } else { .Some(out) }
+}
+
+pub fn read_srt_sessions(text: str) -> Option<Vec<SrtSession>> {
+    if text.len() > SRT_SESSION_BYTES || !text.ends_with("\n!\n") { return .None }
+    let rows: Vec<SrtSession> = []
+    let body = text[0..text.len() - 3].clone()
+    for line in body.split("\n") {
+        if rows.len() >= SRT_SESSION_MAX { return .None }
+        let fields = line.split("\t")
+        if fields.len() != 12 { return .None }
+        let directory = std.sys.FileId { dev: std.num.parse_u64(fields[1]) ?? 0, high: std.num.parse_u64(fields[2]) ?? 0, low: std.num.parse_u64(fields[3]) ?? 0 }
+        rows.push(SrtSession { project: std.num.parse_u64(fields[0]) ?? 0, directory, target: std.num.parse_u64(fields[4]) ?? 0,
+            output: std.num.parse_u64(fields[5]) ?? 0, mode: fields[6].clone(), address: fields[7].clone(),
+            policy: if fields[8] == "encrypted" { .Encrypted } else { .Plain }, stream_id: fields[9].clone(), passphrase: fields[10].clone() })
+    }
+    // Refuse noncanonical IDs, truncated data, unknown policy or extra text.
+    let .Some(expected) = srt_session_packet(rows) else { return .None }
+    if expected != text { return .None }
+    .Some(move rows)
+}

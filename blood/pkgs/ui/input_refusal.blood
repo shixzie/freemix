@@ -1,0 +1,11 @@
+namespace freemix.ui
+
+/// Native input capacity and approval failures can reach several editors.
+/// The short reason is chosen here so the status and the receipt agree.
+pub fn input_refusal_text(issue: str) -> Option<str> {
+    match issue {
+        "bounds_exceeded" => .Some("Check the 64-input limit or close unused slideshows and image sequences. / Revisa el límite de 64 entradas o cierra las presentaciones y secuencias de imágenes que no uses."),
+        "source_granted" => .Some("Restart without capture or network access for this input before removing or replacing it. / Reinicia sin permisos de captura o red para esta entrada antes de quitarla o sustituirla."),
+        _ => .None,
+    }
+}

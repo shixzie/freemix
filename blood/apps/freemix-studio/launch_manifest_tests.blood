@@ -1,0 +1,27 @@
+namespace freemix_studio_main
+
+test "studio manifests: the Inputs page can import only individually granted media" {
+    let .Run(s) = parse_args(["--project", "show.freemix", "--window", "--allow-import", "/media/intro.mov",
+        "--allow-import", "/media/end.jpg"])? else { return assert false }
+    assert s.grants.args == ["--allow-import", "/media/intro.mov", "--allow-import", "/media/end.jpg"].to_vec()
+    assert s.grants.native_media
+    assert t_parse_fails(["--window", "--allow-import", "/media/intro.mov"])
+    assert t_parse_fails(["--project", "show.freemix", "--allow-import", "/media/private.json"])
+    assert t_parse_fails(["--project", "show.freemix", "--allow-import", "--window"])
+}
+
+test "studio manifests: a paired project forwards permissions, remote and unpaired sessions cannot" {
+    let .Run(session) = parse_args(["--project", "show.freemix", "--window", "--visual-plugins", "/home/show/fx.json",
+        "--lighting", "/home/show/lights.json", "--tempo-midi", "Stage left"])? else { return assert false }
+    let sent = freemix.studio.studio_daemon_argv("show.freemix", 9000, 9001, session.grants)
+    assert sent[7..].to_vec() == ["--native-media", "--visual-plugins", "/home/show/fx.json", "--lighting", "/home/show/lights.json",
+        "--tempo-midi", "Stage left"].to_vec()
+    let help = help_text()
+    for option in ["--visual-plugins", "--audio-plugins", "--lighting", "--tempo-midi", "--timecode-midi",
+                   "--data-feeds", "--input-triggers", "--alerts", "--social"] {
+        assert help.contains(option)
+        assert t_parse_fails(["--url", "http://127.0.0.1:9000", option.clone(), "/private/file"])
+        assert t_parse_fails(["--window", option.clone(), "/private/file"])
+        assert t_parse_fails(["--project", "show.freemix", option.clone(), "--window"])
+    }
+}

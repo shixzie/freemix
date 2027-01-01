@@ -8,17 +8,22 @@ namespace freemix_studio_main
 priv const PICK_MAX_BYTES: u64 = 68_719_476_736
 
 @derive(Copy, Eq, Show)
-priv enum ProjectPickerSurface { Switcher, Outputs, Multiview }
+priv enum ProjectPickerSurface { Switcher, Outputs, Multiview, Replay, Cameras }
 
 @derive(Copy, Eq, Show)
 priv enum ProjectPickerPress {
     New, FromTemplate, Open, OpenRecent, Forget, Prune, SaveAs, SaveTemplate, Recheck, Relink, Accept, Native, Launch, Cancel, Minimize, Quit, Append
+    Srt(SrtPress)
+    Permissions(PermissionPress)
 }
 
 // A control's tag is PICK_FIRST and its place in this list.
 priv const PICK_FIRST: i64 = 2101
-priv const PICK_PRESSES: [ProjectPickerPress; 17] = [.New, .FromTemplate, .Open, .OpenRecent, .Forget, .Prune, .SaveAs, .SaveTemplate, .Recheck,
-    .Relink, .Accept, .Native, .Launch, .Cancel, .Minimize, .Quit, .Append]
+priv const PICK_PRESSES: [ProjectPickerPress; 35] = [.New, .FromTemplate, .Open, .OpenRecent, .Forget, .Prune, .SaveAs, .SaveTemplate, .Recheck,
+    .Relink, .Accept, .Native, .Launch, .Cancel, .Minimize, .Quit, .Append, .Srt(.Open), .Srt(.Allow), .Srt(.Remove), .Srt(.Clear),
+    .Srt(.Qualify), .Srt(.SaveTrack), .Srt(.DropTrack), .Srt(.Back),
+    .Srt(.NewTarget), .Srt(.EditTarget), .Srt(.SaveTarget), .Srt(.CancelTarget),
+    .Permissions(.Open), .Permissions(.Browse), .Permissions(.Allow), .Permissions(.Revoke), .Permissions(.Clear), .Permissions(.Back)]
 
 priv fn picker_press_tag(press: ProjectPickerPress) -> i64 {
     for i in 0..PICK_PRESSES.len() { if PICK_PRESSES[i] == press { return PICK_FIRST + i.to_i64() } }
@@ -41,6 +46,7 @@ priv enum ProjectPickerAsk {
     SaveTemplateTo { project: str }
     AppendFrom { project: str }
     RelinkWith { project: str, uri: str }
+    PermissionFile { kind: LaunchPermission }
 }
 
 /// What the operator typed or selected, read from the window on every pass.
@@ -51,6 +57,7 @@ priv struct ProjectPickerForm {
     recent: str = ""
     missing: str = ""
     surface: ProjectPickerSurface = ProjectPickerSurface.Switcher
+    page: OutputPage = OutputPage.Controls
     lang: freemix.ui.GuideLanguage = freemix.ui.GuideLanguage.En
 }
 
@@ -60,6 +67,9 @@ priv struct ProjectPicker {
     form: ProjectPickerForm = ProjectPickerForm {}
     // Both are off for every newly chosen project.
     native_media: bool = false
+    permissions: PickerPermissions = PickerPermissions {}
+    srt: PickerSrt = PickerSrt {}
+    saving_srt: Option<u64> = .None
     accept_missing: bool = false
     ask: Option<ProjectPickerAsk> = .None
     /// Choosing a source only prepares the operation. The next press
@@ -85,14 +95,15 @@ priv enum ProjectPickerEvent {
     Answer { ticket: u64, result: Result<freemix.studio.LauncherDone, freemix.studio.LauncherFault> }
 }
 
-@derive(Eq, Show)
+// Launch arguments can include private network addresses.
+@derive(Eq)
 priv enum ProjectPickerEffect {
     Panel { request: ProjectPanelRequest }
     Run { ticket: u64, task: freemix.studio.LauncherTask }
     /// Cancel the running copy.
     Stop
     /// Close the window. Without arguments the operator quit.
-    Finish { launch: Option<Vec<str>> }
+    Finish { launch: Option<Vec<str>>, check: Option<freemix.types.StudioProjectCheck> = .None }
 }
 
 // ---- Paths and arguments ---------------------------------------------------
@@ -129,19 +140,20 @@ priv fn picker_file_name(name: str) -> str {
     if base.ends_with(".freemix") { base } else { "${base}.freemix" }
 }
 
-/// For `parse_args`. Native media is the only grant that the picker can give.
-/// Devices, recordings, streams and displays need options of their own.
-priv fn picker_arguments(project: str, surface: ProjectPickerSurface, native_media: bool, lang: freemix.ui.GuideLanguage) -> Vec<str> {
+/// Base arguments. Only the local operator can add SRT permissions, after
+/// opening this project and explicitly enabling native media.
+priv fn picker_arguments(project: str, surface: ProjectPickerSurface, native_media: bool, lang: freemix.ui.GuideLanguage,
+    page: OutputPage = OutputPage.Controls) -> Vec<str> {
     let args: Vec<str> = ["--project", project.clone()].to_vec()
     match surface {
         .Switcher => args.push("--window"),
         .Multiview => args.push("--multiview"),
-        .Outputs => {
-            args.push("--outputs")
-            args.push("--lang")
-            args.push(match lang { .En => "en", .Es => "es" })
-        },
+        .Outputs => args.push(OUTPUT_PAGE_FLAGS[page_index(window_page(page))].clone()),
+        .Replay => args.push("--replay"),
+        .Cameras => args.push("--ptz-window"),
     }
+    args.push("--lang")
+    args.push(match lang { .En => "en", .Es => "es" })
     if native_media { args.push("--native-media") }
     args
 }
@@ -192,6 +204,9 @@ priv fn picker_recent_refusal(state: ProjectPicker, prune: bool) -> Option<freem
 priv fn picker_refusal(state: ProjectPicker, press: ProjectPickerPress) -> Option<freemix.ui.GuideText> {
     if press == .Quit || press == .Minimize { return .None }
     if state.quitting { return .Some(freemix.ui.guide_text("The window is closing.", "La ventana se está cerrando.")) }
+    if (state.srt.open && !(press is .Srt(_))) || (state.permissions.open && !(press is .Permissions(_))) {
+        return .Some(freemix.ui.guide_text("Return to the project before continuing.", "Vuelve al proyecto antes de continuar."))
+    }
     if press == .Cancel {
         if state.append_from.is_some() { return .None }
         if state.launcher.phase is .Working { cancelling, .. } && !cancelling { return .None }
@@ -202,6 +217,14 @@ priv fn picker_refusal(state: ProjectPicker, press: ProjectPickerPress) -> Optio
         return .Some(freemix.ui.guide_text("Confirm or cancel the append first.", "Confirma o cancela primero la incorporación."))
     }
     match press {
+        .Permissions(action) => {
+            let .Some(project) = state.launcher.chosen else { return .Some(picker_launcher_refusal(.NothingChosen)) }
+            return permission_refusal(state.permissions, project, state.native_media, action)
+        },
+        .Srt(action) => {
+            let .Some(project) = state.launcher.chosen else { return .Some(picker_launcher_refusal(.NothingChosen)) }
+            return srt_refusal(state.srt, project, state.native_media, action)
+        },
         .OpenRecent | .Forget | .Prune => return picker_recent_refusal(state, press == .Prune),
         .SaveAs | .SaveTemplate | .Append | .Recheck | .Native => if state.launcher.chosen.is_none() { return .Some(picker_launcher_refusal(.NothingChosen)) },
         .Relink => if picker_selected_missing(state).is_none() { return .Some(freemix.ui.guide_text("No missing file is selected.", "No hay un archivo ausente seleccionado.")) },
@@ -226,14 +249,36 @@ priv fn picker_chosen_path(state: ProjectPicker) -> str {
     if state.launcher.chosen is .Some(project) { project.path.clone() } else { "" }
 }
 
+priv fn picker_bundle_id(project: freemix.studio.LauncherProject) -> Option<std.sys.FileId> {
+    if project.srt_edit is .Some(basis) { basis.directory } else { .None }
+}
+
 // Every change of the launcher goes through here, so that no consent given for
 // one project is ever used for another.
 priv fn picker_advance(move state: ProjectPicker, event: freemix.studio.LauncherEvent) -> (ProjectPicker, Vec<ProjectPickerEffect>) {
     let path = picker_chosen_path(state)
     let missing = picker_missing(state)
+    // Validate before the launcher goes live. A refusal leaves the project editable.
+    let extra: Vec<str> = []
+    let check: Option<freemix.types.StudioProjectCheck> = .None
+    if event is .Launch { .. } && (!state.srt.allowed.is_empty() || !state.permissions.allowed.is_empty()) && state.launcher.chosen is .Some(chosen) {
+        let .Some(owner) = permission_owner(chosen) else { state.note = .Some(permission_changed()); return (state, []) }
+        check = .Some(owner.check.clone())
+        match srt_authority(chosen, state.srt.allowed, state.native_media) {
+            .Ok(grants) => extra = move grants,
+            .Err(why) => { state.note = .Some(why); return (state, []) },
+        }
+        match permission_authority(state.permissions, chosen, state.native_media) {
+            .Ok(grants) => for arg in grants { extra.push(arg.clone()) },
+            .Err(why) => { state.note = .Some(why); return (state, []) },
+        }
+    }
     let (next, effects) = freemix.studio.launcher_step(state.launcher, event)
+    if next.chosen != state.launcher.chosen { state.srt = PickerSrt {}; state.permissions = PickerPermissions {} }
+    let replaced = state.launcher.chosen is .Some(old) && next.chosen is .Some(new)
+        && (old.project_id != new.project_id || picker_bundle_id(old) != picker_bundle_id(new))
     state.launcher = next
-    if picker_chosen_path(state) != path {
+    if replaced || picker_chosen_path(state) != path {
         state.native_media = false
         state.accept_missing = false
     }
@@ -246,9 +291,11 @@ priv fn picker_advance(move state: ProjectPicker, event: freemix.studio.Launcher
                 out.push(.Run { ticket, task: task.clone() })
             },
             .Cancel { .. } => out.push(.Stop),
-            .Launch { project } => out.push(.Finish {
-                launch: .Some(picker_arguments(project, state.form.surface, state.native_media, state.form.lang)),
-            }),
+            .Launch { project } => {
+                let args = picker_arguments(project, state.form.surface, state.native_media, state.form.lang, state.form.page)
+                for arg in extra { args.push(arg.clone()) }
+                out.push(.Finish { launch: .Some(move args), check: check.clone() })
+            },
         }
     }
     // Quit waits for the disk, including the entry in the recent list.
@@ -274,7 +321,7 @@ priv fn picker_panel(state: ProjectPicker, ask: ProjectPickerAsk) -> ProjectPane
         .SaveAsTo { .. } => (.SaveProject, picker_file_name(shown)),
         .SaveTemplateTo { .. } => (.SaveProject, picker_file_name("${shown} template")),
         .TemplateFrom | .OpenAt | .AppendFrom { .. } => (.OpenProject, ""),
-        .RelinkWith { .. } => (.OpenMedia, ""),
+        .RelinkWith { .. } | .PermissionFile { .. } => (.OpenMedia, ""),
     }
     let (message, button) = picker_panel_words(ask)
     ProjectPanelRequest { kind, message: message.pick(state.form.lang), button: button.pick(state.form.lang), suggested }
@@ -313,6 +360,8 @@ priv fn picker_press(move state: ProjectPicker, press: ProjectPickerPress) -> (P
             let .Some(target) = state.launcher.chosen.clone() else { return (state, []) }
             // Consent for the old set of files cannot cover new media.
             state.native_media = false
+            state.srt = PickerSrt {}
+            state.permissions = PickerPermissions {}
             state.accept_missing = false
             picker_task(move state, .AppendInputs { project, source, expected_revision: .Some(target.revision) })
         },
@@ -330,6 +379,25 @@ priv fn picker_press(move state: ProjectPicker, press: ProjectPickerPress) -> (P
         },
         .Native => {
             state.native_media = !state.native_media
+            if !state.native_media {
+                state.srt = PickerSrt {}
+                state.permissions.allowed.retain { row => !permission_native(row.kind) }
+            }
+            (state, [])
+        },
+        .Permissions(action) => {
+            if action == .Browse && permission_kind(state.permissions.selected) is .Some(kind) {
+                return picker_show(move state, .PermissionFile { kind })
+            }
+            if state.launcher.chosen is .Some(chosen) {
+                state.note = permission_action(mut state.permissions, chosen, state.native_media, action)
+            }
+            (state, [])
+        },
+        .Srt(action) => {
+            if state.launcher.chosen is .Some(chosen) {
+                state.note = srt_action(mut state.srt, chosen, state.native_media, action)
+            }
             (state, [])
         },
         .Launch => {
@@ -361,6 +429,17 @@ priv fn picker_answered(move state: ProjectPicker, answer: ProjectPanelAnswer) -
             return (state, [])
         },
     }
+    if ask is .PermissionFile { kind } {
+        if permission_kind(state.permissions.selected) != .Some(kind) || picker_refusal(state, .Permissions(.Browse)).is_some() {
+            state.note = .Some(permission_changed())
+        } else if !permission_readable(path) || !freemix.protocol.valid_import_path(path) {
+            state.permissions.draft = ""
+            state.note = .Some(permission_invalid(false))
+        } else {
+            state.permissions.draft = move path
+        }
+        return (state, [])
+    }
     if ask is .RelinkWith { project, uri } { return picker_task(move state, .RelinkFile { project: project.clone(), from: uri.clone(), file: path }) }
     let opens = ask is .OpenAt | .TemplateFrom | .AppendFrom { .. }
     let .Some(bundle) = (if opens { picker_bundle(path) } else { picker_destination(path) }) else {
@@ -384,7 +463,7 @@ priv fn picker_answered(move state: ProjectPicker, answer: ProjectPanelAnswer) -
         .TemplateTo { template } => picker_task(move state, .NewFromTemplate { template: template.clone(), destination: bundle, name: .Some(fresh) }),
         .SaveAsTo { project } => picker_task(move state, .SaveAs { project: project.clone(), destination: bundle, name: copied }),
         .SaveTemplateTo { project } => picker_task(move state, .SaveTemplate { project: project.clone(), destination: bundle, name: copied }),
-        .RelinkWith { .. } => (state, []),
+        .RelinkWith { .. } | .PermissionFile { .. } => (state, []),
     }
 }
 
@@ -395,6 +474,17 @@ priv fn picker_step(state: ProjectPicker, event: ProjectPickerEvent) -> (Project
         .Press { press } => picker_press(move next, press),
         .Panel { answer } => picker_answered(move next, answer),
         .Answer { ticket, result } => {
+            if next.saving_srt == .Some(ticket) {
+                next.saving_srt = .None
+                next.note = .None
+                if result is .Ok(.Checked { .. }) {
+                    next.note = .Some(freemix.ui.guide_text("SRT target saved and stopped. Open SRT settings to allow a route.",
+                        "Destino SRT guardado y detenido. Abre los ajustes de SRT para permitir una ruta."))
+                }
+            }
+            if result.is_err() && state.launcher.phase is .Working { ticket: open, task: .Remember { .. }, .. } && open == ticket {
+                next.note = .None
+            }
             // A name that was used must not end up on the next project too.
             if result is .Ok(.Created { .. }) && state.launcher.phase is .Working { ticket: open, .. } && open == ticket {
                 next.form.name = ""
@@ -407,13 +497,17 @@ priv fn picker_step(state: ProjectPicker, event: ProjectPickerEvent) -> (Project
 
 // ---- Driving ---------------------------------------------------------------
 
-@derive(Eq, Show)
-priv struct ProjectPickerOrder { ticket: u64, task: freemix.studio.LauncherTask }
+@derive(Eq)
+priv struct ProjectPickerOrder {
+    ticket: u64
+    task: freemix.studio.LauncherTask
+    write: Option<ProjectTargetWrite> = .None
+}
 
 priv struct ProjectPickerAnswer { ticket: u64, result: Result<freemix.studio.LauncherDone, freemix.studio.LauncherFault> }
 
-@derive(Eq, Show)
-priv struct ProjectPickerEnd { launch: Option<Vec<str>> }
+@derive(Eq)
+priv struct ProjectPickerEnd { launch: Option<Vec<str>>, check: Option<freemix.types.StudioProjectCheck> = .None }
 
 /// The state and what is still to be done for it outside.
 priv struct ProjectPickerDrive {
@@ -438,7 +532,7 @@ priv fn picker_apply(mut d: ProjectPickerDrive, event: ProjectPickerEvent) needs
                 .Panel { request } => queue.push(.Panel { answer: ProjectPanels.choose(request) }),
                 .Run { ticket, task } => d.order = .Some(ProjectPickerOrder { ticket, task: task.clone() }),
                 .Stop => d.stop = true,
-                .Finish { launch } => d.end = .Some(ProjectPickerEnd { launch: launch.clone() }),
+                .Finish { launch, check } => d.end = .Some(ProjectPickerEnd { launch: launch.clone(), check: check.clone() }),
             }
         }
     }
@@ -447,10 +541,10 @@ priv fn picker_apply(mut d: ProjectPickerDrive, event: ProjectPickerEvent) needs
 /// The disk side. It ends when `orders` is closed. Each order gets one answer,
 /// and there is only one at a time, so `answers` always has room.
 priv fn picker_worker(orders: std.sync.Channel<ProjectPickerOrder>, answers: std.sync.Channel<ProjectPickerAnswer>)
-    needs { freemix.studio.ProjectDesk } {
+    needs { freemix.studio.ProjectDesk, SrtTargetWriter } {
     loop {
         let order = orders.recv() catch { _ => return }
-        let result = try freemix.studio.ProjectDesk.run(order.task)
+        let result = try picker_execute(order)
         if answers.try_send(ProjectPickerAnswer { ticket: order.ticket, result }) is .Err(_) { return }
     }
 }

@@ -1,0 +1,39 @@
+namespace freemixd_main
+
+// Only the final argument of the supervised child may carry this check.
+// Refuse the entire private option namespace on a bad shape. Neither a
+// supplied value nor the actual identity ever reaches an error message.
+priv const STUDIO_PROJECT_REFUSAL: str = freemix.types.STUDIO_PROJECT_REFUSAL
+
+priv fn studio_start_status(options: DaemonRuntimeOptions, issue: freemix.types.StudioStartIssue, ordinary: u8 = 1) -> u8 {
+    if options.studio_project.is_some() { issue.status() } else { ordinary }
+}
+
+priv fn studio_boot_status(options: DaemonRuntimeOptions, error: BootError) -> u8 {
+    match error {
+        .StudioProject => studio_start_status(options, .Project),
+        .StudioLocked => studio_start_status(options, .Locked),
+        .Persistence { .. } | .Model { .. } => 1,
+    }
+}
+
+priv fn read_studio_check(args: Vec<str>) -> Option<freemix.types.StudioProjectCheck> fails { freemix.daemon_arguments.ArgError } {
+    let .Some(i) = args.find_index({ arg => arg.starts_with(freemix.types.STUDIO_PROJECT_CHECK) }) else { return .None }
+    if i + 1 != args.len() { fail freemix.daemon_arguments.ArgError { message: STUDIO_PROJECT_REFUSAL } }
+    let .Some(check) = freemix.types.studio_project_check(args[i]) else { fail freemix.daemon_arguments.ArgError { message: STUDIO_PROJECT_REFUSAL } }
+    .Some(move check)
+}
+
+priv fn studio_folder_matches(check: freemix.types.StudioProjectCheck, root: str) -> bool needs { std.sys.Fs } {
+    let .Ok(folder) = try std.sys.Fs.lstat(root) else { return false }
+    folder.kind == .Dir && folder.file_id() == .Some(check.directory)
+}
+
+/// Called with the writer lock held. A missing manifest must never create
+/// a default project to receive the original project's permissions.
+priv fn checked_studio_bundle(check: freemix.types.StudioProjectCheck, root: str) -> BundleReady needs { std.sys.Fs } fails { BootError } {
+    if !studio_folder_matches(check, root) { fail BootError.StudioProject }
+    let project = freemix.persistence.load_project_bundle(root) catch { _ => fail BootError.StudioProject }
+    if project.id.value != check.project || !studio_folder_matches(check, root) { fail BootError.StudioProject }
+    BundleReady { root: root.clone(), project: move project, status: .LoadedExisting }
+}

@@ -748,12 +748,15 @@ pub fn append_record(root: str, mutation: JournalMutation) needs { std.sys.Fs } 
     append_scanned_record(root, mutation, scan)?
 }
 
-priv fn append_scanned_record(root: str, mutation: JournalMutation, scan: JournalScan) needs { std.sys.Fs } fails { PersistenceError } {
+priv fn append_scanned_record(root: str, mutation: JournalMutation, scan: JournalScan, guarded: Option<PrivateJournal> = .None)
+    needs { std.sys.Fs } fails { PersistenceError } {
     validate_mutation(mutation)?
+    if guarded is .Some(witness) && private_journal(root, witness.root)? != witness { fail private_journal_refusal(root) }
     if scan.head_sequence == 0xffffffffffffffffu64 {
         fail PersistenceError.InvalidRecord { detail: "journal sequence exhausted" }
     }
-    if scan.truncated_tail_bytes > 0 || scan.skipped_uncommitted_records > 0 {
+    let repair = scan.truncated_tail_bytes > 0 || scan.skipped_uncommitted_records > 0
+    if repair {
         let healed = encode_journal_bytes(
             scan.checkpoint_sequence,
             scan.checkpoint_revision,
@@ -815,8 +818,17 @@ priv fn append_scanned_record(root: str, mutation: JournalMutation, scan: Journa
     let path = journal_path(root)
     ensure_dir(dir)?
     let had_file = path_exists(path)? && scan.total_bytes > 0
+    let expected: Option<std.sys.Stat> = .None
+    if guarded is .Some(before) {
+        let now = private_journal(root, before.root)?
+        if now.manifest != before.manifest || now.folder.is_none() || (before.folder.is_some() && before.folder != now.folder)
+            || (!repair && before.file != now.file) || (scan.total_bytes > 0 && (!had_file || now.file.is_none())) {
+            fail private_journal_refusal(root)
+        }
+        expected = now.file
+    }
     if had_file {
-        append_bytes_durable(path, line_bytes)?
+        append_bytes_checked(path, line_bytes, expected)?
     } else {
         let out = std.text.Builder.new()
         let checkpoint = JournalCheckpoint {

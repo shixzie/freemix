@@ -1,0 +1,92 @@
+namespace freemix_studio_main
+
+// A failed native read is distinct from an intentional blank. In these
+// controls a blank can clear a binding, choose a default, or widen access.
+test "Studio guarded fields: invalid key, OSC and cue IDs never clear a binding or mean GO next" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    f.draft.name = "Hard cut"
+    assert plan_save(s, f, menus).is_ok()
+    for invalid in ["\n", "\r", "7\u{0}bad"] {
+        f.draft.key = invalid.clone()
+        assert plan_save(s, f, menus).is_err()
+        f.draft.key = f.base.key.clone()
+        f.draft.osc = invalid.clone()
+        assert plan_save(s, f, menus).is_err()
+        f.draft.osc = f.base.osc.clone()
+        f.action = ActionDraft { mode: .Cue, cue: invalid.clone() }
+        assert plan_action(s, f).is_err()
+        f.action = ActionDraft {}
+    }
+    f.action = ActionDraft { mode: .Cue }
+    assert plan_action(s, f) == .Ok(.Some(.Cue { list: 1, operation: .Go { cue: .None } }))
+}
+
+test "Studio guarded fields: unreadable source options cannot expand a capture or drop a login" {
+    assert amt_form("screen", "1", "30", "", 0) is .Ok(.Screen { crop: .None, .. })
+    assert amt_form("screen", "1", "30", "1280x720+100+50", 0) is .Ok(.Screen { crop: .Some(_), .. })
+    for invalid in ["\n", "\r", "1\u{0}bad"] {
+        assert amt_form("screen", "1", "30", invalid, 0).is_err()
+        assert amt_form("window", "Public", "30", invalid, 0).is_err()
+        assert amt_form("network", "srt://example.invalid:9000", invalid, "", 0).is_err()
+        assert amt_form("camera", "A", "1280x720@30", invalid, 0).is_err()
+    }
+}
+
+test "Studio guarded fields: unreadable paths, clock limits and return frames never become blank" {
+    let s = ScriptsPageState { name: "Intro" }
+    let d = ScriptsPageData { role: .Some(.Admin) }
+    assert scripts_edit_off(s, d, SR_SAVE).en.is_empty()
+    s.path = "\n"
+    assert !scripts_edit_off(s, d, SR_SAVE).en.is_empty() && !scripts_edit_off(s, d, SR_NEW).en.is_empty()
+    let clock = ClockForm { name: "Up", kind: .Up, preset: "0" }
+    assert clock_form_read(clock, 3).is_ok()
+    clock.limit = "\n"
+    assert clock_form_read(clock, 3).is_err()
+    let view = ds_view()
+    let .Ok(draft) = deck_setup_open(view) else { assert false; return }
+    assert deck_setup_plan(draft, view, DeckSetupText { retention: "10", back: "\n", fade: "0" }).is_err()
+}
+
+test "Studio AppKit: guarded fields keep full UTF-8 and refuse pasted NULs, bad PINs and truncated captures" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_deck()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let view = DeckView { online: true, connection: 3, status: .Some(check_status(td_server())) }
+            paint_deck(mut b, view, 1)
+            assert !OutputKit.visible(b.win)
+            let small: [u8; 5] = [0; 5]
+            put_field(b.name, "أب")
+            assert guarded_field_text(b.name, mut small) == .Some("أب")
+            put_field(b.name, "أب1")
+            assert guarded_field_text(b.name, mut small).is_none() && exact_text(b.name) == "أب1"
+            for raw in ["1234\u{0}bad", "\u{0}1234"] {
+                OutputKit.set_text(b.name, given(raw))
+                assert OutputKit.text_bytes(OutputKit.text(b.name), 4) == raw.len()
+                assert exact_text(b.name) == "\n" && srt_field_text(b.name) == "\n"
+                assert field_text(b.name) == "invalid" && deck_typed(b.name).is_none()
+                assert title_desk_read(b.name).is_none() && panel_path(given(raw)).is_none()
+                assert event_text(.Some(given(raw))).is_empty()
+                assert press_deck(mut b, view, TAG_CAPTURE, 2) is .Not(_)
+            }
+            put_field(b.name, "")
+            assert press_deck(mut b, view, TAG_CAPTURE, 3) is .Act(.Replay(.CaptureMarks { name: .None }))
+            assert press_deck(mut b, view, TAG_RECORDED, 4) is .Armed
+            assert deck_recorded_blank(b.recorded)
+            OutputKit.set_text(b.recorded.inputs, given("\u{0}1"))
+            assert !deck_recorded_blank(b.recorded)
+            put_field(b.recorded.session, "session-1")
+            put_field(b.recorded.start, "10:00:00:00")
+            put_field(b.recorded.end, "10:00:01:00")
+            assert press_deck(mut b, view, TAG_RECORDED_APPLY, 5) is .Not(_)
+            put_field(b.recorded.inputs, "")
+            assert press_deck(mut b, view, TAG_RECORDED_APPLY, 6) is .Act(.Replay(.CaptureRecorded { .. }))
+        }
+    }
+}

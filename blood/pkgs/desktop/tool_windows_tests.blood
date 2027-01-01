@@ -1,0 +1,105 @@
+namespace freemix.desktop
+
+test "studio tools: focus changes hide credentials and cancel output confirmations without taking a source" {
+    let desk = online(4)
+    assert next_command(mut desk, .Record).is_none()
+    assert desk.confirm == .Some(.Record)
+    desk.admin.open = true
+    desk.admin.copy = true
+    desk.admin.reveal = true
+    desk.work.assigning = true
+    pause_controls(mut desk)
+    assert desk.confirm.is_none() && desk.confirm_command.is_none() && desk.confirm_prompt.is_empty()
+    assert !desk.admin.open && !desk.admin.copy && !desk.admin.reveal && !desk.work.assigning
+    assert desk.pending.is_none() && desk.follow.is_none()
+    assert next_command(mut desk, .Record).is_none()
+    desk.pending = .Some(.Preview(43))
+    desk.follow = .Some(.Select(3))
+    desk.follow_input = .Some(44)
+    pause_controls(mut desk)
+    assert desk.pending == .Some(.Preview(43)) && desk.follow.is_none() && desk.follow_input.is_none()
+}
+
+test "studio tools: the editor, mapping, VJ and color shortcuts follow only the attached session" {
+    let desk = online(8)
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let links = [Station.Editor, .Mapping, .Vj, .Color]
+    let tools: Vec<ToolItem> = []
+    for i in 0..links.len() {
+        tools.push(ToolItem { tool: .Page(100 + i), title: "Page", station: .Some(links[i]) })
+    }
+    for es in [false, true] {
+        desk.spanish = es
+        connect_tools(mut desk.work, tools.view_of())
+        for i in 0..links.len() {
+            let _ = workspace_action(mut desk, .Workspace(links[i]))
+            let screen = layout(desk, area)
+            let link = screen[6]
+            assert link.action == .Tool(.Page(100 + i)) && !link.hint.is_empty() && !link.spoken.is_empty()
+            assert hit(screen, Point { x: link.rect.x + 3.0, y: link.rect.y + 9.0 }) == link.action
+            assert !link.title.contains(" / ") && !link.hint.contains(" / ")
+            desk.admin.open = true
+            assert station_link(desk, link.rect).is_none()
+            desk.admin.open = false
+        }
+        connect_tools(mut desk.work, [])
+        assert layout(desk, area)[6].action == .Idle
+    }
+}
+
+test "studio tools: only an open page window can be retargeted and quitting cannot change its page" {
+    assert tool_request(.Page(1), .Some(.Page(39)), false) == ToolTurn { raise: true, page: .Some(39) }
+    assert tool_request(.Page(1), .Some(.Page(2)), true) == ToolTurn { raise: true }
+    for other in [StudioTool.Replay, .Multiview, .Cameras] {
+        assert tool_request(other, .Some(.Page(0)), false) == ToolTurn { raise: true }
+        assert tool_request(.Page(0), .Some(other), false) == ToolTurn { raise: true }
+        assert tool_request(other, .None, false) == ToolTurn {}
+    }
+}
+
+test "studio tools: unpaired switchers have no tools and paired entries preserve localized names" {
+    provide { ToolWindows.Off } {
+        let none = ToolWindows.choices(false)
+        assert none.is_empty()
+        for entry in entries(false, none.view_of()) { assert !(entry.action is .Tool(_)) }
+    }
+    let tools = [ToolItem { tool: .Page(9), title: "Mezclador / Audio", flags: 0x140000, key: "4" }]
+    let found = false
+    for entry in entries(true, tools) {
+        if entry.action is .Tool(tool) {
+            assert tool == .Page(9)
+            assert entry.menu == "Herramientas" && entry.title == "Mezclador / Audio"
+            assert entry.key == "4" && entry.flags == 0x140000 && !action_hint(entry.action).is_empty()
+            found = true
+        }
+    }
+    assert found
+}
+
+test "studio tools: an offscreen AppKit menu and its exact nonrepeating shortcut select the same window" {
+    if std.os.target() is .MacOs {
+        provide { AppKit, SwitcherWords.Plain } {
+            let pool = AppKit.pool()
+            defer AppKit.drain(pool)
+            let _ = AppKit.shared(AppKit.app_class())
+            let win = make_window(Size { w: 900.0, h: 600.0 })?
+            defer AppKit.release(win)
+            defer AppKit.close(win)
+            let tools = [ToolItem { tool: .Replay, title: "Replay", flags: 0x180000, key: "r" }]
+            let menu = build_menu(false, tools)
+            let .Some(holder) = AppKit.item_at(menu.bar, 2) else { return assert false }
+            let .Some(submenu) = AppKit.submenu_of(holder) else { return assert false }
+            AppKit.choose(submenu, 0)
+            assert take_choices(menu) == [Action.Tool(.Replay)].to_vec()
+            assert take_choices(menu).is_empty()
+            let key = ns("r")
+            for pair in [(0x180000u64, false), (0x180000u64, true), (0x100000u64, false), (0x1a0000u64, false)] {
+                let .Some(event) = AppKit.press(AppKit.event_class(), 10, Point { x: 0.0, y: 0.0 }, pair.0, 0.0,
+                    AppKit.number(win), .None, key, key, pair.1, 15) else { return assert false }
+                let action = event_action(win, event, [], menu.entries.view_of())
+                if pair.0 == 0x180000 && !pair.1 { assert action == .Tool(.Replay) }
+                else { assert action == .Idle }
+            }
+        }
+    }
+}

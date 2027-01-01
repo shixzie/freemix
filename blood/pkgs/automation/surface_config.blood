@@ -33,6 +33,7 @@ pub enum SurfaceFader {
 @derive(Eq, Show)
 pub enum SurfaceAction {
     Visual(freemix.types.VisualParameter)
+    Clock(ClockButton)
     Mute(SurfaceFader)
     Shortcut(u64)
     Replay(SurfaceReplayAction)
@@ -71,7 +72,7 @@ pub struct SurfaceDevice {
     pub operator: bool
     /// Reaches only the replay desk.
     pub replay: bool = false
-    /// May recall only fixed visual controls from its own button rows.
+    /// May drive only the visual controls named by its own rows.
     pub graphics: bool = false
     /// The deck its controls drive.
     pub deck: SurfaceDeckRef = .Selected
@@ -93,6 +94,7 @@ pub fn SurfaceDevice.may_mix(d: SurfaceDevice) -> bool { !d.replay && !d.graphic
 priv fn SurfaceDevice.may_show(d: SurfaceDevice, action: SurfaceAction) -> bool {
     match action {
         .Visual(_) => d.graphics
+        .Clock(_) => d.operator
         .Camera { act, .. } => surface_camera_allowed(d, act)
         _ => true
     }
@@ -130,6 +132,8 @@ pub struct SurfaceLayout {
     pub lamps: Vec<SurfaceLampRow>
     /// Faders of the file that are a T-bar. They have no level.
     pub bars: Vec<SurfaceBarRow> = []
+    /// A visual fader or encoder has a fixed effect address and no audio level.
+    pub axes: Vec<SurfaceAxis> = []
 }
 
 pub fn SurfaceLayout.visual_press(layout: SurfaceLayout, device: u64, button: u64) -> Option<freemix.types.VisualParameter> {
@@ -330,6 +334,7 @@ pub fn surface_fader(words: [str]) -> Option<SurfaceFader> {
 
 pub fn surface_action(text: str) -> Option<SurfaceAction> {
     let words = std.text.split(text, ".")
+    if clock_button(words.view_of()) is .Some(button) { return .Some(.Clock(button)) }
     if words[0] == "visual" { return .Some(.Visual(freemix.types.visual_shortcut(words.view_of())?)) }
     if words[0] == "shortcut" && words.len() == 2 {
         return match surface_number(words[1], 1, std.u64.MAX) { .Some(id) => .Some(.Shortcut(id)), .None => .None }
@@ -342,7 +347,8 @@ pub fn surface_action(text: str) -> Option<SurfaceAction> {
     match surface_fader(words.view_of()[1..words.len()]) { .Some(target) => .Some(.Mute(target)), .None => .None }
 }
 
-priv fn surface_sign(text: str) -> Option<SurfaceSign> {
+/// The same lamp target vocabulary for a learned binding and a saved file.
+pub fn surface_sign(text: str) -> Option<SurfaceSign> {
     if text == "recording" { return .Some(.Tally(.Recording)) }
     if text == "streaming" { return .Some(.Tally(.Streaming)) }
     let words = std.text.split(text, ".")
@@ -497,6 +503,7 @@ priv fn surface_lamp_moves(layout: SurfaceLayout, device: u64, output: str) -> b
         if row.touch is .Some(touch) && surface_same_control(touch, control) { return true }
     }
     for row in layout.bars { if row.device == device && surface_same_control(row.control, control) { return true } }
+    for axis in layout.axes { if axis.device == device && surface_same_control(axis.control, control) { return true } }
     false
 }
 
@@ -547,11 +554,21 @@ pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
         let row = i + 1
         let .Some(device) = surface_device_index(file.devices, saved.device) else { fail SurfaceConfigError.Fader { row, problem: .Device } }
         if !layout.devices[device].link.is_midi() { fail SurfaceConfigError.Fader { row, problem: .Device } }
-        if !layout.devices[device].may_mix() { fail SurfaceConfigError.Fader { row, problem: .Permission } }
+        let visual = saved.target.starts_with("visual.")
+        if !(if visual { layout.devices[device].graphics } else { layout.devices[device].may_mix() }) {
+            fail SurfaceConfigError.Fader { row, problem: .Permission }
+        }
         let .Some(control) = surface_control(saved.control) else { fail SurfaceConfigError.Fader { row, problem: .Control } }
         if control is .MidiNote { .. } { fail SurfaceConfigError.Fader { row, problem: .Control } }
         if surface_taken(uses, device, control) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
         uses.push(SurfaceUse { device, control: control.clone() })
+        if visual {
+            if saved.motor || saved.touch.is_some() { fail SurfaceConfigError.Fader { row, problem: .Control } }
+            if saved.low_millidb != -60_000 || saved.high_millidb != 12_000 { fail SurfaceConfigError.Fader { row, problem: .Range } }
+            let .Some(target) = freemix.types.visual_axis(saved.target) else { fail SurfaceConfigError.Fader { row, problem: .Target } }
+            layout.axes.push(SurfaceAxis { device, control, target })
+            continue
+        }
         let touch = surface_file_touch(mut uses, saved, row, device)?
         if surface_bar_target(saved.target) is .Some((mix, effect)) {
             // Taking a picture to Program is more than the mixer's role allows.

@@ -5865,6 +5865,12 @@ section says.
   `visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS`. Only a native Admin session
   may assign that device role or bind such a target through SurfaceDesk.
   A press submits only that layer edit at the observed revision.
+  On the same device a fader or encoder takes `visual.SCENE.LAYER.KEY.INDEX`
+  without a fixed value. An absolute control must reach the saved level
+  before it takes over. An encoder uses `offset`, `sign-bit` or
+  `twos-complement` and moves one percentage point per step. The binding
+  permits no touch switch or motor. Each change targets an existing
+  effect and control under the ordinary layer edit lock and revision.
 - `CueEditStep.Visual` and `WireCueAction.Visual` take a `control` object with a scene ID, a 32-bit
   layer ID, the exact selection key and one existing control as
   `{scene, layer, key, index, millionths}`. Recall requires EditProject,
@@ -6065,6 +6071,44 @@ section says.
   decimal strip and bus IDs and the precise step values. `clocks.editGrid`
   accepts an `edit` of up to 4096 UTF-8 bytes, enough for four 64-step
   routes with every option. `clocks.playGrid` cannot replace saved routes.
+  The web control room reads the same live transport and grid when its
+  **Tempo and clips** panel opens. `GET /room/state?music=1` includes
+  `music` only if the clock desk agrees with the show's revision. It reads
+  no timer rows and requests no time zone refresh. The revision and press
+  IDs cross the browser as decimal strings. Any role may look. Only
+  Operator and Admin may use the live controls. The browser cannot edit
+  the saved tempo, pad bindings or layer settings through these controls.
+  Each `POST /room/do` uses the session's form key, a press identifier
+  (`once`) and the revision displayed when the operator pressed the
+  control. The gateway reads the clock desk again before submitting the
+  command with that expected revision. The page sends each live press
+  once. If the server acknowledges a wait, the page polls with `held=1`,
+  the same press ID and the original form key. An unanswered press is
+  never sent again automatically. Leaving the page, hiding the tab or
+  losing the connection cancels local confirmation and polling for that
+  press. A command already received by the show may still run. The page
+  requires a fresh visible reading to resume control. A changed show
+  requires another deliberate press.
+  A pad or column can play now or at the next beat, bar or phrase.
+  Cancel an armed launch before operating the grid. **Release press**
+  releases just the Hold clips that started together on that press.
+  **Stop layer** stops only the indicated active layer. **Stop all
+  layers** asks for a second press. A jump, freeze, release or layer
+  stop must still name the current press in its original cell.
+- Stream start, stop and retry use the project's target ID. `target` in
+  `/api/stream/start` and `/api/stream/stop` accepts a nonzero unsigned
+  64-bit integer. Recorder and overlay controls retain their slot limits.
+  The operator dashboard and control room accept one decimal `slot`
+  without a leading zero, sign or exponent. The room uses `slot_text`
+  and `revision_text` for exact comparisons in JavaScript. A stream
+  press carries that revision. A pending press keeps its operation,
+  target and revision until it is accepted or refused. A changed show
+  cancels an armed Stop and requires a new press.
+  The optional `srt` section in a stream's room status shows the configured
+  role, video codec, encryption setting, audio track count and encoder
+  queue in milliseconds. The adjacent `latency_ms` is the local setting.
+  It does not measure network round-trip time. No destination address,
+  stream ID or passphrase is included.
 - Project and preset files are at schema 119. A file of another schema is
   refused with both numbers named, also when it holds a word that this version
   does not know.
@@ -6100,6 +6144,34 @@ section says.
   when they move the T-bar. Any movement, taking or cancelling resolves it; that
   the sender comes back does not. The value never names the mix. The daemon's log
   does, and so does the web control room.
+- The existing `HelperRestarted` warning includes restart attempts of an
+  active visual effects helper during the last minute. A first launch and
+  the deliberate replacement of a shader do not count. The cumulative
+  statistic `show.visual_restarts` uses the unit `count` and the same
+  slot number and local key as `show.visual_state`.
+- A native editor can send `SceneQuery.Visual` with a scene and layer ID.
+  The matching `SceneReply.Visual` carries both IDs and a nullable
+  `inventory` for the current layer source and local approval. It contains
+  the input ID, effect key and up to 256 unique numeric control indexes
+  (0–255), each with a label of 1–80 UTF-8 bytes. A cold or missing helper
+  returns `null`. The reply contains no file paths or executable settings.
+  Control names are ephemeral and remain outside the project and journal.
+- The optional project field `StreamTarget.srt_session` is omitted for stored
+  credentials. `"Plain"` and `"Encrypted"` require a single SRT endpoint,
+  stopped startup, null `key` and null `srt_passphrase`. A matching private
+  launch supplies any credentials. The control protocol never carries them.
+- The health rule `MidiClockLost` (`midi_clock_lost`) follows only the
+  external MIDI beat clock. The default warning fires at 1000 and clears
+  at zero, with no additional hold. A disconnect or 500 ms without lock
+  reports loss. A running show holds its last tempo. After MIDI Stop a
+  connected sender may stay quiet. Start or Continue after Stop allows
+  another 500 ms to acquire lock. The daemon retains a brief interruption
+  until the next health reading. A recovered lock or disabling external
+  sync resolves the warning on the next reading. While following MIDI,
+  `tempo.input_lost` counts the unavailable source (0 or 1) and
+  `tempo.missed_pulses` counts timing pulses inferred to be missing.
+  Both statistics use the unit `count`. Local tempo, MIDI output and
+  house timecode do not contribute to this rule.
 - With a control surface the statistics have two more counts since the start of
   the daemon: `surface.dropped_presses` are button presses that were not carried
   out because they had waited too long or were too many, `surface.dropped_pulls`
@@ -6115,6 +6187,12 @@ section says.
   a sentence of at most 240 bytes that says what kind of sender pressed and why
   nothing happened, and its value is how many presses it speaks of. Presses less
   than a second apart share one notice.
+- The health rule `ShowPressRefused` (`show_press_refused`) measures the
+  count in the active notice in thousandths. By default a single refused
+  press triggers a warning on the next reading. After a minute without a
+  new refusal the reading returns to zero and the warning resolves. Only
+  the count enters alerts and their history. The lifetime counter remains
+  available after the notice expires.
 - The answer to a handshake and every snapshot carry `receipts`: the log ID, the
   session, and how many receipts of the project and how many client messages
   there were until then. A client that sends changes again, with the same retry
@@ -6383,7 +6461,7 @@ The added ceilings of 2.202 (Blood implementation):
   codec: AAC, Opus and a telephone line can pass the ceiling after it.
 - 2.201 is refused.
 
-Protocol 2.203 adds the live plugin editor request (Blood implementation).
+Protocol 2.203 adds the live plugin editor request and SRT output codec status (Blood implementation).
 
 - `plugin_editor` (`PluginEditorRequest`) opens the editor of one audio plugin
   slot of a running input without changing the project, its revision, undo
@@ -6400,6 +6478,17 @@ Protocol 2.203 adds the live plugin editor request (Blood implementation).
   slot has no running process with an editor, is built-in or was not granted a
   program). The request is runtime-only: no journal entry or event is written
   and project schema 119 is unchanged.
+- A stream sample's `srt.video_codec` names the video codec requested for this
+  launch, `H264` by default or `Hevc`. Check the stream state for delivery.
+  An unavailable encoder fails that destination without changing codecs.
+- A project's `ShortcutKey.scope` also accepts the existing wire names
+  `transitions`, `inputs`, `stingers`, `overlays` and `replay`. The authority
+  saves these names verbatim and still stores wire `mixer` as `audio`.
+  On the focused Studio board the five names select Secondary Mixes, Inputs,
+  Stingers, Overlays and Replay Angles respectively. Grades and Media Lists
+  answer to `color` and `media`. A `-window` binding never fires on the
+  main board. The scope filters key presses only. Invoking the shortcut
+  by ID still requires the caller's rights for every step.
 - 2.202 is refused.
 
 ## 5. Versioning

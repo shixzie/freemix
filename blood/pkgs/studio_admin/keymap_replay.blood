@@ -1,0 +1,137 @@
+namespace freemix.studio_admin
+
+// Replay telemetry already reaches the Outputs session. Keep only the
+// routing facts needed by transport keys, never the events or playlists.
+
+priv const KEY_DECK_STATUS_MS: u64 = 2_500
+priv const KEY_DECK_PRESS_MS: u64 = 250
+
+@derive(Copy)
+priv struct KeyPlayer { input: u64, linked: u64, cued: bool }
+
+priv struct KeyPlayers {
+    at: u64 = 0
+    sequence: u64 = 0
+    revision: u64 = 0
+    rows: Vec<KeyPlayer> = []
+}
+
+priv fn keymap_players(mut s: OutputSession, m: freemix.protocol.ReplayStatusMessage, now_ms: u64) {
+    if s.phase != .Live || s.resync || m.request_id.is_some() || s.server != .Some(m.server.clone()) { return }
+    if s.keys.players.sequence >= m.sequence { return }
+    let latest = KeyPlayers { at: now_ms, sequence: m.sequence, revision: s.model.revision }
+    if m.players.len() <= 2 {
+        for p in m.players {
+            let input = p.input.value
+            let linked = if p.linked is .Some(other) { other.value } else { 0 }
+            if input == 0 || linked == input || latest.rows.any({ row => row.input == input }) {
+                latest.rows.clear()
+                break
+            }
+            latest.rows.push(KeyPlayer { input, linked, cued: !p.live && (p.event ?? 0) > 0 })
+        }
+    }
+    s.keys.players = move latest
+}
+
+priv fn keymap_player_on_air(m: freemix.ui.StudioModel, input: u64) -> bool {
+    if m.program.value == input || m.realized_program.value == input { return true }
+    let moving = m.manual_pending || m.desired_manual_transition != .Inactive || m.realized_manual_transition != .Inactive
+    if moving && (m.preview.value == input || m.realized_preview.value == input) { return true }
+    let wire = freemix.protocol.WireInputId { value: input }
+    for channel in m.overlay_panel.channels {
+        if channel.desired.active && channel.desired.source == .Some(wire) { return true }
+        if channel.realized.active && channel.realized.source == .Some(wire) { return true }
+    }
+    false
+}
+
+/// A console starting up for a single synthetic press waits for the
+/// first report. This says nothing about whether a deck may be moved.
+pub fn OutputSession.keymap_players_seen(s: OutputSession, now_ms: u64) -> bool {
+    let status = s.keys.players
+    status.sequence > 0 && status.revision >= s.catalogue_revision && now_ms.saturating_sub(status.at) < KEY_DECK_STATUS_MS
+}
+
+/// The Test button on Console Keys can only promise a deck move that
+/// would pass the same checks as a press. Zero denotes an unavailable deck.
+priv fn keymap_player_choices(s: OutputSession) -> [u64; 2] {
+    let out: [u64; 2] = [0, 0]
+    if s.keys.players.rows.is_empty() || !s.settled() || s.queued.is_some() || keymap_busy(s.keys) { return out }
+    let role = freemix.protocol.Role.from_token(s.role) ?? .Viewer
+    if !role.allows_replay() { return out }
+    for i in 0..s.keys.players.rows.len() {
+        let input = s.keys.players.rows[i].input
+        if keymap_player_refusal(s, input, s.heard_at).is_none() { out[i] = input }
+    }
+    out
+}
+
+/// Check both sides of a link. A changing link or a missing deck is not
+/// evidence that the other deck is safe to move.
+priv fn keymap_player_refusal(s: OutputSession, input: u64, now_ms: u64) -> Option<str> {
+    if s.model.main_mix_busy { return .Some("a transition is using Program. Press the key when it finishes.") }
+    let status = s.keys.players
+    if !s.keymap_players_seen(now_ms) || status.rows.is_empty() {
+        return .Some("waiting for current replay status")
+    }
+    if !(s.model.inputs.any { row => row.input.value == input }) { return .Some("this input is no longer in the show") }
+    let .Some(player) = status.rows.find({ p => p.input == input }) else { return .Some("this input is not a replay deck") }
+    if !player.cued { return .Some("cue a recording on this deck first") }
+    if keymap_player_on_air(s.model, input) { return .Some("this deck is on air. Use the Replay controls.") }
+    let linked = player.linked == 0
+    for p in status.rows {
+        if p.input != player.linked && p.linked != input { continue }
+        if p.linked != input || p.input != player.linked { return .Some("the deck link is changing") }
+        if keymap_player_on_air(s.model, p.input) { return .Some("the linked deck is on air. Use the Replay controls.") }
+        if !p.cued { return .Some("cue a recording on the linked deck first") }
+        linked = true
+    }
+    if linked { .None } else { .Some("the linked deck is missing") }
+}
+
+/// A jog must never arrive after a delayed take or after a reconnection.
+/// Unlike a take or a mixer move it does not enter a queue.
+priv fn ask_key_player(mut s: OutputSession, ask: KeymapAsk, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    let .Deck { input, act } = ask.action else { return false }
+    let at = ask.pressed_at_ms ?? 0
+    // The worker samples its clock just before draining new presses.
+    if ask.pressed_at_ms.is_none() || at < s.synced_at || at > now_ms.saturating_add(5) || now_ms.saturating_sub(at) > KEY_DECK_PRESS_MS {
+        keymap_warn(mut s, ask.action, "this replay key arrived too late")
+        return false
+    }
+    if !s.settled() || s.queued.is_some() || keymap_busy(s.keys) {
+        keymap_warn(mut s, ask.action, "the show is busy. Press the key again.")
+        return false
+    }
+    s.act(.Live { order: .Deck { input, act } }, now_ms)
+}
+
+priv fn keymap_replay_command(s: OutputSession, order: freemix.automation.KeymapOrder, now_ms: u64) -> Result<freemix.protocol.CommandPayload, str> {
+    if !s.settled() || !s.model.has_view || s.model.connection != .Ready { return .Err("waiting for the show") }
+    let role = freemix.protocol.Role.from_token(s.role) ?? .Viewer
+    if !role.allows_replay() { return .Err("needs the replay or operator role") }
+    let operation: freemix.protocol.ReplayOperation = match order {
+        .Replay(.MarkIn) => .MarkIn,
+        .Replay(.MarkOut) => .MarkOut,
+        .Replay(.Create) => .CaptureMarks { name: .None },
+        .Replay(.Last(seconds)) => .CaptureLast { seconds },
+        .Deck { input: id, act } => {
+            if keymap_player_refusal(s, id, now_ms) is .Some(why) { return .Err(why.clone()) }
+            let input = freemix.protocol.WireInputId { value: id }
+            match act {
+                .Play(percent) => {
+                    let .Some(speed) = freemix.protocol.ReplaySpeed.from_percent(percent) else { return .Err("invalid replay speed") }
+                    .Play { input, speed }
+                }
+                .Pause => .Pause { input },
+                .Step(frames) => {
+                    if frames != -10 && frames != -1 && frames != 1 && frames != 10 { return .Err("invalid replay step") }
+                    .Step { input, frames }
+                }
+            }
+        }
+        _ => return .Err("unknown replay action"),
+    }
+    .Ok(.Replay { operation })
+}

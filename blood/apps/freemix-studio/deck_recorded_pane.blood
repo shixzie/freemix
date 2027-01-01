@@ -1,0 +1,136 @@
+namespace freemix_studio_main
+
+// Same area as the reel and recording editors. Both players and the
+// existing event chooser remain on screen. No file panel is involved.
+priv const TAG_RECORDED: i64 = 365
+priv const TAG_RECORDED_APPLY: i64 = 366
+priv const TAG_RECORDED_CLOSE: i64 = 367
+priv const TAG_RECORDED_COPY: i64 = 368
+
+priv struct DeckRecordedPane {
+    open: Ref
+    session: Ref
+    start: Ref
+    end: Ref
+    inputs: Ref
+    name: Ref
+    apply: Ref
+    close: Ref
+    copy: Ref
+    note: TextLine
+    views: Vec<Ref>
+    draft: Option<DeckRecorded> = .None
+}
+
+priv fn deck_recorded_pane(root: Ref, picks: Ref) -> DeckRecordedPane needs { OutputKit, StudioWords } {
+    let open = deck_button(root, picks, "From Recording…", "Capture from a recording session", TAG_RECORDED, 316.0, 77.0, 178.0)
+    let session = deck_field(root, "Recording session ID", 166.0, 493.0, 296.0)
+    let start = deck_field(root, "In timecode, first frame to capture", 558.0, 493.0, 160.0)
+    let end = deck_field(root, "Out timecode, first frame to omit", 820.0, 493.0, 160.0)
+    let inputs = deck_field(root, "Input IDs and direct delays in milliseconds", 166.0, 523.0, 296.0)
+    let name = deck_field(root, "Optional name for the recorded event", 650.0, 523.0, 330.0)
+    let copy = deck_button(root, picks, "Use Event Times", "Copy the selected event's recorded range", TAG_RECORDED_COPY, 388.0, 459.0, 204.0)
+    let apply = deck_button(root, picks, "Capture Range", "Capture the recorded range", TAG_RECORDED_APPLY, 598.0, 459.0, 208.0)
+    let close = deck_button(root, picks, "Close", "Close the recording session form", TAG_RECORDED_CLOSE, 806.0, 459.0, 178.0)
+    let note = deck_line(root, 20.0, 579.0, 960.0)
+    let views: Vec<Ref> = [
+        session, start, end, inputs, name, copy, apply, close, note.view,
+        deck_line(root, 20.0, 468.0, 364.0, "Capture from a recording session", true).view,
+        deck_line(root, 20.0, 495.0, 142.0, "Session ID").view,
+        deck_line(root, 474.0, 495.0, 80.0, "In").view,
+        deck_line(root, 732.0, 495.0, 84.0, "Out").view,
+        deck_line(root, 20.0, 525.0, 142.0, "Input IDs").view,
+        deck_line(root, 474.0, 525.0, 172.0, "Name (optional)").view,
+        deck_line(root, 20.0, 554.0, 960.0, "Use HH:MM:SS:FF or HH:MM:SS;FF. Capture starts at In and stops before Out.").view,
+    ]
+    for control in views { OutputKit.hide(control, true) }
+    DeckRecordedPane { open, session, start, end, inputs, name, copy, apply, close, note, views }
+}
+
+priv fn deck_recorded_fields(p: DeckRecordedPane) -> [Ref; 5] { [p.session, p.start, p.end, p.inputs, p.name] }
+
+// Rendering the copy button and closing the form need emptiness only.
+priv fn deck_recorded_blank(p: DeckRecordedPane) -> bool needs { OutputKit } {
+    for field in deck_recorded_fields(p) {
+        if OutputKit.text_bytes(OutputKit.text(field), 4) != 0 { return false }
+    }
+    true
+}
+
+priv fn deck_recorded_read(p: DeckRecordedPane) -> DeckRecordedText needs { OutputKit } {
+    DeckRecordedText { session: exact_text(p.session), start: exact_text(p.start), end: exact_text(p.end), inputs: exact_text(p.inputs), name: exact_text(p.name) }
+}
+
+priv fn deck_recorded_show(mut b: DeckBoard, move next: Option<DeckRecorded>) needs { OutputKit } {
+    let show = next.is_some()
+    b.armed = ""
+    b.recorded.draft = move next
+    deck_cover_reels(b, show)
+    for field in deck_recorded_fields(b.recorded) { put_field(field, "") }
+    for control in b.recorded.views { OutputKit.hide(control, !show) }
+}
+
+priv fn deck_recorded_copy(p: DeckRecordedPane, view: DeckView, event: u64) -> Press needs { OutputKit } {
+    let .Some(draft) = p.draft else { return .Armed }
+    if draft.pending.is_some() || !deck_recorded_current(draft, view) { return .Armed }
+    if !deck_recorded_blank(p) { return .Not("Clear the form before copying an event range.") }
+    let .Some(sample) = deck_recorded_example(view, event) else { return .Not("Select an event from a recording session.") }
+    put_field(p.session, sample.session)
+    put_field(p.start, sample.start)
+    put_field(p.end, sample.end)
+    put_field(p.inputs, sample.inputs)
+    .Armed
+}
+
+priv fn deck_recorded_press(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Press needs { OutputKit } {
+    if tag == TAG_RECORDED {
+        if b.audio.draft.is_some() { return .Not("close the audio editor first") }
+        if b.setup.draft.is_some() { return .Not("close the recording editor first") }
+        if b.recorded.draft.is_some() { return .Armed }
+        match deck_recorded_open(view) {
+            .Err(why) => return .Not(why.clone()),
+            .Ok(draft) => deck_recorded_show(mut b, .Some(draft.clone())),
+        }
+        return .Armed
+    }
+    if tag == TAG_RECORDED_CLOSE {
+        if b.recorded.draft.is_some() && !deck_keep_open(mut b, view, now, false) { deck_recorded_show(mut b, .None) }
+        return .Armed
+    }
+    if tag == TAG_RECORDED_COPY { return deck_recorded_copy(b.recorded, view, menu_id(b.events)) }
+    if tag != TAG_RECORDED_APPLY { return .Armed }
+    let .Some(draft) = b.recorded.draft.take() else { return .Armed }
+    b.armed = ""
+    let press = deck_recorded_apply(mut draft, view, deck_recorded_read(b.recorded), now / 1_000_000)
+    b.recorded.draft = .Some(move draft)
+    move press
+}
+
+priv fn deck_recorded_unsent(mut p: DeckRecordedPane) {
+    if p.draft.take() is .Some(draft) {
+        draft.pending = .None
+        p.draft = .Some(move draft)
+    }
+}
+
+priv fn paint_deck_recorded(mut b: DeckBoard, view: DeckView, run: bool) -> bool needs { OutputKit, StudioWords } {
+    OutputKit.enable(b.recorded.open, run && !view.busy && b.audio.draft.is_none() && b.setup.draft.is_none() && b.recorded.draft.is_none())
+    let .Some(draft) = b.recorded.draft.take() else { return false }
+    let result = deck_form_result(draft.pending, view.recorded_reply)
+    if result == .Some(.Accepted) { deck_recorded_show(mut b, .None); return false }
+    if result == .Some(.Refused) { draft.pending = .None }
+    let current = deck_recorded_current(draft, view)
+    let open = current && draft.pending.is_none()
+    OutputKit.enable(b.setup.open, false)
+    for field in deck_recorded_fields(b.recorded) { OutputKit.enable(field, open) }
+    OutputKit.enable(b.recorded.apply, open && !view.busy)
+    let sample = open && deck_event(view, menu_id(b.events)) is .Some(event) && event.recorded.is_some()
+    OutputKit.enable(b.recorded.copy, sample && deck_recorded_blank(b.recorded))
+    let hint = if result == .Some(.Unknown) { "Capture unconfirmed. Review the event list before opening this form again." }
+        else if !current { "Check the connection and reopen the recording session form." }
+        else if draft.pending.is_some() { "Waiting for the server to confirm the recorded event." }
+        else { "Leave inputs empty for automatic selection. Use 1,2 or 1,2=-40 for a direct recording 40 ms early." }
+    tool_line(mut b.recorded.note, hint)
+    b.recorded.draft = .Some(move draft)
+    true
+}

@@ -51,7 +51,7 @@ priv fn color_hint(action: Action) -> str {
 }
 
 priv fn color_button(mut tiles: Vec<Tile>, r: Rect, action: Action, title: str, spoken: str, spanish: bool) {
-    let item = studio_tile(r, action, switcher_text(title, spanish), .Button)
+    let item = control_tile(r, action, switcher_text(title, spanish), .Button)
     item.spoken = switcher_text(spoken, spanish)
     if action == .Idle {
         item.bg = PANEL
@@ -202,7 +202,10 @@ priv fn color_tools(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
         color_compare(mut tiles, desk, panel)
         for i in start..tiles.len() {
             if tiles[i].size > 11.0 { tiles[i].size = 11.0 }
-            if tiles[i].action != .Idle { tiles[i].hint = switcher_text(color_hint(tiles[i].action), desk.spanish) }
+            if tiles[i].action != .Idle {
+                tiles[i].words = .Control
+                tiles[i].hint = switcher_text(color_hint(tiles[i].action), desk.spanish)
+            }
         }
     }
     while tiles.len() < start + SCENE_TILES { tiles.push(blank()) }

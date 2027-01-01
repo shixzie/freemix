@@ -65,6 +65,35 @@ test "beat transport: receiving clock within a frame and losing it holds tempo a
     assert t.frame.lost && !t.status().midi_connected
 }
 
+test "MIDI clock alert: quiet after Stop is normal, Continue gets a fresh lock interval and a real disconnect remains visible" {
+    let frames = live_grid()
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 90_000, follow_midi: true })?
+    t.connected(true)
+    t.receive(.Start, 0)
+    for n in 0..=30u64 {
+        t.receive(.Clock, n * 20)
+        t.sample(n, frames, n * 20)?
+    }
+    assert t.status().locked && t.frame.now.milli_bpm == 125_000
+    t.receive(.Stop, 620)
+    t.sample(31, frames, 620)?
+    let at = t.frame.position
+    t.sample(90, frames, 1_800)?
+    assert !t.frame.running && !t.frame.lost && !t.status().locked && t.frame.position == at
+    t.receive(.Continue, 1_820)
+    t.sample(91, frames, 1_820)?
+    t.sample(115, frames, 2_300)?
+    assert t.frame.running && !t.frame.lost && t.frame.position > at
+    t.sample(116, frames, 2_320)?
+    assert t.frame.lost && t.frame.now.milli_bpm == 125_000
+    t.receive(.Stop, 2_340)
+    t.sample(117, frames, 2_340)?
+    assert !t.frame.lost
+    t.connected(false)
+    t.sample(118, frames, 2_360)?
+    assert t.frame.lost && !t.frame.running
+}
+
 test "beat transport: sending 24 pulses per beat between pictures and resuming at song position" {
     let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 125_000, send_midi: true })?
     let s = MidiSender.new()

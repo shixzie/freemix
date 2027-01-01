@@ -42,6 +42,7 @@ priv struct DiagnosticWatch {
     silent_ms: Option<u64> = .None
     /// Starts of guarded helpers at the last measurement, and later ones.
     helper_starts: Option<u64> = .None
+    visual_restarts: u64 = 0
     helper_restarts: Vec<u64> = []
     /// The last announcement handed to the statistics desk and to sessions.
     announced: u64 = 0
@@ -49,7 +50,32 @@ priv struct DiagnosticWatch {
     pushed_ms: Option<u64> = .None
     /// Held T-bars whose last mover is gone, at the last wake.
     bars_left: u64 = 0
+    midi_clock: Option<MidiClockFacts> = .None
+    midi_reported: bool = false
     inputs: freemix.daemon_statistics.InputMeter = freemix.daemon_statistics.InputMeter.new()
+}
+
+/// The frame clock already accounts for missing pulses, MIDI Stop, and the
+/// lock interval. Sending MIDI is independent of following an external source.
+priv fn midi_clock_facts(show: freemix.engine.ShowState) -> Option<MidiClockFacts> {
+    let .Some(t) = show.tempo else { return .None }
+    if !t.setup.follow_midi { return .None }
+    .Some(MidiClockFacts { lost: t.frame.lost, missed_pulses: t.status().missed_pulses })
+}
+
+/// Do not miss an interruption between the once-a-second readings. Once
+/// reported, a fresh lock resolves at the very next reading. Opting out
+/// discards even an interruption that was still waiting to be reported.
+priv fn note_midi_clock(mut watch: DiagnosticWatch, current: Option<MidiClockFacts>) {
+    let pending = !watch.midi_reported && watch.midi_clock is .Some(old) && old.lost
+    watch.midi_clock = if current is .Some(now) {
+        .Some(MidiClockFacts { lost: pending || now.lost, missed_pulses: now.missed_pulses })
+    } else { .None }
+}
+
+priv fn midi_clock_reading(mut watch: DiagnosticWatch) -> freemix.control.HealthReading {
+    watch.midi_reported = watch.midi_clock is .Some(clock) && clock.lost
+    freemix.control.HealthReading { rule: .MidiClockLost, milli: if watch.midi_reported { 1_000 } else { 0 } }
 }
 
 priv fn new_diagnostics() -> DiagnosticWatch {
@@ -222,9 +248,15 @@ priv fn helper_starts(live: MediaState) -> u64 {
 
 /// One minute of restarts. A helper that starts for the first time does not
 /// count, so a rise is only taken as one while the number of them is known.
-priv fn note_helpers(mut watch: DiagnosticWatch, starts: u64, helpers: u64, now_ms: u64) -> u64 {
+priv fn note_helpers(mut watch: DiagnosticWatch, starts: u64, helpers: u64, now_ms: u64, visual: u64 = 0) -> u64 {
     let expected = starts.saturating_sub(helpers)
-    if watch.helper_starts is .Some(last) && expected > last { for _ in 0..std.num.min<u64>(expected - last, 16) { watch.helper_restarts.push(now_ms) } }
+    // A visual counter already excludes the first launch of every slot.
+    // Count it separately, including a retry before the first poll or
+    // during the retirement of an unrelated source.
+    let additional = visual.saturating_sub(watch.visual_restarts)
+    watch.visual_restarts = visual
+    let n = additional.saturating_add(expected.saturating_sub(watch.helper_starts ?? expected))
+    for _ in 0..std.num.min<u64>(n, 16) { watch.helper_restarts.push(now_ms) }
     watch.helper_starts = .Some(expected)
     while !watch.helper_restarts.is_empty() && (now_ms.saturating_sub(watch.helper_restarts[0]) >= 60_000 || watch.helper_restarts.len() > 64) {
         let _ = watch.helper_restarts.try_remove(0)
@@ -403,24 +435,26 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         health_due(watch, now_ms)
     }
     if !due { return }
-    let (status, sync, free, starts, helpers, facts, looks, clock, claimed, sound) = media.with { live =>
+    let (status, sync, free, starts, helpers, facts, looks, clock, claimed, sound, stuck, visual, refused) = media.with { live =>
         let status = describe_media(live)
         let facts = show_facts(live, status)
-        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live), sound_reading(live))
+        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live), sound_reading(live),
+            (live.surface ?? SurfaceCounts {}).stuck, visual_restarts(live.visuals), live.refused.reading())
     }
-    let stuck = media.with { live => (live.surface ?? SurfaceCounts {}).stuck }
     let host = StatisticsDesk.signals()
-    let (news, paces) = health.with { mut watch =>
+    let (news, paces, midi_clock) = health.with { mut watch =>
         // Before the measurement below, which starts the count of ticks over.
         watch.inputs.look(now_ms, watch.ran, looks)
         let paces = watch.inputs.paces()
-        let restarts = note_helpers(mut watch, starts, helpers, now_ms)
+        let restarts = note_helpers(mut watch, starts, helpers, now_ms, visual)
         let extra = show_readings(mut watch, status, fenced, restarts, now_ms)
         extra.push(freemix.control.HealthReading { rule: .TBarStuck, milli: milli_of(stuck) })
         extra.push(freemix.control.HealthReading { rule: .TBarLeft, milli: milli_of(watch.bars_left) })
         // Without a source nothing is wrong, and what fired resolves.
         extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })
+        extra.push(midi_clock_reading(mut watch))
+        extra.push(refused)
         extra.push(freemix.control.HealthReading { rule: .OmtAddressClaimed, milli: milli_of(claimed) })
         extra.push(freemix.control.HealthReading { rule: .SoundStopped, milli: sound })
         // Retiring the last reader resolves its alert. An unmeasured
@@ -430,9 +464,10 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         measure_health(mut watch, status.destinations, free, sync, now_ms, extra, host, wall_ms)
         let news = watch.desk.news(watch.announced)
         if !news.is_empty() { watch.announced = news[news.len() - 1].sequence }
-        (news, paces)
+        (news, paces, watch.midi_clock)
     }
     facts.inputs = paces
+    facts.midi_clock = midi_clock
     facts.corrections = correction_rows(sync)
     if MediaDriver.take_encoder_jobs() is .Some(jobs) {
         facts.hardware = .Some(jobs.hardware)

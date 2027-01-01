@@ -34,7 +34,7 @@ priv layer ClocksShow: freemix.ingress.Editors needs { freemix.ingress.Editors, 
     fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
         let .ClockDeskRequest(request) = message else { return .Missing }
         ClockReads.add()
-        match freemix.control.clock_desk_response(request, MixerProbe.show(), MixerProbe.revision(), .Some(1_800_000_000_000)) {
+        match freemix.control.clock_desk_response(request, MixerProbe.show(), MixerProbe.revision(), .Some(1_800_000_000_000), [], MixerProbe.beat_launches()) {
             .Ok(page) => .Page(.ClockDesk(page.clone())),
             .Err(_) => .Missing,
         }

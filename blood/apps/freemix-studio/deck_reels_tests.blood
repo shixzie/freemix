@@ -1,0 +1,173 @@
+namespace freemix_studio_main
+
+test "replay reels: a maximum reel or job ID still leaves a fresh positive candidate" {
+    assert deck_free_id([]) == 1 && deck_free_id([3, 1, 8]) == 9
+    assert deck_free_id([1, std.u64.MAX, std.u64.MAX - 1, std.u64.MAX - 3]) == std.u64.MAX - 2
+}
+
+// Scripted status messages and commands. No store, window, media or daemon.
+
+priv fn dr_recent() -> freemix.protocol.ReelStatusMessage {
+    let jobs: Vec<freemix.protocol.ReelExportStatus> = []
+    for i in 0..freemix.protocol.MAX_REEL_EXPORTS {
+        jobs.push(freemix.protocol.ReelExportStatus {
+            job: 20 + i, reel: 3, destination: "/exports/job${i}.mkv", state: if i == 0 { .Running } else { .Completed }
+            completed_frames: 100, total_frames: .Some(200), bytes: .None, failure: .None
+        })
+    }
+    freemix.protocol.ReelStatusMessage {
+        server: td_server(), sequence: 2, request_id: .None, reels: [hbt_row(hbt_spec())], exports: jobs
+        library: .Some(freemix.protocol.ReelLibraryPart { reels: 3, newest: std.u64.MAX })
+    }
+}
+
+priv fn dr_first(mut s: DeckSession) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError, freemix.studio_admin.AdminError } {
+    td_inject(.ReelStatus(dr_recent()))?
+    s.step(td_target()?, 4)
+    let .Some(turn) = deck_reels_turn(s.view, TAG_REELS_FIRST) else {
+        fail freemix.studio_admin.AdminError { message: "first page was not offered" }
+    }
+    if !s.act(turn, 5) || s.act(turn, 5) || !s.view.turning_reels {
+        fail freemix.studio_admin.AdminError { message: "expected just one turn" }
+    }
+    let ask = hbp_request()?
+    if ask.page != .Some(freemix.protocol.ReelPage {}) {
+        fail freemix.studio_admin.AdminError { message: "expected first ordered page" }
+    }
+    td_inject(.ReelStatus(hbp_list(ask.request_id, [hbt_row(hbt_spec()), hbt_row(hbt_spec(17))], .Some(17))))?
+    s.step(td_target()?, 6)
+}
+
+test "replay reels: a long reel outside plain status gets a guarded export while jobs stay current" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Operator)?
+        dr_first(mut s)?
+        assert s.settled() && deck_reels_title(s.view) == "Reels 2/3"
+        assert deck_shown_reel(s.view, 17).is_some() && deck_reels_turn(s.view, TAG_REELS_BACK).is_none()
+        let .Some(next) = deck_reels_turn(s.view, TAG_REELS_NEXT) else { assert false; return }
+        assert !s.act(.Reels { after: .Some(9) }, 7) && s.act(next, 7)
+        assert deck_press_export(s.view, 17, "goal.mp4") is .Not(_)
+        let read = hbp_request()?
+        assert read.page == .Some(freemix.protocol.ReelPage { after: 17 })
+        let latest = dr_recent()
+        latest.sequence = 3
+        latest.exports[0].job = 82
+        td_inject(.ReelStatus(latest.clone()))?
+        let long = hbp_long()
+        let page = hbp_list(read.request_id, [hbt_row(long)])
+        page.sequence = 4
+        td_inject(.ReelStatus(page))?
+        s.step(td_target()?, 8)
+        assert s.view.reels == .Some(latest) && deck_shown_reel(s.view, 3).is_none()
+        let .Some(shown) = s.view.reel_page else { assert false; return }
+        let label = deck_reel_label(s.view.rate, shown.rows, long.id)
+        assert label.exportable && label.text.contains("256 clips") && label.text.contains("Backing track") && !label.text.contains("private")
+        assert deck_press_export(s.view, long.id, "../goal.mp4") is .Not(_)
+        let .Act(export) = deck_press_export(s.view, long.id, "goal.mp4") else { assert false; return }
+        assert s.act(export, 9)
+        let sent = td_command()?
+        assert sent.payload == .Reel { operation: .Export { reel: long.id, job: 83, destination: "/exports/goal.mp4", fingerprint: .Some(long.fingerprint()) } }
+        assert !std.json.encode(sent.payload).contains("private")
+    }
+}
+
+test "replay reels: a turn supersedes a refresh and a stale page never replaces the export list" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Viewer)?
+        dr_first(mut s)?
+        let latest = dr_recent()
+        latest.sequence = 3
+        td_inject(.ReelStatus(latest.clone()))?
+        td_inject(.ReplayStatus(check_status(td_server())))?
+        s.step(td_target()?, 2_506)
+        let refresh = hbp_request()?
+        assert !s.view.turning_reels && refresh.page == .Some(freemix.protocol.ReelPage {})
+        assert s.act(.Reels { after: .Some(17) }, 2_507)
+        let next = hbp_request()?
+        td_inject(.ReelStatus(hbp_list(refresh.request_id, [])))?
+        td_inject(.ReelStatus(hbp_list(next.request_id, [hbt_row(hbt_spec(40))])))?
+        s.step(td_target()?, 2_508)
+        assert s.view.reels == .Some(latest.clone()) && deck_shown_reel(s.view, 40).is_some()
+        let .Act(export) = deck_press_export(s.view, 40, "goal.mkv") else { assert false; return }
+        assert !s.act(export, 2_509) && td_sent()?.is_empty()
+        let .Some(back) = deck_reels_turn(s.view, TAG_REELS_BACK) else { assert false; return }
+        assert s.act(back, 2_510)
+        let first = hbp_request()?
+        // A backward or made-up cursor leaves the last good page in place.
+        td_inject(.ReelStatus(hbp_list(first.request_id, [hbt_row(hbt_spec(3))], .Some(2))))?
+        s.step(td_target()?, 2_511)
+        assert s.settled() && deck_shown_reel(s.view, 40).is_some() && s.view.tone == .Warn
+        let .Some(recent) = deck_reels_turn(s.view, TAG_REELS_RECENT) else { assert false; return }
+        assert s.act(recent, 2_512) && s.view.reel_page.is_none() && s.view.reels == .Some(latest)
+        assert deck_shown_reel(s.view, 3).is_some() && td_sent()?.is_empty()
+    }
+}
+
+test "replay reels: a delayed delete is refused after the confirmed reel changes" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Admin)?
+        dr_first(mut s)?
+        let original = hbt_spec(17)
+        let action = DeckAction.DeleteShown { reel: 17, fingerprint: original.fingerprint() }
+        let .Some(p) = s.view.reel_page.take() else { assert false; return }
+        p.rows[1].spec.clips[0].reverse = true
+        let changed = p.rows[1].spec.fingerprint()
+        s.view.reel_page = .Some(p)
+        assert !s.act(action, 7) && td_sent()?.is_empty()
+        assert s.act(.DeleteShown { reel: 17, fingerprint: changed }, 8)
+        let sent = td_command()?
+        assert sent.expected_revision == .Some(5) && sent.payload == .Reel { operation: .Delete { reel: 17 } }
+    }
+}
+
+test "replay reels: the console lists clip IDs and replaces a named clip without changing unsaid sound" {
+    let old = hbt_scored()
+    old.clips[0].id = .Some(61)
+    old.clips[0].sound = .Some(false)
+    let text = deck_reel_text(DeckView {}, hbt_row(old))
+    assert text.contains("11:1,id=61,sound=off") && !text.contains("private")
+    assert parse_deck_line("reel page") == .Some(.ReelsAfter(0))
+    assert parse_deck_line("reel page 18446744073709551615") == .Some(.ReelsAfter(std.u64.MAX))
+    let .Some(.SaveReel { name, clips, .. }) = parse_deck_line("reel replace 3 11:1,id=61,speed=75 name=One") else { assert false; return }
+    let .Some(edit) = deck_replacement(old, name, clips) else { assert false; return }
+    assert edit.base == .Read { fingerprint: old.fingerprint() } && edit.clips[0].id == .Some(61) && edit.clips[0].sound.is_none()
+    let unknown = clips.clone()
+    unknown[0].id = .Some(62)
+    assert deck_replacement(old, name, unknown).is_none()
+    for bad in ["reel page 0", "reel page -1", "reel page 12 13", "reel create 11:1,id=1 name=Best", "reel replace 3 11:1,id=0 name=Best",
+        "reel replace 3 11:1,id=9007199254740992 name=Best", "reel replace 3 11:1,id=1,id=2 name=Best", "reel replace 3 11:1,id=1 11:1,id=1 name=Best",
+        "reel replace 3 11:1,sound=off,sound=on name=Best"] { assert parse_deck_line(bad) is .Some(.Usage(_)) }
+}
+
+test "replay reels: a single lookup refuses the wrong ID and the console can read the ordered library" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Viewer)?
+        let recent = s.view.reels.clone()
+        s.look(.OneReel(3), 4)
+        let ask = hbp_request()?
+        assert ask.page == .Some(freemix.protocol.ReelPage { only: .Some(3) })
+        td_inject(.ReelStatus(hbp_list(ask.request_id, [hbt_row(hbt_spec(19))])))?
+        s.step(td_target()?, 5)
+        assert s.looked.done && !s.looked.whole && s.looked.reels.is_empty()
+        s.look(.ReelsAfter(7), 6)
+        let read = hbp_request()?
+        assert read.page == .Some(freemix.protocol.ReelPage { after: 7 })
+        td_inject(.ReelStatus(hbp_list(read.request_id, [hbt_row(hbt_spec(19))], .Some(19))))?
+        s.step(td_target()?, 7)
+        let page = s.looked()
+        assert page.done && page.whole && page.total == 3 && page.next_reel == .Some(19)
+        assert deck_page_text(s.view, page).contains("Next page: reel page 19") && s.view.reels == recent
+    }
+}
+
+test "replay reels: every job is reachable and a page turn cannot cancel a job before it is displayed" {
+    let recent = dr_recent()
+    let last = deck_job_first(99, recent.exports.len())
+    assert last == 6 && deck_job_first(6, 3) == 0 && deck_job_first(6, 0) == 0
+    assert deck_press_job(recent, 0, 3, TAG_JOB) is .Armed
+    assert deck_press_job(recent, 0, 0, TAG_JOB) is .Act(.Reel(.CancelExport { job: 20 }))
+    assert deck_press_job(recent, last, last, TAG_JOB + 1) is .Act(.Reel(.ForgetExport { job: 27 }))
+    assert deck_press_job(recent, last, last, TAG_JOB + 2) is .Armed
+    assert deck_press_job(recent, 0, 0, TAG_JOB + 3) is .Armed
+}

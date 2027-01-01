@@ -21,7 +21,7 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
         launch = load_social(path, options.bundle, options.keys, taken.view_of()) catch {
             fault => {
                 std.sys.Stdio.eprintln("freemixd: social: ${fault.message()}")
-                return 1
+                return studio_start_status(options, .Files)
             }
         }
         wall = std.sys.Clock.wall().ns

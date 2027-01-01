@@ -379,7 +379,7 @@ priv fn framing_tool(look: Look, i: u64, rect: Rect, spanish: bool) -> Tile {
         _ => ("Done / Listo", "Finish adjusting the crop / Terminar ajuste del recorte", Action.CropAdjust, true),
     }
     let spoken = switcher_text(label, spanish)
-    let tool = studio_tile(rect, if ready { action } else { Action.Idle }, switcher_text(title, spanish), if i == 7 { .Selected } else { .Button })
+    let tool = control_tile(rect, if ready { action } else { Action.Idle }, switcher_text(title, spanish), if i == 7 { .Selected } else { .Button })
     if !ready { tool.ink = 0x838a90 }
     tool.spoken = if ready { spoken.clone() } else { switcher_text("${spoken}, unavailable / ${spoken}, no disponible", spanish) }
     tool.hint = switcher_text(if i == 7 { "Return to the crop shapes. The framing stays. / Volver a las formas de recorte. Se conserva el encuadre." }

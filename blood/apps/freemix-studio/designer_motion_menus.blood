@@ -130,7 +130,8 @@ priv fn motion_targets(s: DesignerState) -> Vec<(str, str)> {
     let .Some(l) = designer_layer(s) else { return out }
     for (name, field) in l.motion_controls().targets() { out.push((name.clone(), motion_target_title(name, field))) }
     if l.modulation is .Some(p) && p.visual is .Some(fx) {
-        for v in fx.values { out.push((v.target(), "${fx.key} · ${v.target()}")) }
+        let current = visual_current(s)
+        for v in fx.values { out.push((v.target(), "${fx.key} · ${visual_caption(s.visuals, current, v)}")) }
     }
     out
 }

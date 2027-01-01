@@ -453,7 +453,8 @@ test "authoring server: browsers get no scene layouts, and keep the pages of the
             for web in [false, true] {
                 for role in AUS_ROLES {
                     let (core, id) = aus_core(role, web)?
-                    let queries: Vec<freemix.protocol.SceneQuery> = [.Index { offset: 0 }, .Layout { scene }]
+                    let queries: Vec<freemix.protocol.SceneQuery> = [.Index { offset: 0 }, .Layout { scene },
+                        .Visual { scene, layer: freemix.protocol.WireSceneLayerId { value: 3 } }]
                     for query in queries {
                         let ask: freemix.protocol.ClientMessage = .SceneLayoutRequest(
                             freemix.protocol.SceneLayoutRequest { request_id: "scene", query })

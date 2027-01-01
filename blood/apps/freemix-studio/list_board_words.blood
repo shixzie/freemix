@@ -31,6 +31,7 @@ priv fn lb_reason(issue: str) -> freemix.ui.GuideText {
         "unknown_item" => lb_text("The item is no longer there.", "El elemento ya no está."),
         "not_a_list" => lb_text("The input is no longer a media list.", "La entrada ya no es una lista de medios."),
         "media_list_unavailable" => lb_text("The list player is not ready.", "El reproductor de la lista no está listo."),
+        "no_active_item" => lb_text("No item is active. Check the list before cueing an item.", "No hay ningún elemento activo. Revisa la lista antes de preparar uno."),
         "no_previous_item" => lb_text("The first item is active and Loop is off.", "Está activo el primero y el bucle está desactivado."),
         "no_next_item" => lb_text("The last item is active and Loop is off.", "Está activo el último y el bucle está desactivado."),
         "already_a_list" => lb_text("This input is a media list already.", "Esta entrada ya es una lista de medios."),

@@ -1,0 +1,61 @@
+namespace freemix_studio_main
+
+test "replay keys: localized hover guidance retains the real menu shortcuts" {
+    let files = loaded_files([("Cue Event on Player {key}", "جهّز الحدث على المشغّل {key}"), ("Keyboard shortcut", "اختصار لوحة المفاتيح"), ("E", "هـ")])
+    provide { StudioWords.Loaded(studio_speech(files)) } {
+        for row in deck_menu_rows("Player 2") {
+            if row.tag != TAG_PLAYER + 100 + OP_CUE { continue }
+            let hint = deck_hint(row)
+            assert hint.starts_with("جهّز الحدث") && hint.ends_with("اختصار لوحة المفاتيح: ⇧⌘E")
+            return
+        }
+        assert false
+    }
+}
+
+test "replay keys: the test button only describes an available deck" {
+    let page = KeysPage { draft: KeysDraft { keys: "Alt+J", does: "replay step.-1 id:3" } }
+    let data = kp_data()
+    assert keys_try(page, data) is .Err(why) && why.en.contains("off-air") && why.es.contains("emisión")
+    data.view.replay_keys = [0, 3]
+    assert keys_try(page, data) is .Ok(description) && description.contains("input 3")
+    data.view.program = 3
+    assert keys_try(page, data).is_err()
+}
+
+test "replay keys: menu keys are unique and both players expose all four jog steps" {
+    let used: Vec<(str, u64)> = [("q", 0x100000), ("w", 0x100000), ("m", 0x100000), ("c", 0x100000), ("v", 0x100000), ("a", 0x100000)]
+    let tags: Vec<i64> = []
+    for name in ["Replay", "Events", "Marks", "Bins", "Player 1", "Player 2", "Playlist", "Reels"] {
+        for row in deck_menu_rows(name) {
+            assert !tags.contains(row.tag) && !row.title.is_empty()
+            tags.push(row.tag)
+            if row.key.is_empty() { continue }
+            assert (row.flags & 0x100000) != 0 && !used.contains((row.key.clone(), row.flags))
+            used.push((row.key.clone(), row.flags))
+        }
+    }
+    for tag in [TAG_LAST + 2, TAG_NEWEST, TAG_DECK_MUSIC, TAG_DECK_SOUND, TAG_REELS_FIRST, TAG_REELS_NEXT, TAG_REELS_RECENT, TAG_AUDIO_CLOSE] {
+        assert tags.contains(tag)
+    }
+    for base in [TAG_PLAYER, TAG_PLAYER + 100] {
+        for op in [OP_CUE, OP_PLAY, OP_PAUSE, OP_ANGLE, OP_LIVE, OP_EDIT_LIST, OP_STEP, OP_STEP + 1, OP_STEP + 2, OP_STEP + 3] { assert tags.contains(base + op) }
+    }
+    for tag in LIB_MAIN..=LIB_BUILD { assert tags.contains(tag) }
+    for tag in BIN_PAGE_FIRST..=BIN_PAGE_RECENT { assert tags.contains(tag) }
+    for tag in TAG_RECORDED..=TAG_RECORDED_COPY { assert tags.contains(tag) }
+    for tag in DPL_EARLIER..=DPL_CLOSE { assert tags.contains(tag) }
+    let angles = quad_menu()
+    assert angles.any({ row => row.tag == QV_MORE })
+    for i in 0..QV_ANGLES { assert angles.any({ row => row.tag == QV_ANGLE + i.to_i64() }) }
+}
+
+test "replay keys: the console stamps an explicit deck press and leaves text fields alone" {
+    let .Ok(key) = freemix.automation.keymap_binding("Alt+J", "replay step.-1 id:5", "replay", "", "Jog") else { assert false; return }
+    let page = KeysPage { map: freemix.automation.Keymap { bindings: [key] } }
+    let .Some(stroke) = freemix.automation.keymap_stroke("Alt+J") else { assert false; return }
+    let press = freemix.automation.KeymapPress { stroke }
+    assert keys_event(mut page, press, keys_scope(.Quad), .Typing, .None, 11) == .Pass
+    let .Ask(want) = keys_event(mut page, press, keys_scope(.Quad), .Free, .None, 12) else { assert false; return }
+    assert want.pressed_at_ms == .Some(12) && want.action == .Deck { input: 5, act: .Step(-1) }
+}

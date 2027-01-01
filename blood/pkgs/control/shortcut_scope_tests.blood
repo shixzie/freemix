@@ -1,0 +1,26 @@
+namespace freemix.control
+
+test "show shortcuts: the authority keeps distinct page keys and publishes the original wire scopes" {
+    let show = freemix.engine.ShowState.demo()
+    let scopes = ["replay", "transitions", "inputs", "stingers", "overlays", "mixer", "outputs",
+        "playlist", "titles", "cues", "color", "media", "animation", "designer"]
+    for i in 0..scopes.len() {
+        let scope = scopes[i]
+        let spec = sc_spec("Scoped", "F8@${scope}", [sc_take(.Preview)])
+        let .Ok(plan) = shortcut_plan(.Create { shortcut: i + 1, spec: spec.clone() }, show, 0) else { assert false; return }
+        let .SetShortcut { shortcut } = plan.commands[0] else { assert false; return }
+        let .Some(key) = shortcut.key else { assert false; return }
+        let stored = if scope == "mixer" { "audio" } else { scope.clone() }
+        assert key.key == "F8" && key.scope == .Some(stored)
+        assert public_shortcut(show, shortcut).key == spec.key
+        show.shortcuts.push(shortcut.clone())
+    }
+    freemix.model.validate_shortcuts(show.shortcuts)?
+    for text in ["F8@replay", "F8", "F8@replay-window"] {
+        let spec = sc_spec("Taken", text, [sc_take(.Preview)])
+        assert spec.key.is_some() && shortcut_plan(.Create { shortcut: 50, spec }, show, 0).is_err()
+    }
+    for bad in ["F8@invented", "F8@audio", "F8@replay-window-window"] {
+        assert freemix.protocol.parse_shortcut_key(bad).is_none()
+    }
+}

@@ -1,0 +1,106 @@
+namespace freemix.studio
+
+// A codec or key length never grants a route. The supervised daemon also checks
+// every route against the project and requires a passphrase for a public listener.
+
+/// Report the expected shape without echoing an address or a misplaced secret.
+priv fn srt_grant_problem(option: str, value: str) -> str {
+    if option == "--stream-track" {
+        return if srt_track_grant(value).is_some() { "" } else { "ID:NAME=SOURCES with 1 to 6 or 8 bus channels" }
+    }
+    let .Some((_, text)) = freemix.types.srt_grant_pair(value) else { return "a positive target ID followed by =VALUE" }
+    match option {
+        "--srt-input" | "--srt-output" => if freemix.types.srt_grant_route(text).is_some() { "" } else { "ID=MODE:IP:PORT with a numeric address" }
+        "--srt-input-media" => if text is "av" | "audio" | "video" { "" } else { "ID=av, ID=audio or ID=video" }
+        "--srt-input-channels" => if freemix.types.srt_grant_channels(text, false).is_some() { "" } else { "ID=1 to ID=8" }
+        "--srt-input-pairs" => if freemix.types.srt_grant_channels(text, true).is_some() { "" } else { "ID=1 to ID=4" }
+        "--srt-output-codec" => if freemix.protocol.StreamSrtCodec.from_token(text).is_some() { "" } else { "ID=h264 or ID=hevc" }
+        "--srt-output-latency" => if freemix.types.srt_output_latency_ms(text).is_some() { "" } else { "ID=MS from 20 to 60000" }
+        "--stream-track-codec" => if text is "aac" | "ac3" { "" } else { "ID=aac or ID=ac3" }
+        _ => if text is "128" | "192" | "256" { "" } else { "ID=128, ID=192 or ID=256" }
+    }
+}
+
+priv struct SrtGrants {
+    inputs: Vec<u64> = []
+    video_only: Vec<u64> = []
+    outputs: Vec<u64> = []
+    ports: Vec<u16> = []
+    settings: Vec<(str, u64)> = []
+    sound: Vec<SrtTrackSet> = []
+}
+
+priv fn add_srt_setting(mut s: SrtGrants, option: str, value: str, rendezvous: bool) fails { StudioGrantError } {
+    if option == "--stream-track" || option == "--stream-track-codec" { return add_srt_sound(mut s.sound, option, value)? }
+    let .Some((id, setting)) = freemix.types.srt_grant_pair(value) else { fail StudioGrantError { message: "${option} needs ID=VALUE" } }
+    // Each direction has at most eight routes, each with at most three settings.
+    if s.settings.len() >= 8 * freemix.types.SRT_GRANT_LIMIT { fail StudioGrantError { message: "too many SRT settings" } }
+    if s.settings.any({ pair => pair.0 == option && pair.1 == id }) { fail StudioGrantError { message: "${option} repeats a target" } }
+    s.settings.push((option.clone(), id))
+    if option == "--srt-input-media" && setting == "video" { s.video_only.push(id) }
+    if option != "--srt-output" && option != "--srt-input" { return }
+    let .Some((mode, address)) = freemix.types.srt_grant_route(setting) else { fail StudioGrantError { message: "invalid SRT route" } }
+    if mode == "rendezvous" && !rendezvous { fail StudioGrantError { message: "rendezvous requires --srt-rendezvous-ffmpeg" } }
+    if mode != "caller" {
+        if s.ports.contains(address.port()) { fail StudioGrantError { message: "two SRT listeners share a port" } }
+        s.ports.push(address.port())
+    }
+    if option == "--srt-input" { s.inputs.push(id) } else { s.outputs.push(id) }
+    if s.inputs.len() > freemix.types.SRT_GRANT_LIMIT || s.outputs.len() > freemix.types.SRT_GRANT_LIMIT {
+        fail StudioGrantError { message: "at most eight SRT inputs and eight SRT outputs" }
+    }
+}
+
+priv fn check_srt_settings(s: SrtGrants, streams: Vec<u64>, network: Vec<u64>) fails { StudioGrantError } {
+    for (option, id) in s.settings {
+        if option.starts_with("--srt-input") {
+            if !s.inputs.contains(id) { fail StudioGrantError { message: "${option} needs --srt-input for the same input" } }
+            if network.contains(id) { fail StudioGrantError { message: "choose either --srt-input or --allow-network-input for one input" } }
+            if option == "--srt-input-pairs" {
+                if s.video_only.contains(id) { fail StudioGrantError { message: "--srt-input-pairs needs audio or av" } }
+                if s.settings.any({ row => row.0 == "--srt-input-channels" && row.1 == id }) {
+                    fail StudioGrantError { message: "choose --srt-input-channels or --srt-input-pairs once per input" }
+                }
+            }
+        } else {
+            if !s.outputs.contains(id) { fail StudioGrantError { message: "${option} needs --srt-output for the same target" } }
+            if !streams.contains(id) { fail StudioGrantError { message: "--srt-output needs --allow-stream for the same target" } }
+        }
+    }
+    for set in s.sound {
+        if set.names.is_empty() { fail StudioGrantError { message: "--stream-track-codec needs a matching --stream-track" } }
+        if !streams.contains(set.id) { fail StudioGrantError { message: "--stream-track needs --allow-stream for the same target" } }
+        if set.codec == .Some("ac3") && set.widest > 6 { fail StudioGrantError { message: "an AC-3 track has up to six channels" } }
+    }
+}
+
+// Mirrors daemon_arguments.grant. Compare parsed numbers so that a leading
+// zero cannot turn a duplicate into a second permission.
+priv fn add_media_grant(mut ids: Vec<u64>, option: str, value: str) fails { StudioGrantError } {
+    let id = std.num.parse_u64(value) ?? 0
+    if id == 0 || ids.len() >= 32 || ids.contains(id) {
+        fail StudioGrantError { message: "${option} accepts up to 32 distinct positive IDs" }
+    }
+    ids.push(id)
+}
+
+priv fn check_stream_grants(grants: StudioDaemonGrants) fails { StudioGrantError } {
+    if grants.args.len() < 2 { return }
+    let streams: Vec<u64> = []
+    let network: Vec<u64> = []
+    let capture: Vec<u64> = []
+    let s = SrtGrants {}
+    let rendezvous = grants.has("--srt-rendezvous-ffmpeg")
+    for i in 1..grants.args.len() {
+        let option = grants.args[i - 1]
+        let value = grants.args[i]
+        if option == "--stream-depth" && value == "10" && !grants.has("--linear-video") {
+            fail StudioGrantError { message: "--stream-depth 10 requires --linear-video" }
+        }
+        if option == "--allow-stream" { add_media_grant(mut streams, option, value)? }
+        if option == "--allow-network-input" { add_media_grant(mut network, option, value)? }
+        if option == "--allow-capture" { add_media_grant(mut capture, option, value)? }
+        if grant_kind(option) == .Some(.Srt) { add_srt_setting(mut s, option, value, rendezvous)? }
+    }
+    check_srt_settings(s, streams, network)?
+}

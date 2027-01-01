@@ -22,6 +22,8 @@ test "clock clips: each reason of the clip grid and the live tempo is said with 
     // The codes, fields and words of engine/clip_grid.blood, grid_play.blood, tempo.blood and control/production_clock.blood.
     for (code, field, word, en, es) in [
         ("conflict", "input", "input_locked", "The input that shows the clip grid is padlocked. Open its padlock first.", "La entrada que muestra la cuadrícula de clips tiene el candado cerrado. Ábrelo antes."),
+        ("not_found", "bus", "unknown_bus", "Choose an existing audio bus for fader motion.", "Elige un bus de audio existente para el movimiento del fundido."),
+        ("conflict", "clip_grid", "too_many_modulations", "Scenes and the fader share 64 routes and four audio analyses. Remove a route or reuse an audio source.", "Las escenas y el fundido comparten 64 rutas y cuatro análisis de audio. Quita una ruta o reutiliza una fuente de audio."),
         ("invalid_command", "output", "grid_output", "The output of the clip grid must be a colour input. Choose another input.", "La salida de la cuadrícula de clips debe ser una entrada de color. Elige otra entrada."),
         ("invalid_command", "input", "grid_source", "A pad cannot play this kind of input, such as a scene, a replay, a media list or a growing file. Choose another.", "Esta entrada no sirve aquí, como una escena, una repetición, una lista o un archivo que aún crece. Elige otra."),
         ("conflict", "clip_grid", "playing_pad", "This is playing. Stop its layer first, for example with stop 1.", "Esto se está reproduciendo. Detén antes su capa, por ejemplo con stop 1."),

@@ -117,24 +117,24 @@ test "quad studio: a choice is sent once and its answer ends the old picture" {
 
 test "quad studio: angles are drafted in order and shown only when sent" {
     let v = qvt_view([])
-    assert quad_row_title(v, 0) == "Goal" && quad_row_title(v, 2) == "Camera 3" && quad_page_count(v) == 2
+    provide { StudioWords.BuiltIn } { assert quad_row_title(v, 0) == "Goal" && quad_row_title(v, 2) == "Camera 3" && quad_page_count(v) == 2 }
     assert !quad_enabled(v, QV_APPLY) && !quad_enabled(v, QV_AUTO) && !quad_enabled(v, QV_FOLLOW) && quad_enabled(v, QV_LIVE)
     quad_view_press(mut v, QV_ANGLE + 2)
     quad_view_press(mut v, QV_ANGLE)
-    assert v.out.is_empty() && quad_row_title(v, 2) == "1 · Camera 3" && quad_row_title(v, 0) == "2 · Goal"
+    provide { StudioWords.BuiltIn } { assert v.out.is_empty() && quad_row_title(v, 2) == "1 · Camera 3" && quad_row_title(v, 0) == "2 · Goal" }
     quad_view_press(mut v, QV_APPLY)
     assert v.out == [QuadOrder.Choose(QuadPick { token: 1, second: false, mode: .Follow, angles: [3, 1] })].to_vec()
     // One change at a time.
     assert !quad_enabled(v, QV_LIVE) && !quad_enabled(v, QV_ANGLE)
     quad_view_take(mut v, .Answer { token: 9, result: .Done }, 1_010)
     assert v.sent.is_some()
-    quad_view_take(mut v, .Answer { token: 1, result: .Refused("no.") }, 1_010)
+    quad_view_take(mut v, .Answer { token: 1, result: .Refused(freemix.ui.guide_text("no.", "no.")) }, 1_010)
     assert v.draft.is_some() && quad_hint(v).contains("no.")
     // Another operator's change wins over an unsent draft.
     quad_view_take(mut v, .Status(qvt_status([5])), 1_020)
-    assert v.draft.is_none() && quad_row_title(v, 4) == "1 · Camera 5" && quad_hint(v).contains("elsewhere")
+    provide { StudioWords.BuiltIn } { assert v.draft.is_none() && quad_row_title(v, 4) == "1 · Camera 5" && quad_hint(v).contains("elsewhere") }
     quad_view_press(mut v, QV_MORE)
-    assert quad_row_title(v, 1) == "Camera 10" && quad_row_title(v, 2) == "" && !quad_enabled(v, QV_ANGLE + 2)
+    provide { StudioWords.BuiltIn } { assert quad_row_title(v, 1) == "Camera 10" && quad_row_title(v, 2) == "" && !quad_enabled(v, QV_ANGLE + 2) }
     let full = qvt_view([1, 2, 3, 4, 5, 6, 7, 8])
     quad_view_press(mut full, QV_MORE)
     quad_view_press(mut full, QV_ANGLE)
@@ -143,7 +143,7 @@ test "quad studio: angles are drafted in order and shown only when sent" {
 
 test "quad studio: pictures go when stale, ended, denied, hidden or of another deck" {
     let v = qvt_view([])
-    assert quad_summary(v) == "Replay A: event 9, in sync, on Wide" && quad_caption(v) == "Wide: no media" && quad_cover(v) == ""
+    provide { StudioWords.BuiltIn } { assert quad_summary(v) == "Replay A: event 9, in sync, on Wide" && quad_caption(v) == "Wide: no media" && quad_cover(v) == "" }
     quad_view_take(mut v, .Kept(qvt_want()), 2_500)
     quad_view_pass(mut v, true, v.names.clone(), 4_000)
     assert v.picture.is_some()
@@ -170,6 +170,28 @@ test "quad studio: pictures go when stale, ended, denied, hidden or of another d
     assert v.picture.is_none() && v.status.is_none() && v.out == [QuadOrder.Show(.None)].to_vec()
     quad_view_take(mut v, .Status(qvt_status([])), 1_020)
     assert v.status.is_none()
+}
+
+test "catalogs: Studio names in the quad stay literal while unavailable angles and rejected choices are translated" {
+    let v = qvt_view([2])
+    v.names[1].1 = "Preview / Program {name}"
+    let files = loaded_files([("Preview", "معاينة"), ("in sync", "متزامن"), ("no media", "لا توجد وسائط"), ("on {name}", "على {name}")])
+    provide { StudioWords.Loaded(studio_speech(files)) } {
+        assert quad_row_title(v, 1) == "1 · Preview / Program {name}"
+        assert quad_summary(v).contains("متزامن") && quad_summary(v).contains("Preview / Program {name}")
+        assert quad_caption(v) == "Preview / Program {name}: لا توجد وسائط"
+    }
+    provide { StudioWords.BuiltIn } {
+        assert quad_summary(v, .Es) == "Repetición A: evento 9, sincronizado, en Preview / Program {name}"
+        assert quad_caption(v, .Es) == "Preview / Program {name}: sin material"
+        assert quad_row_title(v, 2, .Es) == "Cámara 3"
+    }
+    let link = QuadLink {}
+    let ask = QuadAsk.Choose(QuadPick { token: 2, second: false, mode: .Recorded, angles: [2] })
+    let answer = quad_reply(mut link, ask, QuadRaw { status: 403 }, 50)
+    v.sent = .Some(2)
+    quad_view_take(mut v, answer[0].clone(), 1_005)
+    assert vs_say(quad_hint(v), .Es).contains("no se permite")
 }
 
 test "quad studio: disk time and faults are reported while they are fresh" {

@@ -1,0 +1,54 @@
+namespace freemix_studio_main
+
+priv fn permission_words(press: PermissionPress) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match press {
+        .Open => (freemix.ui.guide_text("Permissions…", "Permisos…"),
+            freemix.ui.guide_text("Review and allow individual configuration files and MIDI devices for this launch.",
+                "Revisa y permite archivos de configuración y dispositivos MIDI para este inicio.")),
+        .Browse => (freemix.ui.guide_text("Choose file…", "Elegir archivo…"),
+            freemix.ui.guide_text("Select one file. Review it before allowing access.", "Selecciona un archivo. Revísalo antes de permitir el acceso.")),
+        .Allow => (freemix.ui.guide_text("Allow", "Permitir"),
+            freemix.ui.guide_text("Use this file or device for the selected permission on this launch.",
+                "Usa este archivo o dispositivo para el permiso elegido en este inicio.")),
+        .Revoke => (freemix.ui.guide_text("Revoke", "Revocar"),
+            freemix.ui.guide_text("Remove only the selected permission.", "Quita solo el permiso elegido.")),
+        .Clear => (freemix.ui.guide_text("Clear these permissions", "Quitar estos permisos"),
+            freemix.ui.guide_text("Remove all file and MIDI approvals here. SRT settings stay as they are.",
+                "Quita aquí los permisos de archivos y MIDI. Se mantienen los ajustes de SRT.")),
+        .Back => (freemix.ui.guide_text("Back to project", "Volver al proyecto"),
+            freemix.ui.guide_text("Keep approved choices. Discard any pending edit.", "Conserva los permisos concedidos y descarta los cambios pendientes.")),
+    }
+}
+
+priv fn permission_name(kind: LaunchPermission) -> freemix.ui.GuideText {
+    match kind {
+        .Tempo => freemix.ui.guide_text("MIDI beat clock", "Reloj de tempo MIDI"),
+        .Timecode => freemix.ui.guide_text("MIDI timecode", "Código de tiempo MIDI"),
+        .Visual => freemix.ui.guide_text("Visual plug-ins", "Complementos visuales"),
+        .Audio => freemix.ui.guide_text("Audio plug-ins", "Complementos de audio"),
+        .Lighting => freemix.ui.guide_text("Lighting", "Iluminación"),
+        .Feeds => freemix.ui.guide_text("Data feeds", "Fuentes de datos"),
+        .Triggers => freemix.ui.guide_text("Input triggers", "Activadores de entradas"),
+        .Alerts => freemix.ui.guide_text("Alerts", "Alertas"),
+        .Social => freemix.ui.guide_text("Social sources", "Redes sociales"),
+    }
+}
+
+priv fn permission_purpose(kind: LaunchPermission) -> freemix.ui.GuideText {
+    match kind {
+        .Tempo => freemix.ui.guide_text("Use this MIDI device for beat timing and transport.", "Usa este dispositivo MIDI para el tempo y el transporte."),
+        .Timecode => freemix.ui.guide_text("Use this MIDI device for timecode.", "Usa este dispositivo MIDI para el código de tiempo."),
+        .Visual => freemix.ui.guide_text("Allow visual effects from trusted plug-in folders.", "Permite efectos visuales de carpetas de confianza."),
+        .Audio => freemix.ui.guide_text("Allow audio effects from trusted plug-in folders.", "Permite efectos de audio de carpetas de confianza."),
+        .Lighting => freemix.ui.guide_text("Allow the configured lighting controls to operate the show.", "Permite controlar el programa desde la iluminación configurada."),
+        .Feeds => freemix.ui.guide_text("Connect to the configured data sources and accept updates.", "Conecta con las fuentes configuradas y acepta sus actualizaciones."),
+        .Triggers => freemix.ui.guide_text("Run the configured actions when an input event occurs.", "Ejecuta las acciones configuradas al ocurrir un evento de entrada."),
+        .Alerts => freemix.ui.guide_text("Use alert rules and send notices to the configured services.", "Usa reglas de alerta y envía avisos a los servicios configurados."),
+        .Social => freemix.ui.guide_text("Allow the configured social services to supply messages.", "Permite recibir mensajes de las redes configuradas."),
+    }
+}
+
+priv fn permission_summary(n: u64, routes: u64) -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Approved for launch · Files and MIDI ${n} · SRT routes ${routes}",
+        "Permisos de inicio · Archivos y MIDI ${n} · Rutas SRT ${routes}")
+}

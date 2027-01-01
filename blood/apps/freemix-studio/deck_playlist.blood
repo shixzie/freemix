@@ -1,0 +1,157 @@
+namespace freemix_studio_main
+
+// Manual entries refer to events by ID. A named bin, in contrast, is
+// merely a window on a longer list. Never edit a copy of that window.
+priv struct DeckPlaylist {
+    server: freemix.protocol.ServerIdentity
+    connection: u64
+    at: u64
+    input: freemix.protocol.WireInputId
+    base: Vec<freemix.protocol.ReplayPlaylistEntry>
+    bin: Option<u32>
+    detached: bool = false
+    entries: Vec<freemix.protocol.ReplayPlaylistEntry> = []
+    prompt: Option<DeckPlaylistPrompt> = .None
+    pending: Option<u64> = .None
+}
+
+@derive(Eq)
+priv enum DeckPlaylistChoice { Manual, Named(freemix.protocol.ReplayListStatus) }
+
+priv struct DeckPlaylistPrompt { choice: DeckPlaylistChoice, until: u64, shown: bool = false }
+
+priv enum DeckPlaylistEdit {
+    Earlier
+    Later
+    Remove
+    Clear
+    Speed(freemix.protocol.ReplaySpeed)
+    Append(freemix.protocol.ReplayPlaylistEntry)
+    Replace(freemix.protocol.ReplayPlaylistEntry)
+}
+
+priv fn deck_playlist_open(view: DeckView, at: u64) -> Result<DeckPlaylist, str> {
+    if view.replay_refusal is .Some(why) { return .Err(why.clone()) }
+    if !view.online || view.busy { return .Err("wait for the replay status") }
+    let .Some(status) = view.status else { return .Err("wait for the replay status") }
+    if at >= status.players.len() { return .Err("this show has no Replay input ${at + 1}") }
+    let player = status.players[at]
+    if player.input.value == 0 || player.playlist.len() > freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { return .Err("wait for the replay status") }
+    let draft = DeckPlaylist {
+        server: status.server.clone(), connection: view.connection, at, input: player.input, base: player.playlist.clone(), bin: player.playlist_bin,
+    }
+    if draft.bin.is_none() { draft.entries = player.playlist.clone() }
+    .Ok(move draft)
+}
+
+priv fn deck_playlist_current(d: DeckPlaylist, view: DeckView) -> bool {
+    if !view.online || view.connection != d.connection || view.replay_refusal.is_some() { return false }
+    let .Some(status) = view.status else { return false }
+    if status.server != d.server || d.at >= status.players.len() { return false }
+    let player = status.players[d.at]
+    player.input == d.input && player.playlist_bin == d.bin && player.playlist == d.base
+}
+
+priv fn deck_playlist_dirty(d: DeckPlaylist) -> bool {
+    if d.bin.is_some() { d.detached } else { d.entries != d.base }
+}
+
+priv fn deck_playlist_ready(d: DeckPlaylist) -> bool { d.bin.is_none() || d.detached }
+
+priv fn deck_playlist_entry(view: DeckView, id: u64, angle: u64, speed: freemix.protocol.ReplaySpeed)
+    -> Result<freemix.protocol.ReplayPlaylistEntry, str> {
+    let .Some(event) = deck_event(view, id) else { return .Err("choose an event") }
+    if event.id == 0 || event.angles.is_empty() { return .Err("choose an event") }
+    let pick: Option<freemix.protocol.WireInputId> = .None
+    if angle != 0 {
+        if !event.angles.contains(deck_wire(angle)) { return .Err("Choose an angle recorded for this event.") }
+        pick = .Some(deck_wire(angle))
+    }
+    .Ok(freemix.protocol.ReplayPlaylistEntry { event: event.id, angle: pick, speed })
+}
+
+// A slot is one-based like the label in the popup, independent of whether
+// adjacent rows repeat an event. Zero denotes an empty selection.
+priv fn deck_playlist_edit(mut d: DeckPlaylist, slot: u64, change: DeckPlaylistEdit) -> Result<u64, str> {
+    if d.pending.is_some() { return .Err("wait for the last command") }
+    d.prompt = .None
+    if change is .Clear {
+        d.entries = []
+        d.detached = d.bin.is_some()
+        return .Ok(0)
+    }
+    if !deck_playlist_ready(d) { return .Err("Clear the bin from this player before building a manual playlist.") }
+    let count = d.entries.len()
+    if change is .Append(item) {
+        if count >= freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { return .Err("the playlist is full") }
+        d.entries.push(item)
+        return .Ok(count + 1)
+    }
+    if slot == 0 || slot > count { return .Err("Choose an entry in this playlist.") }
+    let index = slot - 1
+    match change {
+        .Earlier if slot > 1 => { d.entries.swap(index, index - 1); return .Ok(slot - 1) }
+        .Later if slot < count => { d.entries.swap(index, index + 1); return .Ok(slot + 1) }
+        .Remove => {
+            let _ = try d.entries.remove(index)
+            return .Ok(std.num.min(slot, count - 1))
+        }
+        .Replace(item) => d.entries[index] = item,
+        .Speed(speed) => d.entries[index].speed = speed,
+        _ => return .Err("Choose an entry in this playlist."),
+    }
+    .Ok(slot)
+}
+
+priv fn deck_named_list(view: DeckView, id: u64) -> Option<view freemix.protocol.ReplayListStatus> {
+    let .Some(status) = view.status else { return .None }
+    if id == 0 { return .None }
+    let at: Option<u64> = .None
+    for i in 0..status.lists.len() {
+        if status.lists[i].id.to_u64() != id { continue }
+        if at.is_some() { return .None }
+        at = .Some(i)
+    }
+    let .Some(index) = at else { return .None }
+    status.lists.get_view(index)
+}
+
+priv fn deck_playlist_named(d: DeckPlaylist, view: DeckView, id: u64) -> Result<DeckPlaylistChoice, str> {
+    if deck_playlist_dirty(d) { return .Err("Apply or discard the manual edits before loading a saved list.") }
+    let .Some(row) = deck_named_list(view, id) else { return .Err("Choose a saved event list.") }
+    if row.entries.is_empty() { return .Err("the playlist is empty") }
+    if row.entries.len() > freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { return .Err("The player accepts at most 16 entries. Use a bin for a longer playlist.") }
+    for entry in row.entries {
+        if entry.event == 0 || (entry.angle is .Some(angle) && angle.value == 0) { return .Err("Choose a saved event list.") }
+    }
+    .Ok(.Named(row.to_owned()))
+}
+
+priv fn deck_playlist_apply(mut d: DeckPlaylist, view: DeckView, choice: DeckPlaylistChoice, now: u64) -> Press {
+    let ticket = now / 1_000_000
+    if d.pending.is_some() || view.busy || (view.playlist_reply is .Some(last) && ticket <= last.ticket) { return .Not("wait for the last command") }
+    if !deck_playlist_current(d, view) { return .Not("The player or playlist changed. Close and reopen the editor.") }
+    let operation: freemix.protocol.ReplayOperation = match choice {
+        .Manual => {
+            if !deck_playlist_dirty(d) { return .Not("There are no playlist changes to apply.") }
+            .PlaylistSet { input: d.input, entries: d.entries.clone() }
+        }
+        .Named(saved) => {
+            // Preserve per-list trim overrides at the server. The ordinary
+            // player status contains no marks from a named event list.
+            if deck_playlist_dirty(d) || !(deck_named_list(view, saved.id.to_u64()) is .Some(current) && current == saved) {
+                return .Not("Choose a saved event list.")
+            }
+            .PlaylistFromList { input: d.input, list: saved.id }
+        }
+    }
+    if !operation.is_valid() { return .Not("Choose an entry in this playlist.") }
+    let confirm = d.bin.is_some() || !d.base.is_empty()
+    if confirm && !(d.prompt is .Some(review) && review.shown && now < review.until && review.choice == choice) {
+        d.prompt = .Some(DeckPlaylistPrompt { choice: choice.clone(), until: now.saturating_add(CONFIRM_NS) })
+        return .Armed
+    }
+    d.prompt = .None
+    d.pending = .Some(ticket)
+    .Act(.Replay(move operation))
+}

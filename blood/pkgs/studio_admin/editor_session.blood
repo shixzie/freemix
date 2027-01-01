@@ -215,6 +215,7 @@ priv fn editor_outdated(s: OutputSession, action: OutputAction) -> bool {
 priv fn editor_guarded(action: OutputAction) -> bool {
     match action {
         .Scene { .. } => true,
+        .Live { order: .Deck { .. } | .Clock { .. } | .Page { .. } } => true,
         .Mixer { operation, revision, .. } => !mixer_is_live(operation, revision),
         .Cue { operation, .. } => !cue_is_stop(operation),
         _ => false,

@@ -1,0 +1,156 @@
+namespace freemix.desktop
+
+/// A companion window in the same supervised Studio. Page numbers come from
+/// the application's page list. The desktop never learns its control keys.
+@derive(Copy, Eq, Show)
+pub enum StudioTool { Page(u64), Multiview, Replay, Cameras }
+
+@derive(Eq, Show)
+pub struct ToolItem {
+    pub tool: StudioTool
+    pub title: str
+    pub key: str = ""
+    pub flags: u64 = 0
+    pub station: Option<Station> = .None
+}
+
+// The application owns the numbering of its pages. Keep only the launch
+// targets from this session. An unpaired window has no such controls.
+priv fn connect_tools(mut work: Workspaces, items: [ToolItem]) {
+    for i in 0..work.links.len() { work.links[i] = .None }
+    for item in items {
+        if item.station is .Some(station) { work.links[station_index(station)] = .Some(item.tool) }
+    }
+}
+
+priv fn station_link(desk: Desk, rect: Rect) -> Option<Tile> {
+    if desk.admin.open || desk.graphics_open { return .None }
+    let station = desk.work.active
+    let .Some(tool) = desk.work.links[station_index(station)] else { return .None }
+    let (name, hint) = match station {
+        .Editor => ("Layer Designer / Diseñar capas", "Edit layers in the show. The local draft stays here. / Edita las capas del programa. El borrador local se queda aquí."),
+        .Mapping => ("Projection / Proyección", "Map a saved physical display. Monitor crops stay local. / Ajusta una pantalla guardada. Los recortes del monitor siguen locales."),
+        .Vj => ("Clips & tempo / Clips y tempo", "Open the show clock and launch grid. / Abre el reloj y la cuadrícula de clips del programa."),
+        .Color => ("Grade / Ajustar color", "Edit the color of inputs or scenes. / Ajusta el color de entradas o escenas."),
+        .Switcher | .Wall => return .None,
+    }
+    let title = switcher_text(name, desk.spanish)
+    let link = control_tile(rect, .Tool(tool), "${title}  ›", .Button)
+    link.spoken = title
+    link.hint = switcher_text(hint, desk.spanish)
+    .Some(move link)
+}
+
+/// Only the supervisor can pair the two transports. Open runs synchronously
+/// on the original AppKit thread. The companion owns the one application
+/// event queue until it closes, while the switcher keeps its own workers.
+pub service ToolWindows default ToolWindows.Off {
+    fn choices(spanish: bool) -> Vec<ToolItem>
+    fn open(tool: StudioTool, live: std.sync.Mutex<SwitcherWindow>, lanes: SwitcherLanes) -> bool
+}
+
+pub layer ToolWindows.Off: ToolWindows {
+    fn choices(spanish: bool) -> Vec<ToolItem> { [] }
+    fn open(tool: StudioTool, live: std.sync.Mutex<SwitcherWindow>, lanes: SwitcherLanes) -> bool { false }
+}
+
+priv fn lend_switcher(move live: SwitcherWindow, tool: StudioTool, lanes: SwitcherLanes) -> (SwitcherWindow, bool)
+    needs { ToolWindows } {
+    live.face.requested = .None
+    live.face.key = false
+    let loan = std.sync.Mutex.new(move live)
+    let opened = ToolWindows.open(tool, loan, lanes)
+    (std.sync.Mutex.into_inner(move loan), opened)
+}
+
+/// The companion installs its own menu again on regaining focus. A page
+/// change uses its normal page selector, preserving pending edits and jobs.
+@derive(Copy, Eq, Show)
+pub struct ToolTurn {
+    pub menu: bool = false
+    pub raise: bool = false
+    pub page: Option<u64> = .None
+}
+
+/// Only built-in language changes made in this Studio session override its
+/// launch language. A later companion must not reopen a discarded catalog.
+pub fn SwitcherWindow.language_choice(live: SwitcherWindow) -> Option<bool> { live.language }
+
+/// The companion has switched to a built-in language. Refresh captions,
+/// hints and accessibility labels once, also when returning from a file to
+/// English. There is no extra language lookup on the live picture path.
+pub fn SwitcherWindow.relabel(mut live: SwitcherWindow, spanish: bool, tools: [ToolItem]) needs { AppKit, SwitcherWords } {
+    if AppKit.main_thread() == 0 || !relabel_menu(mut live.face.menu, spanish, tools) { return }
+    live.language = .Some(spanish)
+    live.desk.spanish = spanish
+    tick_menu(mut live.face.menu, live.desk)
+    let next = layout(live.desk, live.face.area)
+    paint(live.face.root, live.face.canvas, [], next, live.desk.look, Look {}, spanish)
+    live.face.tiles = move next
+    live.face.dirty = true
+}
+
+priv fn tool_request(active: StudioTool, requested: Option<StudioTool>, quit: bool) -> ToolTurn {
+    if quit { return ToolTurn { raise: true } }
+    if active is .Page(_) && requested is .Some(.Page(index)) { return ToolTurn { raise: true, page: .Some(index) } }
+    ToolTurn { raise: requested.is_some() }
+}
+
+priv fn pause_controls(mut desk: Desk) {
+    cancel_confirmation(mut desk)
+    // Already sent commands still settle. Do not take a queued action
+    // behind the operator's back after the switcher loses focus.
+    desk.follow = .None
+    desk.follow_input = .None
+    hide_panel(mut desk.admin)
+    desk.work.assigning = false
+    desk.work.arranging = false
+    desk.work.picked = .None
+}
+
+priv fn focus_switcher(app: Obj, win: Obj) needs { AppKit } {
+    if AppKit.hidden(app) { AppKit.unhide(app, .None) }
+    if AppKit.minimized(win) { AppKit.restore(win, .None) }
+    AppKit.show(win, .None)
+    AppKit.activate(app, true)
+}
+
+// An idle front window must not intercept a camera jog or a text edit.
+// A click on an inactive monitor brings it forward without taking a source.
+pub fn SwitcherWindow.handle(mut live: SwitcherWindow, raw_event: u64) -> bool needs { AppKit } {
+    if raw_event == 0 || AppKit.main_thread() == 0 { return false }
+    let event = Obj { raw: raw_event }
+    let key = AppKit.is_key(live.face.win)
+    if !key { live.face.lost_focus = true }
+    let .Some(owner) = AppKit.owner(event) else { return false }
+    if owner.raw != live.face.win.raw { return false }
+    if !key {
+        if AppKit.kind(event) != 10 { AppKit.send(live.face.app, event) }
+        return true
+    }
+    let action = switcher_event(live.desk, live.face, event)
+    if action != .Idle && live.face.actions.len() < 32 { live.face.actions.push(action) }
+    true
+}
+
+/// Called once per event burst, even while a close is waiting for receipts.
+/// A second tool or Quit must not destroy a draft or start a nested loop.
+pub fn SwitcherWindow.step(mut live: SwitcherWindow, lanes: SwitcherLanes, active: StudioTool) -> ToolTurn
+    needs { AppKit, SwitcherWords, GraphicsLink, std.sys.Clock } {
+    if AppKit.main_thread() == 0 { return ToolTurn {} }
+    let quit = switcher_turn(mut live.desk, mut live.face, lanes, true)
+    let requested = live.face.requested
+    live.face.requested = .None
+    let answer = tool_request(active, requested, quit)
+    if quit || (requested.is_some() && requested != .Some(active) && answer.page.is_none()) {
+        say(mut live.desk, .Warn, if live.desk.spanish { "Cierra primero la otra ventana de Studio" } else { "Close the other Studio window first" })
+        live.face.dirty = true
+    }
+    let key = AppKit.is_key(live.face.win)
+    if key != live.face.key {
+        if key { AppKit.main_menu(live.face.app, live.face.menu.bar) }
+        else { answer.menu = true }
+        live.face.key = key
+    }
+    answer
+}

@@ -18,9 +18,10 @@ priv fn room_input_name(view: freemix.webui.RoomView, id: u64) -> str {
     "#${id}"
 }
 
-priv fn room_choice(view: freemix.webui.RoomView, id: str, label: str, chosen: u64) -> str {
+priv fn room_choice(view: freemix.webui.RoomView, id: str, label: str, chosen: u64, movies_only: bool = false) -> str {
     let out = "<label>${label} <select id='${id}' data-guide='room.source'>"
     for row in view.inputs {
+        if movies_only && row.movie != .Some(true) { continue }
         out.push("<option dir='auto' value='${row.id}'${if row.id == chosen { " selected" } else { "" }}>#${row.id} · ${esc(row.name)}</option>")
     }
     out.push("</select></label>")
@@ -258,7 +259,10 @@ priv fn room_playlist(es: bool, view: freemix.webui.RoomView) -> str {
 priv fn room_shape(state: RoomState, role: str) -> str {
     let v = state.view
     let text = "${role}\n${v.show}"
-    for row in v.inputs { text.push("\ni${row.id} ${row.tile} ${std.json.encode(row.name)}") }
+    for row in v.inputs {
+        text.push("\ni${row.id} ${row.tile} ${std.json.encode(row.name)}")
+        if row.movie == .Some(true) { text.push(" movie") }
+    }
     for row in v.overlays { text.push("\no${row.slot}") }
     for row in v.stingers { text.push("\ns${row.slot} ${row.input}") }
     for row in v.mixes { text.push("\nm${row.slot} ${row.direct} ${std.json.encode(row.name)}") }
@@ -276,10 +280,10 @@ priv fn room_shape(state: RoomState, role: str) -> str {
 /// `ticket` names this page among those of the same sign-in.
 priv fn room_page(ctx: Context, state: RoomState, ticket: str) -> http.Response {
     let es = ctx.es
-    let out = "<style>${ROOM_STYLE}</style><div id='room' data-key='${ctx.csrf}' data-ticket='${ticket}' data-shape='${state.shape}' data-link='wait'>"
+    let out = "<style>${ROOM_STYLE}${ROOM_MUSIC_STYLE}</style><div id='room' data-key='${ctx.csrf}' data-ticket='${ticket}' data-shape='${state.shape}' data-link='wait'>"
     out.push("<p class='row'><strong>${named(state.view.show)}</strong> <span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p><p id='say' role='status'></p>")
     out.push("<noscript><p class='note'><a href='${esc(url("/operator", es, false))}'>${title("/operator", es)}</a> ${tr(es, "This page needs scripts. The operator page works without them.", "Esta página necesita scripts. La página del operador funciona sin ellos.")}</p></noscript>")
-    out.push("${room_wall(es, state.view)}${room_switcher(es, state.view)}${room_layers(es, state.view)}${room_mixes(es, state.view)}${room_sound_section(es, state.sound)}${room_cue_lists(es, state)}${room_playlist(es, state.view)}${room_cameras(es, state)}${room_outputs(es, state.view)}${room_statistics_part(es)}")
+    out.push("${room_wall(es, state.view)}${room_switcher(es, state.view)}${music_panel(es, state)}${room_layers(es, state.view)}${room_mixes(es, state.view)}${room_sound_section(es, state.sound)}${room_cue_lists(es, state)}${room_playlist(es, state.view)}${room_cameras(es, state)}${room_outputs(es, state.view)}${room_statistics_part(es)}")
     out.push("</div><script>${ROOM_SCRIPT}</script>")
     shell(ctx, out)
 }
@@ -294,6 +298,7 @@ const EVERY=200,SILENCE=2500,OLD=1500,ASK=3000,words=s=>{const w=(s||'').split('
 const NAMED=[t('Longest gap between frames, last minute','Mayor pausa entre fotogramas, \u00faltimo minuto'),t('Frames without a new picture, input','Fotogramas sin imagen nueva, entrada'),t('Without a new picture in the last 10 s, input','Sin imagen nueva en los \u00faltimos 10 s, entrada'),t('Frames waiting, input','Fotogramas en espera, entrada'),t('Memory for frames, input','Memoria para fotogramas, entrada'),t('Frames dropped, input','Fotogramas descartados, entrada'),t('Most frames dropped at once, input','M\u00e1ximo de fotogramas descartados de una vez, entrada'),t('Catching up, frames to go, input','Recuperando retraso, fotogramas restantes, entrada'),t('Running on without timecode for','Funcionando sin c\u00f3digo de tiempo desde hace'),t('Timecode jumps','Saltos del c\u00f3digo de tiempo'),t('Web page started again after a fault, input','P\u00e1gina web reiniciada tras un fallo, entrada'),
 t('Pictures are in time','Las im\u00e1genes salen a tiempo'),t('Pictures are too slow by','Las im\u00e1genes tardan de m\u00e1s'),t('Probably enough to take out','Probablemente basta con quitar'),t('Helps most to take out, but is not enough','Lo que m\u00e1s ayuda quitar, aunque no basta'),t('Half the frame rate would fit','Con la mitad de fotogramas por segundo cabr\u00eda'),
 t('Presses on control surfaces not carried out','Pulsaciones en superficies de control sin efecto'),
+t('MIDI clock input lost','P\u00e9rdida de la entrada de reloj MIDI'),t('MIDI clock pulses missed','Pulsos de reloj MIDI perdidos'),
 t('T-bar pulls on control surfaces not carried out','Tirones de palanca en superficies de control sin efecto'),
 t('Presses refused because the show had just changed','Pulsaciones rechazadas porque el programa acababa de cambiar'),t('Not carried out:','No se hizo:'),
 t('Answers that held the show','Respuestas que retuvieron el programa'),
@@ -359,6 +364,35 @@ stingerState=g=>g.ready?'':g.state==='loading'?t('Loading','Cargando')+(g.percen
 g.state==='offline'?t('Offline','Sin conexi\u00f3n')+': '+(OFFLINE[g.fault]||t('source unavailable','fuente no disponible')):REFUSED[g.fault]||t('Cannot be loaded','No se puede cargar');
 // What the server answers with, here only for the table of the page's language.
 const SAID=()=>[
+t('This clip is not ready, or it is a still or live input, which has no place to jump to.','Este clip no est\u00e1 listo, o es una imagen fija o una entrada en directo, sin posici\u00f3n a la que saltar.'),
+t('This frame is outside the clip on this pad. Choose another.','Este fotograma queda fuera del clip. Elige otro.'),
+t('The beat clock must run for this, and the tempo must stay from 20 to 300 BPM.','Para esto el reloj del tempo debe estar en marcha, y el tempo debe quedar entre 20 y 300 BPM.'),
+t('Nothing plays on this layer. Start a clip on it first.','No se reproduce nada en esta capa. Inicia antes un clip en ella.'),
+t('The input that shows the clip grid is closed or paused. Open or resume it first.','La entrada que muestra la cuadr\u00edcula de clips est\u00e1 cerrada o en pausa. \u00c1brela o rean\u00fadala antes.'),
+t('A clip here is set longer than its movie. Shorten it on the Clips sheet.','Un clip dura aqu\u00ed m\u00e1s que su v\u00eddeo. Ac\u00f3rtalo en la hoja Clips.'),
+t('This input is not a media file, or it is closed or paused. Open or resume it, or choose another.','Esta entrada no es un archivo de medios, o est\u00e1 cerrada o en pausa. \u00c1brela, rean\u00fadala o elige otra.'),
+t('Choose an idle cue that does not follow on, with only takes, cuts, fades or restarts of open, unpaused media.','Elige un cue en reposo que no contin\u00fae, solo con cortes, fundidos o reinicios de medios abiertos y sin pausa.'),
+t('This would restart more than one movie. Choose something that restarts only one.','Esto reiniciar\u00eda m\u00e1s de un v\u00eddeo. Elige algo que reinicie solo uno.'),
+t('This cannot be launched on a beat now. Check it, or choose something else.','Esto no se puede lanzar ahora en un pulso. Rev\u00edsalo o elige otra cosa.'),
+t('Start the beat clock first.','Inicia primero el reloj del tempo.'),
+t('Your rights changed before this was armed. If your role allows it again, arm it again.','Tus permisos cambiaron antes de prepararlo. Si tu rol lo permite de nuevo, prep\u00e1ralo otra vez.'),
+t('A transition, overlay or title is still moving. Finish it or wait, then press Arm again.','Una transici\u00f3n, superposici\u00f3n o t\u00edtulo sigue en movimiento. Term\u00ednalo o espera y pulsa Preparar otra vez.'),
+t('The beat passed or the tempo changed before this was armed. Arm it again.','El pulso pas\u00f3 o el tempo cambi\u00f3 antes de prepararlo. Prep\u00e1ralo otra vez.'),
+t('This cue is turned off. Choose another.','Este cue est\u00e1 desactivado. Elige otro.'),
+t('This cue acts on the selected input, and a launch has none. Choose another cue.','Este cue usa la entrada elegida, y un lanzamiento no tiene ninguna. Elige otro cue.'),
+t('An input that this needs is closed. Open it, then press Arm again.','Una entrada que esto necesita est\u00e1 cerrada. \u00c1brela y pulsa Preparar otra vez.'),
+t('The input to restart is paused. Resume it, then press Arm again.','La entrada que se reinicia est\u00e1 en pausa. Rean\u00fadala y pulsa Preparar otra vez.'),
+t('The movie belongs to the playlist, which is paused. Resume the playlist first.','El v\u00eddeo es de la lista de reproducci\u00f3n, que est\u00e1 en pausa. Reanuda antes la lista.'),
+t('This cue changes Program more than once at the same moment. Leave one change, or choose another cue.','Este cue cambia Programa m\u00e1s de una vez a la vez. Deja un solo cambio o elige otro.'),
+t('The clock or pads have changed. Check them before pressing again.','El reloj o los botones cambiaron. Rev\u00edsalos antes de volver a pulsar.'),
+t('Cancel the pending launch first.','Cancela antes el lanzamiento pendiente.'),
+t('Start the beat clock or wait for MIDI lock.','Inicia el reloj del tempo o espera la sincronizaci\u00f3n MIDI.'),
+t('Set a tempo in Studio first.','Configura primero el tempo en Studio.'),
+t('External MIDI controls the tempo.','El MIDI externo controla el tempo.'),
+t('Release this pad first.','Suelta primero este bot\u00f3n.'),
+t('This pad or column is empty.','Este bot\u00f3n o columna est\u00e1 vac\u00edo.'),
+t('Your role may not do this.','Tu rol no puede hacer esto.'),
+t('The show did not answer. Nothing was sent.','La producci\u00f3n no respondi\u00f3. No se envi\u00f3 nada.'),
 t('Your role may not choose Preview.','Tu rol no puede elegir la vista previa.'),
 t('Your role may not switch the show or run outputs.','Tu rol no puede conmutar la producci\u00f3n ni manejar las salidas.'),
 t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'),
@@ -408,6 +442,17 @@ t('The camera desk refused this.','El control de c\u00e1maras lo rechaz\u00f3.')
 t('Too many presses at once. Wait a second.','Demasiadas pulsaciones a la vez. Espera un segundo.'),
 t('Check the duration and the choices of this control.','Comprueba la duraci\u00f3n y las opciones de este control.')];
 let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0,every=EVERY,slow=null;
+// A reply from before a disconnect, a hidden tab or a replacement page can
+// never make its successor live. A clock panel also needs its own fresh read.
+let link=0,panel=0,focus=0,sending=0;
+const current=id=>id===link&&!building&&!gone&&document.visibilityState==='visible';
+const fresh=from=>{const age=Date.now()-from;return age>=0&&age<SILENCE;};
+function ready(){
+  if(!current(link)||root.dataset.link!=='live')return false;
+  if(fresh(heard))return true;
+  lost();return false;
+}
+const unanswered=()=>t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.');
 const notSent=()=>t('An earlier press still waits for the project disk. This one was not sent.','Una pulsaci\u00f3n anterior a\u00fan espera al disco del proyecto. Esta no se envi\u00f3.');
 const rides=new Map(),aux=()=>$('aux')?$('aux').value:'0';
 const all=q=>root.querySelectorAll(q),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n&&n.textContent!==s)n.textContent=s;};
@@ -427,14 +472,149 @@ const hand=mix=>{const h=grip(mix),who=h&&HANDS[h.by];return ' \u00b7 '+t('Held 
 const clock=ms=>{const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 
 // The only way to a state on this page: what the show says.
-function draw(s,again){
+// One bounded clock reading services the whole panel. The normal room does
+// not read it while the panel is shut. Decimal IDs never go through Number.
+const musicOpen=()=>!!$('music')&&$('music').open;
+const trigger={Hold:t('Hold','Mantener'),Toggle:t('Toggle','Alternar'),Retrigger:t('Restart','Reiniciar'),OneShot:t('Once','Una vez')};
+const issues={Loading:t('Loading','Cargando'),Closed:t('Closed','Cerrada'),Unavailable:t('Unavailable','No disponible'),Capacity:t('No space','Sin espacio'),Changed:t('Changed','Cambiada')};
+const results={Armed:t('Armed','Preparado'),Fired:t('Launched','Lanzado'),Cancelled:t('Cancelled','Cancelado'),Missed:t('Missed','Omitido'),Changed:t('Show changed','Producci\u00f3n modificada'),Stopped:t('Stopped','Detenido'),SourceLost:t('Source lost','Fuente perdida'),Refused:t('Refused','Rechazado'),Revoked:t('Permission lost','Permiso perdido')};
+const moments={Beat:t('Beat','Pulso'),Bar:t('Bar','Comp\u00e1s'),Phrase:t('Phrase','Frase')};
+const launchText=n=>n?[results[n.state],words(n.target),moments[n.quantum],t('Frame','Cuadro')+' '+n.frame].join(' \u00b7 '):'';
+const starts=new WeakMap();
+function remember(e){
+  const b=e.target instanceof Element&&e.target.closest('#room [data-op]');
+  if(!b)return;
+  if(e.repeat){e.preventDefault();return;}
+  starts.set(b,{link,focus,panel,at:Date.now(),ready:ready(),revision:state?.music?.revision,press:b.dataset.press,column:b.dataset.column,
+    show:state?.view.revision_text,slot:b.dataset.slot,op:b.dataset.op});
+}
+function streamForm(b,form,seen){
+  const d=b.dataset,rev=state.view.revision_text;
+  if(!/^(0|[1-9][0-9]{0,19})$/.test(rev)||!/^[1-9][0-9]{0,19}$/.test(d.slot))return false;
+  if(seen&&(seen.show!==rev||seen.slot!==d.slot||seen.op!==d.op))return false;
+  if(armed===b&&d.confirm!==rev)return false;
+  const o=state.view.outputs.find(x=>x.kind==='stream'&&x.slot_text===d.slot);
+  if(!o||b.hidden||d.op==='stream'&&o.wanted||d.op==='stream-stop'&&!o.wanted)return false;
+  form.revision=rev;
+  if(d.twice)d.confirm=rev;
+  return true;
+}
+function srtSummary(r){
+  const link=r.srt;
+  if(!link)return '';
+  const role={caller:t('Caller','Llamada'),listener:t('Listener','Escucha'),rendezvous:'Rendezvous'}[link.role];
+  const tracks=link.audio_tracks,codec=link.video_codec==='hevc'?'HEVC':'H.264';
+  return ' \u00b7 SRT '+role+' \u00b7 '+codec+' \u00b7 '+
+    (link.encrypted?t('Encryption configured','Cifrado configurado'):t('Unencrypted','Sin cifrar'))+
+    ' \u00b7 '+tracks+' '+(tracks===1?t('audio track','pista de audio'):t('audio tracks','pistas de audio'))+
+    ' \u00b7 '+t('Local latency','Latencia local')+' '+r.latency_ms+' ms'+
+    ' \u00b7 '+t('Encoder queue','Cola del codificador')+' '+link.queued_ms+' ms';
+}
+function musicForm(b,form,seen){
+  const m=state&&state.music,d=b.dataset,op=d.op;
+  if(!musicOpen()||!m||!m.runs||b.matches(':disabled')||$('music-desk').dataset.revision!==m.revision)return false;
+  if(seen&&(seen.panel!==panel||seen.revision!==m.revision||seen.press!==d.press||seen.column!==d.column))return false;
+  form.revision=m.revision;
+  if(d.padLayer)form.layer=d.padLayer;
+  if(d.column)form.column=d.column;
+  if(d.press)form.press=d.press;
+  if(op==='grid-pad'||op==='grid-column')form.moment=$('grid-when').value;
+  if(op==='grid-hold'||op==='grid-seek')form.frame=$('pad-frame-'+d.padLayer).value;
+  if(op==='grid-crossfade')form.position=$('grid-fade').value;
+  if(op==='beat-position')form.position=$('beat-position').value;
+  if(['beat-cut','beat-fade','beat-clip','beat-cue'].includes(op))form.moment=$('beat-when').value;
+  if(op==='beat-fade')form.frames=$('beat-frames').value;
+  if(op==='beat-cue')[form.list,form.cue]=$('beat-cue').value.split('/');
+  return true;
+}
+function drawLayer(layer,mix,p,inputs){
+  const title=t('Layer','Capa')+' '+layer;
+  text($('pad-layer-'+layer),[title,mix.group,Math.round(mix.opacity*100/255)+'%',mix.bypass?t('Bypassed','Omitida'):mix.solo?t('Solo','Solo'):''].filter(Boolean).join(' \u00b7 '));
+  const row=$('pad-live-'+layer);
+  row.hidden=!p;
+  if(!p)return;
+  const input=inputs.get(p.input);
+  row.querySelector('.pad-jump').hidden=!input||!input.movie||!!p.issue;
+  text(row.querySelector('.pads-now'),'#'+p.input+' \u00b7 '+t('Frame','Cuadro')+' '+p.frame+(p.held?' \u00b7 '+t('Frozen','Congelado'):''));
+  const frame=$('pad-frame-'+layer);
+  frame.max=p.length?p.length-1:3599;
+  if(frame.dataset.press!==p.press){frame.dataset.press=p.press;frame.value=p.frame;}
+  for(const b of row.querySelectorAll('[data-op]')){
+    b.dataset.press=p.press;b.dataset.column=p.column;
+    if(b.dataset.op==='grid-release')b.hidden=p.trigger!=='Hold';
+  }
+}
+function drawGrid(m,canArm){
+  const g=m.grid,box=$('grid-controls');
+  box.hidden=!g;box.disabled=!g||!!m.armed;
+  if(!g){text($('grid-note'),t('Set up the clip grid in Studio first.','Configura primero la cuadr\u00edcula de clips en Studio.'));return;}
+  const timed=$('grid-when').value!=='now',wait=timed&&!canArm;
+  const why=m.armed?t('Cancel the pending launch first.','Cancela antes el lanzamiento pendiente.'):wait?t('Start the beat clock or wait for MIDI lock.','Inicia el reloj del tempo o espera la sincronizaci\u00f3n MIDI.'):'';
+  text($('grid-note'),t('Output','Salida')+' #'+g.output+(why?' \u00b7 '+why:''));
+  const pads=new Map(),columns=new Set(),blocked=new Set(),live=new Map(),inputs=new Map();
+  for(const x of state.view.inputs)if(Number.isSafeInteger(x.id))inputs.set(String(x.id),x);
+  for(const p of g.pads){
+    pads.set(p.layer+'-'+p.column,p);columns.add(p.column);
+    if(p.issue)blocked.add(p.column);
+    if(p.press)live.set(p.layer,p);
+  }
+  for(const b of all('[data-op=grid-column]')){
+    const col=Number(b.dataset.column);
+    b.disabled=wait||!columns.has(col)||blocked.has(col);
+  }
+  for(const b of all('[data-op=grid-pad]')){
+    const d=b.dataset,p=pads.get(d.padLayer+'-'+d.column),playing=!!(p&&p.press);
+    b.disabled=wait||!p||!!p.issue||(playing&&p.trigger==='Hold');
+    b.classList.toggle('playing',playing);b.classList.toggle('missing',!!(p&&p.issue));
+    const status=!p?t('Empty','Vac\u00edo'):p.issue?issues[p.issue]:playing?t('Playing','En marcha'):'';
+    const caption=p?['#'+p.input,trigger[p.trigger],status].filter(Boolean).join(' \u00b7 '):'\u2014';
+    const input=p&&inputs.get(p.input),title=input&&input.name,short=title&&[...title].slice(0,20).join('');
+    text(b,title?'\u2068'+short+(short===title?'':'\u2026')+'\u2069 \u00b7 '+caption:caption);
+    const label=[t('Layer','Capa')+' '+d.padLayer,t('Column','Columna')+' '+d.column,p?caption:status,title].filter(Boolean).join(', ');
+    if(b.getAttribute('aria-label')!==label)b.setAttribute('aria-label',label);
+  }
+  g.layers.forEach((mix,i)=>drawLayer(i+1,mix,live.get(i+1),inputs));
+  box.querySelector('[data-op=grid-all]').disabled=!live.size;
+  const f=$('grid-fade');
+  if(Number(f.value)===g.position)delete f.dataset.dirty;
+  if(!f.dataset.dirty)f.value=g.position;
+  const percent=Math.round(g.position*100/255);
+  text($('grid-mix'),'A '+(100-percent)+'% \u00b7 B '+percent+'%');
+}
+function drawMusic(s){
+  if(!musicOpen())return;
+  const m=s&&s.music,desk=$('music-desk');
+  desk.hidden=!m;desk.disabled=!m||!m.runs;
+  desk.dataset.revision=m?m.revision:'';
+  text($('beat-alert'),m&&m.tempo&&m.tempo.setup.follow_midi&&m.tempo.lost?t('MIDI lost. Holding tempo. Scheduled launches need a new lock.','Se perdi\u00f3 MIDI. Se mantiene el tempo. Los lanzamientos programados necesitan una nueva sincronizaci\u00f3n.'):'');
+  text($('music-note'),!m?t('Waiting for a fresh clock reading.','Esperando una lectura actualizada del reloj.'):m.runs?'':t('Only an operator or administrator can run the clock and pads.','Solo un operador o administrador puede manejar el reloj y los botones.'));
+  if(!m)return;
+  const tempo=m.tempo,external=tempo&&tempo.setup.follow_midi,canArm=!!(tempo&&tempo.running&&(!external||tempo.locked));
+  $('beat-manual').disabled=!tempo||!!external;
+  $('beat-schedule').disabled=!!m.armed||!canArm;
+  $('beat-phase').hidden=!tempo;
+  if(tempo){
+    const n=tempo.now,bpm=String(n.milli_bpm/1000).replace('.',es?',':'.');
+    text($('beat-now'),[bpm+' BPM',tempo.running?t('Running','En marcha'):t('Stopped','Detenido'),moments.Phrase+' '+n.phrase,moments.Bar+' '+n.bar,moments.Beat+' '+n.beat].join(' \u00b7 '));
+    $('beat-phase').value=n.beat_phase;
+  }else text($('beat-now'),t('Set a tempo in Studio first.','Configura primero el tempo en Studio.'));
+  text($('beat-source'),!tempo?'':tempo.locked?t('Following MIDI','Siguiendo MIDI'):external?t('Waiting for MIDI','Esperando MIDI'):tempo.setup.send_midi?(tempo.lost?t('MIDI output unavailable','Salida MIDI no disponible'):t('Sending MIDI','Enviando MIDI')):t('Internal clock','Reloj interno'));
+  text($('beat-pending'),launchText(m.armed));
+  desk.querySelector('[data-op=beat-cancel]').hidden=!m.armed;
+  text($('beat-last'),m.last?t('Last launch','\u00daltimo lanzamiento')+' \u00b7 '+launchText(m.last):'');
+  drawGrid(m,canArm);
+}
+function draw(s,again,readPanel=panel){
+  if(!current(link))return;
   if(String(s.sound.aux)!==aux())return;
   if(s.at<at&&at-s.at<5000)return;
   if(again){if(root.dataset.link!=='live')return;}else heard=Date.now();
   at=s.at;
-  if(s.shape!==root.dataset.shape){state=s;rebuild();return;}
+  if(s.shape!==root.dataset.shape){drawMusic(null);state=s;rebuild();return;}
+  if(readPanel!==panel)s={...s,music:null};
   state=s;
   const v=s.view;
+  drawMusic(s);
   root.dataset.link='live';text($('link'),t('Live','En directo'));
   // Another address for every edit, also for one that comes back to earlier guides. A shown layer that does not come is asked for once more.
   if(root.dataset.guides!==s.guides){
@@ -482,11 +662,12 @@ function draw(s,again){
   }
   if(s.sound.lufs!==null)text($('loudness'),t('Loudness','Sonoridad')+': '+s.sound.lufs+' LUFS');
   for(const o of v.outputs){
-    const n=root.querySelector('[data-out="'+o.kind+'-'+o.slot+'"]'),r=s.outs.find(x=>x.kind===o.kind&&x.slot===o.slot)||{};
+    const n=root.querySelector('[data-out="'+o.kind+'-'+o.slot_text+'"]'),r=s.outs.find(x=>x.kind===o.kind&&x.slot_text===o.slot_text)||{};
     const bad=r.fault||o.state==='failed',live=o.wanted;
     let line=live?(o.kind==='record'?t('Recording','Grabando'):r.state||o.state):t('Stopped','Detenida');
     if(live&&r.elapsed_ms)line+=' '+clock(r.elapsed_ms);
     if(live&&r.bitrate_kbps)line+=' \u00b7 '+r.bitrate_kbps+' kbit/s';
+    if(o.kind==='stream')line+=srtSummary(r);
     if(o.kind==='record'){
       const count=(name,n,why)=>{if(n)line+=' \u00b7 '+name+': '+n+(why?' ('+why+')':'');},cut=[...new Set([...(r.earlier_cuts||[]),r.cut_by])].filter(Boolean).map(code=>([...document.querySelectorAll('#cuts li')].find(x=>x.dataset.code===code)||{}).textContent||code).join('; ');
       count(t('Skipped ticks','Ciclos omitidos'),r.dropped,r.unconfirmed?'':cut);
@@ -532,7 +713,13 @@ function draw(s,again){
 }
 function lost(why){
   if(gone)return;
+  link++;focus++;
+  if(sending)say(unanswered());else if(armed)say('');
+  sending=0;slow=null;state=null;shown=0;seen=0;at=0;
+  rides.clear();grabs.clear();loose.clear();last.clear();
   disarm();root.dataset.link='lost';
+  root.dataset.picture='old';
+  drawMusic(null);
   text($('link'),why||t('No connection. The show may have changed.','Sin conexi\u00f3n. La producci\u00f3n puede haber cambiado.'));
   for(const b of all('.tile')){b.classList.remove('program','preview');text(b.querySelector('.state'),'');}
   text($('on-program'),'');text($('on-preview'),'');
@@ -542,14 +729,19 @@ function lost(why){
 // the browser's own error page.
 async function rebuild(){
   if(building||gone)return;
+  lost();
+  const id=link;
   building=true;
   try{
     const r=await get(location.pathname+location.search),doc=new DOMParser().parseFromString(await r.text(),'text/html'),next=doc.getElementById('room');
+    if(id!==link||document.visibilityState!=='visible')return;
     if(next){
       if(![...doc.scripts].some(s=>s.text===code))return location.reload();
       // What the operator chose, and the place of the keyboard.
       const kept=[...all('select,input[type=number]')].map(n=>[n.id,n.value]),spot=document.activeElement,mark=spot&&root.contains(spot)?[spot.dataset.op,spot.dataset.input,spot.dataset.slot,spot.id]:null;
+      const openMusic=musicOpen();
       root.replaceWith(next);root=next;seen=0;disarm();rides.clear();grabs.clear();loose.clear();
+      if(openMusic)$('music').open=true;
       for(const f of document.querySelectorAll('input[name=csrf]'))f.value=root.dataset.key;
       for(const [id,value] of kept){const n=$(id);if(n&&(n.type==='number'||[...n.options].some(o=>o.value===value)))n.value=value;}
       if(mark)for(const n of all('button,select,input'))if(n.dataset.op===mark[0]&&n.dataset.input===mark[1]&&n.dataset.slot===mark[2]&&n.id===mark[3]){n.focus({preventScroll:true});break;}
@@ -557,7 +749,7 @@ async function rebuild(){
     }else if(doc.querySelector("form[action^='/login']")){gone=true;document.title=doc.title;document.body.replaceWith(doc.body);}
     else await wait(1000);
   }catch(e){await wait(1000);}
-  building=false;
+  finally{building=false;}
 }
 
 // A picture that stopped is not shown beside lights that go on.
@@ -567,14 +759,17 @@ async function follow(){
   for(;;){
     if(gone)return;
     age();
-    const from=Date.now();
-    if(document.visibilityState==='visible'&&!building){
+    const from=Date.now(),id=link,readPanel=panel;
+    if(current(id)){
       try{
-        const r=await get('/room/state?aux='+aux());
-        if(r.status===401||r.status===403)await rebuild();
-        else if(r.ok)draw(await r.json());
+        const r=await get('/room/state?aux='+aux()+(musicOpen()?'&music=1':''));
+        if(current(id)&&(r.status===401||r.status===403))await rebuild();
+        else if(r.ok){
+          const s=await r.json();
+          if(current(id)&&fresh(from))draw(s,false,readPanel);
+        }
       }catch(e){}
-      if(Date.now()-heard>SILENCE)lost();
+      if(current(id)&&root.dataset.link!=='lost'&&!fresh(heard))lost();
     }
     await wait(Math.max(20,EVERY-(Date.now()-from)));
   }
@@ -584,19 +779,22 @@ async function follow(){
 async function watch(){
   for(;;){
     if(gone)return;
-    const from=Date.now(),mine=root;
+    const from=Date.now(),mine=root,id=link;
     let pause=EVERY;
-    if(document.visibilityState==='visible'&&!building){
+    if(current(id)){
       try{
         const r=await get('/room/picture?ticket='+mine.dataset.ticket+'&after='+seen);
-        if(r.status===200){
+        if(!current(id)){pause=EVERY;}
+        else if(r.status===200){
           every=Math.min(5000,Math.max(EVERY,Number(r.headers.get('X-FreeMix-Every'))||0));
           const ids=r.headers.get('X-FreeMix-Room')||'',bits=await createImageBitmap(await r.blob()),c=$('picture');
-          if(mine===root&&ids===[...all('#tiles .tile')].map(b=>b.dataset.input).join(',')){
+          if(current(id)&&fresh(from)&&mine===root&&ids===[...all('#tiles .tile')].map(b=>b.dataset.input).join(',')){
             c.getContext('2d').drawImage(bits,0,0,c.width,c.height);
             c.dataset.frame=r.headers.get('X-FreeMix-Frame');c.dataset.count=Number(c.dataset.count||0)+1;shown=Date.now();age();
           }
-          bits.close();seen=Number(r.headers.get('X-FreeMix-Sequence'))||0;
+          bits.close();
+          if(!current(id))continue;
+          seen=Number(r.headers.get('X-FreeMix-Sequence'))||0;
           text($('picture-note'),every>EVERY?t('The show is short of time, so these pictures come less often.','A la producci\u00f3n le falta tiempo, por eso estas im\u00e1genes llegan con menos frecuencia.'):'');
           const took=Date.now()-from;pause=took>EVERY?took:EVERY-took;
           if(every>EVERY)pause=Math.max(pause,every*.9-took);
@@ -612,40 +810,61 @@ function disarm(){clearTimeout(arming);if(armed)armed.classList.remove('armed');
 // One press at a time waits for a slow disk, and the page says which. The next one is not sent, so none can pass another.
 function behind(){slow.missed=true;tell();}
 function tell(){say(t('Waiting for the project disk:','Esperando al disco del proyecto:')+' '+slow.name+(slow.missed?'. '+notSent():''));}
-// The same id again acts once, so a press without an answer is sent twice, and one that waits for the disk until it has its answer.
+// One delivery attempt. Only a server that acknowledged the press as waiting
+// may be polled for it, always with the original form key and press ID.
 async function send(form,name,b){
   const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join(''),from=Date.now();
+  const id=link,readPanel=panel,request={aux:aux(),music:musicOpen()?1:0,...form,once,csrf:root.dataset.key};
   let own=null;
+  sending++;
   try{
-    for(let i=0;i<2;){
+    for(let errors=0;errors<2&&current(id)&&ready()&&Date.now()-from<=12000;){
       try{
-        const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,held:own?1:0,csrf:root.dataset.key})});
+        const sent=Date.now();
+        const r=await get('/room/do',{method:'POST',body:new URLSearchParams({...request,held:own?1:0})});
+        if(!current(id))return null;
         if(r.status===401||r.status===403){await rebuild();return null;}
         const a=await r.json();
+        if(!current(id)||!fresh(sent))return null;
         if(r.status===409&&slow)slow.missed=true;
         if(a.wait){
           if(!own){own={name,missed:false};slow=own;b.classList.add('waits');b.setAttribute('aria-busy','true');}
-          if(Date.now()-from>12000)return null;
           tell();await wait(200);continue;
         }
-        if(a.state)draw(a.state);
+        if(a.state)draw(a.state,false,readPanel);
         return a;
-      // A phone may have slept since: nobody expects an old press any more. One that waits is known to the show.
-      }catch(e){i++;if(!own&&Date.now()-from>6000)return null;}
+      }catch(e){if(!own)return null;errors++;}
     }
     return null;
   }finally{
-    if(own){if(slow===own)slow=null;b.classList.remove('waits');b.removeAttribute('aria-busy');say(own.missed?notSent():'');}
+    if(id===link)sending--;
+    if(own){
+      if(slow===own){slow=null;say(own.missed?notSent():'');}
+      b.classList.remove('waits');b.removeAttribute('aria-busy');
+    }
   }
 }
 async function press(b){
-  if(root.dataset.link!=='live'){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
+  const seen=starts.get(b),id=link;
+  starts.delete(b);
+  if(!ready()||(seen&&(!seen.ready||seen.link!==id||seen.focus!==focus||!fresh(seen.at)))){
+    disarm();say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;
+  }
   const d=b.dataset;
   if(d.off){disarm();say(state.view.why[d.off]?words(state.view.why[d.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'));return;}
   if(slow){disarm();behind();return;}
+  const music=b.closest('#music'),form={op:d.op};
+  if((d.op==='stream'||d.op==='stream-stop'||d.op==='stream-retry')&&!streamForm(b,form,seen)){
+    disarm();say(t('The stream changed. Check the target before pressing again.','La transmisi\u00f3n cambi\u00f3. Comprueba el destino antes de volver a pulsar.'));return;
+  }
+  if(music){
+    if(!musicForm(b,form,seen)||(armed===b&&d.confirm!==form.revision)){
+      disarm();say(t('The clock or pads have changed. Check them before pressing again.','El reloj o los botones cambiaron. Rev\u00edsalos antes de volver a pulsar.'));return;
+    }
+    if(d.twice)d.confirm=form.revision;
+  }
   if(d.twice&&armed!==b&&!(d.op==='solo'&&b.classList.contains('on'))){disarm();armed=b;b.classList.add('armed');arming=setTimeout(()=>{disarm();say('');},ASK);say(t('Press again to confirm:','Pulsa otra vez para confirmar:')+' '+b.textContent);return;}
   disarm();say('');
-  const form={op:d.op};
   if(d.slot)form.slot=d.slot;
   if(d.input)form.input=d.input;
   if(d.from)form.input=$(d.from).value;
@@ -655,14 +874,15 @@ async function press(b){
   if(d.op==='bar-commit'||d.op==='bar-cancel'){const g=grip(Number(d.slot));rides.delete('bar-'+d.slot);form.began=g?g.began:0;}
   if(d.target){form.target=d.target;form.on=b.classList.contains('on')?'0':'1';}
   const a=await send(form,b.textContent.trim(),b);
-  if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
+  if(!current(id))return;
+  if(!a)say(unanswered());
   else if(!a.ok)say(words(a.why));
   else{if(d.op.startsWith('bar-')){const n=[...all('[data-bar-row="'+d.slot+'"] [data-bar],[data-bar-row="'+d.slot+'"] [data-op=bar-start]')].find(x=>!x.hidden);if(n)n.focus({preventScroll:true});}
     root.dataset.receipt=JSON.stringify({op:d.op,frame:a.frame,revision:a.revision});if(armed===null&&$('say').textContent&&$('say').textContent!==notSent())say('');}
 }
 // Moves of one fader never queue: while one is on its way, only the newest waits.
 async function ride(f){
-  const mix=Number(f.dataset.bar)||0,key=mix?'bar-'+mix:f.dataset.fader,busy=rides.has(key);
+  const id=link,mix=Number(f.dataset.bar)||0,key=mix?'bar-'+mix:f.dataset.fader,busy=rides.has(key);
   let own=mix?grabs.get(key)||grip(mix):null;
   if(mix&&(loose.has(key)||!own||!held(mix))){draw(state,true);return;}
   if(mix)grabs.set(key,own);
@@ -671,9 +891,11 @@ async function ride(f){
   if(busy)return;
   let sent=null,a=null;
   while(rides.has(key)&&rides.get(key)!==sent){
+    if(!current(id)||!ready())return;
     sent=rides.get(key);
     const from=Date.now();
     a=await send(mix?{op:'bar-move',slot:mix,at:sent,began:own.began,moved:own.moved}:{op:'gain',target:key,at:sent},f.getAttribute('aria-label')||'',f);
+    if(!current(id))return;
     if(!a||!a.ok)break;
     if(mix){
       // Another place than the one just sent is already somebody else's.
@@ -682,6 +904,7 @@ async function ride(f){
       f.setAttribute('aria-valuetext',share(sent));
     }else{text(f.parentNode.querySelector('output'),a.db);f.setAttribute('aria-valuetext',a.db);}
     await wait(Math.max(0,60-(Date.now()-from)));
+    if(!current(id))return;
   }
   // Of two hands one lets go, and stays so until it leaves the slider.
   if(mix&&!(a&&a.ok)&&grabs.has(key)){grabs.delete(key);loose.add(key);}
@@ -690,15 +913,28 @@ async function ride(f){
   if(!a)say(mix?t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'):t('No answer. Check the level.','Sin respuesta. Comprueba el nivel.'));else if(!a.ok)say(words(a.why));
   if(state)draw(state,true);
 }
+document.addEventListener('pointerdown',remember);
+document.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')remember(e);});
+document.addEventListener('toggle',e=>{if(e.target.id==='music'){panel++;disarm();if(state)state.music=null;drawMusic(null);}},true);
+document.addEventListener('change',e=>{if(e.target.id==='grid-when'&&root.dataset.link==='live')drawMusic(state);});
+document.addEventListener('input',e=>{if(e.target.id==='grid-fade')e.target.dataset.dirty='1';});
 document.addEventListener('click',e=>{const b=e.target instanceof Element&&e.target.closest('#room [data-op]');if(b)press(b);});
-document.addEventListener('input',e=>{const f=e.target;if(!(f instanceof Element)||!f.matches('#room [data-fader],#room [data-bar]'))return;if(f.dataset.off||root.dataset.link!=='live'){if(state)draw(state,true);say(f.dataset.off?(f.dataset.bar?words(state.view.why[f.dataset.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.')):t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));}else ride(f);});
+document.addEventListener('input',e=>{
+  const f=e.target;
+  if(!(f instanceof Element)||!f.matches('#room [data-fader],#room [data-bar]'))return;
+  if(!ready()){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
+  if(f.dataset.off){draw(state,true);say(f.dataset.bar?words(state.view.why[f.dataset.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'));return;}
+  ride(f);
+});
 document.addEventListener('change',e=>{if(e.target.id==='aux'){for(const k of [...rides.keys()])if(!k.startsWith('bar-'))rides.delete(k);disarm();}});
 // The hand leaves a slider. A key that is held down moves it on and on, and is one hand until it goes up.
 let keyed=false;
 const leave=e=>{const f=e.target;if(e.type!=='change')keyed=false;if(keyed||!(f instanceof Element)||!f.matches('#room [data-bar]'))return;grabs.delete('bar-'+f.dataset.bar);loose.delete('bar-'+f.dataset.bar);};
 document.addEventListener('keydown',e=>{if(e.target instanceof Element&&e.target.matches('#room [data-bar]'))keyed=true;});
 for(const type of ['change','keyup','pointerdown','pointerup','pointercancel','focusout'])document.addEventListener(type,leave);
-document.addEventListener('visibilitychange',()=>{age();if(document.visibilityState==='visible'&&Date.now()-heard>SILENCE)lost();});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='visible'||!fresh(heard))lost();});
+window.addEventListener('pagehide',()=>lost());
+window.addEventListener('blur',()=>{focus++;if(armed){disarm();say('');}});
 window.addEventListener('offline',()=>lost());
 follow();watch();
 })()"##

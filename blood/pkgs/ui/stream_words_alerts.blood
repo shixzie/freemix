@@ -1,0 +1,38 @@
+namespace freemix.ui
+
+// The stream_words files are catalog sources for both Studio and the web.
+// Keep rule labels here so the two surfaces share every translation.
+pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
+    match rule {
+        .CpuSaturated => guide_text("Processor busy", "Procesador ocupado"),
+        .DiskLow => guide_text("Disk space low", "Poco espacio en disco"),
+        .FrameLate => guide_text("Frames late", "Fotogramas tarde"),
+        .FramesDropped => guide_text("Frames dropped", "Fotogramas perdidos"),
+        .GpuSaturated => guide_text("Graphics busy", "Gráficos ocupados"),
+        .OutputFailed => guide_text("Output failed", "Falló una salida"),
+        .EncoderSaturated => guide_text("Encoder behind", "Codificador retrasado"),
+        .StreamReconnecting => guide_text("Stream reconnecting", "Emisión reconectando"),
+        .SyncDegraded => guide_text("Sync degraded", "Sincronía degradada"),
+        .DiskFilling => guide_text("Disk full soon", "Disco lleno pronto"),
+        .DiskWriteFailed => guide_text("Disk write failed", "Falló la escritura en disco"),
+        .InputLost => guide_text("Input lost", "Entrada perdida"),
+        .ProgramClipping => guide_text("Program audio clipping", "Audio de Programa saturado"),
+        .ProgramSilent => guide_text("Program audio silent", "Programa en silencio"),
+        .MemoryHigh => guide_text("Memory high", "Memoria alta"),
+        .JournalFenced => guide_text("Project cannot be saved", "No se puede guardar el proyecto"),
+        .HelperRestarted => guide_text("Helper restarted", "Se reinició un auxiliar"),
+        .CertificateExpiring => guide_text("Certificate expiring", "Certificado por caducar"),
+        .InputStutter => guide_text("Input stutters", "Una entrada va a saltos"),
+        .TimecodeLost => guide_text("Timecode lost", "Código de tiempo perdido"),
+        .TimecodeJump => guide_text("Timecode jumped", "El código de tiempo saltó"),
+        .OmtAddressClaimed => guide_text("OMT address claimed by another", "Otro anuncia una dirección OMT"),
+        .RecordingBehind => guide_text("Recording waits for its disk", "La grabación espera al disco"),
+        .RecordingGap => guide_text("Frames missing in a recording", "Faltan fotogramas en una grabación"),
+        .SoundStopped => guide_text("Sound does not get through", "El sonido no llega"),
+        .TBarStuck => guide_text("T-bar stuck: finish or cancel it", "Palanca atascada: termínala o cancélala"),
+        .RecordingsOpen => guide_text("Recordings still open after a crash", "Grabaciones abiertas tras un fallo"),
+        .TBarLeft => guide_text("T-bar left: finish or cancel it", "Palanca abandonada: termínala o cancélala"),
+        .MidiClockLost => guide_text("MIDI clock lost", "Reloj MIDI perdido"),
+        .ShowPressRefused => guide_text("Press refused. Check the show before trying again.", "Pulsación rechazada. Comprueba el programa antes de volver a intentarlo."),
+    }
+}

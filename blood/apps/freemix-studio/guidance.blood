@@ -125,18 +125,25 @@ priv fn guide_allows(need: GuideNeed, role: freemix.protocol.Role) -> bool {
     }
 }
 
+priv const GUIDE_ROLES: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+
+// Keep these pairs visible to the catalog extractor. The English names are
+// the same tokens that an operator sees when assigning a role.
 priv fn guide_role(role: freemix.protocol.Role) -> freemix.ui.GuideText {
-    let token = freemix.protocol.Role.token(role)
-    freemix.ui.guide_text(token, match role {
-        .Viewer => "espectador", .Graphics => "gráficos", .Audio => "audio", .Replay => "repetición", .Operator => "operador", .Admin => "administrador",
-    })
+    match role {
+        .Viewer => freemix.ui.guide_text("viewer", "espectador"),
+        .Graphics => freemix.ui.guide_text("graphics", "gráficos"),
+        .Audio => freemix.ui.guide_text("audio", "audio"),
+        .Replay => freemix.ui.guide_text("replay", "repetición"),
+        .Operator => freemix.ui.guide_text("operator", "operador"),
+        .Admin => freemix.ui.guide_text("admin", "administrador"),
+    }
 }
 
 /// The roles that may use a control, or "" for everyone.
 priv fn guide_roles(need: GuideNeed, language: freemix.ui.GuideLanguage) -> str {
     let names: Vec<str> = []
-    let all: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
-    for role in all {
+    for role in GUIDE_ROLES {
         if guide_allows(need, role) { names.push(guide_role(role).pick(language)) }
     }
     std.text.join(names, ", ")
@@ -181,13 +188,17 @@ priv fn guide_key_name(key: str) -> str {
 }
 
 /// The menu key of an action as macOS writes it, or "".
+priv fn guide_row_key(row: MenuRow) -> str {
+    if row.key.is_empty() { return "" }
+    let out = ""
+    for mark in [(0x40000u64, "⌃"), (0x80000, "⌥"), (0x20000, "⇧"), (0x100000, "⌘")] { if (row.flags & mark.0) != 0 { out.push(mark.1) } }
+    out.push(guide_key_name(row.key))
+    out
+}
+
 priv fn guide_key(rows: [MenuRow], tag: i64) -> str {
     for row in rows {
-        if row.tag != tag || row.key.is_empty() { continue }
-        let out = ""
-        for mark in [(0x40000u64, "⌃"), (0x80000, "⌥"), (0x20000, "⇧"), (0x100000, "⌘")] { if (row.flags & mark.0) != 0 { out.push(mark.1) } }
-        out.push(guide_key_name(row.key))
-        return out
+        if row.tag == tag && !row.key.is_empty() { return guide_row_key(row) }
     }
     ""
 }
@@ -218,7 +229,7 @@ priv fn guide_menu_text(locale: freemix.ui.GuideLocale, title: str, tag: i64, ac
         "Edit" => "Edición", "Inputs" => "Entradas", "T-Bar" => "Palanca", "Shortcuts" => "Atajos", "Layers" => "Capas", "Titles" => "Títulos", "Mixer" => "Mezclador",
         "Outputs" => "Salidas", "Actions" => "Acciones", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
         "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos", "Virtual Set" => "Set virtual", "Plugins" => "Plugins", "Devices" => "Dispositivos",
-        "Clocks" => "Relojes", "Mic Mix" => "Mezcla de micrófonos", "Scoreboard" => "Marcador", "Settings" => "Ajustes", "Data Feeds" => "Fuentes de datos", "Capture Nodes" => "Nodos de captura", "Presenter" => "Presentador", "Admitted Sources" => "Fuentes admitidas", "Headphones" => "Auriculares", "Control Surfaces" => "Superficies de control", "Scripts" => "Guiones", "Console Keys" => "Teclas de consola", "Intercom & Output Patch" => "Intercomunicador y salidas",
+        "Clocks" => "Relojes", "Mic Mix" => "Mezcla de micrófonos", "Scoreboard" => "Marcador", "Settings" => "Ajustes", "Data Feeds" => "Fuentes de datos", "Capture Nodes" => "Nodos de captura", "Presenter" => "Presentador", "Admitted Sources" => "Fuentes admitidas", "Headphones" => "Auriculares", "Projection Mapping" => "Mapeo de proyección", "Control Surfaces" => "Superficies de control", "Scripts" => "Guiones", "Console Keys" => "Teclas de consola", "Intercom & Output Patch" => "Intercomunicador y salidas",
         _ => guide_author_menu_es(title) ?? title.clone(),
     }
 }

@@ -1,0 +1,93 @@
+namespace freemix_studio_main
+
+test "replay guard: a pending deck press expires on a new take, stale event, link, delay or reconnection" {
+    let status = check_status(td_server())
+    let view = DeckView { online: true, connection: 4, program: 2, status: .Some(status.clone()) }
+    let cue = deck_job(view, .Replay(.Cue { input: deck_wire(5), event: 3, angle: .Some(deck_wire(2)) }), 100)
+    assert deck_job_current(view, cue, 102) && !deck_job_current(view, cue, 351)
+    view.revision += 1
+    assert !deck_job_current(view, cue, 103)
+    view.revision = 0
+    view.program = 5
+    assert !deck_job_current(view, cue, 103)
+    view.program = 2
+    status.players[0].linked = .Some(deck_wire(6))
+    view.status = .Some(status.clone())
+    assert !deck_job_current(view, cue, 104)
+    status.players[0].linked = .None
+    status.players[0].frame = .Some(152)
+    view.status = .Some(status.clone())
+    assert deck_job_current(view, cue, 105)
+    status.events[1].name = "Changed"
+    view.status = .Some(status)
+    assert !deck_job_current(view, cue, 106)
+    let mark = deck_job(view, .Replay(.MarkOut), 100)
+    assert deck_job_current(view, mark, 130) && !deck_job_current(view, mark, 351)
+    view.connection += 1
+    assert !deck_job_current(view, mark, 132)
+}
+
+test "replay guard: changing an angle, event, link or session cannot reuse an on-air confirmation" {
+    let d = hbt_deck(5, .Some(11))
+    let view = DeckView { program: 5, revision: 3, connection: 1 }
+    let key = deck_cue_key(view, d, 11, 1)
+    assert deck_view_seen(view, d).air
+    assert deck_cue_key(view, d, 12, 1) != key && deck_cue_key(view, d, 11, 2) != key
+    view.connection += 1
+    assert deck_cue_key(view, d, 11, 1) != key
+    view.connection = 1
+    d.linked = .Some(deck_wire(6))
+    assert deck_cue_key(view, d, 11, 1) != key
+    view.program = 6
+    assert deck_view_seen(view, d).air
+    view.program = 1
+    assert !deck_view_seen(view, d).air
+    deck_overlay(mut view.tally, 8, d.linked, true)
+    assert deck_view_seen(view, d).air
+    deck_overlay(mut view.tally, 8, .None, false)
+    assert !deck_view_seen(view, d).air
+    let sample = freemix.protocol.MixStatusMessage { server: td_server(), revision: 3, frame: 20, main_busy: true, states: [], stingers: [] }
+    let frame = 0u64
+    assert deck_tally_mix(mut view.tally, mut frame, sample, 3) && deck_view_seen(view, d).air
+    sample.main_busy = false
+    sample.frame = 19
+    assert !deck_tally_mix(mut view.tally, mut frame, sample, 3) && deck_view_seen(view, d).air
+    sample.frame = 21
+    assert !deck_tally_mix(mut view.tally, mut frame, sample, 4) && deck_view_seen(view, d).air
+    assert deck_tally_mix(mut view.tally, mut frame, sample, 3) && !deck_view_seen(view, d).air
+}
+
+test "replay guard: Highlights confirms the same on-air cue twice and protects its Program revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Replay)?
+        td_inject(td_program(6, 5))?
+        assert hbt_serve(mut r)?.is_empty()
+        hbt_push(mut r, HB_CUE)
+        assert hbt_serve(mut r)?.is_empty() && hb_confirm_cue(r.page.state)
+        assert hb_hint(r.page.state, r.page.data).en.contains("on-air") && hb_title(r.page.state, HB_CUE).es.contains("directo")
+        hbt_push(mut r, HB_CUE)
+        let command = hbt_one(hbt_serve(mut r)?)?
+        assert command.expected_revision == .Some(6)
+        assert command.payload == .Replay { operation: .Cue { input: input_wire(5), event: 11, angle: .Some(input_wire(1)) } }
+        assert !hb_confirm_cue(r.page.state)
+    }
+}
+
+test "replay guard: Highlights expires confirmations and rejects a stale cue overtaken by a take" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Replay)?
+        let .Some(operation) = hbt_press(mut r.page.state, r.page.data, HB_CUE) else { assert false; return }
+        td_inject(td_program(6, 5))?
+        assert hbt_serve(mut r)?.is_empty()
+        hb_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation }, r.now)
+        assert hbt_serve(mut r)?.is_empty() && r.page.state.flight.is_none() && r.page.state.warn
+        hbt_push(mut r, HB_CUE)
+        assert hb_confirm_cue(r.page.state)
+        r.now += CONFIRM_NS / 1_000_000
+        assert hbt_serve(mut r)?.is_empty() && !hb_confirm_cue(r.page.state)
+        hbt_push(mut r, HB_CUE)
+        assert hbt_serve(mut r)?.is_empty() && hb_confirm_cue(r.page.state)
+        hbt_push(mut r, HB_DECK)
+        assert !hb_confirm_cue(r.page.state)
+    }
+}

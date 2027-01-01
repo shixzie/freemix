@@ -1,0 +1,94 @@
+namespace freemix_studio_main
+
+priv fn deck_playlist_modify(b: DeckBoard, view: DeckView, at: u64, tag: i64) -> Result<DeckPlaylistEdit, str> needs { OutputKit } {
+    if at >= b.players.len() { return .Err("wait for the replay status") }
+    let speed = chosen_speed(b.players[at].speed)
+    match tag {
+        DPL_EARLIER => .Ok(.Earlier),
+        DPL_LATER => .Ok(.Later),
+        DPL_REMOVE => .Ok(.Remove),
+        DPL_CLEAR => .Ok(.Clear),
+        DPL_SPEED => .Ok(.Speed(speed)),
+        DPL_APPEND | DPL_REPLACE => {
+            let entry = deck_playlist_entry(view, menu_id(b.events), menu_id(b.players[at].angle), speed)?
+            if tag == DPL_APPEND { .Ok(.Append(entry)) } else { .Ok(.Replace(entry)) }
+        }
+        _ => .Err("Choose an entry in this playlist."),
+    }
+}
+
+priv fn deck_playlist_command(mut b: DeckBoard, mut d: DeckPlaylist, view: DeckView, tag: i64, now: u64) -> Press needs { OutputKit } {
+    b.armed = ""
+    if d.pending.is_some() || view.busy { return .Not("wait for the last command") }
+    if !deck_playlist_current(d, view) { return .Not("The player or playlist changed. Close and reopen the editor.") }
+    if tag == DPL_APPLY { return deck_playlist_apply(mut d, view, .Manual, now) }
+    if tag == DPL_LOAD {
+        return match deck_playlist_named(d, view, menu_id(b.playlist.names)) {
+            .Ok(choice) => deck_playlist_apply(mut d, view, choice, now),
+            .Err(why) => .Not(why.clone()),
+        }
+    }
+    let slot = menu_id(b.playlist.rows)
+    let edit = match deck_playlist_modify(b, view, d.at, tag) {
+        .Ok(change) => move change,
+        .Err(why) => return .Not(why.clone()),
+    }
+    match deck_playlist_edit(mut d, slot, edit) {
+        .Ok(index) => {
+            b.playlist.select = .Some(index)
+            b.playlist.shown = false
+            .Armed
+        }
+        .Err(why) => .Not(why.clone()),
+    }
+}
+
+priv fn deck_playlist_press(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Press needs { OutputKit, StudioWords } {
+    if tag == DPL_CLOSE {
+        if b.playlist.draft.is_some() && !deck_keep_open(mut b, view, now, false) { deck_playlist_show(mut b, .None) }
+        return .Armed
+    }
+    if !b.playlist.shown { return .Armed }
+    let .Some(d) = b.playlist.draft.take() else { return .Armed }
+    let press = deck_playlist_command(mut b, mut d, view, tag, now)
+    b.playlist.draft = .Some(move d)
+    move press
+}
+
+// Keep the one-click first entry. Once a playlist exists, stage changes
+// for review because replacing it may discard saved-list mark overrides.
+priv fn deck_playlist_start(mut b: DeckBoard, view: DeckView, at: u64, op: i64, now: u64) -> Press needs { OutputKit, StudioWords } {
+    if b.audio.draft.is_some() { return .Not("close the audio editor first") }
+    if b.setup.draft.is_some() { return .Not("close the recording editor first") }
+    if b.recorded.draft.is_some() { return .Not("close the recording session form first") }
+    let tag = if op == OP_CLEAR { DPL_CLEAR } else { DPL_APPEND }
+    if b.playlist.draft is .Some(active) {
+        if active.at != at { return .Not("close the playlist editor first") }
+        if op == OP_EDIT_LIST { return .Armed }
+        return deck_playlist_press(mut b, view, tag, now)
+    }
+    match deck_playlist_open(view, at) {
+        .Err(why) => .Not(why.clone()),
+        .Ok(draft) => {
+            let d = draft.clone()
+            if op != OP_EDIT_LIST {
+                let press = deck_playlist_command(mut b, mut d, view, tag, now)
+                if !(press is .Armed) { return move press }
+                if op == OP_ADD && d.base.is_empty() && d.bin.is_none() {
+                    return .Act(.Replay(.PlaylistSet { input: d.input, entries: d.entries.clone() }))
+                }
+            }
+            let count = d.entries.len()
+            deck_playlist_show(mut b, .Some(move d))
+            if op == OP_ADD { b.playlist.select = .Some(count) }
+            .Armed
+        }
+    }
+}
+
+priv fn deck_playlist_unsent(mut p: DeckPlaylistPane) {
+    if p.draft.take() is .Some(d) {
+        d.pending = .None
+        p.draft = .Some(move d)
+    }
+}

@@ -1,0 +1,118 @@
+namespace freemix_studio_main
+
+priv fn warp_gate(p: WarpPane, frame: BoardFrame, dirty_form: bool, now: u64) -> Option<WarpFault> {
+    if !frame.view.online || !frame.view.can_inspect || frame.view.edit_refusal.is_some() { return .Some(.Refused) }
+    if !warp_current(frame) { return .Some(.Offline) }
+    let .Some(d) = p.desk else { return .Some(p.problem ?? .NoDisplay) }
+    if d.sent.is_some() {
+        if now.saturating_sub(p.sent_at) >= 6_000_000_000 { return .Some(.Unconfirmed) }
+        return .Some(.Pending)
+    }
+    if p.conflict { return .Some(.Stale) }
+    if dirty_form { return .Some(p.problem ?? .Local) }
+    if frame.inventory is .Some(inv) && projection_id(d.base.display) is .Some(id) &&
+        (inv.error.is_some() || warp_connected(id, inv).is_none()) { return .Some(.Offline) }
+    .None
+}
+
+priv fn warp_tip(p: WarpPane, tag: i64) -> str {
+    if p.conflict { return guide_joined(warp_fault(.Stale)) }
+    if p.desk is .Some(d) && d.sent.is_some() { return guide_joined(warp_fault(.Pending)) }
+    if p.problem is .Some(f) { return guide_joined(warp_fault(f)) }
+    if !p.ready { return guide_joined(warp_fault(.Offline)) }
+    match tag {
+        WARP_UNDO | WARP_REDO => "No more changes in this direction. / No hay más cambios en esta dirección.",
+        WARP_DROP => "Keep at least one slice. / Conserva al menos una capa.",
+        WARP_ADD => "A map holds up to eight slices. / Un mapa admite hasta ocho capas.",
+        WARP_LOWER | WARP_RAISE | WARP_PREV | WARP_NEXT => "There is no slice in this direction. / No hay otra capa en esta dirección.",
+        WARP_SAVE => "Update the draft and check the connected display. / Actualiza el borrador y comprueba la pantalla conectada.",
+        _ => "Finish or reload the draft first. / Termina o recarga antes el borrador.",
+    }
+}
+
+priv fn warp_status(p: WarpPane, frame: BoardFrame, fault: Option<WarpFault>) -> str {
+    let es = p.lang == .Es
+    if p.armed == WARP_RELOAD {
+        return if es { "Pulsa Recargar otra vez para descartar los cambios." } else { "Press Reload again to discard local changes." }
+    }
+    if p.armed == WARP_SAVE {
+        if p.shown.grid {
+            return if es { "Pulsa Guardar mapa otra vez para mostrar la cuadrícula." } else { "Press Save map again to replace the picture with the grid." }
+        }
+        return if es { "Pulsa Guardar mapa otra vez para aplicar la imagen." } else { "Press Save map again to apply the mapped picture." }
+    }
+    if fault is .Some(f) { return warp_fault(f).pick(p.lang) }
+    if p.problem is .Some(f) { return warp_fault(f).pick(p.lang) }
+    if frame.inventory is .Some(inv) && inv.settings is .Some(settings) && (!inv.presenter || settings.overridden) {
+        return if es { "El mapa se guardará para el próximo inicio." } else { "The saved map takes effect on the next launch." }
+    }
+    if p.desk is .Some(d) && d.changed {
+        return if es { "Borrador local sin guardar." } else { "Local draft with unsaved changes." }
+    }
+    if p.desk is .Some(d) && d.base.projection.is_none() {
+        return if es { "Nuevo mapa de pantalla completa." } else { "New full-size map." }
+    }
+    if es { "El mapa coincide con la salida guardada." } else { "Map matches the saved display." }
+}
+
+priv fn warp_buttons(mut p: WarpPane, view: freemix.studio_admin.OutputView, typed: bool, fault: Option<WarpFault>, now: u64)
+    needs { OutputKit, StudioWords } {
+    let open = p.desk is .Some(d) && d.sent.is_none() && !p.conflict && p.ready
+    let free = p.desk.is_none() || (p.desk is .Some(d) && d.sent.is_none() && !d.changed && !typed)
+    OutputKit.enable(p.slot, free)
+    for f in p.fields { OutputKit.enable(f, open) }
+    for v in [p.turns, p.flip, p.grid, p.invert, p.canvas] { OutputKit.enable(v, open) }
+    for row in p.buttons {
+        let tag = row.tag
+        let enabled = open && p.desk is .Some(d) && warp_available(d, tag) && (!typed || tag == WARP_UPDATE)
+        if tag == WARP_RELOAD {
+            enabled = view.online && !view.busy && view.can_inspect &&
+                (!(p.desk is .Some(d) && d.sent.is_some()) || now.saturating_sub(p.sent_at) >= 6_000_000_000)
+        }
+        if tag == WARP_SAVE { enabled = enabled && !view.busy && fault.is_none() }
+        if tag == WARP_UPDATE { enabled = enabled && typed }
+        OutputKit.enable(row.view, enabled && p.drag.is_none())
+    }
+}
+
+priv fn warp_render(mut p: WarpPane) needs { OutputKit, StudioWords } {
+    let .Some(d) = p.desk else { return }
+    let es = p.lang == .Es
+    let map = d.edit.map
+    let s = map.slices[d.edit.layer]
+    let slice = d.edit.layer + 1
+    let point = d.edit.point + 1
+    let count = map.slices.len()
+    let size = "${map.width}×${map.height}"
+    let n = d.slot.number()
+    tool_line(mut p.summary, if es { "Pantalla ${n}   ·   ${size}   ·   Capa ${slice} de ${count}" }
+        else { "Display ${n}   ·   ${size}   ·   Slice ${slice} of ${count}" })
+    let xy = p.drag ?? s.points[d.edit.point]
+    let pos = "${xy.x}, ${xy.y} px"
+    tool_line(mut p.layer, if es { "Punto ${point} de ${s.points.len()}   ·   ${pos}" } else { "Point ${point} of ${s.points.len()}   ·   ${pos}" })
+    tool_line(mut p.point, if es { "Malla (cols. filas)         Punto X Y" } else { "Mesh (cols rows)          Point X Y" })
+    if p.redraw {
+        kf_show(p.canvas, warp_picture(d.edit, p.drag))
+        p.redraw = false
+    }
+}
+
+priv fn warp_turn(mut p: WarpPane, frame: BoardFrame, visible: bool, now: u64) needs { OutputKit, StudioWords } {
+    if p.epoch != frame.native.epoch || !frame.view.can_inspect || !frame.view.online {
+        warp_clear(mut p)
+        p.epoch = frame.native.epoch
+    }
+    if !visible { return }
+    warp_sync(mut p, frame)
+    let typed = p.desk.is_some() && warp_typed(p) != p.shown
+    if p.armed != 0 && (p.revision != frame.view.revision || now >= p.until || (p.armed == WARP_SAVE && typed)) { p.armed = 0 }
+    // Correcting a form clears its warning. A rejected drag has no typed
+    // fields, so keep its explanation until the next successful gesture.
+    if p.typing && !typed && p.desk.is_some() { p.problem = .None }
+    p.typing = typed
+    let fault = warp_gate(p, frame, typed, now)
+    if p.armed == WARP_SAVE && (fault.is_some() || frame.view.busy) { p.armed = 0 }
+    warp_buttons(mut p, frame.view, typed, fault, now)
+    warp_render(mut p)
+    tool_line(mut p.status, warp_status(p, frame, fault))
+}

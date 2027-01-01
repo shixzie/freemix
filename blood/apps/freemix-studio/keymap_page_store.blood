@@ -89,7 +89,13 @@ priv fn keys_worker(path: Option<str>, jobs: std.sync.Channel<KeysJob>, replies:
             if replies.try_send(reply.clone()) is .Err(_) { answer = .Some(reply) }
         } else {
             match jobs.try_recv() {
-                .Ok(job) => { answer = .Some(keys_work(path.clone() ?? "/", mut seen, job)) }
+                .Ok(job) => {
+                    let reply = keys_work(path.clone() ?? "/", mut seen, job)
+                    // After a failed save the window holds an optimistic map.
+                    // It needs the last good map even if the file never changed.
+                    if keys_reload(reply) { told = false; look = 0 }
+                    answer = .Some(reply)
+                }
                 .Err(.Closed) => return,
                 .Err(.Empty) => if path is .Some(file) && now >= look {
                     look = now + KEYS_LOOK_MS

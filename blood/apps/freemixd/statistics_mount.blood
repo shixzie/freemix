@@ -17,7 +17,7 @@ priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u
         launch = load_alerts(path, options.bundle, options.keys) catch {
             fault => {
                 std.sys.Stdio.eprintln("freemixd: alerts: ${fault.message()}")
-                return 1
+                return studio_start_status(options, .Files)
             }
         }
     }

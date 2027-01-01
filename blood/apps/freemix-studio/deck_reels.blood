@@ -1,0 +1,84 @@
+namespace freemix_studio_main
+
+// A page contains whole reels in ID order, and no jobs. The ordinary
+// reports continue to own the export list and the next free reel and job
+// numbers while somebody is browsing.
+
+@derive(Eq, Show)
+pub struct DeckReelPage {
+    pub window: LibraryWindow
+    pub rows: Vec<freemix.protocol.ReelStatus>
+    pub sequence: u64
+}
+
+/// An omitted sound switch in the console means keep that clip's sound.
+/// A clip without an ID may be new. An ID from another reel is never new.
+priv fn deck_replacement(old: freemix.protocol.ReelSpec, name: str, clips: Vec<freemix.protocol.ReelClip>) -> Option<freemix.protocol.ReelEdit> {
+    let ids = Set.new<u64>()
+    for c in old.clips { if c.id is .Some(id) { let _ = ids.insert(id) } }
+    for c in clips { if c.id is .Some(id) && !ids.contains(id) { return .None } }
+    .Some(freemix.protocol.ReelEdit { reel: old.id, base: .Read { fingerprint: old.fingerprint() }, name: name.clone(), clips: clips.clone() })
+}
+
+priv fn deck_export_action(report: freemix.protocol.ReelStatusMessage, spec: freemix.protocol.ReelSpec, destination: str) -> DeckAction {
+    .Reel(.Export { job: deck_new_job(report), reel: spec.id, destination: destination.clone(), fingerprint: .Some(spec.fingerprint()) })
+}
+
+/// Only for an actual press. Never fall back to another page by ID.
+priv fn deck_shown_reel(view: DeckView, id: u64) -> Option<view freemix.protocol.ReelStatus> {
+    if id == 0 || view.turning_reels { return .None }
+    let .Some(recent) = view.reels else { return .None }
+    if view.reel_page is .Some(p) {
+        for i in 0..p.rows.len() { if p.rows[i].id == id { return p.rows.get_view(i) } }
+    } else {
+        for i in 0..recent.reels.len() { if recent.reels[i].id == id { return recent.reels.get_view(i) } }
+    }
+    .None
+}
+
+priv fn deck_drop_current(view: DeckView, reel: u64, fingerprint: u64) -> bool {
+    deck_shown_reel(view, reel) is .Some(r) && r.spec.fingerprint() == fingerprint
+}
+
+priv fn deck_reel_take_page(mut s: DeckSession, move m: freemix.protocol.ReelStatusMessage, now_ms: u64) {
+    let .Some(book) = deck_page_answer(mut s.reel_pages) else { return deck_page_missed(mut s, .Reels) }
+    if s.view.reel_page is .Some(old) && old.sequence > m.sequence { return deck_page_missed(mut s, .Reels) }
+    if !reel_read_page(mut book, m) { return deck_page_missed(mut s, .Reels) }
+    s.reel_pages.shown_at = now_ms
+    s.view.turning_reels = false
+    s.view.reel_page = .Some(DeckReelPage { window: book.window, sequence: m.sequence, rows: move m.reels })
+    s.reel_pages.book = move book
+}
+
+priv fn deck_reel_take_look(mut s: DeckSession, move m: freemix.protocol.ReelStatusMessage) {
+    s.looked.done = true
+    let .Some(page) = s.looked.reel_page else { return }
+    if page.only is .Some(id) {
+        if !reel_read_one(m, id) { return }
+    } else {
+        let book = LibraryBrowser { window: LibraryWindow { after: page.after } }
+        if !reel_read_page(mut book, m) { return }
+        s.looked.total = book.window.total
+        s.looked.next_reel = book.window.next
+    }
+    s.looked.whole = true
+    s.looked.reels = move m.reels
+}
+
+priv fn deck_take_reels(mut s: DeckSession, move m: freemix.protocol.ReelStatusMessage, now_ms: u64) {
+    if s.phase != .Live || s.server != .Some(m.server.clone()) { return }
+    if m.request_id.is_some() {
+        if deck_look_is(s, m.request_id) { return deck_reel_take_look(mut s, move m) }
+        if deck_answers(s.reel_pages.ask, m.request_id) { return deck_reel_take_page(mut s, move m, now_ms) }
+        // Late answers to a page must never replace the list of export jobs.
+        if !deck_answers(s.asked_reels, m.request_id) { return }
+        s.asked_reels = .None
+    }
+    if s.view.reels is .Some(old) && m.sequence < old.sequence { return }
+    let ids = Set.new<u64>()
+    for row in m.reels { if !reel_row_valid(row) || !ids.insert(row.id) { return } }
+    let jobs = Set.new<u64>()
+    for job in m.exports { if job.job == 0 || !jobs.insert(job.job) { return } }
+    s.reels_at = now_ms
+    s.view.reels = .Some(move m)
+}

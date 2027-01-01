@@ -1,0 +1,97 @@
+namespace freemix_studio_main
+
+@derive(Copy, Eq)
+priv enum GridChoice {
+    Source(freemix.studio_admin.InputIdentity)
+    Layer(u64)
+    Column(u64)
+    Trigger(freemix.types.ClipTrigger)
+    Cycle(freemix.types.ClipCycle)
+    Group(freemix.types.ClipGroup)
+    Blend(freemix.types.ClipBlend)
+}
+
+priv fn grid_setup_modes(lang: freemix.ui.GuideLanguage) -> Vec<(GridSetupMode, str)> {
+    let rows: Vec<(GridSetupMode, str)> = [
+        (.Launch, freemix.ui.guide_text("Launch", "Lanzar").pick(lang)),
+        (.Output, freemix.ui.guide_text("Output", "Salida").pick(lang)),
+        (.Pad, freemix.ui.guide_text("Pad", "Clip").pick(lang)),
+        (.Layer, freemix.ui.guide_text("Layer", "Capa").pick(lang)),
+        (.Reload, freemix.ui.guide_text("Reload saved", "Recargar").pick(lang)),
+    ]
+    rows
+}
+
+priv fn grid_setup_choices(key: GridSetting, lang: freemix.ui.GuideLanguage) -> Vec<(GridChoice, str)> {
+    let rows: Vec<(GridChoice, str)> = []
+    match key {
+        .Layer => for n in 1..=freemix.types.GRID_LAYERS { rows.push((.Layer(n), "${n}")) },
+        .Column => for n in 1..=freemix.types.GRID_COLUMNS { rows.push((.Column(n), "${n}")) },
+        .Trigger => {
+            rows.push((.Trigger(.Retrigger), freemix.ui.guide_text("Retrigger", "Reiniciar").pick(lang)))
+            rows.push((.Trigger(.Toggle), freemix.ui.guide_text("Toggle", "Alternar").pick(lang)))
+            rows.push((.Trigger(.Hold), freemix.ui.guide_text("Hold", "Mantener").pick(lang)))
+            rows.push((.Trigger(.OneShot), freemix.ui.guide_text("One shot", "Una vez").pick(lang)))
+        }
+        .Cycle => {
+            rows.push((.Cycle(.Loop), freemix.ui.guide_text("Loop", "Bucle").pick(lang)))
+            rows.push((.Cycle(.PingPong), freemix.ui.guide_text("Ping-pong", "Ida y vuelta").pick(lang)))
+        }
+        .Group => { rows.push((.Group(.A), "A")); rows.push((.Group(.B), "B")) }
+        .Blend => {
+            rows.push((.Blend(.Normal), freemix.ui.guide_text("Normal", "Normal").pick(lang)))
+            rows.push((.Blend(.Multiply), freemix.ui.guide_text("Multiply", "Multiplicar").pick(lang)))
+            rows.push((.Blend(.Screen), freemix.ui.guide_text("Screen", "Trama").pick(lang)))
+            rows.push((.Blend(.Overlay), freemix.ui.guide_text("Overlay", "Superponer").pick(lang)))
+            rows.push((.Blend(.Add), freemix.ui.guide_text("Add", "Sumar").pick(lang)))
+            rows.push((.Blend(.Darken), freemix.ui.guide_text("Darken", "Oscurecer").pick(lang)))
+            rows.push((.Blend(.Lighten), freemix.ui.guide_text("Lighten", "Aclarar").pick(lang)))
+            rows.push((.Blend(.Difference), freemix.ui.guide_text("Difference", "Diferencia").pick(lang)))
+            rows.push((.Blend(.Exclusion), freemix.ui.guide_text("Exclusion", "Exclusión").pick(lang)))
+        }
+        _ => (),
+    }
+    rows
+}
+
+priv fn grid_setup_choice(key: GridSetting, d: GridSetupDraft) -> Option<GridChoice> {
+    match key {
+        .Input | .Output => .Some(.Source(d.fields.input)),
+        .Layer => .Some(.Layer(d.place.layer)), .Column => .Some(.Column(d.place.column)),
+        .Trigger => .Some(.Trigger(d.fields.trigger)), .Cycle => .Some(.Cycle(d.fields.cycle)),
+        .Group => .Some(.Group(d.fields.group)), .Blend => .Some(.Blend(d.fields.blend)), _ => .None,
+    }
+}
+
+priv fn grid_setup_choose(mut at: GridSetupPlace, mut f: GridSetupFields, choice: GridChoice) {
+    match choice {
+        .Source(v) => f.input = v,
+        .Layer(n) => at.layer = n, .Column(n) => at.column = n, .Trigger(v) => f.trigger = v,
+        .Cycle(v) => f.cycle = v, .Group(v) => f.group = v, .Blend(v) => f.blend = v,
+    }
+}
+
+priv fn grid_setup_show_text(key: GridSetting, f: GridSetupFields) -> str {
+    match key {
+        .Speed => f.speed.clone(), .Frames => f.frames.clone(), .Beats => f.beats.clone(), .Opacity => f.opacity.clone(),
+        .Brightness => f.brightness.clone(), .Contrast => f.contrast.clone(), .Saturation => f.saturation.clone(), .Blur => f.blur.clone(),
+        _ => "",
+    }
+}
+
+priv fn grid_setup_enter(mut f: GridSetupFields, key: GridSetting, raw: str) {
+    let text = grid_setup_text(raw)
+    match key {
+        .Speed => f.speed = move text, .Frames => f.frames = move text, .Beats => f.beats = move text, .Opacity => f.opacity = move text,
+        .Brightness => f.brightness = move text, .Contrast => f.contrast = move text,
+        .Saturation => f.saturation = move text, .Blur => f.blur = move text,
+        _ => (),
+    }
+}
+
+priv fn grid_setup_enabled(d: GridSetupDraft, key: GridSetting) -> bool {
+    if key is .Layer | .Column { return !grid_setup_dirty(d) }
+    if key == .DropGrid { return d.base.is_some() }
+    if key == .DropPad { return d.base is .Some(g) && grid_setup_cell(g, d.place).is_some() }
+    !d.fields.remove
+}

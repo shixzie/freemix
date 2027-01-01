@@ -1,0 +1,9 @@
+namespace freemix_cli_main
+
+test "clock buttons: agent keys and MIDI bindings require the same grants as live tempo and clip operations" {
+    for (text, grant) in [("beat tap", "clocks"), ("beat stop", "clocks"), ("pad 1 2 bar", "media"), ("column 3", "media")] {
+        acm_needs("automation", "keys.set", "\"version\":\"v\",\"keys\":\"F9\",\"does\":\"${text}\"", grant)
+        let target = text.replace(" ", ".")
+        acm_needs("media", "surfaces.bind", "\"version\":\"v1\",\"device\":\"desk\",\"kind\":\"button\",\"control\":\"note.1.60\",\"target\":\"${target}\"", grant)
+    }
+}

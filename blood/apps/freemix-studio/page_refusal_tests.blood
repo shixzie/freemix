@@ -1,0 +1,70 @@
+namespace freemix_studio_main
+
+test "page refusals: script saves name the local line, column and missing permission without exposing the draft" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = srt_open(.Graphics, [srt_row(1, "Opening")])?
+        r.page.state.path = "/private/crew.txt"
+        for (code, source) in [("syntax_error", "needs switch\nconfidential\n"), ("undeclared_capability", "needs switch\ncut program 2\n")] {
+            assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str(source)))
+            let sent = srt_serve(mut r)?
+            assert sent.len() == 1 && sent[0].payload is .SetScript { .. }
+            let secret = "line 99:1: /private/daemon"
+            td_answer(.Rejected { id: sent[0].id.clone(), code: "invalid_argument", message: secret.clone(),
+                fields: [freemix.protocol.FieldIssue.new("source", code, secret)], current_revision: 5, retryable: false, reason: .None })?
+            assert srt_serve(mut r)?.is_empty() && !scripts_page_open(r.page.state)
+            let said = r.page.state.note.clone()
+            assert said.es.contains("línea 2, columna") && said.en.contains("2, column")
+            assert said.en.contains("state") == (code == "undeclared_capability") && said.es.contains("state") == (code == "undeclared_capability")
+            for word in ["confidential", "/private", "99", "cut program", code.clone()] {
+                assert !said.en.contains(word) && !said.es.contains(word)
+            }
+            assert r.page.state.path == "/private/crew.txt"
+        }
+    }
+}
+
+test "page refusals: script limits and missing targets give next steps in both languages without a local draft" {
+    let unknown = scripts_page_issue("/private/path")
+    assert !unknown.en.contains("private") && !unknown.es.contains("private")
+    for code in ["syntax_error", "undeclared_capability", "too_many_runs", "too_many_scripts", "unknown_script", "unknown_script_run"] {
+        let said = scripts_page_rejection(.None, code)
+        assert said.en != unknown.en && said.es != unknown.es && said.en != said.es
+        assert !said.en.contains(code) && !said.es.contains(code)
+    }
+    assert scripts_page_issue("too_many_runs").es.contains("8") && scripts_page_issue("too_many_scripts").en.contains("16")
+}
+
+test "page refusals: GO and the cue editor explain each failing step in both languages" {
+    let view = cbt_view()
+    let unknown = cue_board_reason("/private/path")
+    assert !unknown.contains("private")
+    for code in ["cue_changed", "cue_refused", "not_a_media_list", "nothing_due", "seek_out_of_range", "unknown_media", "visual_changed"] {
+        let said = ca_reason(code)
+        let go = cue_board_reason(code)
+        assert go != unknown && go == "${said.en} / ${said.es}" && said.en != said.es
+        assert !go.contains(code)
+        let s = cbt_open(view)
+        assert cbt_press(mut s, view, CB_GO).is_some()
+        assert !cue_board_answer(mut s, .Refused { token: 7, issue: code.clone() })
+        assert cbt_press(mut s, view, CB_GO).is_none()
+        assert cue_board_answer(mut s, .Refused { token: 1, issue: code.clone() })
+        assert cue_board_hint(s, view).contains(said.en) && cue_board_hint(s, view).contains(said.es)
+    }
+}
+
+test "page refusals: an immediate GO refusal and a later fault use the same words as the live cue" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    let .Some(wish) = cue_board_wish(s) else { assert false; return }
+    let at = freemix.protocol.CueGoPicture { preview: .None, program: .None, overlays: [] }
+    let p = freemix.protocol.CueGoPreview { list: s.list, cue: wish.cue, refused: .Some("unknown_media"), needs: freemix.protocol.CueDeskNeeds {},
+        steps: [], more: false, fault: .None, before: at.clone(), now: at.clone(), after: at, standby: .None }
+    s.preview = .Some(p.clone())
+    assert cue_board_preview(s, view) == "GO would be refused: ${ca_reason("unknown_media").en}"
+    assert cue_board_preview(s, view, .Es) == "GO se rechazaría: ${ca_reason("unknown_media").es}"
+    p.refused = .None
+    p.fault = .Some(freemix.protocol.CueGoFault { list: s.list, cue: wish.cue ?? 1, step: 1, in_frames: 25, issue: "visual_changed" })
+    s.preview = .Some(p)
+    assert cue_board_preview(s, view).contains("THEN FAILS: ${ca_reason("visual_changed").en}")
+    assert cue_board_preview(s, view, .Es).contains("DESPUÉS FALLA: ${ca_reason("visual_changed").es}")
+}

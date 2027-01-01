@@ -1,0 +1,70 @@
+namespace freemix_studio_main
+
+// The daemon fits whole reels into a line, so a page can end after just one
+// reel. Use its cursor, never a count or arithmetic on possibly sparse IDs.
+// The worker remembers only the recent positions and the page being shown.
+
+@derive(Copy, Eq, Show)
+pub struct LibraryWindow {
+    pub after: u64 = 0
+    pub previous: u64 = 0
+    pub next: Option<u64> = .None
+    pub total: u64 = 0
+}
+
+priv struct LibraryBrowser {
+    window: LibraryWindow = LibraryWindow {}
+    trail: Vec<u64> = []
+}
+
+/// Two KiB at most. First remains available after the oldest position expires.
+priv const LIBRARY_PAGE_HISTORY: u64 = 256
+
+priv fn reel_row_valid(row: freemix.protocol.ReelStatus) -> bool {
+    row.id != 0 && row.id == row.spec.id && !(row.spec.clips.any { c => c.event == 0 || c.angle.value == 0 })
+}
+
+/// Only a position that the last report offered can be requested.
+priv fn library_turn(mut book: LibraryBrowser, after: u64) -> bool {
+    let current = book.window
+    if after == current.after { return false }
+    if after == 0 {
+        book.trail.clear()
+    } else if after == current.previous {
+        let _ = book.trail.try_pop()
+    } else if current.next == .Some(after) {
+        if book.trail.len() >= LIBRARY_PAGE_HISTORY { let _ = book.trail.try_remove(0) }
+        book.trail.push(current.after)
+    } else { return false }
+    let previous = book.trail.get_cloned(book.trail.len().saturating_sub(1)) ?? 0
+    book.window = LibraryWindow { after, previous }
+    true
+}
+
+/// Refuse a repeated or backward cursor and rows for the wrong part of the
+/// library before any of them can become the base of an edit.
+priv fn reel_read_page(mut book: LibraryBrowser, report: freemix.protocol.ReelStatusMessage) -> bool {
+    let last = book.window.after
+    for row in report.reels {
+        if !reel_row_valid(row) || row.id <= last { return false }
+        last = row.id
+    }
+    let total = report.reels.len()
+    let next: Option<u64> = .None
+    if report.library is .Some(part) {
+        total = part.reels
+        if total < report.reels.len() || (!report.reels.is_empty() && last > part.newest) { return false }
+        if part.next is .Some(n) {
+            if report.reels.is_empty() || n != last || n >= part.newest { return false }
+            next = .Some(n)
+        }
+    }
+    book.window.total = total
+    book.window.next = next
+    true
+}
+
+/// An empty answer means this reel is gone.
+priv fn reel_read_one(report: freemix.protocol.ReelStatusMessage, id: u64) -> bool {
+    report.reels.is_empty() || (report.reels.len() == 1 && report.reels[0].id == id && reel_row_valid(report.reels[0]))
+}

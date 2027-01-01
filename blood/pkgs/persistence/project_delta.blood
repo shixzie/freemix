@@ -106,10 +106,11 @@ pub fn append_project(
 /// A long offline copy can validate and prepare its exact delta before it
 /// starts. Its caller holds the writer lock and rechecks the base at commit.
 priv fn append_prepared_delta(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64,
-    previous: freemix.model.Project, move change: ProjectDelta, outputs: Vec<str>)
+    previous: freemix.model.Project, move change: ProjectDelta, outputs: Vec<str>, guarded: Option<PrivateJournal> = .None)
     -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
     let scan = scan_journal(root)?
     if scan.head_sequence == 0 && !path_exists(manifest_path(root))? {
+        if guarded.is_some() { fail private_journal_refusal(root) }
         save_project_bundle(root, previous)?
     }
     if scan.head_sequence == 0xffffffffffffffffu64 || base_revision == 0xffffffffffffffffu64 {
@@ -121,6 +122,6 @@ priv fn append_prepared_delta(root: str, base_revision: u64, key: str, command_i
         receipt.outputs = outputs.clone()
         mutation.receipt = .Some(move receipt)
     }
-    append_scanned_record(root, mutation, scan)?
+    append_scanned_record(root, mutation, scan, guarded)?
     mutation
 }

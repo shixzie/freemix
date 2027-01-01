@@ -254,7 +254,7 @@ pub struct ApiRecorderRequest {
 @derive(Eq, Show, std.Json)
 pub struct ApiStreamRequest {
     pub idempotency_key: Option<str> = .None
-    pub target: u8 = 1
+    pub target: u64 = 1
 }
 
 /// The number of this HTTP interface. It goes up when a route or a field under `/api` goes away or changes its meaning.
@@ -469,8 +469,8 @@ pub fn require_recorder(recorder: u8) -> freemix.protocol.WireRecorderSlot fails
     }
 }
 
-pub fn require_stream_target(target: u8) -> freemix.protocol.WireStreamTargetId fails { ApiError } {
-    match freemix.protocol.WireStreamTargetId.new(target.to_u64()) {
+pub fn require_stream_target(target: u64) -> freemix.protocol.WireStreamTargetId fails { ApiError } {
+    match freemix.protocol.WireStreamTargetId.new(target) {
         .Some(id) => id,
         .None => fail ApiError.BadRequest { detail: "stream target must be nonzero" },
     }

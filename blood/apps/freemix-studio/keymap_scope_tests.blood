@@ -1,0 +1,74 @@
+namespace freemix_studio_main
+
+test "show shortcuts: every offered page saves and only the visible matching page answers F8" {
+    let rows = show_scope_rows("", .En)
+    let menus = keymap_menus()
+    let s = t_source()
+    assert rows.len() == 15 && rows[0].0 == ""
+    let f = t_loaded(s)
+    f.draft.key = "F8"
+    for row in rows {
+        let token = row.0
+        assert token.is_empty() || (show_scope_active(token) && freemix.protocol.shortcut_scope_is_valid(token))
+        f.draft.scope = token.clone()
+        let .Ok(request) = plan_save(s, f, menus) else { assert false; return }
+        let .Update { patch, .. } = request.command else { assert false; return }
+        assert patch.key == .Some(.Bind(t_key("F8", token) ?? key_only("")))
+    }
+    s.rows[0].key = t_key("F8", "replay")
+    s.rows[1].key = t_key("F8", "overlays")
+    s.rows[2].key = t_key("F8", "inputs")
+    for page in WINDOW_PAGES {
+        let answer = resolve_key(s, t_down(100), native_scope(page), menus)
+        let expected: u64 = match page { .Quad => 1, .Overlays => 2, .Inputs => 4, _ => 0 }
+        assert t_fired(answer) == expected
+        if expected == 0 { assert answer == .Pass }
+    }
+    assert keymap_scope(.Projection) == .Some("outputs") && keymap_scope(.Mixer) == .Some("mixer")
+    assert keymap_scope(.Grades) == .Some("color") && keymap_scope(.MediaLists) == .Some("media")
+    assert keymap_scope(.Mixes) == .Some("transitions") && keymap_scope(.Stingers) == .Some("stingers")
+}
+
+test "show shortcuts: a window key never fires on its main page and an unrelated patch leaves it alone" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let regular = show_scope_rows("", .En)
+    for name in ["designer-window", "animation-window", "color-window", "scopes-window", "preview", "program", "scopes", "invented"] {
+        assert !show_scope_active(name) && !(regular.any { row => row.0 == name })
+        let rows = show_scope_rows(name, .Es)
+        assert rows.len() == regular.len() + 1 && rows[regular.len()].0 == name && rows[regular.len()].1.contains("inactivo")
+        s.rows[0].key = t_key("F8", name)
+        for page in WINDOW_PAGES { assert resolve_key(s, t_down(100), native_scope(page), menus) == .Pass }
+        let f = t_loaded(s)
+        f.draft.name = "Keep"
+        let .Ok(request) = plan_save(s, f, menus) else { assert false; return }
+        assert request.command is .Update { patch, .. } && patch.key.is_none()
+        f.draft.key = "F12"
+        assert plan_save(s, f, menus) is .Err(why) && guide_say(why).es.contains("página")
+        f.draft.scope = "designer"
+        assert plan_save(s, f, menus).is_ok()
+    }
+}
+
+test "show shortcuts: hidden windows, lost focus, typing, repeats and missing permission cannot fire a replay key" {
+    let win = Ref { raw: 11 }
+    assert show_key_focus(win, .Some(win), true, true, false)
+    assert !show_key_focus(win, .None, true, true, false)
+    assert !show_key_focus(win, .Some(Ref { raw: 12 }), true, true, false)
+    assert !show_key_focus(win, .Some(win), false, true, false)
+    assert !show_key_focus(win, .Some(win), true, false, false)
+    assert !show_key_focus(win, .Some(win), true, true, true)
+    let s = t_source()
+    s.rows[0].key = t_key("F8", "replay")
+    let menus = keymap_menus()
+    let here = native_scope(.Quad)
+    s.focus = .Text
+    assert resolve_key(s, t_down(100), here, menus) == .Pass
+    s.focus = .Free
+    assert resolve_key(s, KeyPress { code: 100, repeated: true }, here, menus) == .Used
+    s.fire_refusal = .Some("viewer")
+    assert resolve_key(s, t_down(100), here, menus) is .Refused(_)
+    s.fire_refusal = .None
+    s.online = false
+    assert resolve_key(s, t_down(100), here, menus) is .Refused(_)
+}

@@ -1,0 +1,121 @@
+namespace freemix_studio_main
+
+@derive(Copy, Eq)
+priv enum GridMotionChoice { Menu, Saved, Sweep, Pulse, Sound, Steps, Remove }
+
+priv fn grid_motion_choices(lang: freemix.ui.GuideLanguage) -> Vec<(GridMotionChoice, str)> {
+    [
+        (.Menu, freemix.ui.guide_text("Fader motion", "Movimiento A/B").pick(lang)),
+        (.Saved, freemix.ui.guide_text("Load saved", "Cargar guardado").pick(lang)),
+        (.Sweep, freemix.ui.guide_text("Slow sweep", "Barrido lento").pick(lang)),
+        (.Pulse, freemix.ui.guide_text("Beat pulse", "Pulso rítmico").pick(lang)),
+        (.Sound, freemix.ui.guide_text("Audio level", "Nivel de audio").pick(lang)),
+        (.Steps, freemix.ui.guide_text("Four steps", "Cuatro pasos").pick(lang)),
+        (.Remove, freemix.ui.guide_text("Clear motion", "Quitar movimiento").pick(lang)),
+    ]
+}
+
+priv fn grid_motion_example(choice: GridMotionChoice, grid: freemix.types.ClipGrid) -> str {
+    match choice {
+        .Menu => "",
+        .Saved => if grid.modulation is .Some(p) { freemix.routing.grid_motion_text(p) } else { "" },
+        .Sweep => "motion triangle ms=4000",
+        .Pulse => "motion fall beats=1 amount=0.75",
+        .Sound => "motion level tap=program rise=30 fall=350",
+        .Steps => "motion steps:0,0.5,1,0.5 beats=1 glide=0.1",
+        .Remove => "motion clear",
+    }
+}
+
+// Keep the original settings until this edit is saved or the operator
+// deliberately loads another example. A remote replacement is never silently
+// rebased. The parsed edit survives redraws, including long step sequences.
+priv struct GridMotionDraft {
+    output: u64
+    original: Option<freemix.types.LayerModulation> = .None
+    parsed: Option<freemix.types.ClipEdit> = .None
+}
+
+priv fn grid_motion_parse(text: str) -> Option<freemix.types.ClipEdit> {
+    if text.len() > freemix.routing.GRID_MOTION_BYTES { return .None }
+    let words = std.text.split_whitespace(text)
+    let .Ok(.Grid { edit }) = (try freemix.routing.parse_clip_grid(words)) else { return .None }
+    if edit is .Modulation { .. } { .Some(edit.clone()) } else { .None }
+}
+
+priv fn grid_typed(mut s: ClockPageState, move text: str, reload: bool = false) {
+    clock_page_calm(mut s)
+    s.grid_text = move text
+    if !s.grid_text.trim().starts_with("motion") { s.grid_motion = .None; return }
+    let parsed = grid_motion_parse(s.grid_text)
+    if !reload && s.grid_motion.take() is .Some(d) {
+        d.parsed = move parsed
+        s.grid_motion = .Some(move d)
+        return
+    }
+    let draft = GridMotionDraft { output: 0, parsed: move parsed }
+    if s.picture is .Some(pic) && pic.clip_grid is .Some(status) {
+        draft.output = status.grid.output
+        draft.original = status.grid.modulation.clone()
+    }
+    s.grid_motion = .Some(move draft)
+}
+
+priv fn grid_motion_pick(mut s: ClockPageState, choice: GridMotionChoice) {
+    if s.sheet != .Grid || choice == .Menu || !clock_page_edits(s.role) { return }
+    let .Some(pic) = s.picture else { return }
+    let .Some(status) = pic.clip_grid else { return }
+    let text = grid_motion_example(choice, status.grid)
+    if text.is_empty() {
+        clock_page_calm(mut s)
+        clock_page_say(mut s, "No saved motion. Pick a preset to start.", "No hay movimiento guardado. Elige un ajuste para empezar.")
+        return
+    }
+    grid_typed(mut s, move text, true)
+}
+
+priv fn grid_motion_done(mut s: ClockPageState, settings: Option<freemix.types.LayerModulation>) {
+    if s.grid_motion.take() is .Some(d) {
+        d.original = settings.clone()
+        s.grid_motion = .Some(move d)
+    }
+}
+
+priv fn grid_motion_check(s: ClockPageState, d: GridMotionDraft) -> Result<(), freemix.ui.GuideText> {
+    if !clock_page_edits(s.role) { return .Err(clock_page_reason("permission_denied")) }
+    clock_not_armed(s)?
+    let .Some(pic) = s.picture else { return .Err(grid_button_fault(.MissingGrid)) }
+    let .Some(status) = pic.clip_grid else { return .Err(grid_button_fault(.MissingGrid)) }
+    if status.grid.output != d.output || status.grid.modulation != d.original {
+        return .Err(freemix.ui.guide_text("Fader settings changed. Load saved motion or choose a preset.",
+            "Cambió el fundido. Carga lo guardado o elige un ajuste."))
+    }
+    let .Some(.Modulation { settings }) = d.parsed else {
+        return .Err(freemix.ui.guide_text("Try motion triangle beats=4, motion level fall=350 or motion clear.",
+            "Prueba motion triangle beats=4, motion level fall=350 o motion clear."))
+    }
+    if settings == d.original {
+        return .Err(freemix.ui.guide_text("These settings are saved already.", "Estos ajustes ya están guardados."))
+    }
+    .Ok(())
+}
+
+priv fn grid_motion_tip(s: ClockPageState, d: GridMotionDraft) -> freemix.ui.GuideText {
+    if grid_motion_check(s, d) is .Err(why) { return why.clone() }
+    if d.parsed is .Some(.Modulation { settings: .None }) {
+        return freemix.ui.guide_text("Clear all routes and return to the manual fader.", "Quita todas las rutas y vuelve al fundido manual.")
+    }
+    if d.original.is_some() {
+        return freemix.ui.guide_text("Apply twice to replace all saved fader routes.", "Pulsa Aplicar dos veces para sustituir todas las rutas del fundido.")
+    }
+    freemix.ui.guide_text("Adds to the manual fader. Start at A for a full sweep. Join up to four sources with +.",
+        "Se suma al fundido manual. Parte de A para un barrido completo. Une hasta cuatro fuentes con +.")
+}
+
+priv fn grid_second_press(s: ClockPageState, edit: freemix.types.ClipEdit) -> bool {
+    if edit is .Bind { .. } && s.grid_setup is .Some(d) && d.place.mode == .Pad { return d.saved.input.id != 0 }
+    if edit is .Modulation { .. } {
+        return s.picture is .Some(pic) && pic.clip_grid is .Some(status) && status.grid.modulation.is_some()
+    }
+    edit is .Clear | .Unbind { .. } | .Output { .. }
+}

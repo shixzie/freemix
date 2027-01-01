@@ -1,0 +1,89 @@
+namespace freemix.automation
+
+test "clock buttons: keyboards and surfaces accept the same bounded actions and only fresh local strokes" {
+    let actions = ["beat tap", "beat slower", "beat faster", "beat halve", "beat double", "beat resync", "beat start",
+        "beat stop", "beat continue", "pad 1 1", "pad 4 8 beat", "column 8 bar", "pad 2 4 phrase", "column 1"]
+    for text in actions {
+        let .Ok(binding) = keymap_binding("Alt+J", text, "clocks", "", "") else { assert false; return }
+        let .Clock(button) = binding.action else { assert false; return }
+        let words = std.text.split(text, " ")
+        assert surface_action(std.text.join(words, ".")) == .Some(.Clock(button))
+        assert keymap_action_text(binding.action) == text
+        assert keymap_binding("Alt+J", text, "system", "", "") is .Err(.Page)
+        binding.repeats = true
+        let map = Keymap { bindings: [binding] }
+        assert Keymap.read(map.text())? == map
+        let hand = KeymapHand {}
+        let key = kt_key("Alt+J")
+        assert hand.press(map, key, .Some("clocks"), .Typing, .Mac, 1) == .Pass
+        assert hand.press(map, key, .Some("mixer"), .Free, .Mac, 2) == .Pass
+        assert hand.press(map, key, .Some("clocks"), .Free, .Mac, 3) == .Run(0)
+        key.repeated = true
+        assert hand.press(map, key, .Some("clocks"), .Free, .Mac, 4) == .Used
+    }
+    for bad in ["beat", "beat tap 2", "beat clear", "pad 1", "pad 1 0", "pad 5 1", "pad 2 9", "pad 1 01",
+        "pad 1 1 now", "pad 1 1 beat 2", "column -1", "column 9", "column 3 bar beat", "column 1 *"] {
+        assert keymap_action(bad).is_none()
+    }
+}
+
+test "clock buttons: an operator MIDI edge dispatches once and a different device, stale edge or lesser grant cannot fire it" {
+    let file = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"operator\"}],\"buttons\":[{\"device\":\"desk\",\"control\":\"note.1.60\",\"action\":\"beat.tap\"},{\"device\":\"desk\",\"control\":\"cc.1.64\",\"action\":\"pad.4.8.bar\"}]}"
+    for role in ["audio", "replay", "graphics"] {
+        let wrong = std.text.replace(file, "operator", role)
+        assert (try parse_surface(wrong)) is .Err(.Button { problem: .Permission, .. })
+    }
+    let d = SurfaceDesk.new(parse_surface(file)?)?
+    d.connection(0, .Some(1), 0)
+    assert d.layout.clock_press(1, 0).is_none() && d.layout.clock_press(0, 2).is_none()
+    assert d.layout.clock_press(0, 1) == .Some(.Pad { layer: .Some(4), column: 8, quantum: .Some(.Bar) })
+    let view = sf_view(1)
+    let _ = d.orders(view, 0, false)
+    assert d.receive(0, 1, b"\x90\x3C\x7F", 10)
+    let first = d.orders(view, 11, false)
+    assert first.len() == 1 && first[0].operator && first[0].command == .Clock { button: 0 }
+    assert d.receive(0, 1, b"\x90\x3C\x7F", 12)
+    assert d.orders(view, 13, false).is_empty()
+    assert d.receive(0, 1, b"\xB0\x40\x7F", 15)
+    assert d.orders(view, 16 + SURFACE_PRESS_MS, false).is_empty()
+}
+
+priv fn cb_grid() -> freemix.types.ClipStatus {
+    let grid = freemix.types.ClipGrid { output: 9, layers: Vec.filled(4, freemix.types.ClipMix {}), pads: [
+        freemix.types.ClipPad { input: 1, layer: 1, column: 2, trigger: .Hold },
+        freemix.types.ClipPad { input: 2, layer: 3, column: 2 },
+    ] }
+    freemix.types.ClipStatus { grid, position: 0 }
+}
+
+test "clock buttons: an active Hold releases the matching press, unavailable columns and unrelated armed launches stay put" {
+    let status = cb_grid()
+    let pad = ClockButton.Pad { layer: .Some(1), column: 2, quantum: .None }
+    let column = ClockButton.Pad { layer: .None, column: 2, quantum: .None }
+    assert pad.press(.Some(status.clone()), .None, .None)? == .Grid(.Press { column: 2, layer: .Some(1) })
+    status.voices = [freemix.types.ClipVoice { layer: 1, column: 2, input: 1, press: 78, frame: 0 }]
+    assert pad.press(.Some(status.clone()), .None, .None)? == .Grid(.Release { press: 78 })
+    assert column.press(.Some(status.clone()), .None, .None)? == .Grid(.Press { column: 2 })
+    status.issues = [freemix.types.ClipIssue { input: 2, reason: .Loading }]
+    assert (try column.press(.Some(status.clone()), .None, .None)) is .Err(.Unavailable { input: 2, reason: .Loading })
+    let launch = freemix.types.BeatLaunches { armed: .Some(freemix.types.BeatNotice {
+        quantum: .Beat, target: .Pad { layer: .Some(1), column: 2 }, scheduled_frame: 80, frame: 70, state: .Armed,
+    }) }
+    assert pad.press(.Some(status.clone()), .Some(launch.clone()), .None)? == .Beat(.Cancel)
+    assert (try column.press(.Some(status), .Some(launch), .None)) is .Err(.Pending)
+}
+
+test "clock buttons: a quantized column needs a running beat and a locked external source" {
+    let status = cb_grid()
+    let column = ClockButton.Pad { layer: .None, column: 2, quantum: .Some(.Phrase) }
+    let tempo = freemix.types.TempoStatus {
+        setup: freemix.types.TempoSetup { milli_bpm: 120_000, follow_midi: true },
+        now: freemix.types.BeatNow { milli_bpm: 120_000, phrase: 1, bar: 1, beat: 1, beat_phase: 0, bar_phase: 0 },
+        position: 0, running: true, locked: false, lost: false, missed_pulses: 0, midi_connected: true,
+    }
+    assert (try column.press(.Some(status.clone()), .None, .Some(tempo.clone()))) is .Err(.Stopped)
+    tempo.locked = true
+    assert column.press(.Some(status.clone()), .None, .Some(tempo.clone()))? == .Beat(.Arm { quantum: .Phrase, target: .Pad { column: 2 } })
+    tempo.running = false
+    assert (try column.press(.Some(status), .None, .Some(tempo))) is .Err(.Stopped)
+}

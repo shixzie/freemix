@@ -1,0 +1,46 @@
+namespace freemix.studio_admin
+
+// A relative turn is never queued or replayed. Bind a place, name, Program
+// or tile to its input while the pressed revision is still current. The host
+// checks ownership, role, revision and whether this source has pages.
+priv fn page_key_order(s: OutputSession, ask: KeymapAsk, now: u64) -> Result<freemix.automation.KeymapOrder, str> {
+    if keymap_gesture_gate(s, ask, now) is .Some(why) { return .Err(why) }
+    if ask.page_revision != .Some(s.model.revision) { return .Err("the show changed. Press the key again.") }
+    let names = ask.action is .Page { input: .Named(_), .. }
+    let show = keymap_targets(s, ask.selected, ask.pointed, names)
+    let order = match freemix.automation.keymap_order(ask.action, show) {
+        .Err(why) => return .Err(why.message()),
+        .Ok(order) => order,
+    }
+    let .Page { input, .. } = order else { return .Err("press the key again") }
+    for row in s.model.inputs {
+        if row.input.value != input { continue }
+        if row.lifecycle.closed || row.lifecycle.offline.is_some() { return .Err("open the input first") }
+        return .Ok(order)
+    }
+    .Err("there is no such input in the show")
+}
+
+priv fn ask_page_key(mut s: OutputSession, ask: KeymapAsk, now: u64) -> bool needs { freemix.client.ClientTransport } {
+    match page_key_order(s, ask, now) {
+        .Err(why) => {
+            say(mut s, .Warn, "Page not sent, ${why}")
+            false
+        }
+        .Ok(order) => send_action(mut s, .Live { order }, .None, now),
+    }
+}
+
+priv fn page_key_payload(turn: freemix.automation.KeymapPageTurn, input: u64) -> Result<freemix.protocol.CommandPayload, str> {
+    let navigation: freemix.protocol.PagedNavigation = match turn {
+        .Next => .Next,
+        .Previous => .Previous,
+        .First => .First,
+        .Last => .Last,
+        .Goto(page) => {
+            if page >= freemix.protocol.MAX_PAGED_PAGES { return .Err("check the page number") }
+            .Goto(page)
+        }
+    }
+    .Ok(.PageNavigate { input: freemix.protocol.WireInputId { value: input }, navigation })
+}

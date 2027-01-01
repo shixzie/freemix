@@ -71,39 +71,6 @@ pub struct StationState {
 
 // ---- Rules ---------------------------------------------------------------
 
-pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
-    match rule {
-        .CpuSaturated => guide_text("Processor busy", "Procesador ocupado"),
-        .DiskLow => guide_text("Disk space low", "Poco espacio en disco"),
-        .FrameLate => guide_text("Frames late", "Fotogramas tarde"),
-        .FramesDropped => guide_text("Frames dropped", "Fotogramas perdidos"),
-        .GpuSaturated => guide_text("Graphics busy", "Gráficos ocupados"),
-        .OutputFailed => guide_text("Output failed", "Falló una salida"),
-        .EncoderSaturated => guide_text("Encoder behind", "Codificador retrasado"),
-        .StreamReconnecting => guide_text("Stream reconnecting", "Emisión reconectando"),
-        .SyncDegraded => guide_text("Sync degraded", "Sincronía degradada"),
-        .DiskFilling => guide_text("Disk full soon", "Disco lleno pronto"),
-        .DiskWriteFailed => guide_text("Disk write failed", "Falló la escritura en disco"),
-        .InputLost => guide_text("Input lost", "Entrada perdida"),
-        .ProgramClipping => guide_text("Program audio clipping", "Audio de Programa saturado"),
-        .ProgramSilent => guide_text("Program audio silent", "Programa en silencio"),
-        .MemoryHigh => guide_text("Memory high", "Memoria alta"),
-        .JournalFenced => guide_text("Project cannot be saved", "No se puede guardar el proyecto"),
-        .HelperRestarted => guide_text("Helper restarted", "Se reinició un auxiliar"),
-        .CertificateExpiring => guide_text("Certificate expiring", "Certificado por caducar"),
-        .InputStutter => guide_text("Input stutters", "Una entrada va a saltos"),
-        .TimecodeLost => guide_text("Timecode lost", "Código de tiempo perdido"),
-        .TimecodeJump => guide_text("Timecode jumped", "El código de tiempo saltó"),
-        .OmtAddressClaimed => guide_text("OMT address claimed by another", "Otro anuncia una dirección OMT"),
-        .RecordingBehind => guide_text("Recording waits for its disk", "La grabación espera al disco"),
-        .RecordingGap => guide_text("Frames missing in a recording", "Faltan fotogramas en una grabación"),
-        .SoundStopped => guide_text("Sound does not get through", "El sonido no llega"),
-        .TBarStuck => guide_text("T-bar stuck: finish or cancel it", "Palanca atascada: termínala o cancélala"),
-        .RecordingsOpen => guide_text("Recordings still open after a crash", "Grabaciones abiertas tras un fallo"),
-        .TBarLeft => guide_text("T-bar left: finish or cancel it", "Palanca abandonada: termínala o cancélala"),
-    }
-}
-
 /// The unit a rule is typed in, and how many thousandths of the rule's own
 /// unit one of them is.
 priv fn station_unit(rule: freemix.protocol.HealthAlertRule) -> (GuideText, i64) {
@@ -472,6 +439,8 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "sound.correction_ppm" => guide_text("Audio read speed (+ faster), input", "Velocidad de lectura del audio (+ acelera), entrada"),
         "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),
         "timecode.jumps" => guide_text("Timecode jumps", "Saltos del código de tiempo"),
+        "tempo.input_lost" => guide_text("MIDI clock input lost", "Pérdida de la entrada de reloj MIDI"),
+        "tempo.missed_pulses" => guide_text("MIDI clock pulses missed", "Pulsos de reloj MIDI perdidos"),
         "surface.dropped_presses" => guide_text("Presses on control surfaces not carried out", "Pulsaciones en superficies de control sin efecto"),
         "surface.dropped_pulls" => guide_text("T-bar pulls on control surfaces not carried out", "Tirones de palanca en superficies de control sin efecto"),
         "show.refused_presses" => guide_text("Presses refused because the show had just changed", "Pulsaciones rechazadas porque el programa acababa de cambiar"),

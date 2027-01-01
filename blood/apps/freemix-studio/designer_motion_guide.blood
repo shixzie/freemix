@@ -63,6 +63,8 @@ priv fn guide_motion_phrases() -> Vec<(str, str)> {
         ("Approved effects run one frame late. A missed frame uses the plain picture.", "Los efectos aprobados tardan un fotograma. Si falta, se muestra la imagen original."),
         ("Save or reload before switching controls.", "Guarda o recarga antes de cambiar de control."),
         ("Choose a saved control first.", "Primero elige un control guardado."),
+        (VISUAL_CHANGED.clone(), "Los controles aprobados cambiaron. Recarga y elige un control de nuevo."),
+        (VISUAL_UNKNOWN.clone(), "Elige un índice disponible para este efecto."),
         ("Use a control index from 0 to 255.", "Usa un índice de control de 0 a 255."),
         ("Use a local effect key with letters, digits, hyphens or underscores.", "Usa una clave local con letras, números, guiones o guiones bajos."),
         ("Each control index must be unique.", "Cada control debe tener un índice distinto."),

@@ -24,7 +24,7 @@ Package {
             "setActivationPolicy:", "finishLaunching", "activateIgnoringOtherApps:",
             "initWithContentRect:styleMask:backing:defer:", "setTitle:", "setReleasedWhenClosed:",
             "setContentMinSize:", "setContentSize:", "contentView", "bounds", "center",
-            "makeKeyAndOrderFront:", "isVisible", "isMiniaturized", "close", "updateWindows",
+            "makeKeyAndOrderFront:", "isVisible", "isKeyWindow", "isMiniaturized", "close", "updateWindows",
             "dateWithTimeIntervalSinceNow:", "nextEventMatchingMask:untilDate:inMode:dequeue:",
             "type", "locationInWindow", "window", "keyCode", "charactersIgnoringModifiers", "modifierFlags", "isARepeat", "sendEvent:",
             "colorWithSRGBRed:green:blue:alpha:", "setBackgroundColor:", "boldSystemFontOfSize:",

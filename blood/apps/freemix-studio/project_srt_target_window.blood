@@ -1,0 +1,73 @@
+namespace freemix_studio_main
+
+// A project edit records an encryption policy only. Both credential fields
+// belong to the launch permission page and have no path to the writer.
+priv struct SrtTargetWindow {
+    root: Ref
+    editing: Option<u64> = .None
+    title: TextLine
+    output: Picker<u64>
+    name: Ref
+    address: Ref
+    confirm: Ref
+    latency: Ref
+    bitrate: Ref
+    plain: Ref
+    remove: Ref
+    replace: Ref
+    message: TextLine
+    hint: TextLine
+    labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)>
+    buttons: Vec<(ProjectPickerPress, Ref)>
+    faces: Vec<Face>
+}
+
+priv fn srt_secret(root: Ref, top: f64) -> Ref needs { OutputKit } {
+    let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.secure_class()), spot(196.0, top, 464.0, 22.0)))
+    studio_control_font(view, .Field)
+    OutputKit.add(root, view)
+    view
+}
+
+priv fn build_srt_editor(parent: Ref, picks: Ref) -> SrtTargetWindow needs { OutputKit, StudioWords } {
+    let root = board_page(parent)
+    let labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)> = []
+    let buttons: Vec<(ProjectPickerPress, Ref)> = []
+    let faces: Vec<Face> = []
+    let title = text_line(root, 20.0, 19.0, 640.0, true)
+    let output = picker<u64>(root, "", "", 193.0, 49.0, 470.0)
+    srt_pick_label(root, mut labels, output.view, 20.0, 53.0, 169.0,
+        freemix.ui.guide_text("Video output", "Salida de vídeo"),
+        freemix.ui.guide_text("Select the picture to send.", "Selecciona la imagen que se enviará."))
+    let name = input_field(root, "", "", 196.0, 86.0, 464.0)
+    srt_pick_label(root, mut labels, name, 20.0, 88.0, 169.0,
+        freemix.ui.guide_text("Name (optional)", "Nombre (opcional)"),
+        freemix.ui.guide_text("Leave blank to keep the name or use SRT and the stream number.",
+            "Déjalo en blanco para conservar el nombre o usar SRT y el número de emisión."))
+    let address = input_field(root, "", "", 196.0, 121.0, 464.0)
+    srt_pick_label(root, mut labels, address, 20.0, 123.0, 169.0, freemix.ui.guide_text("IP and port", "IP y puerto"), srt_problem(.Address))
+    let confirm = input_field(root, "", "", 196.0, 156.0, 464.0)
+    srt_pick_label(root, mut labels, confirm, 20.0, 158.0, 169.0, freemix.ui.guide_text("Repeat IP and port", "Repite IP y puerto"), srt_problem(.Confirm))
+    let latency = input_field(root, "", "", 196.0, 191.0, 119.0)
+    srt_pick_label(root, mut labels, latency, 20.0, 193.0, 169.0, freemix.ui.guide_text("Latency (ms)", "Latencia (ms)"), srt_problem(.Latency))
+    let bitrate = input_field(root, "", "", 536.0, 191.0, 124.0)
+    srt_pick_label(root, mut labels, bitrate, 333.0, 193.0, 198.0, freemix.ui.guide_text("Video rate (kbps)", "Tasa de vídeo (kbps)"), srt_problem(.Bitrate))
+    let plain = check_box(root, picks, "", spot(20.0, 245.0, 640.0, 22.0))
+    let hint = text_line(root, 20.0, 299.0, 640.0)
+    let remove = check_box(root, picks, "", spot(20.0, 331.0, 640.0, 22.0))
+    let replace = check_box(root, picks, "", spot(20.0, 363.0, 640.0, 22.0))
+    let stored = freemix.ui.guide_text("Enter credentials when allowing the route. They stay in memory for this launch.",
+        "Introduce las credenciales al permitir la ruta. Solo se guardan en memoria para este inicio.")
+    let changed = freemix.ui.guide_text("Past credentials may remain in the project journal and earlier copies.",
+        "El diario del proyecto y las copias anteriores pueden conservar credenciales antiguas.")
+    let effect = freemix.ui.guide_text("Saving stops automatic startup and clears SRT permissions for this launch.",
+        "Al guardar se desactiva el inicio automático y se borran los permisos SRT de este inicio.")
+    faces.push(Face { view: text_line(root, 20.0, 406.0, 640.0, true).view, text: stored })
+    faces.push(Face { view: text_line(root, 20.0, 436.0, 640.0).view, text: changed })
+    faces.push(Face { view: text_line(root, 20.0, 466.0, 640.0).view, text: effect })
+    let message = text_line(root, 20.0, 515.0, 640.0, true)
+    picker_button(root, picks, mut buttons, .Srt(.CancelTarget), 12.0, 574.0, 255.0)
+    picker_button(root, picks, mut buttons, .Srt(.SaveTarget), 410.0, 574.0, 255.0)
+    SrtTargetWindow { root, title, output: move output, name, address, confirm, latency, bitrate, plain, remove, replace, hint,
+        message, labels: move labels, buttons: move buttons, faces: move faces }
+}

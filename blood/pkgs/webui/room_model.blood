@@ -88,12 +88,12 @@ pub fn room_message(model: freemix.ui.StudioModel, press: RoomPress) -> Option<f
         "overlay-off" => .OverlayOff { channel: room_slot(press)? },
         "record" => .RecordStart(room_slot(press)?),
         "record-stop" => .RecordStop(room_slot(press)?),
-        "stream" => .StreamStart(room_slot(press)?.to_u64()),
-        "stream-stop" => .StreamStop(room_slot(press)?.to_u64()),
+        "stream" if press.slot != 0 => .StreamStart(press.slot),
+        "stream-stop" if press.slot != 0 => .StreamStop(press.slot),
         "record-retry" => .OutputGroup(freemix.protocol.OutputGroupCommand { action: .Retry,
             outputs: [.Recorder { slot: freemix.protocol.WireRecorderSlot { value: room_slot(press)? } }] }),
         "stream-retry" => .OutputGroup(freemix.protocol.OutputGroupCommand { action: .Retry,
-            outputs: [.Stream { target: freemix.protocol.WireStreamTargetId { value: room_slot(press)?.to_u64() } }] }),
+            outputs: [.Stream { target: freemix.protocol.WireStreamTargetId.new(press.slot)? }] }),
         "list-go" => .Playlist(.Start { at: .Now, from: if press.input == 0 { .None } else { .Some(press.input) } }),
         "list-stop" => .Playlist(.Stop),
         "list-pause" => .Playlist(.Pause),
@@ -198,6 +198,8 @@ pub struct RoomInput {
     pub tile: u64
     /// Why it cannot go to Preview: an index into `why`, or 0.
     pub off: u64
+    /// True only for open, single-movie inputs. Leave other rows unchanged.
+    @std.Json(omit_empty: true) pub movie: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -282,6 +284,8 @@ pub struct RoomOutput {
     /// "record" or "stream".
     pub kind: str
     pub slot: u64
+    /// JavaScript cannot compare arbitrary u64 numbers without rounding.
+    pub slot_text: str
     pub name: str
     pub wanted: bool
     /// A state word of the stream, or "".
@@ -298,6 +302,7 @@ pub struct RoomList { pub state: str, pub entries: Vec<RoomEntry>, pub more: boo
 @derive(Eq, Show, std.Json)
 pub struct RoomView {
     pub revision: u64
+    pub revision_text: str
     pub frame: u64
     pub show: str
     pub program: u64
@@ -360,7 +365,8 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
         let id = entry.input.value
         let light = if on_air.contains(id) { "program" } else if cued.contains(id) { "preview" } else { "idle" }
         inputs.push(RoomInput {
-            id, name: entry.name.clone(), light, tile: if inputs.len() < ROOM_TILES { inputs.len() + 1 } else { 0 },
+            id, name: entry.name.clone(), movie: if entry.movie && !entry.lifecycle.closed { .Some(true) } else { .None },
+            light, tile: if inputs.len() < ROOM_TILES { inputs.len() + 1 } else { 0 },
             off: room_note(mut why, room_off(model, RoomPress { op: "preview", input: id })),
         })
     }
@@ -385,10 +391,10 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
     }
     let outputs: Vec<RoomOutput> = []
     for row in model.recordings {
-        outputs.push(RoomOutput { kind: "record", slot: row.slot.to_u64(), name: "", wanted: row.desired_active, state: "" })
+        outputs.push(RoomOutput { kind: "record", slot: row.slot.to_u64(), slot_text: "${row.slot}", name: "", wanted: row.desired_active, state: "" })
     }
     for row in model.streams {
-        outputs.push(RoomOutput { kind: "stream", slot: row.target, name: row.name.clone(), wanted: row.desired_running, state: row.realized.token() })
+        outputs.push(RoomOutput { kind: "stream", slot: row.target, slot_text: "${row.target}", name: row.name.clone(), wanted: row.desired_running, state: row.realized.token() })
     }
     let entries: Vec<RoomEntry> = []
     let status = model.playlist_status
@@ -400,7 +406,7 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
     let fade = RoomPress { op: "auto", kind: "fade", ms: 1_000 }
     let black = model.realized_fade_to_black.target_active
     RoomView {
-        revision: snapshot.revision, frame: snapshot.frame, show: model.show_name.clone(),
+        revision: snapshot.revision, revision_text: "${snapshot.revision}", frame: snapshot.frame, show: model.show_name.clone(),
         program: model.realized_program.value, preview: model.realized_preview.value,
         done: snapshot.transition_elapsed_frames.to_u64(), total: snapshot.transition_duration_frames.to_u64(),
         black, dark: std.num.min(model.realized_fade_to_black.position.numerator.to_u64() * 1_000 / freemix.protocol.FadeToBlackPosition.black().numerator.to_u64(), 1_000),

@@ -1,0 +1,74 @@
+namespace freemix_studio_main
+
+test "show shortcuts: Studio builds a numbered slideshow jump and a visual control in order" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    let _ = press_form(mut f, s, KM_NEW, 2, menus)
+    f.draft.name = "Slides"
+    f.action.kind = .Page
+    f.action.target = "7"
+    f.action.number = "16384"
+    assert step_needs_target(.Page) && !step_number_help(.Page).is_empty()
+    assert press_form(mut f, s, KM_ADD, 3, menus).is_none() && f.action.steps.len() == 1
+    assert steps_text(s, f).contains("Go to page 16384 of Host")
+    f.action.kind = .Visual
+    f.action.visual = "4294967391/3/tint/255"
+    f.action.number = "0,000017"
+    assert !step_needs_target(.Visual) && !step_number_help(.Visual).is_empty()
+    assert press_form(mut f, s, KM_ADD, 4, menus).is_none() && f.action.steps.len() == 2
+    assert steps_text(s, f).contains("4294967391/3/tint/255 = 0.000017")
+    let control = freemix.types.VisualParameter { scene: 4_294_967_391, layer: 3, key: "tint", index: 255, millionths: 17 }
+    let .Ok(request) = plan_save(s, f, menus) else { assert false; return }
+    let .Create { spec, .. } = request.command else { assert false; return }
+    assert request.revision == 20 && spec.action == .Actions([
+        .Page { input: .Input(input_wire(7)), navigation: .Goto(16_383) }, .Visual { control },
+    ])
+    s.edit_refusal = .Some("locked")
+    assert plan_save(s, f, menus).is_err()
+    s.edit_refusal = .None
+    s.inputs.clear()
+    assert plan_save(s, f, menus) is .Err(why) && why.contains("no longer")
+    assert press_form(mut f, s, KM_DROP, 5, menus).is_none() && f.action.steps.len() == 1
+}
+
+test "show shortcuts: a visual address cannot come from title text or become it on a popup change" {
+    let a = ActionDraft { kind: .Title, mode: .Steps }
+    read_step_fields(mut a, .Visual, "3", "9/1/private/2")
+    assert a.number.is_empty() && step_text_field(a).is_empty() && plan_step(t_source(), a).is_err()
+    read_step_fields(mut a, .Visual, "0.5", "1/2/tint/0")
+    let .Ok(visual) = plan_step(t_source(), a) else { assert false; return }
+    assert step_text(t_source(), visual) == "Visual 1/2/tint/0 = 0.5"
+    read_step_fields(mut a, .Page, "0.5", "1/2/tint/0")
+    assert a.number.is_empty() && step_text_field(a).is_empty() && a.visual == "1/2/tint/0"
+    read_step_fields(mut a, .Title, "5", "")
+    assert a.number.is_empty() && step_text_field(a) == "9/1/private/2"
+    a.number = "7"
+    let .Ok(title) = plan_step(t_source(), a) else { assert false; return }
+    assert title is .TitleText { text, .. } && text == "9/1/private/2"
+    assert !step_text(t_source(), title).contains("private")
+}
+
+test "show shortcuts: only absolute page steps and valid visual addresses can be saved" {
+    let s = t_source()
+    for target in ["preview", "program", "selected", "7"] {
+        let .Ok(page) = plan_step(s, ActionDraft { kind: .Page, target: target.clone(), number: "1" }) else { assert false; return }
+        assert page is .Page { navigation: .Goto(0), .. } && step_input(page) == freemix.protocol.WireInputTarget.from_token(target)
+    }
+    for text in ["", "0", "16385", "1\n", "2\u{0}7", "00", "1.1", "last"] {
+        let .Err(why) = plan_step(s, ActionDraft { kind: .Page, number: text.clone() }) else { assert false; return }
+        assert guide_say(why).es.contains("página")
+    }
+    for navigation in [freemix.protocol.PagedNavigation.Next, .Previous, .Last, .Goto(16_384)] {
+        let f = KeymapForm { action: ActionDraft { mode: .Steps, steps: [.Page { input: .Preview, navigation }] } }
+        assert plan_action(s, f).is_err()
+    }
+    for bad in ["1/1/private", "0/1/tint/0", "1/0/tint/0", "1/1/tint/256", "1/1/a.b/1", "1/1/tint/0\n", "1/1/tint/0\u{0}1"] {
+        let .Err(why) = plan_step(s, ActionDraft { kind: .Visual, visual: bad.clone(), number: "1" }) else { assert false; return }
+        assert !why.contains("private") && !guide_say(why).es.contains("(en inglés)")
+    }
+    for value in ["", "0.5\n", "0.5\u{0}1", "1.1", "-1", "0.0000001"] {
+        assert plan_step(s, ActionDraft { kind: .Visual, visual: "1/1/tint/0", number: value.clone() }).is_err()
+    }
+    assert guide_label("Go to page", .Es) == "Ir a la página" && guide_label("Visual control", .Es) == "Control visual"
+}

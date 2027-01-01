@@ -1,0 +1,105 @@
+namespace freemix_studio_main
+
+// Keep a rejected paste invalid instead of turning a prefix into a command.
+priv fn grid_setup_text(value: str) -> str {
+    if value.len() > 16 { "" } else { value.clone() }
+}
+
+priv fn grid_setup_number(text: str, high: i64, low: i64 = 0, places: u64 = 0) -> Option<i64> {
+    if text.len() > 16 { return .None }
+    let n = designer_parse(text, places)?
+    if n < low || n > high { .None } else { .Some(n) }
+}
+
+priv fn grid_setup_mix(f: GridSetupFields) -> Option<freemix.types.ClipMix> {
+    let opacity = grid_setup_number(f.opacity, 255)?
+    let brightness = grid_setup_number(f.brightness, 100, -100)?
+    let contrast = grid_setup_number(f.contrast, 100, -100)?
+    let saturation = grid_setup_number(f.saturation, 100, -100)?
+    let blur = grid_setup_number(f.blur, 16)?
+    .Some(freemix.types.ClipMix { group: f.group, blend: f.blend, solo: f.solo, bypass: f.bypass,
+        opacity: opacity.to_u8(), brightness: brightness.to_i32(), contrast: contrast.to_i32(), saturation: saturation.to_i32(), blur: blur.to_i32() })
+}
+
+priv fn grid_setup_pad(at: GridSetupPlace, f: GridSetupFields) -> Option<freemix.types.ClipPad> {
+    let length = grid_setup_number(f.frames, 3_600)?
+    let beats = grid_setup_number(f.beats, 64)?
+    let speed = grid_setup_number(f.speed, 4_000, -4_000, 3)?
+    let pad = freemix.types.ClipPad { layer: at.layer, column: at.column, input: f.input.id, trigger: f.trigger, cycle: f.cycle,
+        speed_milli: speed, length: length.to_u64(), beats: beats.to_u64() }
+    if pad.is_valid() { .Some(pad) } else { .None }
+}
+
+priv fn grid_setup_saved() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("These settings are saved already.", "Estos ajustes ya están guardados.")
+}
+
+priv fn grid_setup_output(d: GridSetupDraft, p: ClockPagePicture) -> Result<freemix.types.ClipEdit, freemix.ui.GuideText> {
+    let output = d.fields.input.id
+    if p.clip_grid is .Some(live) {
+        if !d.fields.remove && live.grid.output == output { return .Err(grid_setup_saved()) }
+        if !live.voices.is_empty() { return .Err(clock_page_reason("playing_pad")) }
+        if d.fields.remove { return .Ok(.Clear) }
+        if live.grid.uses(output) { return .Err(clock_page_reason("invalid_grid")) }
+    } else if d.fields.remove { return .Err(clock_page_reason("grid_off")) }
+    .Ok(.Output { output })
+}
+
+priv fn grid_setup_bind(d: GridSetupDraft, live: freemix.types.ClipStatus) -> Result<freemix.types.ClipEdit, freemix.ui.GuideText> {
+    let at = d.place
+    let old = grid_setup_cell(live.grid, at)
+    if live.voices.any({ v => v.layer == at.layer && v.column == at.column }) { return .Err(clock_page_reason("playing_pad")) }
+    if d.fields.remove {
+        if old.is_none() { return .Err(clock_page_reason("empty_pad")) }
+        return .Ok(.Unbind { layer: at.layer, column: at.column })
+    }
+    if live.grid.output == d.fields.input.id { return .Err(clock_page_reason("invalid_grid")) }
+    let .Some(pad) = grid_setup_pad(at, d.fields) else {
+        return .Err(freemix.ui.guide_text("Use 0–3600 frames, 0–64 beats and speed ±0.25 to ±4. With beats use ±1.",
+            "Usa 0–3600 fotogramas, 0–64 pulsos y velocidad de ±0,25 a ±4. Con pulsos usa ±1."))
+    }
+    if old == .Some(pad) { return .Err(grid_setup_saved()) }
+    .Ok(.Bind { pad })
+}
+
+priv fn grid_setup_edit(d: GridSetupDraft, p: ClockPagePicture) -> Result<freemix.types.ClipEdit, freemix.ui.GuideText> {
+    if d.place.mode == .Output { return grid_setup_output(d, p) }
+    let .Some(live) = p.clip_grid else { return .Err(clock_page_reason("grid_off")) }
+    if d.place.mode == .Pad { return grid_setup_bind(d, live) }
+    let layer = d.place.layer
+    if d.place.mode != .Layer || layer == 0 || layer > live.grid.layers.len() { return .Err(clock_page_reason("invalid_grid")) }
+    let .Some(settings) = grid_setup_mix(d.fields) else {
+        return .Err(freemix.ui.guide_text("Use opacity 0–255, blur 0–16 and colour adjustments from −100 to 100.",
+            "Usa opacidad 0–255, desenfoque 0–16 y ajustes de color entre −100 y 100."))
+    }
+    if settings == live.grid.layers[layer - 1] { return .Err(grid_setup_saved()) }
+    .Ok(.Mix { layer, settings })
+}
+
+priv fn grid_setup_ready(d: GridSetupDraft, s: ClockPageState) -> Result<(), freemix.ui.GuideText> {
+    if !clock_page_edits(s.role) { return .Err(clock_page_reason("permission_denied")) }
+    if !s.online || s.sheet != .Grid || s.epoch != d.epoch { return .Err(grid_setup_error()) }
+    if s.flight.is_some() || s.doubt.is_some() || d.accepted.is_some() {
+        return .Err(freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio."))
+    }
+    clock_not_armed(s)?
+    if d.project_locked { return .Err(clock_page_reason("project_locked")) }
+    if d.locked { return .Err(clock_page_reason("input_locked")) }
+    .Ok(())
+}
+
+priv fn grid_setup_plan(d: GridSetupDraft, s: ClockPageState) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    grid_setup_ready(d, s)?
+    let .Some(p) = s.picture else { return .Err(grid_setup_error()) }
+    if !(d.checked_at is .Some(revision) && revision >= p.revision) || !grid_setup_matches(d, p) { return .Err(grid_setup_error()) }
+    if !d.fields.remove && d.place.mode != .Layer {
+        let input = d.fields.input
+        if input.id == 0 { return .Err(freemix.ui.guide_text("Choose an input.", "Elige una entrada.")) }
+        if d.checked != .Some(input) || input.since > p.revision || input.shows_since > p.revision {
+            return .Err(freemix.ui.guide_text("The input changed. Choose it again.", "La entrada cambió. Vuelve a elegirla."))
+        }
+    }
+    let edit = grid_setup_edit(d, p)?
+    if !edit.is_valid() { return .Err(clock_page_reason("invalid_grid")) }
+    .Ok(.Grid { edit: move edit })
+}

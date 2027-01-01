@@ -30,6 +30,21 @@ test "PTZ window: explicit control connection and exclusive mode" {
     assert parse_args(["--ptz-window", "--control", "127.0.0.1:8123", "--lang", "ar", "--locale-dir", "locale"])? is .Run(ar) && ar.language_tag == .Some("ar")
 }
 
+test "PTZ window: supervised controls forward only explicit, distinct VISCA grants" {
+    let a = "2=192.0.2.4:52381,presets=3"
+    let b = "5=192.0.2.5:52381"
+    let .Run(o) = parse_args(["--project", "a.freemix", "--ptz-window", "--ptz", a.clone(), "--ptz", b.clone()])? else { return assert false }
+    assert o.ptz_window && o.grants.native_media
+    assert o.grants.args == ["--ptz", a.clone(), "--ptz", b.clone()].to_vec()
+    let (_, cameras) = freemix.ptz.take_ptz_options(freemix.studio.studio_daemon_argv("a.freemix", 80, 81, o.grants))?
+    assert cameras.len() == 2 && cameras[0].presets == 3 && cameras[1].presets == 0
+    assert t_parse_fails(["--ptz", a.clone(), "--control", "127.0.0.1:8110", "--ptz-window"])
+    for bad in ["2=192.0.2.5:52381", "5=192.0.2.4:52381", "3=224.0.0.1:2", "3=192.0.2.1:1,presets=256", "--window"] {
+        assert t_parse_fails(["--project", "a.freemix", "--ptz", a.clone(), "--ptz", bad.clone()])
+    }
+    assert t_parse_fails(["--project", "a.freemix", "--ptz"])
+}
+
 test "PTZ window: a mark survives a stop but cannot target a replacement or another daemon run" {
     provide { freemix.client.ClientTransport.Memory } {
         let s = camera_session(.Operator)?

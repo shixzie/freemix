@@ -5,6 +5,7 @@ namespace freemixd_main
 // a token, address, request ID or sender.
 //
 //   /freemix/user/NAME ,ssss[i]  TOKEN REQUEST REVISION SELECTED [SEQUENCE]
+//   With --osc-clock, /freemix/beat/tap or /freemix/pad/2/5/bar takes the same arguments and "-" as SELECTED.
 
 /// Larger than any valid message.
 priv const OSC_MAX_PACKET: u64 = 768
@@ -76,13 +77,14 @@ pub fn OscOpenError.message(e: OscOpenError) -> str {
 }
 
 /// `None` leaves the receiver off.
-pub struct OscConfig { listen: Option<u16>, operator: freemix.auth.TokenDigest }
+pub struct OscConfig { listen: Option<u16>, operator: freemix.auth.TokenDigest, clock: bool = false }
 
 // ---------------------------------------------------------------- messages
 
 /// No `Show`: it is built from a message that carried the token.
 priv struct OscTrigger {
     name: str
+    clock: Option<freemix.automation.ClockButton> = .None
     request: str
     revision: u64
     selected: Option<freemix.protocol.WireInputId>
@@ -99,7 +101,7 @@ priv fn osc_number(text: str) -> Option<u64> {
 
 /// Checks the shape, then the token, then everything else, so a sender without
 /// the token can only ever be `Malformed` or `Denied`.
-priv fn osc_trigger(bytes: [u8], operator: freemix.auth.TokenDigest) -> OscTrigger fails { OscRefusal } {
+priv fn osc_trigger(bytes: [u8], operator: freemix.auth.TokenDigest, clock: bool = false) -> OscTrigger fails { OscRefusal } {
     // No bundle is within a depth of zero.
     let limits = freemix.automation.OscLimits {
         max_bundle_depth: 0, max_messages: 1, max_arguments: 5, max_string_bytes: OSC_MAX_STRING,
@@ -120,11 +122,7 @@ priv fn osc_trigger(bytes: [u8], operator: freemix.auth.TokenDigest) -> OscTrigg
     }
     if !valid_bearer_token(words[0]) || !operator.matches(freemix.auth.TokenDigest.from_token(words[0])) { fail OscRefusal.Denied }
 
-    let prefix = freemix.protocol.SHORTCUT_OSC_PREFIX
-    if !message.address.starts_with(prefix) { fail OscRefusal.Invalid }
-    let name: str = message.address[prefix.len()..].clone()
-    // Also refuses patterns: a name has no wildcard characters.
-    if !freemix.protocol.shortcut_osc_is_valid(name) { fail OscRefusal.Invalid }
+    let (name, button) = osc_destination(message.address, clock)?
     // Requests are saved with the project. A misplaced token must not be.
     if words[1].len() > OSC_MAX_REQUEST || words[1].contains(words[0]) ||
         (try freemix.protocol.validate_request_id(words[1])).is_err() { fail OscRefusal.Invalid }
@@ -140,7 +138,25 @@ priv fn osc_trigger(bytes: [u8], operator: freemix.auth.TokenDigest) -> OscTrigg
         if value < 0 { fail OscRefusal.Invalid }
         order = .Some(value.to_u32())
     }
-    OscTrigger { name, request: words[1].clone(), revision, selected, sequence: order }
+    if button.is_some() && selected.is_some() { fail OscRefusal.Selection }
+    OscTrigger { name, clock: button, request: words[1].clone(), revision, selected, sequence: order }
+}
+
+/// The shortcut namespace stays independent of clock controls. Neither accepts OSC patterns.
+priv fn osc_destination(address: str, clock: bool) -> (str, Option<freemix.automation.ClockButton>) fails { OscRefusal } {
+    let prefix = freemix.protocol.SHORTCUT_OSC_PREFIX
+    if address.starts_with(prefix) {
+        let name = address[prefix.len()..].clone()
+        if !freemix.protocol.shortcut_osc_is_valid(name) { fail OscRefusal.Invalid }
+        return (name, .None)
+    }
+    let root = "/freemix/"
+    if !clock || !address.starts_with(root) || address.len() > 48 || address.ends_with("/") || address.contains("//") {
+        fail OscRefusal.Invalid
+    }
+    let words = std.text.split(address[root.len()..].clone(), "/")
+    let .Some(button) = freemix.automation.clock_button(words.view_of()) else { fail OscRefusal.Invalid }
+    ("", .Some(button))
 }
 
 /// A trigger whose command the project's disk still holds back.
@@ -188,7 +204,7 @@ fn OscState.count(mut s: OscState, outcome: OscOutcome) {
 /// Turns a name into the one saved shortcut and submits it. The expected
 /// revision makes the authority refuse if anything changed after the lookup.
 /// None: `osc_collect` will have the answer.
-priv fn osc_fire(mut s: OscState, trigger: OscTrigger, now_ms: u64) -> Option<OscOutcome> needs { freemix.ingress.Authority } {
+priv fn osc_fire(mut s: OscState, trigger: OscTrigger, now_ms: u64) -> Option<OscOutcome> needs { freemix.ingress.Authority, SurfaceClock } {
     match osc_command(trigger) {
         .Err(why) => .Some(.Refused(why))
         .Ok(command) => {
@@ -202,7 +218,13 @@ priv fn osc_fire(mut s: OscState, trigger: OscTrigger, now_ms: u64) -> Option<Os
     }
 }
 
-priv fn osc_command(trigger: OscTrigger) -> Result<freemix.protocol.CommandMessage, OscRefusal> needs { freemix.ingress.Authority } {
+priv fn osc_payload(trigger: OscTrigger) -> Result<freemix.protocol.CommandPayload, OscRefusal>
+    needs { freemix.ingress.Authority, SurfaceClock } {
+    if trigger.clock is .Some(button) {
+        if trigger.selected.is_some() { return .Err(.Selection) }
+        let .Some(payload) = clock_control_payload(button, trigger.revision) else { return .Err(.Rejected) }
+        return .Ok(payload)
+    }
     let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return .Err(.Unavailable) }
     // A very large show publishes only how many shortcuts it has.
     if snapshot.shortcuts.len() != snapshot.shortcut_count.to_u64() { return .Err(.Unavailable) }
@@ -214,12 +236,18 @@ priv fn osc_command(trigger: OscTrigger) -> Result<freemix.protocol.CommandMessa
     }
     let .Some((shortcut, needs_selection)) = found else { return .Err(.Unknown) }
     if needs_selection != trigger.selected.is_some() { return .Err(.Selection) }
+    .Ok(.Shortcut { operation: .Invoke { shortcut, selected: trigger.selected } })
+}
+
+priv fn osc_command(trigger: OscTrigger) -> Result<freemix.protocol.CommandMessage, OscRefusal>
+    needs { freemix.ingress.Authority, SurfaceClock } {
+    let payload = osc_payload(trigger)?
     let id = "osc:${trigger.request}"
     .Ok(freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
         id: id.clone(), idempotency_key: id
         expected_revision: .Some(trigger.revision), deadline_ms: .None
-        payload: .Shortcut { operation: .Invoke { shortcut, selected: trigger.selected } }
+        payload
     })
 }
 
@@ -285,7 +313,7 @@ priv fn osc_admit(mut s: OscState, trigger: OscTrigger, now_ms: u64) -> Option<O
     .None
 }
 
-priv fn osc_poll(mut s: OscState, config: OscConfig, now_ms: u64) needs { std.sys.Net, freemix.ingress.Authority } {
+priv fn osc_poll(mut s: OscState, config: OscConfig, now_ms: u64) needs { std.sys.Net, freemix.ingress.Authority, SurfaceClock } {
     let .Some(raw) = s.socket else { return }
     if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > OSC_STALL_MS { s.late = true }
     s.polled_ms = .Some(now_ms)
@@ -299,7 +327,7 @@ priv fn osc_poll(mut s: OscState, config: OscConfig, now_ms: u64) needs { std.sy
         }
         let outcome: OscOutcome = match packet {
             .Err(why) => .Refused(why)
-            .Ok(bytes) => match (try osc_trigger(bytes.view_of(), config.operator)) {
+            .Ok(bytes) => match (try osc_trigger(bytes.view_of(), config.operator, config.clock)) {
                 .Err(why) => .Refused(why)
                 .Ok(_) if s.late => .Refused(.Late)
                 .Ok(trigger) => match osc_admit(mut s, trigger, now_ms) {
@@ -316,7 +344,7 @@ priv fn osc_poll(mut s: OscState, config: OscConfig, now_ms: u64) needs { std.sy
     }
 }
 
-pub layer OscReceiver.Live(config: OscConfig): OscReceiver needs { std.sys.Net, freemix.ingress.Authority } {
+pub layer OscReceiver.Live(config: OscConfig): OscReceiver needs { std.sys.Net, freemix.ingress.Authority, SurfaceClock } {
     let state: std.sync.Mutex<OscState> = std.sync.Mutex.new(OscState {})
 
     fn open() -> Option<u16> fails { OscOpenError } {

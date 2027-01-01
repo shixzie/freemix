@@ -11,7 +11,7 @@ priv struct KeyDraft { name: str = "", enabled: bool = true, key: str = "", scop
 priv enum ActionMode { Keep, Steps, Cue, Script }
 
 @derive(Copy, Eq, Show)
-priv enum StepKind { Cut, Take, Fade, Overlay, Title, Play, Pause, Restart, Seek, Script, Preview, OverlayOff, ToBlack, FromBlack, OverlayCut, OverlayOffCut }
+priv enum StepKind { Cut, Take, Fade, Overlay, Title, Play, Pause, Restart, Seek, Page, Visual, Script, Preview, OverlayOff, ToBlack, FromBlack, OverlayCut, OverlayOffCut }
 
 @derive(Copy, Eq, Show)
 priv enum CueKind { Go, Stop, Back, Skip, Reset }
@@ -25,6 +25,8 @@ priv struct ActionDraft {
     target: str = "preview"
     number: str = ""
     text: str = ""
+    // Shares a native field with title text. Never interpret one as the other.
+    visual: str = ""
     list: str = "1"
     cue_kind: CueKind = .Go
     cue: str = ""
@@ -65,7 +67,8 @@ priv fn saved_draft(row: freemix.protocol.ShortcutEntry) -> KeyDraft {
 /// Compares only what a save would send. A half-made step counts as work.
 priv fn form_dirty(f: KeymapForm) -> bool {
     let a = f.action
-    f.draft != f.base || (a.mode != .Keep && (f.loaded != 0 || !a.steps.is_empty() || !a.text.is_empty() || a.mode != .Steps))
+    let typed = !a.text.is_empty() || !a.visual.is_empty() || (!a.number.is_empty() && a.kind is .Page | .Visual)
+    f.draft != f.base || (a.mode != .Keep && (f.loaded != 0 || !a.steps.is_empty() || typed || a.mode != .Steps))
 }
 
 priv fn say_local(mut f: KeymapForm, why: str, now: u64) {
@@ -210,6 +213,7 @@ priv fn draft_clash(s: KeymapSource, f: KeymapForm, menus: [MenuRow]) -> str {
 }
 
 priv fn whole(text: str, low: u64, high: u64) -> Option<u64> {
+    if !freemix.protocol.no_control_bytes(text) { return .None }
     let value: Option<u64> = try std.num.parse_u64(text.trim())
     match value { .Some(n) if n >= low && n <= high => .Some(n), _ => .None }
 }
@@ -218,13 +222,27 @@ priv fn check_step_input(s: KeymapSource, target: freemix.protocol.WireInputTarg
     match target { .Input(id) => s.inputs.any { row => row.id == id.value }, _ => true }
 }
 
-priv fn step_needs_target(kind: StepKind) -> bool { !(kind is .Cut | .Script | .OverlayOff | .OverlayOffCut | .ToBlack | .FromBlack) }
+priv fn step_needs_target(kind: StepKind) -> bool { !(kind is .Cut | .Script | .Visual | .OverlayOff | .OverlayOffCut | .ToBlack | .FromBlack) }
+
+priv fn step_text_field(a: ActionDraft) -> str {
+    match a.kind { .Title => a.text.clone(), .Visual => a.visual.clone(), _ => "" }
+}
+
+// A popup and an edit may arrive together. The fields still belong to the
+// previously painted step. A channel or frame is never a default page.
+priv fn read_step_fields(mut a: ActionDraft, kind: StepKind, number: str, text: str) {
+    if a.kind == .Title { a.text = text.clone() }
+    if a.kind == .Visual { a.visual = text.clone() }
+    let reset = kind != a.kind && (kind is .Page | .Visual || a.kind is .Page | .Visual)
+    a.number = if reset { "" } else { number.clone() }
+    a.kind = kind
+}
 
 /// What the number field means for a step, or empty text when it is unused.
 priv fn step_number_help(kind: StepKind) -> str {
     match kind {
         .Fade | .ToBlack | .FromBlack => "Frames, 1 to 3600", .Overlay | .OverlayCut | .OverlayOff | .OverlayOffCut => "Channel, 1 to 8", .Title => "Title field number", .Seek => "Frame",
-        .Script => "Script number", _ => "",
+        .Page => "Page, 1 to 16384", .Visual => "Value, 0 to 1", .Script => "Script number", _ => "",
     }
 }
 
@@ -258,6 +276,14 @@ priv fn plan_step(s: KeymapSource, a: ActionDraft) -> Result<freemix.protocol.Wi
         .Play => .Ok(.Media { input: target, operation: .Play }),
         .Pause => .Ok(.Media { input: target, operation: .Pause }),
         .Restart => .Ok(.Media { input: target, operation: .Restart }),
+        .Page => match freemix.automation.page_number_index(a.number) {
+            .Some(page) => .Ok(.Page { input: target, navigation: .Goto(page) }),
+            .None => .Err("Enter a slideshow page from 1 to 16384."),
+        },
+        .Visual => match visual_step_value(a.visual, a.number) {
+            .Ok(control) => .Ok(.Visual { control }),
+            .Err(why) => .Err(why.en.clone()),
+        },
         .Seek => match whole(a.number, 0, std.u64.MAX) {
             .Some(frame) => .Ok(.Media { input: target, operation: .Seek { frame } }),
             .None => .Err("Enter the frame to go to."),
@@ -281,7 +307,7 @@ priv fn plan_step(s: KeymapSource, a: ActionDraft) -> Result<freemix.protocol.Wi
 priv fn step_input(step: freemix.protocol.WireCueAction) -> Option<freemix.protocol.WireInputTarget> {
     match step {
         .Take { input, .. } => input.clone(),
-        .OverlayOn { input, .. } | .TitleText { input, .. } | .Media { input, .. } | .Preview { input } => .Some(input.clone()),
+        .OverlayOn { input, .. } | .TitleText { input, .. } | .Media { input, .. } | .Page { input, .. } | .Preview { input } => .Some(input.clone()),
         _ => .None,
     }
 }
@@ -298,13 +324,15 @@ priv fn plan_action(s: KeymapSource, f: KeymapForm) -> Result<Option<freemix.pro
             if a.steps.is_empty() { return .Err("Add at least one step.") }
             for step in a.steps {
                 if step_input(step) is .Some(target) && !check_step_input(s, target) { return .Err("A step uses an input that is no longer in the show.") }
+                if step is .Page { navigation, .. } && !saved_page_supported(navigation) { return .Err("Enter a slideshow page from 1 to 16384.") }
             }
             .Actions(a.steps.clone())
         }
         .Cue => {
             let .Some(list) = whole(a.list, 1, std.u64.MAX) else { return .Err("Enter the cue list number, 1 or more.") }
             let cue: Option<u64> = .None
-            if a.cue_kind == .Go && !a.cue.trim().is_empty() {
+            // An unreadable cue number must never mean GO to the next cue.
+            if a.cue_kind == .Go && (!freemix.protocol.no_control_bytes(a.cue) || !a.cue.trim().is_empty()) {
                 cue = whole(a.cue, 1, std.u64.MAX)
                 if cue.is_none() { return .Err("Enter a cue number of 1 or more, or leave it empty for the next cue.") }
             }
@@ -343,13 +371,13 @@ priv fn plan_save(s: KeymapSource, f: KeymapForm, menus: [MenuRow]) -> Result<Ke
         if key is .Some(k) {
             let owner = key_owner(k, menus)
             if !owner.is_empty() { return .Err("${owner} Choose another key.") }
-            if k.scope is .Some(scope) && !freemix.protocol.shortcut_scope_is_valid(scope) { return .Err("Choose where this key works.") }
+            if k.scope is .Some(scope) && !show_scope_active(scope) { return .Err("Choose a visible page or Everywhere for this key.") }
         } else if !d.scope.is_empty() && d.key == f.base.key { return .Err("Enter a key, or choose Everywhere.") }
     }
     let typed = d.osc.trim()
     let osc: Option<str> = if typed.is_empty() { .None } else { .Some(typed.clone()) }
     let renamed = typed != f.base.osc
-    if (fresh || renamed) && !typed.is_empty() && !freemix.protocol.shortcut_osc_is_valid(typed) {
+    if !freemix.protocol.no_control_bytes(d.osc) || ((fresh || renamed) && !typed.is_empty() && !freemix.protocol.shortcut_osc_is_valid(typed)) {
         return .Err("An OSC name has up to 32 of a-z, 0-9, - and _.")
     }
     let users = shortcut_users(s, f.loaded, if fresh || rebound { key.clone() } else { .None }, if fresh || renamed { osc.clone() } else { .None })
@@ -437,7 +465,7 @@ priv fn press_form(mut f: KeymapForm, s: KeymapSource, tag: i64, now: u64, menus
                                 say_local(mut f, "Use at most 16 steps, one take, and 512 bytes of title text.", now)
                             } else {
                                 f.action.steps = move next
-                                f.action.text = ""
+                                if f.action.kind == .Title { f.action.text = "" }
                             }
                         }
                     }
@@ -488,6 +516,10 @@ priv fn key_form(mut f: KeymapForm, s: KeymapSource, press: KeyPress, scope: Opt
     .Used
 }
 
+priv fn saved_page_supported(turn: freemix.protocol.PagedNavigation) -> bool {
+    match turn { .First => true, .Goto(page) => page < freemix.protocol.MAX_PAGED_PAGES, _ => false }
+}
+
 priv fn step_text(s: KeymapSource, step: freemix.protocol.WireCueAction) -> str {
     let target = match step_input(step) {
         .None => "", .Some(.Preview) => "Preview", .Some(.Program) => "Program", .Some(.Selected) => "selected input",
@@ -505,6 +537,10 @@ priv fn step_text(s: KeymapSource, step: freemix.protocol.WireCueAction) -> str 
         .TitleText { field, .. } => "Title ${target}, field ${field.value}",
         .Media { operation, .. } => match operation {
             .Play => "Play ${target}", .Pause => "Pause ${target}", .Restart => "Restart ${target}", .Seek { frame } => "Seek ${target} to ${frame}",
+        },
+        .Page { navigation, .. } => {
+            let number = if navigation is .Goto(page) { page.to_u64() + 1 } else { 1u64 }
+            if saved_page_supported(navigation) { "Go to page ${number} of ${target}" } else { "Enter a slideshow page from 1 to 16384." }
         },
         .Visual { control: p } => "Visual ${p.scene}/${p.layer}/${p.key}/${p.index} = ${designer_decimal(p.millionths, 6)}",
         .RunScript { script } => "Script ${script}",

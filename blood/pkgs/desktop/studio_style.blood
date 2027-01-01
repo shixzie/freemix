@@ -36,6 +36,13 @@ priv fn studio_tile(rect: Rect, action: Action, title: str, role: StudioRole) ->
     item
 }
 
+// Use only for labels that contain no operator-supplied text.
+priv fn control_tile(rect: Rect, action: Action, title: str, role: StudioRole) -> Tile {
+    let item = studio_tile(rect, action, title, role)
+    item.words = .Control
+    item
+}
+
 priv fn studio_caption(rect: Rect, title: str, ink: u64, strong: bool = false) -> Tile {
     let item = studio_tile(rect, .Idle, title, if strong { .Header } else { .Label })
     item.left = true
@@ -44,7 +51,7 @@ priv fn studio_caption(rect: Rect, title: str, ink: u64, strong: bool = false) -
 }
 
 priv fn studio_segment(rect: Rect, action: Action, title: str, selected: bool) -> Tile {
-    let item = studio_tile(rect, action, title, if selected { .Selected } else { .Tab })
+    let item = control_tile(rect, action, title, if selected { .Selected } else { .Tab })
     if selected { item.spoken = "${title}, selected" }
     item
 }

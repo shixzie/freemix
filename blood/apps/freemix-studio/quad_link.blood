@@ -143,11 +143,11 @@ priv fn quad_reply(mut l: QuadLink, ask: QuadAsk, raw: QuadRaw, now_ms: u64) -> 
             l.status_ms = 0
             let result: QuadResult = match raw.status {
                 204 => .Done,
-                400 => .Refused("these angles cannot be shown."),
-                401 => .Refused("the token was not accepted."),
-                403 => .Refused("an angle or this session is not allowed."),
-                404 | 503 => .Refused("the replay view is not running."),
-                0 => if raw.unsent { .Refused("the daemon cannot be reached.") } else { .Unconfirmed },
+                400 => .Refused(freemix.ui.guide_text("these angles cannot be shown.", "no se pueden mostrar estos ángulos.")),
+                401 => .Refused(freemix.ui.guide_text("the token was not accepted.", "el servidor rechazó el token.")),
+                403 => .Refused(freemix.ui.guide_text("an angle or this session is not allowed.", "no se permite un ángulo o esta sesión.")),
+                404 | 503 => .Refused(freemix.ui.guide_text("the replay view is not running.", "la vista de repetición está inactiva.")),
+                0 => if raw.unsent { .Refused(freemix.ui.guide_text("the daemon cannot be reached.", "no hay conexión con el servidor.")) } else { .Unconfirmed },
                 _ => .Unconfirmed,
             }
             if result is .Refused(_) {} else if l.want is .Some(want) && want.second == pick.second {

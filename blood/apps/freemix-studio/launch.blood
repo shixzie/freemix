@@ -5,7 +5,8 @@ namespace freemix_studio_main
 
 /// Everything one supervised daemon needs. Not `Show`: it holds the keys.
 pub struct LaunchPlan {
-    priv spec: freemix.process.ProcSpec
+    /// Absent when this Studio can control the live show but cannot replace it.
+    priv spec: Option<freemix.process.ProcSpec> = .None
     priv keys: freemix.studio.StudioDaemonKeys
     pub http_port: u16
     pub control_port: u16
@@ -13,6 +14,9 @@ pub struct LaunchPlan {
     priv bundle: str = ""
     /// The running daemon that this Studio joined instead of starting one.
     priv joined: Option<str> = .None
+    priv sessions: Vec<freemix.types.SrtSession> = []
+    priv studio_project: Option<freemix.types.StudioProjectCheck> = .None
+    priv srt_binary: Option<std.sys.Stat> = .None
 }
 
 @derive(Eq, Show)
@@ -43,17 +47,37 @@ pub fn plan_launch(project: str, daemon: Option<str>, grants: freemix.studio.Stu
     let program = launch_program(daemon)?
     let (http_port, control_port) = free_ports() catch { _ => fail StudioUsageError { message: "no free loopback port" } }
     let keys = freemix.studio.StudioDaemonKeys { operator: random_key()?, viewer: random_key()?, admin: random_key()? }
-    launch_plan(bundle, program, http_port, control_port, move keys, grants, .None)
+    let plan = LaunchPlan { keys: move keys, http_port, control_port, bundle }
+    let inherited = std.sys.Env.vars()
+    let surface: Option<str> = if grants.has("--control-surface") { .None } else { studio_surface_file(inherited, std.os.macos()) }
+    prepare_launch(mut plan, program, grants, inherited, surface)
+    plan
 }
 
 /// For a daemon that `join_daemon` joined: its addresses and new keys. The
 /// command is only for starting another one if that daemon dies.
 priv fn plan_joined(project: str, daemon: Option<str>, grants: freemix.studio.StudioDaemonGrants, move joined: JoinedDaemon) -> LaunchPlan
-    needs { freemix.vetting.FileTrial, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { StudioUsageError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { StudioUsageError } {
     let bundle = launch_bundle(project)?
-    let program = launch_program(daemon) catch { _ => "freemixd" }
+    let program: Option<str> = if grants.is_empty() { (try launch_program(daemon)).ok() } else { .None }
+    if !grants.is_empty() {
+        std.sys.Stdio.eprintln("freemix-studio: this show is already running. Reopen it after a clean stop to apply launch options. Automatic restart is disabled")
+    } else if program.is_none() {
+        std.sys.Stdio.eprintln("freemix-studio: cannot locate the selected freemixd. Automatic restart is disabled for this session")
+    }
+    let inherited: Vec<(str, str)> = if program.is_some() { std.sys.Env.vars() } else { [] }
+    joined_plan(bundle, move joined, program, grants, inherited)
+}
+
+// An attachment proves control of a running show, without describing its
+// grants. Never defer new grants until an unexpected exit, or search PATH for
+// a substitute when the chosen program is missing.
+priv fn joined_plan(bundle: str, move joined: JoinedDaemon, program: Option<str>, grants: freemix.studio.StudioDaemonGrants,
+    inherited: Vec<(str, str)>) -> LaunchPlan {
     let JoinedDaemon { keys, instance, http_port, control_port, .. } = move joined
-    launch_plan(bundle, program, http_port, control_port, move keys, grants, .Some(instance))
+    let plan = LaunchPlan { keys: move keys, http_port, control_port, bundle: bundle.clone(), joined: .Some(instance) }
+    if grants.is_empty() && program is .Some(path) { prepare_launch(mut plan, path, grants, inherited, .None) }
+    plan
 }
 
 priv fn launch_bundle(project: str) -> str needs { std.sys.Fs } fails { StudioUsageError } {
@@ -80,23 +104,20 @@ priv fn launch_program(daemon: Option<str>) -> str needs { std.sys.Fs, std.sys.P
     program
 }
 
-priv fn launch_plan(bundle: str, program: str, http_port: u16, control_port: u16, move keys: freemix.studio.StudioDaemonKeys,
-    grants: freemix.studio.StudioDaemonGrants, joined: Option<str>) -> LaunchPlan needs { freemix.vetting.FileTrial, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let args = freemix.studio.studio_daemon_argv(bundle, http_port, control_port, grants)
+priv fn prepare_launch(mut plan: LaunchPlan, program: str, grants: freemix.studio.StudioDaemonGrants,
+    inherited: Vec<(str, str)>, surface: Option<str>) {
+    let args = freemix.studio.studio_daemon_argv(plan.bundle, plan.http_port, plan.control_port, grants)
     args.push("--rejoin")
-    if !grants.has("--control-surface") && studio_surface_file(std.sys.Env.vars(), std.os.macos()) is .Some(path) {
+    if surface is .Some(path) {
         args.push("--control-surface")
-        args.push(path)
+        args.push(path.clone())
     }
-    LaunchPlan {
-        spec: freemix.process.ProcSpec {
-            program: program.clone(), args,
-            env: .Some(freemix.studio.studio_daemon_env(std.sys.Env.vars(), keys)),
-            // The show must stay on air if Studio dies: the daemon outlives it.
-            orphan: .Keep,
-        },
-        keys: move keys, http_port, control_port, bundle: bundle.clone(), joined: joined.clone(),
-    }
+    plan.spec = .Some(freemix.process.ProcSpec {
+        program: program.clone(), args,
+        env: .Some(freemix.studio.studio_daemon_env(inherited, plan.keys)),
+        // The show must stay on air if Studio dies: the daemon outlives it.
+        orphan: .Keep,
+    })
 }
 
 // The daemon never overwrites a movie, so each start needs an unused name:
@@ -130,9 +151,9 @@ pub fn LaunchPlan.target(plan: LaunchPlan) -> freemix.studio_admin.AdminTarget f
     freemix.studio_admin.AdminTarget.open("127.0.0.1:${plan.control_port}", plan.keys.admin)?
 }
 
-/// The same endpoint and credential, for a replay session.
-pub fn LaunchPlan.deck(plan: LaunchPlan) -> DeckTarget fails { freemix.studio_admin.AdminError } {
-    DeckTarget.open("127.0.0.1:${plan.control_port}", plan.keys.admin)?
+/// The same endpoint, using the operator key for camera and graphics controls.
+pub fn LaunchPlan.deck(plan: LaunchPlan, operator: bool = false) -> DeckTarget fails { freemix.studio_admin.AdminError } {
+    DeckTarget.open("127.0.0.1:${plan.control_port}", if operator { plan.keys.operator.clone() } else { plan.keys.admin.clone() })?
 }
 
 pub fn LaunchPlan.operator_key(plan: LaunchPlan) -> str { plan.keys.operator.clone() }
@@ -171,7 +192,7 @@ priv fn launch_secrets(plan: LaunchPlan) -> Vec<str> {
     for key in [plan.keys.operator.clone(), plan.keys.viewer.clone(), plan.keys.admin.clone()] {
         if !key.is_empty() { out.push(launch_plain(std.bytes.of_str(key))) }
     }
-    if plan.spec.env is .Some(env) {
+    if plan.spec is .Some(spec) && spec.env is .Some(env) {
         for entry in env {
             let at = std.text.find(entry, "=") ?? 0
             if at == 0 { continue }
@@ -195,6 +216,9 @@ priv fn launch_redact(plan: LaunchPlan, text: str) -> str {
 // The end of the daemon's log. Secrets are removed from the whole text before
 // it is cut: a cut through one would leave a part that no longer matches.
 priv fn launch_words(plan: LaunchPlan, tail: freemix.process.StderrTail) -> str {
+    // A guarded launch may name private files or devices. An encoder could
+    // truncate a credential. Never display or interpret that text.
+    if plan.studio_project.is_some() || !plan.sessions.is_empty() { return "" }
     let text = launch_plain(tail.bytes.view_of())
     if tail.dropped > 0 {
         // The first line lost its start, perhaps within a secret.
@@ -210,6 +234,7 @@ priv fn launch_words(plan: LaunchPlan, tail: freemix.process.StderrTail) -> str 
 }
 
 priv fn daemon_words(plan: LaunchPlan, id: u64) -> str needs { freemix.process.Processes } {
+    if plan.studio_project.is_some() || !plan.sessions.is_empty() { return "" }
     let tail = freemix.process.Processes.stderr(id) catch { _ => return "" }
     launch_words(plan, tail)
 }
@@ -271,6 +296,7 @@ priv service LaunchHost {
     fn interrupted() -> bool
     /// The command for the next start.
     fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec
+    fn approved_sibling(_program: str, _project: str, _directory: std.sys.FileId, _expected: Option<std.sys.Stat>) -> bool { false }
     fn begin_probe()
     /// The project, once the daemon answers.
     fn probe(now_ms: u64) -> Option<u64>
@@ -298,6 +324,9 @@ priv layer LaunchHost.Live(target: freemix.studio_admin.AdminTarget, watcher: st
     }
     fn interrupted() -> bool { (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(_) }
     fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec { fresh_spec(spec) }
+    fn approved_sibling(program: str, project: str, directory: std.sys.FileId, expected: Option<std.sys.Stat>) -> bool {
+        expected.is_some() && session_binary(program, project, directory) == expected
+    }
     fn begin_probe() {
         // A connection that holds the daemon belongs to one that is alive.
         if !DaemonDoor.linked() { DaemonDoor.leave() }
@@ -350,11 +379,28 @@ priv fn launch_tell(line: str, words: str) needs { LaunchHost } {
 priv fn launch_tell_end(plan: LaunchPlan, id: u64, exit: freemix.process.ProcExit) -> LaunchFailure needs { LaunchHost, freemix.process.Processes } {
     let words = daemon_words(plan, id)
     launch_tell("freemixd ended (${launch_exit_text(exit)})", words)
+    if plan.studio_project.is_some() {
+        return LaunchFailure { what: freemix.ui.guide_text("The server stopped. Check the approved files, devices and routes.",
+            "El servidor se detuvo. Comprueba los archivos, dispositivos y rutas permitidos.") }
+    }
     LaunchFailure { what: launch_ended_alone(exit), words: launch_last_words(words) }
+}
+
+// The supervisor only needs a stable identity to reject stale events. The
+// process handle serves until the operating system can report a PID.
+priv fn launch_child_pid(id: u64) -> u64 needs { freemix.process.Processes } {
+    match (try freemix.process.Processes.poll_once(id)) {
+        .Ok(status) => status.pid.to_u64(),
+        .Err(_) => id,
+    }
 }
 
 priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
     needs { LaunchHost, freemix.process.Processes } {
+    let .Some(spec) = plan.spec else {
+        let _ = reports.try_send(.Failed(launch_not_started()))
+        return .GaveUp
+    }
     let state = freemix.studio.StudioSupervisorState.NotStarted
     let event = freemix.studio.StudioSuperviseEvent.Start
     let child: Option<LaunchChild> = .None
@@ -366,10 +412,14 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
     let told = false
     // How the last start ended, with the words of that start only.
     let last_end = launch_not_started()
+    // Only a fresh operator decision can resolve a refused approval. Keep
+    // the ordinary crash budget for all other exits, including normal CLI.
+    let refusal: Option<freemix.types.StudioStartIssue> = .None
     let interrupted = false
     let cancelled = false
     let stopping = false
     loop {
+        if refusal.is_some() && child.is_none() { break }
         let now = LaunchHost.now_ms()
         // One event may cause actions whose results are the next events.
         let queue = [event].to_vec()
@@ -388,16 +438,31 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                             LaunchHost.say("the last freemixd has not ended, so no other was started")
                             queue.push(.SpawnFailed { generation })
                         } else {
-                            match (try freemix.process.Processes.start(LaunchHost.command(plan.spec))) {
+                            let command = LaunchHost.command(spec)
+                            if !check_srt_child(plan, command) {
+                                refusal = .Some(.Project)
+                                continue
+                            }
+                            match (try freemix.process.Processes.start(command)) {
                                 .Ok(id) => {
-                                    let pid = match (try freemix.process.Processes.poll_once(id)) { .Ok(s) => s.pid.to_u64(), .Err(_) => id }
+                                    let approved = check_srt_child(plan, command)
+                                    if !approved || !send_srt_sessions(id, plan.sessions) {
+                                        if !launch_kill(id) { strays.push(id) }
+                                        refusal = if approved { .Some(.Srt) } else { .Some(.Project) }
+                                        continue
+                                    }
+                                    let pid = launch_child_pid(id)
                                     child = .Some(LaunchChild { id, pid, generation })
                                     queue.push(.Spawned { pid, generation })
                                 }
                                 .Err(error) => {
-                                    let message = launch_redact(plan, "${error}")
-                                    last_end = launch_not_run(plan, error)
-                                    LaunchHost.say("could not start freemixd: ${message}")
+                                    if plan.studio_project.is_some() {
+                                        LaunchHost.say("could not start freemixd with the approved launch permissions")
+                                    } else {
+                                        let message = launch_redact(plan, "${error}")
+                                        last_end = launch_not_run(plan, error)
+                                        LaunchHost.say("could not start freemixd: ${message}")
+                                    }
                                     queue.push(.SpawnFailed { generation })
                                 }
                             }
@@ -442,6 +507,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                 }
             }
         }
+        if refusal.is_some() && child.is_none() { break }
         let over = state is .Stopped { .. } || state is .Failed { .. }
         if over && (stopping || !announced) { break }
         if !stopping {
@@ -458,7 +524,10 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
             if launch_ended(c.id) is .Some(exit) {
                 let clean = exit == freemix.process.ProcExit.Code { code: 0 }
                 let how = launch_exit_text(exit)
-                if !stopping { last_end = launch_tell_end(plan, c.id, exit) }
+                if !stopping {
+                    if state is .Starting { .. } { refusal = guarded_start_issue(plan, exit) }
+                    if refusal.is_none() { last_end = launch_tell_end(plan, c.id, exit) }
+                }
                 else if ending is .None {
                     ending = .Some(if clean { LaunchOutcome.Clean } else { LaunchOutcome.Unclean { exit } })
                     if !clean {
@@ -470,6 +539,15 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                 event = .Exited { pid: c.pid, generation: c.generation, code: launch_exit_number(exit) }
             } else if !stopping && state is .Starting { .. } {
                 if LaunchHost.probe(now) is .Some(project) {
+                    if !guarded_ready(plan, project) {
+                        // Do not publish readiness for a different project,
+                        // even on the first launch. Ask our child to save and
+                        // stop with the normal bounded shutdown policy.
+                        refusal = .Some(.Project)
+                        stopping = true
+                        event = .Stop
+                        continue
+                    }
                     event = .Ready { generation: c.generation, project_id: freemix.types.ProjectId { value: project } }
                 }
             }
@@ -480,12 +558,17 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
     }
     LaunchHost.end_probe()
     if child is .Some(c) { strays.push(c.id) }
-    let outcome = ending ?? (if state is .Failed { .. } { LaunchOutcome.GaveUp } else { LaunchOutcome.Down })
+    let outcome = if refusal.is_some() { LaunchOutcome.GaveUp }
+        else { ending ?? (if state is .Failed { .. } { LaunchOutcome.GaveUp } else { LaunchOutcome.Down }) }
     if !launch_kill_all(mut strays) {
         outcome = .Stranded
         LaunchHost.say("freemixd could not be ended and may still hold the show")
     } else if outcome == .Down { LaunchHost.say("freemixd was not running when it was asked to stop") }
-    if interrupted { let _ = reports.try_send(.Interrupted) }
+    if refusal is .Some(issue) {
+        let what = guarded_start_words(issue)
+        LaunchHost.say(what.en)
+        if !announced { let _ = reports.try_send(.Failed(LaunchFailure { what: move what })) }
+    } else if interrupted { let _ = reports.try_send(.Interrupted) }
     else if !told { let _ = reports.try_send(.Failed(launch_cancelled())) }
     outcome
 }

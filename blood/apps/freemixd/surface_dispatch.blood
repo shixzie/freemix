@@ -1,0 +1,55 @@
+namespace freemixd_main
+
+// A motion that has not found the fader yet is normal. It must neither
+// create a journal entry nor look like a refused or accepted command.
+pub enum VisualMotion { Waiting, Refused, Edit(freemix.protocol.SceneEdit) }
+
+priv fn surface_visual_value(show: freemix.engine.ShowState, p: freemix.types.VisualParameter) -> Option<i64> {
+    let row = show.scene_index(freemix.types.SceneId { value: p.scene }) ?? return .None
+    let at = show.scenes[row].layer_index(freemix.types.LayerId { value: p.layer }) ?? return .None
+    if show.scenes[row].layers[at].modulation is .Some(settings) && settings.visual is .Some(fx) && fx.key == p.key {
+        for v in fx.values { if v.index == p.index { return .Some(v.millionths) } }
+    }
+    .None
+}
+
+/// Read the current base and expand the same edit as a cue during one
+/// authority read. Submission checks this revision again after unlocking.
+priv fn surface_visual_move(core: freemix.control.ControlCore, axis: freemix.automation.SurfaceAxis,
+    motion: freemix.automation.SurfaceAxisChange, revision: u64) -> VisualMotion {
+    if core.revision() != revision { return .Refused }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let base = surface_visual_value(show, axis.target) ?? return .Refused
+    let value = motion.value(axis, base) ?? return .Waiting
+    let wanted = freemix.types.VisualParameter { millionths: value, ..axis.target.clone() }
+    let edit = surface_visual_edit(core, wanted, revision) ?? return .Refused
+    let .Layer { layer, change, .. } = edit.operation else { return .Refused }
+    // Last exact browser integer bit separates these gestures from lighting.
+    // Seven low bits distinguish all 128 rows, even when moved in one frame.
+    let gesture = 0x10_0000_0000_0000u64 | ((motion.started_ms & 0x1fff_ffff_ffff) << 7) | motion.row
+    .Edit(freemix.protocol.SceneEdit { scene: edit.scene, operation: .Layer { layer, change: change.clone(), continues: true, gesture } })
+}
+
+priv fn surface_dispatch(layout: freemix.automation.SurfaceLayout, order: freemix.automation.SurfaceOrder,
+    id: str, expected: u64, pressed: u64, seen: u64, now_ms: u64) -> Option<Result<u64, SurfaceMiss>>
+    needs { SurfaceReplay, SurfaceShow, freemix.ingress.Authority, SurfaceClock } {
+    let result: Result<u64, SurfaceMiss> = match order.command {
+        .Replay(command) => surface_press_replay(order, command, id, expected, now_ms)
+        .Clock { button } => if pressed == seen { surface_clock(layout, order, button, id, expected) } else { .Err(.Refused) }
+        // Of the show the operator saw. Other edits may have changed unrelated state.
+        .Shortcut { shortcut } => if SurfaceShow.missed_step(shortcut, pressed) { .Err(.Refused) } else { surface_submit(order, id, .Some(expected)) }
+        .Bar { .. } => surface_submit(order, id, .Some(expected))
+        .Visual { button } => surface_visual(layout, order.device, button, id, expected)
+        .VisualAxis(motion) => {
+            if order.operator || order.replay || order.millionths.is_some() { return .Some(.Err(.Refused)) }
+            let axis = layout.visual_axis(order.device, motion.row) ?? return .Some(.Err(.Refused))
+            match SurfaceShow.visual_move(axis, motion, expected) {
+                .Waiting => return .None
+                .Refused => .Err(.Refused)
+                .Edit(edit) => surface_send_visual(move edit, id, expected)
+            }
+        }
+        .Gain { .. } | .Mute { .. } => surface_submit(order, id, .None)
+    }
+    .Some(result)
+}

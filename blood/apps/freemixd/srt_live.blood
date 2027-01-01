@@ -146,14 +146,61 @@ priv fn srt_stride(p: SrtInputPlan) -> u64 { p.grant.channels * 4 }
 /// Whether sound is read from the stream.
 priv fn srt_hears(r: SrtReader) -> bool { r.plan.grant.audio && !r.silent }
 
+/// Each track follows its own timestamps against the common stream origin.
+/// Use channel indices throughout, including for a track missing a stereo
+/// layout tag. The output speaker names only set the interleaving order.
+priv fn srt_pair_filter(channels: u64) -> str {
+    let layout = match channels { 4 => "quad", 6 => "5.1", _ => "7.1" }
+    let labels = if channels == 4 { ["FL", "FR", "BL", "BR"].to_vec() }
+        else { ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"].to_vec() }
+    let tracks = channels / 2
+    let graph = "".clone()
+    for i in 0..tracks {
+        graph.push("[0:a:${i}]channelmap=map=0|1:channel_layout=stereo,${freemix.live_source.stream_sound()}[pair${i}];")
+    }
+    for i in 0..tracks { graph.push("[pair${i}]") }
+    graph.push("join=inputs=${tracks}:channel_layout=${layout}:map=")
+    for i in 0..channels {
+        if i != 0 { graph.push("|") }
+        graph.push("${i / 2}.${i % 2}-${labels[i]}")
+    }
+    graph.push("[pairs]")
+    graph
+}
+
+priv fn srt_audio_args(mut args: Vec<str>, g: SrtInputGrant) {
+    if g.split && g.channels > 2 {
+        args.append_cloned(["-map", "[pairs]"])
+    } else {
+        let filter = freemix.live_source.stream_sound()
+        if g.split {
+            filter = "channelmap=map=0|1:channel_layout=stereo,${filter}"
+        } else if g.channels != 2 {
+            // The ordinary single-track path pads missing channels with silence.
+            let map = "pan=${g.channels}c".clone()
+            for i in 0..g.channels { map.push("|c${i}=c${i}") }
+            filter = "${map},${filter}"
+        }
+        args.append_cloned(["-map", "0:a:0", "-af", filter])
+    }
+    args.append_cloned(["-ar", "48000"])
+    if !g.split && g.channels == 2 { args.append_cloned(["-ac", "2"]) }
+    args.append_cloned(["-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"])
+}
+
 /// FFmpeg's complete arguments. The address, passphrase and stream ID are not among them. `silent` is for a stream
 /// without sound.
 priv fn srt_decode_args(p: SrtInputPlan, silent: bool = false) -> Vec<str> {
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-nostats", "-filter_threads", "2", "-threads", listener_threads(p.canvas)]
-    for a in freemix.network.srt_receive_stats_args(p.avformat) { args.push(a.clone()) }
+    let join = p.grant.split && p.grant.channels > 2
+    // FFmpeg wires a complex graph after *all* copies. With no video
+    // to count independently, omit the copy and any raw-PCM progress.
+    let count = p.grant.video || !join
+    for a in freemix.network.srt_receive_stats_args(p.avformat, count) { args.push(a.clone()) }
     let more = freemix.network.srt_live_receive_args()
+    if join { more.append_cloned(["-filter_complex_threads", "1", "-filter_complex", srt_pair_filter(p.grant.channels)]) }
     // See `srt_stats.blood` for the place of the counting copy: behind the decoders, or FFmpeg may stop for good.
-    for a in freemix.network.srt_count_first_args(p.grant.video, p.avformat) { more.push(a.clone()) }
+    if count { for a in freemix.network.srt_count_first_args(p.grant.video, p.avformat) { more.push(a.clone()) } }
     let c = p.canvas
     if p.grant.video {
         let size = "${c.width}:${c.height}"
@@ -161,20 +208,8 @@ priv fn srt_decode_args(p: SrtInputPlan, silent: bool = false) -> Vec<str> {
             "${freemix.live_source.beat_filter(c.rate)}fps=${c.rate.num}/${c.rate.den}:start_time=0,${freemix.live_source.stream_picture(c.width, c.height)}format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
             "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"] { more.push(a.clone()) }
     }
-    if p.grant.audio && !silent {
-        // `pan` leaves a channel the stream lacks silent.
-        let n = p.grant.channels
-        let filter = freemix.live_source.stream_sound()
-        if n != 2 {
-            let map = "pan=${n}c".clone()
-            for i in 0..n { map.push("|c${i}=c${i}") }
-            filter = "${map},${filter}"
-        }
-        for a in ["-map", "0:a:0", "-af", filter, "-ar", "48000"] { more.push(a.clone()) }
-        if n == 2 { for a in ["-ac", "2"] { more.push(a.clone()) } }
-        for a in ["-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"] { more.push(a.clone()) }
-    }
-    for a in freemix.network.srt_count_last_args(p.grant.video, p.avformat) { more.push(a.clone()) }
+    if p.grant.audio && (!silent || p.grant.split) { srt_audio_args(mut more, p.grant) }
+    if count { for a in freemix.network.srt_count_last_args(p.grant.video, p.avformat) { more.push(a.clone()) } }
     for a in more { args.push(a.clone()) }
     args
 }
@@ -428,7 +463,7 @@ priv fn srt_step(mut r: SrtReader, id: u64, now_ms: u64) -> Option<freemix.netwo
         if over {
             let said = freemix.network.srt_error_text(std.text.from_utf8_lossy(tail.bytes.view_of()))
             r.lacks = freemix.network.srt_missing_filter(said) ?? ""
-            if r.plan.grant.video && srt_hears(r) && freemix.network.srt_lacks_sound(said) {
+            if !r.plan.grant.split && r.plan.grant.video && srt_hears(r) && freemix.network.srt_lacks_sound(said) {
                 r.silent = true
                 return .None
             }

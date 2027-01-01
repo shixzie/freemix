@@ -1,0 +1,25 @@
+namespace freemix.model
+
+test "SRT target editor: the saved credential policy has exact names and a safe omitted default" {
+    let stored = StreamTarget { protocol: .Srt, endpoint: "srt://192.0.2.8:9001", key: .Some("existing-id") }
+    stored.validate()?
+    let original = std.json.encode(stored)
+    assert !original.contains("srt_session") && std.json.decode<StreamTarget>(original)? == stored
+    let t = StreamTarget { key: .None, srt_session: .Some(.Encrypted), ..stored.clone() }
+    t.validate()?
+    let encoded = std.json.encode(t)
+    assert encoded.ends_with("\"srt_session\":\"Encrypted\"}") && !encoded.contains("existing-id")
+    assert std.json.decode<StreamTarget>(encoded)? == t
+    assert (try std.json.decode<StreamTarget>(encoded.replace("Encrypted", "Maybe"))).is_err()
+    t.srt_session = .Some(.Plain)
+    t.validate()?
+    assert std.json.encode(t) == encoded.replace("Encrypted", "Plain")
+    for bad in [
+        StreamTarget { key: .Some("stored-key"), ..t.clone() },
+        StreamTarget { srt_passphrase: .Some("old-password"), ..t.clone() },
+        StreamTarget { startup: .ReconcileDesiredState, ..t.clone() },
+        StreamTarget { backup_endpoint: .Some("srt://192.0.2.9:9001"), ..t.clone() },
+        StreamTarget { protocol: .Rtmp, ..t.clone() },
+        StreamTarget { srt_session: .None, ..t.clone() },
+    ] { assert (try bad.validate()).is_err() }
+}

@@ -319,6 +319,8 @@ priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
 priv fn agent_call_role(spec: AgentSpec, args: std.json.Value) -> freemix.protocol.Role fails { AgentError } {
     if spec.path == "clocks.list" && agent_has(args, "check_zones") && agent_bool(args, "check_zones")? { return .Graphics }
     if agent_edits_by_shortcut(spec, args)? { return .Admin }
+    if spec.path == "surfaces.device" && agent_text(args, "access")? == "graphics" { return .Admin }
+    if spec.path == "surfaces.bind" && agent_text(args, "target")?.starts_with("visual.") { return .Admin }
     spec.role
 }
 

@@ -1,0 +1,13 @@
+namespace freemix.api
+
+test "web streams: typed requests keep the complete stream target and refuse zero or overflow" {
+    for n in [1u64, 255, 256, 4_294_967_295, 9_007_199_254_740_993, std.u64.MAX] {
+        let request = ApiStreamRequest { idempotency_key: .Some("one-press"), target: n }
+        let from_wire = std.json.decode<ApiStreamRequest>(std.json.encode(request))?
+        assert from_wire == request && require_stream_target(from_wire.target)?.value == n
+    }
+    assert (try require_stream_target(0)).is_err()
+    for bad in [r#"{"target":-1}"#, r#"{"target":18446744073709551616}"#, r#"{"target":"1"}"#] {
+        assert (try std.json.decode<ApiStreamRequest>(bad)).is_err()
+    }
+}

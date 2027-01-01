@@ -108,6 +108,57 @@ test "args: invalid ports schemes paths flag combos and values fail" {
     assert t_parse_fails(["--help", "extra"].to_vec()) == false
 }
 
+test "studio launch guard: switches never supply missing credentials, commands or filenames" {
+    for option in ["--token", "--window-snapshot", "--once"] {
+        for next in ["--window", "--project", "--allow-stream", "--token=private", "-h", "-V", " "] {
+            let .Err(problem) = (try parse_args([option.clone(), next.clone()].to_vec())) else { return assert false }
+            assert problem.message.contains(option) && !problem.message.contains("private")
+        }
+    }
+    for option in ["--daemon", "--record-program", "--web-state-dir", "--control-surface", "--replay-dir", "--ptz"] {
+        let .Err(problem) = (try parse_args(["--project", "a.freemix", option.clone(), "-h"].to_vec())) else { return assert false }
+        assert problem.message.contains(option)
+    }
+    // After the first word, the remaining arguments still belong to the command.
+    let .Run(opts) = parse_args(["--once", "title", "3", "--window"].to_vec())? else { return assert false }
+    assert opts.once == .Some("title 3 --window") && !opts.window
+}
+
+test "studio launch guard: no silent replacement of credentials, daemon or destination" {
+    for args in [
+        ["--token", "private-first", "--token", "private-last"].to_vec(),
+        ["--role", "viewer", "--role", "admin"].to_vec(),
+        ["--url", "http://127.0.0.1:9000", "--url", "https://private.example"].to_vec(),
+        ["--control", "127.0.0.1:9", "--control", "127.0.0.1:10"].to_vec(),
+        ["--admin-control", "127.0.0.1:9", "--admin-control", "127.0.0.1:10"].to_vec(),
+        ["--project", "original.freemix", "--project", "private.freemix"].to_vec(),
+        ["--project", "a.freemix", "--daemon", "freemixd", "--daemon", "private"].to_vec(),
+        ["--window-snapshot", "first.png", "--window-snapshot", "private.png"].to_vec(),
+    ] {
+        let .Err(problem) = (try parse_args(args)) else { return assert false }
+        assert problem.message.contains("more than once") && !problem.message.contains("private")
+    }
+    for option in ["--lang", "--role"] {
+        let .Err(problem) = (try parse_args([option.clone(), "private-value"].to_vec())) else { return assert false }
+        assert !problem.message.contains("private")
+    }
+}
+
+test "studio launch guard: admin panels keep ambient tokens off the default HTTP port" {
+    for mode in ["--outputs", "--multiview", "--replay", "--quad"] {
+        let .Run(panel) = parse_args([mode.clone(), "--admin-control", "127.0.0.1:9100"].to_vec())? else { return assert false }
+        assert with_session_token(panel, .Some("op"), .Some("view"))?.token.is_none()
+    }
+    let .Run(window) = parse_args(["--window", "--admin-control", "127.0.0.1:9100"].to_vec())? else { return assert false }
+    assert with_session_token(window, .Some("op"), .None)?.token == .Some("op")
+    let .Run(named) = parse_args(["--outputs", "--admin-control", "127.0.0.1:9100", "--url", "http://127.0.0.1:9200"].to_vec())? else {
+        return assert false
+    }
+    assert with_session_token(named, .None, .Some("viewer"))?.token == .Some("viewer")
+    let .Run(typed) = parse_args(["--outputs", "--admin-control", "127.0.0.1:9100", "--token", "typed"].to_vec())? else { return assert false }
+    assert with_session_token(typed, .Some("op"), .None)?.token == .Some("typed")
+}
+
 test "args: help and version text document flags commands and HTTP routes" {
     let help = help_text()
     assert help.contains("--url <base>")

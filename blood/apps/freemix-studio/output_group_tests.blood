@@ -52,6 +52,24 @@ test "srt live: Studio says what is known of an SRT output" {
     assert stream_text(row).contains("SRT listener 200 ms encrypted, 3 audio tracks, 40 ms queued")
 }
 
+test "srt codec: Studio launches an approved HEVC output and renders the daemon's codec" {
+    // The daemon takes the exact launch below in its two-way SRT test.
+    let args = ["--project", "show.freemix", "--outputs", "--allow-stream", "5", "--srt-output", "5=caller:192.0.2.1:9000",
+        "--srt-output-codec", "5=hevc", "--srt-input", "3=listener:10.0.0.4:9000", "--srt-input-channels", "3=8",
+        "--srt-input-key", "3=192", "--srt-input-media", "3=av", "--srt-output-latency", "5=120", "--srt-output-key", "5=256",
+        "--stream-track", "5:English=aux:A", "--stream-track", "5:Spanish=aux:B", "--stream-track", "5:French=aux:C",
+        "--stream-track-codec", "5=aac"].to_vec()
+    let .Run(options) = parse_args(args)? else { assert false; return }
+    let launch = freemix.studio.studio_daemon_argv("show.freemix", 9, 10, options.grants)
+    assert launch[0..8].to_vec() == ["serve", "show.freemix", "--headless", "--port", "9", "--control-listen", "127.0.0.1:10", "--native-media"].to_vec()
+    assert launch[8..].to_vec() == args[3..].to_vec()
+    let row = ogs_stream(5, true, .Live)
+    let .Some(sample) = row.sample.clone() else { assert false; return }
+    sample.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 120, encrypted: true, video_codec: .Hevc, audio_tracks: 4 })
+    row.sample = .Some(sample)
+    assert stream_text(row).contains("HEVC, SRT caller 120 ms encrypted, 4 audio tracks") && !stream_text(row).contains("192.0.2.")
+}
+
 test "abr ladder: Studio's stream row names every rendition" {
     let row = ogs_stream(1, true, .Live)
     let .Some(sample) = row.sample.clone() else { assert false; return }

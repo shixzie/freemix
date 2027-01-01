@@ -118,7 +118,7 @@ test "replay surface: a wheel jogs and shuttles the real deck without touching t
                 let live = prepare_media(mut core, options)?
                 live.replay = .Some(move session)
                 provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, TestMediaDriver, DaemonControlLayer(core, move live) } {
-                    provide { ControlSurface.Live(surface) } {
+                    provide { SurfaceClock.Off, ControlSurface.Live(surface) } {
                         assert ControlSurface.open()? == 1
                         let trouble = scope {
                             let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }

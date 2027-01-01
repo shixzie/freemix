@@ -1,0 +1,107 @@
+namespace freemix_studio_main
+
+// The ordinary report chooses bins of recent events first. They need not
+// be contiguous. Start at zero when stepping through the complete library.
+priv const BIN_PAGE_FIRST: i64 = 355
+priv const BIN_PAGE_BACK: i64 = 356
+priv const BIN_PAGE_NEXT: i64 = 357
+priv const BIN_PAGE_RECENT: i64 = 358
+
+@derive(Eq, Show)
+pub struct DeckBinPage {
+    pub window: LibraryWindow
+    pub rows: Vec<freemix.protocol.ReplayBin>
+    pub sequence: u64
+}
+
+priv fn deck_read_bins(mut book: LibraryBrowser, m: freemix.protocol.ReplayStatusMessage) -> bool {
+    let .Some(info) = m.library else { return false }
+    if m.bins.len() > freemix.protocol.MAX_REPLAY_BINS || m.bins.len() > info.bins { return false }
+    let last = book.window.after
+    for bin in m.bins {
+        if bin.id.to_u64() <= last || !freemix.protocol.replay_bin_name_is_valid(bin.name) { return false }
+        last = bin.id.to_u64()
+    }
+    let next: Option<u64> = .None
+    if info.next_bin is .Some(cursor) {
+        if m.bins.is_empty() || cursor == std.u32.MAX || cursor.to_u64() != last || m.bins.len() >= info.bins { return false }
+        next = .Some(cursor.to_u64())
+    }
+    book.window.total = info.bins
+    book.window.next = next
+    true
+}
+
+priv fn deck_bin_take_page(mut s: DeckSession, move m: freemix.protocol.ReplayStatusMessage, now_ms: u64) {
+    let .Some(book) = deck_page_answer(mut s.bin_pages) else { return deck_page_missed(mut s, .Bins) }
+    if s.view.bin_page is .Some(old) && old.sequence > m.sequence { return deck_page_missed(mut s, .Bins) }
+    if !deck_read_bins(mut book, m) { return deck_page_missed(mut s, .Bins) }
+    s.bin_pages.shown_at = now_ms
+    s.view.turning_bins = false
+    s.view.bin_page = .Some(DeckBinPage { window: book.window, sequence: m.sequence, rows: move m.bins })
+    s.bin_pages.book = move book
+}
+
+priv fn deck_visible_bins(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> [freemix.protocol.ReplayBin] {
+    if view.bin_page is .Some(page) { page.rows.view_of() } else { status.bins.view_of() }
+}
+
+/// A menu action belongs to the visible page. A missing row must never
+/// resolve to a similarly named bin from another page.
+priv fn deck_chosen_bin(view: DeckView, bin: u32) -> Option<view freemix.protocol.ReplayBin> {
+    if bin == 0 || view.turning_bins { return .None }
+    let .Some(status) = view.status else { return .None }
+    if view.bin_page is .Some(page) {
+        for i in 0..page.rows.len() { if page.rows[i].id == bin { return page.rows.get_view(i) } }
+    } else {
+        for i in 0..status.bins.len() { if status.bins[i].id == bin { return status.bins.get_view(i) } }
+    }
+    .None
+}
+
+priv fn deck_bin_prompt(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> str {
+    if view.turning_bins { return "Reading bins…" }
+    if view.bin_page is .Some(page) { return "Bins ${page.rows.len()}/${page.window.total}" }
+    if status.library is .Some(info) && info.bins > status.bins.len() { return "More in Bins menu" }
+    "Choose a bin"
+}
+
+priv fn deck_bin_turn(view: DeckView, tag: i64) -> Press {
+    if !view.online || view.status.is_none() || view.turning_bins { return .Not("wait for the replay status") }
+    let .Some(page) = view.bin_page else {
+        if tag == BIN_PAGE_FIRST { return .Act(.Bins { after: .Some(0) }) }
+        return .Not("open the first page of bins")
+    }
+    match tag {
+        BIN_PAGE_RECENT => .Act(.Bins { after: .None }),
+        BIN_PAGE_FIRST if page.window.after > 0 => .Act(.Bins { after: .Some(0) }),
+        BIN_PAGE_BACK if page.window.after > 0 => .Act(.Bins { after: .Some(page.window.previous) }),
+        BIN_PAGE_NEXT if page.window.next.is_some() => .Act(.Bins { after: page.window.next }),
+        _ => .Not("no page of bins in this direction"),
+    }
+}
+
+priv fn check_deck_bin_page(mut b: DeckBoard, view: DeckView) -> bool needs { OutputKit, StudioWords } {
+    if !(press_deck(mut b, view, BIN_PAGE_FIRST, 42) is .Act(.Bins { after: .Some(0) })) { return false }
+    let paged = view.clone()
+    paged.turning_bins = true
+    paint_deck(mut b, paged, 43)
+    if OutputKit.enabled(b.bins.names.view) || OutputKit.enabled(b.bins.first) { return false }
+    paged.turning_bins = false
+    let name = std.text.join(["Preview", "Program"].to_vec(), " / ")
+    paged.bin_page = .Some(DeckBinPage {
+        window: LibraryWindow { next: .Some(14), total: 37 }, sequence: 2,
+        rows: [freemix.protocol.ReplayBin { id: 14, name, events: .Some(5) }]
+    })
+    paint_deck(mut b, paged, 44)
+    if menu_id(b.bins.names) != 0 { return false }
+    menu_pick(b.bins.names, 14)
+    paint_deck(mut b, paged, 45)
+    if !OutputKit.enabled(b.bins.second) || !deck_layout(b) { return false }
+    OutputKit.click(b.bins.second, .None)
+    let want = DeckAction.Replay(.PlaylistFromBin { input: deck_wire(6), bin: 14 })
+    if take_deck(mut b, paged, 46).actions != [want].to_vec() { return false }
+    if !(press_deck(mut b, paged, BIN_PAGE_NEXT, 47) is .Act(.Bins { after: .Some(14) })) { return false }
+    paint_deck(mut b, view, 48)
+    menu_id(b.bins.names) == 0 && deck_layout(b)
+}

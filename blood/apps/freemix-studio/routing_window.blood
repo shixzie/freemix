@@ -44,7 +44,9 @@ priv fn pick_value<T: Eq>(m: Picker<T>, value: T) needs { OutputKit } {
     }
 }
 
-priv fn fill_picker<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, str)>) needs { OutputKit, StudioWords } {
+// A named list already has its final display strings. A literal slash in
+// an input or device name must never be read as a language separator.
+priv fn fill_picker<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, str)>, named: bool = false) needs { OutputKit, StudioWords } {
     if m.values.len() == items.len() {
         let same = true
         for i in 0..items.len() {
@@ -57,7 +59,8 @@ priv fn fill_picker<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, str)>) needs
     m.values.clear()
     m.titles.clear()
     for row in items {
-        OutputKit.add_choice(m.view, words(guide_label(row.1, m.lang)))
+        let title = if named { given(row.1) } else { words(guide_label(row.1, m.lang)) }
+        OutputKit.add_choice(m.view, title)
         m.values.push(row.0.clone())
         m.titles.push(row.1.clone())
     }

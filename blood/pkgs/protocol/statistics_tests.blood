@@ -37,10 +37,21 @@ test "alerts: open recordings are a warning from one on, at once, that resolves 
     assert (try decode_client_line(line.replace("RecordingsOpen", "RecordingOpen"))).is_err() && HealthAlertRule.from_token("recording_open") is .None
 }
 
-test "alerts: a T-bar that was left is a warning that fires at one, at once, and is the last rule" {
+test "alerts: a T-bar that was left is a warning that fires at one, at once, at its original index" {
     let .Some(rule) = HealthAlertRule.from_token("tbar_left") else { assert false; return }
-    assert rule == .TBarLeft && HealthAlertRule.all()[HEALTH_ALERT_RULE_COUNT - 1] == .TBarLeft
+    assert rule == .TBarLeft && HealthAlertRule.all()[27] == .TBarLeft
     assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Warning, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+}
+
+test "MIDI clock alert: the new rule follows existing IDs and has exact station and wire spellings" {
+    let rule = HealthAlertRule.MidiClockLost
+    assert HealthAlertRule.all()[28] == rule && rule.token() == "midi_clock_lost"
+    assert HealthAlertRule.from_token("midi_clock_lost") == .Some(rule) && HealthAlertRule.from_token("midi_lost").is_none()
+    assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Warning, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+    let request: ClientMessage = .StatisticsRequest(StatisticsRequest { request_id: "midi", action: .ResetRule { rule } })
+    let line = encode_client_line(request)?
+    assert std.json.encode(rule) == "\"MidiClockLost\"" && line.contains("\"MidiClockLost\"") && decode_client_line(line)? == request
+    assert (try decode_client_line(line.replace("MidiClockLost", "MidiLost"))).is_err()
 }
 
 test "alerts: statistics cross the wire whole and a value never hides a missing counter" {
@@ -120,4 +131,15 @@ test "statistics: only the notice of a visual effect may be a whole sentence" {
         let bad = StatisticsMessage { body: .Page(StatisticsPage { rows: [wrong.clone()].to_vec(), ..page.clone() }), ..message.clone() }
         assert (try bad.validate()).is_err()
     }
+}
+
+test "refused press alert: a warning on the first press retains all prior rule numbers" {
+    let rule = HealthAlertRule.ShowPressRefused
+    assert HealthAlertRule.all()[29] == rule && HealthAlertRule.all()[28] == .MidiClockLost
+    assert rule.token() == "show_press_refused" && HealthAlertRule.from_token(rule.token()) == .Some(rule)
+    assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Warning, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+    let msg: ClientMessage = .StatisticsRequest(StatisticsRequest { request_id: "p", action: .ResetRule { rule } })
+    let line = encode_client_line(msg)?
+    assert line.contains("\"ShowPressRefused\"") && decode_client_line(line)? == msg
+    assert (try decode_client_line(line.replace("ShowPressRefused", "ShowPress"))).is_err()
 }

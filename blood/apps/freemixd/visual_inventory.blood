@@ -1,0 +1,37 @@
+namespace freemixd_main
+
+// Read a single bound effect, never the approval file or a helper process.
+// A source can have been replaced since the host last reconciled its rack.
+priv fn visual_inventory(rack: VisualRack, show: freemix.engine.ShowState, scene: freemix.protocol.WireSceneId,
+    layer: freemix.protocol.WireSceneLayerId) -> Option<freemix.protocol.VisualInventory> {
+    let id = freemix.types.SceneId { value: scene.value }
+    let i = show.scene_index(id)?
+    for row in show.scenes[i].layers {
+        if row.id.value != layer.value.to_u64() { continue }
+        let .Some(p) = row.modulation else { return .None }
+        let .Some(fx) = p.visual else { return .None }
+        if !row.enabled || !fx.on { return .None }
+        let audio: Option<freemix.types.AnalysisSettings> = if fx.sound { p.signal() } else { .None }
+        for b in rack.slots {
+            if b.link.target.scene != id || b.link.target.layer != row.id { continue }
+            if b.cue.is_none() || !visual_binding_matches(b, show, row, fx, audio) { return .None }
+            let .Some(names) = b.controls else { return .None }
+            return visual_inventory_controls(b, names)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn visual_inventory_controls(b: VisualBinding, names: [freemix.types.VisualControlName])
+    -> Option<freemix.protocol.VisualInventory> {
+    if !freemix.types.valid_visual_controls(names) { return .None }
+    let controls: Vec<freemix.types.VisualControlName> = []
+    for row in names {
+        // Progress belongs to the live transition, which overrides the index.
+        if b.link.point is .Transition { progress, .. } && progress == row.index { continue }
+        controls.push(row.clone())
+    }
+    let input = freemix.protocol.WireInputId { value: b.source.id.value }
+    .Some(freemix.protocol.VisualInventory { input, key: b.key.clone(), controls: move controls })
+}

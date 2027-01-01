@@ -1,0 +1,54 @@
+namespace freemix.automation
+
+test "page keys: all turns round trip in the same key file and count from one" {
+    let turns: Vec<(str, KeymapPageTurn)> = [
+        ("next", .Next), ("previous", .Previous), ("first", .First), ("last", .Last),
+        ("1", .Goto(0)), ("18", .Goto(17)), ("16384", .Goto(16_383)),
+    ]
+    for (text, turn) in turns {
+        let does = "page ${text} name:Cam 2"
+        let .Ok(binding) = keymap_binding("Alt+PageDown", does, "cues", "", "Slide") else { assert false; return }
+        let map = Keymap { bindings: [binding.clone()] }
+        assert Keymap.read(map.text())? == map && keymap_action_text(binding.action) == does
+        let .Ok(order) = keymap_order(binding.action, kt_show()) else { assert false; return }
+        assert order == .Page { input: 12, turn } && keymap_order_text(order, kt_show()).contains("Cam 2")
+        assert keymap_needs_press_time(binding.action) && !keymap_holds(binding.action)
+    }
+}
+
+test "page keys: malformed numbers and targets cannot become turns" {
+    for bad in ["", "next", "last ", "0 1", "01 2", "+1 3", "-1 1", "16385 1", "18446744073709551616 1",
+        "2.1 3", "2\n 3", "next  3", "4 0", "5 id:0", "next id:02", "next id:4\n", "first name:Cam\u{0}1",
+        "last name:Other\t", "previous id:2 4", "goto 2 3", "previous program "] {
+        assert keymap_action("page ${bad}").is_none()
+    }
+    let show = kt_show()
+    assert kt_order("page next name:Guest", show) == .Err(.Ambiguous)
+    assert kt_order("page next selected", show) == .Err(.NothingSelected)
+    assert kt_order("page last pointed", show) == .Err(.NothingPointed)
+    assert kt_order("page first id:19", show) == .Err(.NoInput)
+    show.pointed = .Some(15)
+    show.selected = .Some(16)
+    assert kt_order("page previous selected", show) == .Ok(.Page { input: 16, turn: .Previous })
+    assert kt_order("page 8 pointed", show) == .Ok(.Page { input: 15, turn: .Goto(7) })
+}
+
+test "page keys: a held key cannot run twice even with repeat enabled or outside this page" {
+    let text = "page next preview"
+    assert keymap_binding("Alt+J", text, "system", "", "") is .Err(.Page)
+    let .Ok(binding) = keymap_binding("Alt+J", text, "cues", "", "") else { assert false; return }
+    binding.repeats = true
+    let map = Keymap { bindings: [binding] }
+    let hand = KeymapHand {}
+    let press = kt_key("Alt+J")
+    assert hand.press(map, press, .Some("cues"), .Typing, .Mac, 1) == .Pass
+    assert hand.press(map, press, .Some("mixer"), .Free, .Mac, 2) == .Pass
+    assert hand.press(map, press, .Some("cues"), .Free, .Mac, 3) == .Run(0)
+    press.repeated = true
+    assert hand.press(map, press, .Some("cues"), .Free, .Mac, 4) == .Used
+    press.repeated = false
+    press.system = true
+    map.bindings[0].scope = .System
+    assert hand.press(map, press, .None, .Free, .Mac, 5) == .Pass
+    assert kt_hard(map, .Mac).any({ issue => issue.problem == .System })
+}

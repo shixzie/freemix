@@ -123,6 +123,7 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     out.push(("Presenter", presenter_menu()))
     out.push(("Admitted Sources", sources_page_menu()))
     out.push(("Headphones", monitor_page_menu()))
+    out.push(("Projection Mapping", warp_menu()))
     out
 }
 
@@ -145,9 +146,7 @@ priv fn native_event(mut p: NativePanes, mut n: NativeState, page: WindowPage, v
 priv fn native_key(mut p: NativePanes, n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, chosen: u64, win: Ref, event: Ref, now: u64)
     -> KeyAnswer needs { OutputKit, StudioWords, KeyKit } {
     if event_reading(OutputKit.kind(event)) == .Nothing { return .Pass }
-    // Another window, sheet or panel keeps its own keys.
-    let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
-    if !ours || !KeyKit.is_key(win) { return .Pass }
+    if !show_key_event(win, event) { return .Pass }
     let .Some(press) = event_press(event) else { return .Pass }
     let source = native_keys(view, n.feed, chosen)
     source.focus = focus_for(window_responder(win))

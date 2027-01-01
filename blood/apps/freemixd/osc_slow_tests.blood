@@ -58,7 +58,7 @@ priv layer OscSlow: freemix.ingress.Authority, OscDisk needs { freemix.ingress.A
 
 test "hostile: only so many OSC triggers wait for the disk at once" {
     provide { std.sys.MemFs, freemix.control.ControlMemoryRig } {
-        provide { OscSlow } {
+        provide { OscSlow, SurfaceClock.Off } {
             let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
             let revision = osc_save(1, "cut-to", .Input(input), true)?
             OscDisk.slow(true)

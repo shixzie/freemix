@@ -493,8 +493,14 @@ priv fn producer_panel_level(d: ProducerDesk) -> str {
     "Level / Nivel   ${bar}"
 }
 
+/// Keep the two texts explicit when the Spanish starts with a number.
+/// The catalog cannot infer the separator from a fraction or a rate.
+priv fn producer_panel_pair(en: str, es: str) -> str { "${en} / ${es}" }
+
 /// Beside how late the voice is.
-priv fn producer_panel_held_text(held: u32) -> str { "${held} ms of that held on purpose after a stall / ${held} ms de ellos retenidos a propósito tras un corte" }
+priv fn producer_panel_held_text(held: u32) -> str {
+    producer_panel_pair("${held} ms of that held on purpose after a stall", "${held} ms de ellos retenidos a propósito tras un corte")
+}
 
 priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u64, str)>, talks: bool, listens: bool) -> str {
     let parts: Vec<str> = []
@@ -545,7 +551,9 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
         if line.voice_held_ms is .Some(held) { parts.push(producer_panel_held_text(held)) }
     }
     // Ordinary for many telephones, so at first it is said and not warned of.
-    if line.phone_silent_s is .Some(seconds) && seconds < freemix.protocol.TALK_SILENT_WARNING_S && line.phone_ends_s is .None { parts.push("no sound from the telephone for ${seconds} s / ${seconds} s sin sonido del teléfono") }
+    if line.phone_silent_s is .Some(seconds) && seconds < freemix.protocol.TALK_SILENT_WARNING_S && line.phone_ends_s is .None {
+        parts.push(producer_panel_pair("no sound from the telephone for ${seconds} s", "${seconds} s sin sonido del teléfono"))
+    }
     std.text.join(parts, "   ·   ")
 }
 

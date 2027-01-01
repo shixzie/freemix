@@ -90,13 +90,15 @@ priv fn source_heading(desk: Desk, rect: Rect) -> Tile {
     let page = "${desk.page + 1} / ${last_page(desk) + 1}"
     if desk.work.active != .Color {
         let title = if spanish { "  Fuentes    ${page}     ·     1–8 al previo" } else { "  Sources    ${page}     ·     1–8 to preview" }
-        return studio_caption(rect, title, WHITE)
+        let line = studio_caption(rect, title, WHITE)
+        line.words = .Control
+        return line
     }
     let active = desk.look.inspect != .Off
     let text = if active { "Return to Preview   N     ·     1–8 inspect only / Volver al previo   N     ·     1–8 solo inspección" }
         else { "Inspect inputs   N     ·     1–8 to preview / Inspeccionar   N     ·     1–8 al previo" }
     let label = "${switcher_text(text, spanish)}     ·     ${page}"
-    let button = studio_tile(rect, .Inspect, label, if active { .Selected } else { .Button })
+    let button = control_tile(rect, .Inspect, label, if active { .Selected } else { .Button })
     button.hint = switcher_text(action_hint(.Inspect), spanish)
     button
 }
@@ -109,6 +111,7 @@ priv fn input_card(mut card: Tile, inspect: Inspection, id: u64, spanish: bool) 
         card.spoken.push(if spanish { ", seleccionada" } else { ", selected" })
     }
     card.hint = switcher_text("Inspect this input without changing Preview. / Inspecciona esta entrada sin cambiar el previo.", spanish)
+    card.words = .Hint
 }
 
 priv fn protect_preview(mut tile: Tile, desk: Desk) {

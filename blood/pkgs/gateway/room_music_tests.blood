@@ -1,0 +1,218 @@
+namespace freemix.gateway
+
+// Values above Number.MAX_SAFE_INTEGER exercise the form and state at once.
+priv const MUSIC_REV: u64 = 9_007_199_254_740_995
+priv const MUSIC_PRESS: u64 = 9_007_199_254_740_993
+
+priv fn music_test_grid() -> freemix.types.ClipGrid {
+    freemix.types.ClipGrid { output: 4, layers: [freemix.types.ClipMix {}, freemix.types.ClipMix { group: .B },
+        freemix.types.ClipMix {}, freemix.types.ClipMix {}], pads: [
+        freemix.types.ClipPad { layer: 1, column: 1, input: 2, trigger: .Hold, length: 30 },
+        freemix.types.ClipPad { layer: 2, column: 1, input: 3, trigger: .Toggle },
+        freemix.types.ClipPad { layer: 1, column: 8, input: 1, trigger: .OneShot },
+    ] }
+}
+
+priv fn music_test_page(midi: bool = false, locked: bool = false, armed: bool = false, issue: bool = false)
+    -> freemix.protocol.ClockDeskResponse {
+    let setup = freemix.types.TempoSetup { milli_bpm: 120_000, follow_midi: midi }
+    let now = freemix.types.BeatNow { milli_bpm: setup.milli_bpm, phrase: 1, bar: 1, beat: 1, beat_phase: 0, bar_phase: 0 }
+    let tempo = freemix.types.TempoStatus { setup, now, position: 0, running: true, locked, lost: false, missed_pulses: 0, midi_connected: midi }
+    let grid = freemix.types.ClipStatus { grid: music_test_grid(), position: 77, voices: [
+        freemix.types.ClipVoice { layer: 1, column: 1, input: 2, press: MUSIC_PRESS, frame: 7 },
+        freemix.types.ClipVoice { layer: 2, column: 1, input: 3, press: MUSIC_PRESS, frame: 9 }] }
+    if issue { grid.issues.push(freemix.types.ClipIssue { input: 3, reason: .Loading }) }
+    let page = freemix.protocol.ClockDeskResponse { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        request_id: "web-room-music", current_revision: MUSIC_REV, frame: 10, offset: freemix.protocol.MAX_CLOCK_DESK_CLOCKS,
+        total: 0, clocks: [], tempo: .Some(tempo), clip_grid: .Some(grid) }
+    if armed {
+        page.launches = .Some(freemix.types.BeatLaunches {
+            armed: .Some(freemix.types.BeatNotice { quantum: .Bar, target: .Pad { column: 8 }, scheduled_frame: 55, frame: 3, state: .Armed }),
+            last: .Some(freemix.types.BeatNotice { quantum: .Beat, target: .Cut, scheduled_frame: 2, frame: 2, state: .Fired }) })
+    }
+    page
+}
+
+priv fn music_form(op: str) -> str { "revision=${MUSIC_REV}&op=${op}" }
+
+priv fn music_matches(page: freemix.protocol.ClockDeskResponse, op: str, want: freemix.protocol.ClockDeskCommand) -> bool {
+    let .Ok(cmd) = music_control(page, music_form(op)) else { return false }
+    cmd == want && (try cmd.validate()).is_ok()
+}
+
+test "web tempo: pad controls have separate addresses from the room's overlay layers in both languages" {
+    let input = freemix.webui.RoomInput { id: 2, name: "clip", light: "idle", tile: 2, off: 0 }
+    assert !std.json.encode(input).contains("\"movie\"")
+    input.movie = .Some(true)
+    assert std.json.encode(input).contains("\"movie\":true")
+    for es in [false, true] {
+        let html = freemix.catalog.catalog_unmark(music_cells(es), es)
+        assert html.contains(if es { ">Columna 8</button>" } else { ">Column 8</button>" })
+        assert !html.contains("data-layer=") && std.text.count(html, "data-pad-layer=") == 32
+        for layer in 1..=freemix.types.GRID_LAYERS {
+            let row = freemix.catalog.catalog_unmark(music_layer(es, layer), es)
+            assert !row.contains("data-layer=") && std.text.count(row, "data-pad-layer='${layer}'") == 4
+            for column in 1..=freemix.types.GRID_COLUMNS {
+                assert html.contains("id='pad-${layer}-${column}' data-pad-layer='${layer}' data-column='${column}'")
+            }
+        }
+    }
+}
+
+test "web tempo: the live clock accepts only bounded transport and launch commands" {
+    let page = music_test_page()
+    page.validate()?
+    let actions: Vec<(str, freemix.types.BeatAction)> = [
+        ("tap", .Tap), ("start", .Start), ("stop", .Stop), ("continue", .Continue), ("halve", .Halve), ("double", .Double),
+        ("slower", .Nudge { milli_bpm: -100 }), ("faster", .Nudge { milli_bpm: 100 }), ("resync", .Resync),
+        ("position&position=16383", .Position { sixteenths: 16383 }),
+        ("cut&moment=beat", .Arm { quantum: .Beat, target: .Cut }),
+        ("fade&frames=3600&moment=phrase", .Arm { quantum: .Phrase, target: .Fade { duration_frames: 3600 } }),
+        ("clip&moment=bar&input=2", .Arm { quantum: .Bar, target: .Clip { input: 2 } }),
+        ("cue&moment=beat&list=1&cue=2", .Arm { quantum: .Beat, target: .Cue { list: 1, cue: 2 } }),
+    ]
+    for item in actions { assert music_matches(page, "beat-${item.0}", .Beat { action: item.1 }) }
+    for bad in ["tempo", "cancel", "position", "position&position=16384", "cut&moment=now", "fade&frames=0&moment=bar",
+        "fade&frames=3601&moment=beat", "cue&moment=bar&cue=4", "clip&input=0&moment=beat", "clip&input=-1&moment=phrase"] {
+        assert music_control(page, music_form("beat-${bad}")).is_err()
+    }
+    assert music_control(page, "op=beat-tap").is_err()
+    assert music_control(page, "op=beat-start&revision=9007199254740996").is_err()
+    page.tempo = .None
+    assert music_control(page, music_form("beat-tap")).is_err()
+    assert music_control(page, music_form("grid-column&column=8&moment=beat")).is_err()
+    assert music_matches(page, "grid-column&column=8&moment=now", .PlayGrid { action: .Press { column: 8 } })
+}
+
+test "web tempo: external clock lock gates launches and an armed operation must be cancelled before a new launch" {
+    let waiting = music_test_page(true)
+    let locked = music_test_page(true, true)
+    let armed = music_test_page(true, true, true)
+    armed.validate()?
+    let arm = "grid-pad&layer=1&column=8&moment=phrase"
+    assert music_control(waiting, music_form(arm)).is_err()
+    assert music_control(locked, music_form("beat-resync")).is_err()
+    assert music_matches(locked, arm, .Beat { action: .Arm { quantum: .Phrase, target: .Pad { layer: .Some(1), column: 8 } } })
+    assert music_matches(locked, "grid-column&column=1&moment=bar", .Beat { action: .Arm { quantum: .Bar, target: .Pad { column: 1 } } })
+    for bad in [arm.clone(), "grid-all", "grid-crossfade&position=0", "grid-column&column=8&moment=now", "beat-cut&moment=beat"] {
+        assert music_control(armed, music_form(bad)).is_err()
+    }
+    assert music_matches(armed, "beat-cancel", .Beat { action: .Cancel })
+}
+
+test "web tempo: exact press release, layer stops, frame seeks and whole grid stop stay distinct" {
+    let page = music_test_page()
+    let id = "layer=1&column=1&press=${MUSIC_PRESS}"
+    assert music_matches(page, "grid-release&${id}", .PlayGrid { action: .Release { press: MUSIC_PRESS } })
+    assert music_matches(page, "grid-stop&${id}", .PlayGrid { action: .Stop { layer: .Some(1) } })
+    assert music_matches(page, "grid-hold&${id}&frame=0", .PlayGrid { action: .Seek { layer: 1, press: MUSIC_PRESS, frame: 0, hold: true } })
+    assert music_matches(page, "grid-seek&${id}&frame=29", .PlayGrid { action: .Seek { layer: 1, press: MUSIC_PRESS, frame: 29, hold: false } })
+    assert music_matches(page, "grid-all", .PlayGrid { action: .Stop {} })
+    assert music_matches(page, "grid-crossfade&position=255", .PlayGrid { action: .Crossfade { position: 255 } })
+    for bad in ["release&layer=1&column=1&press=9007199254740992", "stop&layer=1", "stop&layer=1&column=2&press=${MUSIC_PRESS}",
+        "release&layer=2&column=1&press=${MUSIC_PRESS}", "hold&${id}", "seek&${id}&frame=30", "crossfade&position=256", "crossfade&position=00"] {
+        assert music_control(page, music_form("grid-${bad}")).is_err()
+    }
+}
+
+test "web tempo: a malformed or repeated field never widens a press or overrides a revision" {
+    let page = music_test_page()
+    let column = "grid-column&column=8&moment=now"
+    let context = "csrf=nonce&once=0123456789abcdef0123456789abcdef&aux=0&music=1&held=0"
+    assert music_matches(page, "${column}&${context}", .PlayGrid { action: .Press { column: 8 } })
+    assert music_matches(page, "beat-fade&frames=12&moment=%62eat", .Beat { action: .Arm { quantum: .Beat, target: .Fade { duration_frames: 12 } } })
+    for bad in ["grid-all&layer=%ff", "grid-all&l%61yer=1", "grid-all&press=%", "grid-all&column", "grid-all&op=grid-stop",
+        "beat-start&revision=4", "beat-start&%72evision=4", "beat-start&input=1", "beat-start&&", "beat-start&aux=%X0",
+        "${column}&layer=%GG", "${column}&layer=", "${column}&column=1", "${column}&moment=beat", "${column}&layerId=1",
+        "${column}&${context}&held=1", "${column}&${context}&once=second", "${column}&music=2"] {
+        assert music_control(page, music_form(bad)).is_err()
+    }
+}
+
+test "web tempo: one missing input blocks the whole column and malformed pad addresses never widen a launch" {
+    let page = music_test_page(false, false, false, true)
+    page.validate()?
+    for bad in ["column&column=1&moment=now", "column&column=1&moment=bar", "pad&layer=1&column=1&moment=now",
+        "pad&column=8&moment=now", "pad&layer=4&column=8&moment=now", "pad&layer=1&column=8",
+        "all&layer=1", "all&press=1", "column&layer=&column=8&moment=now", "column&layer=1&column=8&moment=now",
+        "column&column=0&moment=now", "column&column=9&moment=phrase"] {
+        assert music_control(page, music_form("grid-${bad}")).is_err()
+    }
+    assert music_matches(page, "grid-pad&layer=1&column=8&moment=now", .PlayGrid { action: .Press { layer: .Some(1), column: 8 } })
+    let .Some(status) = page.clip_grid else { return assert false }
+    let grid = room_grid(status)
+    assert grid.pads[0].press == "9007199254740993" && grid.pads[0].frame == 7
+    assert grid.pads[1].issue == .Some(.Loading) && grid.pads[2].press.is_empty()
+}
+
+priv layer MusicPages(page: freemix.protocol.ClockDeskResponse): freemix.ingress.Editors needs { freemix.ingress.Editors } {
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
+        let .ClockDeskRequest(req) = message else { return .Missing }
+        if !caller.web || req.check_zones == .Some(true) || req.offset != freemix.protocol.MAX_CLOCK_DESK_CLOCKS || req.request_id != "web-room-music" { return .Denied }
+        .Page(.ClockDesk(page.clone()))
+    }
+    ..
+}
+
+test "web tempo: only operator and admin can act, against the fresh desk revision, with no timer page or zone refresh" {
+    provide { freemix.ingress.Editors.Unavailable } { provide { MusicPages(music_test_page(false, false, true)) } {
+        let roles: Vec<freemix.protocol.Role> = [.Operator, .Admin, .Viewer, .Audio, .Replay, .Graphics]
+        for role in roles {
+            let caller = mix_caller(role)
+            let .Some(state) = room_music(caller, MUSIC_REV, 0) else { return assert false }
+            let allowed = role is .Operator | .Admin
+            assert state.runs == allowed && state.revision == "9007199254740995"
+            assert state.armed is .Some(arm) && arm.frame == "55" && state.last is .Some(last) && last.state == .Fired
+            assert room_music(caller, MUSIC_REV - 1, 0).is_none()
+            assert room_music_press(caller, "op=beat-cancel&revision=1", 0).is_err()
+            let answer = room_music_press(caller, music_form("beat-cancel"), 0)
+            if allowed {
+                assert answer is .Ok(pair) && pair.1 == MUSIC_REV && pair.0 is .ProductionClock { operation: .Beat { action: .Cancel } }
+            } else {
+                assert answer is .Err(reply) && reply.why == clocks_denied().why
+            }
+        }
+    } }
+}
+
+test "web tempo: a mismatched or invalid desk never supplies commands or live controls" {
+    let caller = mix_caller(.Operator)
+    provide { freemix.ingress.Editors.Unavailable } {
+        assert room_music(caller, MUSIC_REV, 0).is_none()
+        for wrong in ["request", "offset", "page"] {
+            let page = music_test_page()
+            if wrong == "request" { page.request_id = "other" }
+            if wrong == "offset" { page.offset = 0 }
+            if wrong == "page" { page.total = 9999 }
+            provide { MusicPages(page) } {
+                assert room_music(caller, MUSIC_REV, 0).is_none()
+                assert room_music_press(caller, music_form("beat-tap"), 0).is_err()
+            }
+        }
+    }
+}
+
+test "web tempo: the room translates Studio's live refusals, including failed launch targets, without private details" {
+    let known = freemix.catalog.catalog_script_texts(ROOM_SCRIPT)
+    for issue in ["clip_not_ready", "clip_frame", "invalid_beat", "empty_voice", "tempo_external", "grid_closed",
+        "clip_length", "beat_clip", "beat_cue", "beat_movies", "beat_target", "beat_stopped", "beat_revoked", "mix_busy",
+        "beat_missed", "already_armed", "cue_disabled", "unbound"] {
+        let .Some(words) = freemix.ui.live_clock_reason(issue) else { return assert false }
+        assert known.contains((words.en.clone(), words.es.clone()))
+        let fields = [freemix.protocol.FieldIssue.new("beat", issue, "private-device")].to_vec()
+        let .Some(refusal) = music_refused("conflict", fields) else { return assert false }
+        assert refusal.why == "${words.en}|${words.es}" && music_refused("permission_denied", fields).is_none()
+    }
+    for cause in ["input_closed", "input_paused", "playlist_paused", "conflicting_takes"] {
+        let .Some(words) = freemix.ui.launch_target_reason(cause) else { return assert false }
+        assert known.contains((words.en.clone(), words.es.clone()))
+        let result = freemix.protocol.CommandResult.Rejected { id: "launch", code: "conflict", message: "private-device",
+            current_revision: 5, retryable: false, reason: .None, fields: [
+                freemix.protocol.FieldIssue.new("beat", "beat_target", "private-device"),
+                freemix.protocol.FieldIssue.new("target", cause, "private-device")] }
+        let refusal = room_answered(.Ok(result), "", "beat-cue")
+        assert !refusal.ok && refusal.why == "${words.en}|${words.es}"
+    }
+    assert music_refused("conflict", [freemix.protocol.FieldIssue.new("beat", "unknown", "private-device")]).is_none()
+    assert music_refused("revision_conflict", []) is .Some(late) && late.why == music_changed().why
+}

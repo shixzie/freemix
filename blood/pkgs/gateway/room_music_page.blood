@@ -1,0 +1,138 @@
+namespace freemix.gateway
+
+// The grid has fixed addresses. Keeping its buttons in place preserves keyboard
+// focus when a different input is bound or a running voice disappears.
+priv const ROOM_MUSIC_STYLE: str = "#music fieldset{min-width:0;margin:.7rem 0;padding:.65rem;border:1px solid #40546f;border-radius:.6rem}#music legend{font-weight:700;padding:0 .4rem}#music input[type=number]{width:6rem}#music progress{width:8rem}#music .pad-scroll{overflow-x:auto}#music table{width:100%;table-layout:fixed;min-width:54rem;border-spacing:.3rem}#music th{font-size:.9rem}#music td{padding:0}#music table button{width:100%;height:100%;min-height:3.8rem;padding:.35rem;overflow-wrap:anywhere;font-size:.88rem}#music th button{min-height:2.8rem}#music .playing{outline:2px solid #6cffc6;outline-offset:-3px}#music .missing{color:#ffdf7e}#music .pads-now,#beat-now{font-variant-numeric:tabular-nums}#music [hidden]{display:none}#music select{max-width:16rem}#music .pad-layer{margin:.25rem 0}#music .pad-layer b{min-width:4.5rem}#music button:focus-visible{outline:3px solid #ffdf7e;outline-offset:-3px}"
+
+priv fn music_when(es: bool, pads: bool) -> str {
+    let id = if pads { "grid-when" } else { "beat-when" }
+    let label = if pads { tr(es, "Launch pads", "Lanzar botones") } else { tr(es, "Schedule for", "Programar para") }
+    let out = "<label>${label} <select id='${id}' data-guide='room.${id}'>"
+    if pads { out.push("<option value='now'>${tr(es, "Now", "Ahora")}</option>") }
+    out.push("<option value='beat'>${tr(es, "Next beat", "Próximo pulso")}</option><option value='bar'>${tr(es, "Next bar", "Próximo compás")}</option>")
+    out.push("<option value='phrase'>${tr(es, "Next phrase", "Próxima frase")}</option></select></label>")
+    out
+}
+
+priv fn music_transport(es: bool) -> str {
+    let out = "<fieldset id='beat-manual'><legend>${tr(es, "Live tempo", "Tempo en directo")}</legend><div class='row'>"
+    out.push(room_button("beat-tap", tr(es, "Tap tempo", "Marcar tempo"), "class='main'"))
+    out.push(room_button("beat-slower", tr(es, "−0.1 BPM", "−0,1 BPM")))
+    out.push(room_button("beat-faster", tr(es, "+0.1 BPM", "+0,1 BPM")))
+    out.push(room_button("beat-halve", tr(es, "Halve", "Mitad")))
+    out.push(room_button("beat-double", tr(es, "Double", "Doble")))
+    out.push(room_button("beat-resync", tr(es, "Resync", "Resincronizar")))
+    out.push("</div><div class='row'>")
+    out.push(room_button("beat-start", tr(es, "Start", "Iniciar")))
+    out.push(room_button("beat-stop", tr(es, "Stop clock", "Detener reloj")))
+    out.push(room_button("beat-continue", tr(es, "Continue", "Continuar")))
+    out.push("<label>${tr(es, "Sixteenths", "Semicorcheas")} <input id='beat-position' data-guide='room.beat-position' type='number' min='0' max='16383' value='0'></label>")
+    out.push(room_button("beat-position", tr(es, "Set position", "Fijar posición")))
+    out.push("</div></fieldset>")
+    out
+}
+
+priv fn music_schedule(es: bool, state: RoomState) -> str {
+    let out = "<fieldset id='beat-schedule'><legend>${tr(es, "Scheduled launch", "Lanzamiento programado")}</legend><div class='row'>${music_when(es, false)}"
+    out.push(room_button("beat-cut", tr(es, "Arm cut", "Preparar corte")))
+    out.push("<label>${tr(es, "Fade frames", "Cuadros del fundido")} <input id='beat-frames' type='number' min='1' max='3600' value='15' data-guide='room.beat-fade'></label>")
+    out.push(room_button("beat-fade", tr(es, "Arm fade", "Preparar fundido")))
+    out.push("</div><div class='row'>")
+    if state.view.inputs.any({ row => row.movie == .Some(true) }) {
+        out.push(room_choice(state.view, "beat-input", tr(es, "Clip input", "Entrada de clip"), 0, true))
+        out.push(room_button("beat-clip", tr(es, "Arm clip restart", "Preparar reinicio del clip"), "data-from='beat-input'"))
+    }
+    if state.cues.any({ list => !list.cues.is_empty() }) {
+        out.push("<label>${tr(es, "Cue", "Señal")} <select id='beat-cue' data-guide='room.beat-cue'>")
+        for list in state.cues {
+            for cue in list.cues {
+                out.push("<option dir='auto' value='${list.list}/${cue.id}'>${esc(list.name)} · ${esc(cue.name)}</option>")
+            }
+        }
+        out.push("</select></label>${room_button("beat-cue", tr(es, "Arm cue", "Preparar señal"))}")
+    }
+    out.push("</div></fieldset>")
+    out
+}
+
+priv fn music_cells(es: bool) -> str {
+    let out = "<div class='pad-scroll'><table><thead><tr><th scope='col'>${tr(es, "Layer", "Capa")}</th>"
+    for column in 1..=freemix.types.GRID_COLUMNS {
+        let title = "${tr(es, "Column", "Columna")} ${column}"
+        out.push("<th scope='col'>${room_button("grid-column", title, "id='pad-col-${column}' data-column='${column}'")}</th>")
+    }
+    out.push("</tr></thead><tbody>")
+    for layer in 1..=freemix.types.GRID_LAYERS {
+        out.push("<tr><th scope='row' id='pad-layer-${layer}'>${tr(es, "Layer", "Capa")} ${layer}</th>")
+        for column in 1..=freemix.types.GRID_COLUMNS {
+            let more = "id='pad-${layer}-${column}' data-pad-layer='${layer}' data-column='${column}'"
+            out.push("<td>${room_button("grid-pad", "${layer} · ${column}", more)}</td>")
+        }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table></div>")
+    out
+}
+
+priv fn music_layer(es: bool, layer: u64) -> str {
+    let mark = "data-pad-layer='${layer}'"
+    let title = "${tr(es, "Layer", "Capa")} ${layer}"
+    let out = "<div class='line pad-layer' id='pad-live-${layer}' role='group' aria-label='${title}' hidden><b>${title}</b><span class='pads-now'></span>"
+    out.push(room_button("grid-release", tr(es, "Release press", "Soltar pulsación"), "${mark} hidden"))
+    out.push(room_button("grid-stop", tr(es, "Stop layer", "Detener capa"), mark))
+    out.push("<div class='row pad-jump'><label>${tr(es, "Frame", "Cuadro")} <input type='number' id='pad-frame-${layer}' data-guide='room.grid-frame' min='0' max='3599' value='0'></label>")
+    out.push(room_button("grid-hold", tr(es, "Freeze here", "Congelar aquí"), mark))
+    out.push(room_button("grid-seek", tr(es, "Play from here", "Reproducir desde aquí"), mark))
+    out.push("</div></div>")
+    out
+}
+
+priv fn music_panel(es: bool, state: RoomState) -> str {
+    let out = "<section><details id='music'><summary data-guide='room.music'>${tr(es, "Tempo and clips", "Tempo y clips")}</summary>"
+    out.push("<p id='music-note' role='status'>${tr(es, "Reading the clock and pads…", "Leyendo el reloj y los botones…")}</p>")
+    out.push("<p id='beat-alert' class='reason' role='alert'></p>")
+    out.push("<fieldset id='music-desk' disabled><legend>${tr(es, "Beat clock", "Reloj del tempo")}</legend><div class='row'><strong id='beat-now'></strong>")
+    out.push("<progress id='beat-phase' aria-label='${tr(es, "Beat phase", "Fase del pulso")}' max='1000000' value='0'></progress><span id='beat-source'></span></div>")
+    out.push("<div class='row'><span id='beat-pending' role='status'></span>${room_button("beat-cancel", tr(es, "Cancel launch", "Cancelar lanzamiento"))}</div>")
+    out.push("<p id='beat-last'></p>${music_transport(es)}${music_schedule(es, state)}")
+    out.push("<h3 id='grid-title'>${tr(es, "Clip grid", "Cuadrícula de clips")}</h3><p id='grid-note'></p>")
+    out.push("<fieldset id='grid-controls'><legend>${tr(es, "Pads and layers", "Botones y capas")}</legend><div class='row'>${music_when(es, true)}")
+    out.push(room_button("grid-all", tr(es, "Stop all layers", "Detener todas las capas"), ROOM_TWICE))
+    out.push("</div>${music_cells(es)}")
+    for layer in 1..=freemix.types.GRID_LAYERS { out.push(music_layer(es, layer)) }
+    out.push("<div class='line'><label for='grid-fade'>${tr(es, "Crossfader A/B", "Fundido A/B")}</label>")
+    out.push("<input type='range' id='grid-fade' min='0' max='255' value='0' dir='ltr' data-guide='room.grid-crossfade' aria-label='${tr(es, "Crossfader A/B", "Fundido A/B")}'>")
+    out.push("<span id='grid-mix'></span>${room_button("grid-crossfade", tr(es, "Apply mix", "Aplicar mezcla"))}</div></fieldset>")
+    out.push("</fieldset></details></section>")
+    out
+}
+
+priv fn guide_room_music(mut out: Vec<freemix.catalog.PageGuide>) {
+    web_guide(mut out, "room.music", "Shows the beat clock, pending launch and live clip layers. Close this panel to stop reading them.", "Muestra el reloj del tempo, el lanzamiento pendiente y las capas de clips en directo. Cierra el panel para dejar de consultarlos.")
+    web_guide(mut out, "room.beat-tap", "Tap in time with the music to set the live tempo.", "Pulsa al ritmo de la música para fijar el tempo en directo.")
+    web_guide(mut out, "room.beat-slower", "Slows the live tempo by 0.1 BPM.", "Reduce el tempo en directo en 0,1 BPM.")
+    web_guide(mut out, "room.beat-faster", "Speeds up the live tempo by 0.1 BPM.", "Aumenta el tempo en directo en 0,1 BPM.")
+    web_guide(mut out, "room.beat-halve", "Halves the live tempo within the supported range.", "Reduce el tempo en directo a la mitad dentro del intervalo permitido.")
+    web_guide(mut out, "room.beat-double", "Doubles the live tempo within the supported range.", "Duplica el tempo en directo dentro del intervalo permitido.")
+    web_guide(mut out, "room.beat-resync", "Aligns the beat to this press.", "Alinea el pulso con esta pulsación.")
+    web_guide(mut out, "room.beat-start", "Starts the clock from the beginning.", "Inicia el reloj desde el principio.")
+    web_guide(mut out, "room.beat-stop", "Stops the beat clock and cancels a pending launch. Playing layers have their own stop buttons.", "Detiene el reloj del tempo y cancela el lanzamiento pendiente. Las capas en marcha tienen sus propios botones de parada.")
+    web_guide(mut out, "room.beat-continue", "Continues the clock from its current position.", "Reanuda el reloj desde su posición actual.")
+    web_guide(mut out, "room.beat-position", "Sets the song position in sixteenths, from 0 to 16383.", "Fija la posición de la canción en semicorcheas, de 0 a 16383.")
+    web_guide(mut out, "room.beat-when", "Chooses the next beat, bar or phrase for a scheduled launch.", "Elige el próximo pulso, compás o frase para un lanzamiento programado.")
+    web_guide(mut out, "room.beat-cancel", "Cancels the pending launch without stopping the clock.", "Cancela el lanzamiento pendiente sin detener el reloj.")
+    web_guide(mut out, "room.beat-cut", "Schedules a cut to Preview at the chosen boundary.", "Programa un corte a la vista previa en el momento elegido.")
+    web_guide(mut out, "room.beat-fade", "Schedules a fade to Preview over 1 to 3600 frames.", "Programa un fundido a la vista previa de 1 a 3600 cuadros.")
+    web_guide(mut out, "room.beat-clip", "Schedules the selected clip to restart at its in point.", "Programa el reinicio del clip seleccionado desde su punto de entrada.")
+    web_guide(mut out, "room.beat-cue", "Schedules the chosen cue if its actions allow a timed launch.", "Programa la señal elegida si sus acciones permiten un lanzamiento sincronizado.")
+    web_guide(mut out, "room.grid-when", "Launches pads and columns immediately or waits for the selected beat, bar or phrase.", "Lanza botones y columnas de inmediato o espera al pulso, compás o frase elegido.")
+    web_guide(mut out, "room.grid-pad", "Launches the assigned input in this layer using its saved trigger. Use Release press for a Hold pad.", "Lanza la entrada asignada en esta capa según su modo guardado. Usa Soltar pulsación para un botón de mantener.")
+    web_guide(mut out, "room.grid-column", "Launches every assigned pad in this column together. Empty cells leave other layers unchanged.", "Lanza juntos los botones asignados de esta columna. Las celdas vacías dejan las demás capas sin cambios.")
+    web_guide(mut out, "room.grid-release", "Releases all Hold pads started by this press, including those in other layers of the same column.", "Suelta todos los botones de mantener activados por esta pulsación, incluidos los de otras capas de la misma columna.")
+    web_guide(mut out, "room.grid-stop", "Stops only this layer, including a frozen clip.", "Detiene solo esta capa, incluso si el clip está congelado.")
+    web_guide(mut out, "room.grid-all", "Press twice to stop every layer of the grid. The beat clock continues.", "Pulsa dos veces para detener todas las capas de la cuadrícula. El reloj del tempo continúa.")
+    web_guide(mut out, "room.grid-frame", "Choose a frame of this prepared movie, counting from zero, up to 3599.", "Elige un cuadro de este vídeo preparado contando desde cero, hasta 3599.")
+    web_guide(mut out, "room.grid-hold", "Moves the current clip to the requested frame and freezes it there.", "Lleva el clip actual al cuadro elegido y lo congela ahí.")
+    web_guide(mut out, "room.grid-seek", "Plays the current clip from the requested frame.", "Reproduce el clip actual desde el cuadro elegido.")
+    web_guide(mut out, "room.grid-crossfade", "Choose a mix from A on the left to B on the right, then press Apply mix to put it on air.", "Elige una mezcla desde A a la izquierda hasta B a la derecha y pulsa Aplicar mezcla para sacarla al aire.")
+}

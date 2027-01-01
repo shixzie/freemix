@@ -1,0 +1,178 @@
+namespace freemix_studio_main
+
+// Setup lives entirely on the desk. Only a checked ClipEdit can leave it.
+// A pad or mix edit watches its row. Changing or clearing the output affects
+// the whole grid, so it must start from the same saved grid.
+@derive(Copy, Eq, Show)
+priv enum GridSetupMode { Launch, Output, Pad, Layer, Reload }
+
+@derive(Copy, Eq, Show)
+priv struct GridSetupPlace {
+    mode: GridSetupMode
+    layer: u64 = 1
+    column: u64 = 1
+}
+
+@derive(Eq, Show)
+priv struct GridSetupFields {
+    input: freemix.studio_admin.InputIdentity = freemix.studio_admin.InputIdentity {}
+    remove: bool = false
+    trigger: freemix.types.ClipTrigger = .Retrigger
+    cycle: freemix.types.ClipCycle = .Loop
+    speed: str = "1"
+    frames: str = "0"
+    beats: str = "0"
+    group: freemix.types.ClipGroup = .A
+    blend: freemix.types.ClipBlend = .Normal
+    opacity: str = "255"
+    solo: bool = false
+    bypass: bool = false
+    brightness: str = "0"
+    contrast: str = "0"
+    saturation: str = "0"
+    blur: str = "0"
+}
+
+priv struct GridSetupDraft {
+    place: GridSetupPlace
+    epoch: u64
+    server: freemix.protocol.ServerIdentity
+    base: Option<freemix.types.ClipGrid>
+    saved: GridSetupFields
+    fields: GridSetupFields
+    // An input number can be reused. Check the actual source selected by
+    // the operator against the current, separately delivered catalogue.
+    checked: Option<freemix.studio_admin.InputIdentity> = .None
+    checked_at: Option<u64> = .None
+    project_locked: bool = false
+    locked: bool = false
+    // A receipt alone does not give us the new grid. Wait for its page.
+    accepted: Option<u64> = .None
+}
+
+priv fn grid_setup_dirty(d: GridSetupDraft) -> bool { d.fields != d.saved }
+
+priv fn grid_setup_error() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("The grid changed. Reload the saved settings first.", "Cambió la cuadrícula. Recarga primero los ajustes guardados.")
+}
+
+priv fn grid_setup_catalogue(view: freemix.studio_admin.OutputView, server: freemix.protocol.ServerIdentity) -> bool {
+    view.online && view.catalogue_server == .Some(server.clone()) && view.catalogue.len() <= freemix.protocol.MAX_LIST_ITEMS &&
+        view.inputs.len() <= freemix.protocol.MAX_LIST_ITEMS && view.locked_inputs.len() <= freemix.protocol.MAX_LIST_ITEMS
+}
+
+priv fn grid_setup_source(view: freemix.studio_admin.OutputView, id: u64) -> freemix.studio_admin.InputIdentity {
+    for i in 0..view.catalogue.len() {
+        let row = view.catalogue[i]
+        if row.input.value == id {
+            let source = view.input_identity(row, i)
+            if source.id == id { return source }
+            break
+        }
+    }
+    // Keep a missing selection visible. A later owner of the same ID
+    // must be chosen explicitly, even when it has the very same name.
+    freemix.studio_admin.InputIdentity { id, since: std.u64.MAX }
+}
+
+priv fn grid_setup_fields(at: GridSetupPlace, grid: freemix.types.ClipGrid, view: freemix.studio_admin.OutputView) -> GridSetupFields {
+    if at.mode == .Output { return GridSetupFields { input: grid_setup_source(view, grid.output) } }
+    if at.mode == .Pad {
+        let .Some(i) = grid.pad_index(at.layer, at.column) else { return GridSetupFields {} }
+        let p = grid.pads[i]
+        return GridSetupFields { input: grid_setup_source(view, p.input), trigger: p.trigger, cycle: p.cycle,
+            speed: designer_decimal(p.speed_milli, 3), frames: "${p.length}", beats: "${p.beats}" }
+    }
+    let m = grid.layers[at.layer - 1]
+    GridSetupFields { group: m.group, blend: m.blend, solo: m.solo, bypass: m.bypass, opacity: "${m.opacity}",
+        brightness: "${m.brightness}", contrast: "${m.contrast}", saturation: "${m.saturation}", blur: "${m.blur}" }
+}
+
+priv fn grid_setup_check_inputs(mut d: GridSetupDraft, view: freemix.studio_admin.OutputView) {
+    d.checked = .None
+    d.locked = false
+    d.project_locked = view.project_locked
+    d.checked_at = .None
+    if !grid_setup_catalogue(view, d.server) { return }
+    if d.base is .Some(grid) && view.locked_inputs.contains(grid.output) { d.locked = true }
+    let input = d.fields.input
+    if d.place.mode == .Output && !d.fields.remove && view.locked_inputs.contains(input.id) { d.locked = true }
+    d.checked_at = .Some(view.revision)
+    if input.id > 0 && view.input_for(input).is_some() { d.checked = .Some(input) }
+}
+
+priv fn grid_setup_begin(at: GridSetupPlace, s: ClockPageState, view: freemix.studio_admin.OutputView)
+    -> Result<GridSetupDraft, freemix.ui.GuideText> {
+    if !clock_page_edits(s.role) { return .Err(clock_page_reason("permission_denied")) }
+    if !(at.mode is .Output | .Pad | .Layer) || !freemix.types.valid_grid_target(at.column, .Some(at.layer)) {
+        return .Err(clock_page_reason("invalid_grid"))
+    }
+    let .Some(p) = s.picture else { return .Err(grid_setup_error()) }
+    if s.sheet != .Grid || !s.online || view.revision < p.revision || !grid_setup_catalogue(view, p.server) {
+        return .Err(grid_setup_error())
+    }
+    let fields = GridSetupFields {}
+    let base: Option<freemix.types.ClipGrid> = .None
+    if p.clip_grid is .Some(status) {
+        if !status.grid.is_valid() { return .Err(clock_page_reason("invalid_grid")) }
+        base = .Some(status.grid.clone())
+        fields = grid_setup_fields(at, status.grid, view)
+    } else if at.mode != .Output { return .Err(clock_page_reason("grid_off")) }
+    let d = GridSetupDraft { place: at, epoch: s.epoch, server: p.server.clone(), base: move base, saved: fields.clone(), fields: move fields }
+    grid_setup_check_inputs(mut d, view)
+    .Ok(move d)
+}
+
+priv fn grid_setup_cell(grid: freemix.types.ClipGrid, at: GridSetupPlace) -> Option<freemix.types.ClipPad> {
+    let i = grid.pad_index(at.layer, at.column)?
+    .Some(grid.pads[i])
+}
+
+priv fn grid_setup_matches(d: GridSetupDraft, p: ClockPagePicture) -> bool {
+    if d.server != p.server { return false }
+    let .Some(g) = d.base else { return p.clip_grid.is_none() && d.place.mode == .Output }
+    let .Some(live) = p.clip_grid else { return false }
+    if live.grid.output != g.output { return false }
+    let at = d.place
+    match at.mode {
+        .Output => g == live.grid,
+        .Pad => grid_setup_cell(g, at) == grid_setup_cell(live.grid, at),
+        .Layer => at.layer > 0 && at.layer <= g.layers.len() && at.layer <= live.grid.layers.len() &&
+            g.layers[at.layer - 1] == live.grid.layers[at.layer - 1],
+        _ => false,
+    }
+}
+
+// The host calls this on every paint and after a menu change. A dirty
+// draft never silently follows a replacement input or another desk's edit.
+priv fn grid_setup_follow(mut d: GridSetupDraft, s: ClockPageState, view: freemix.studio_admin.OutputView) {
+    grid_setup_check_inputs(mut d, view)
+    let .Some(p) = s.picture else { return }
+    if d.server != p.server || s.epoch != d.epoch { return }
+    if d.accepted is .Some(revision) {
+        if p.revision < revision { return }
+    } else if grid_setup_dirty(d) || grid_setup_matches(d, p) { return }
+    if grid_setup_begin(d.place, s, view) is .Ok(fresh) { d = move fresh }
+}
+
+priv fn grid_setup_switch(held: Option<GridSetupDraft>, at: GridSetupPlace, s: ClockPageState, view: freemix.studio_admin.OutputView)
+    -> Result<Option<GridSetupDraft>, freemix.ui.GuideText> {
+    if s.sheet != .Grid || s.flight.is_some() || s.doubt.is_some() {
+        return .Err(freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio."))
+    }
+    let place = at
+    if held is .Some(d) {
+        if d.accepted.is_some() && s.epoch == d.epoch && s.picture is .Some(p) && p.server == d.server {
+            return .Err(freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio."))
+        }
+        if at.mode == .Reload {
+            if d.place.mode != .Output && !(s.picture is .Some(p) && p.clip_grid.is_some()) { return .Ok(.None) }
+            place = d.place
+        } else if grid_setup_dirty(d) || d.accepted.is_some() {
+            return .Err(freemix.ui.guide_text("Apply or reload before switching settings.", "Aplica o recarga antes de cambiar de ajustes."))
+        }
+    }
+    if place.mode == .Launch { return .Ok(.None) }
+    let fresh = grid_setup_begin(place, s, view)?
+    .Ok(.Some(move fresh))
+}

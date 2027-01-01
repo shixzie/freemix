@@ -13,11 +13,11 @@ namespace freemix_studio_main
 /// Every page of the window, in menu order.
 @derive(Copy, Eq, Show)
 priv enum WindowPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom, Presenter, Sources, Headphones }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom, Presenter, Sources, Headphones, Projection }
 
-priv const WINDOW_PAGES: [WindowPage; 40] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
+priv const WINDOW_PAGES: [WindowPage; 41] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
     .Keyframes, .Guests, .Quad, .VirtualSet, .Plugins, .Devices, .Clocks, .Mics, .Scoreboard,
-    .Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates, .Browser, .Feeds, .Surfaces, .Nodes, .Statistics, .Scripts, .ConsoleKeys, .Intercom, .Presenter, .Sources, .Headphones]
+    .Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates, .Browser, .Feeds, .Surfaces, .Nodes, .Statistics, .Scripts, .ConsoleKeys, .Intercom, .Presenter, .Sources, .Headphones, .Projection]
 // The first one that `native_window` builds.
 priv const NATIVE_FIRST: u64 = 6
 // From here on the page keys also hold Option.
@@ -33,7 +33,7 @@ priv const NP_HEIGHT: u16 = 270
 priv fn page_titles() -> Vec<str> {
     ["Recorders & Streams", "Routing & Displays", "Secondary Mixes", "Stingers", "Playlist", "Inputs",
         "Shortcuts", "Layer Designer", "Titles", "Audio Mixer", "Cues", "Keyframes", "Guests", "Replay Angles", "Virtual Set", "Audio Plugins", "Devices",
-        "Clocks", "Mic Mix", "Scoreboard", "Settings", "Grades", "Strip DSP", "Triggers", "Overlays", "Highlights", "Cue Editor", "Media Lists", "Templates", "Browser Pages", "Data Feeds", "Control Surfaces", "Capture Nodes", "Statistics & Alerts", "Scripts", "Console Keys", "Intercom & Output Patch", "Presenter", "Admitted Sources", "Headphones"].to_vec()
+        "Clocks", "Mic Mix", "Scoreboard", "Settings", "Grades", "Strip DSP", "Triggers", "Overlays", "Highlights", "Cue Editor", "Media Lists", "Templates", "Browser Pages", "Data Feeds", "Control Surfaces", "Capture Nodes", "Statistics & Alerts", "Scripts", "Console Keys", "Intercom & Output Patch", "Presenter", "Admitted Sources", "Headphones", "Projection Mapping"].to_vec()
 }
 
 priv fn page_at(index: u64) -> WindowPage { if index < WINDOW_PAGES.len() { WINDOW_PAGES[index] } else { .Controls } }
@@ -58,7 +58,7 @@ priv fn window_page(page: OutputPage) -> WindowPage {
         .Keyframes => .Keyframes, .Guests => .Guests, .Quad => .Quad, .VirtualSet => .VirtualSet, .Plugins => .Plugins, .Devices => .Devices,
         .Clocks => .Clocks, .Mics => .Mics, .Scoreboard => .Scoreboard,
         .Settings => .Settings, .Grades => .Grades, .Dsp => .Dsp, .Triggers => .Triggers, .Overlays => .Overlays,
-        .Highlights => .Highlights, .CueAuthor => .CueAuthor, .MediaLists => .MediaLists, .Templates => .Templates, .Browser => .Browser, .Statistics => .Statistics, .Feeds => .Feeds, .Nodes => .Nodes, .Surfaces => .Surfaces, .Scripts => .Scripts, .ConsoleKeys => .ConsoleKeys, .Intercom => .Intercom, .Presenter => .Presenter, .Sources => .Sources, .Headphones => .Headphones,
+        .Highlights => .Highlights, .CueAuthor => .CueAuthor, .MediaLists => .MediaLists, .Templates => .Templates, .Browser => .Browser, .Statistics => .Statistics, .Feeds => .Feeds, .Nodes => .Nodes, .Surfaces => .Surfaces, .Scripts => .Scripts, .ConsoleKeys => .ConsoleKeys, .Intercom => .Intercom, .Presenter => .Presenter, .Sources => .Sources, .Headphones => .Headphones, .Projection => .Projection,
     }
 }
 
@@ -92,13 +92,14 @@ priv fn native_tag_page(tag: i64) -> Option<WindowPage> {
     if tag >= SV_FIRST && tag <= SV_LAST { return .Some(.Presenter) }
     if tag >= AM_FIRST && tag <= AM_LAST { return .Some(.Sources) }
     if hp_tag(tag) { return .Some(.Headphones) }
+    if tag >= WARP_FIRST && tag <= WARP_LAST { return .Some(.Projection) }
     author_tag_page(tag)
 }
 
 /// The panel a page stands for in a shortcut's scope.
 priv fn native_scope(page: WindowPage) -> Option<str> {
     match page {
-        .Controls | .Routing => .Some("outputs"),
+        .Controls | .Routing | .Projection => .Some("outputs"),
         .Mixes => .Some("transitions"),
         .Stingers => .Some("stingers"),
         .Playlist => .Some("playlist"),
@@ -109,9 +110,12 @@ priv fn native_scope(page: WindowPage) -> Option<str> {
         .Cues => .Some("cues"),
         .Keyframes => .Some("animation"),
         .Quad => .Some("replay"),
+        .Grades => .Some("color"),
+        .Overlays => .Some("overlays"),
+        .MediaLists => .Some("media"),
         // A saved shortcut has no name for these.
         .Shortcuts | .Guests | .VirtualSet | .Plugins | .Devices | .Clocks | .Mics | .Scoreboard | .Settings
-            | .Grades | .Dsp | .Triggers | .Overlays | .Highlights | .CueAuthor | .MediaLists | .Templates | .Browser | .Feeds | .Surfaces | .Nodes | .Presenter | .Sources | .Statistics | .Scripts | .ConsoleKeys | .Intercom | .Headphones => .None,
+            | .Dsp | .Triggers | .Highlights | .CueAuthor | .Templates | .Browser | .Feeds | .Surfaces | .Nodes | .Presenter | .Sources | .Statistics | .Scripts | .ConsoleKeys | .Intercom | .Headphones => .None,
     }
 }
 
@@ -122,7 +126,7 @@ priv fn page_key(index: u64) -> (str, u64) {
     // macOS keeps Control-Command-D for looking up a word.
     // With Option, 8 inverts the colors of the screen on some Macs.
     let keys = ["o", "d", "k", "g", "p", "i", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "c", "t", "m", "g",
-        "1", "2", "3", "4", "5", "6", "7", "9", "0", "b", "e", "j", "c", "y", "w", "g", "v", "z", "p", "h"]
+        "1", "2", "3", "4", "5", "6", "7", "9", "0", "b", "e", "j", "c", "y", "w", "g", "v", "z", "p", "h", "l"]
     (keys[index].clone(), if index < NATIVE_FIRST { 0x100000 } else if index < NATIVE_LATER { 0x140000 } else { 0x1C0000 })
 }
 
@@ -152,6 +156,7 @@ priv struct NativeFeed {
     scenes: Vec<freemix.protocol.SceneSummary> = []
     scene_total: Option<u32> = .None
     layout: Option<freemix.protocol.SceneLayoutView> = .None
+    visual: Option<freemix.studio_admin.VisualSnapshot> = .None
     // What was read out of the picture that `NativeWant.key` names.
     key: Option<freemix.studio_admin.KeyAnswer> = .None
     titles: Vec<freemix.protocol.TitleSummary> = []
@@ -190,6 +195,7 @@ priv struct NativeWant {
     page: WindowPage = .Controls
     scenes: bool = false
     scene: u64 = 0
+    visual: Option<freemix.studio_admin.VisualWish> = .None
     key: Option<freemix.studio_admin.KeyWish> = .None
     titles: bool = false
     title: u64 = 0
@@ -386,6 +392,7 @@ priv fn native_take(mut n: NativeState, view: freemix.studio_admin.OutputView, f
     if feed.epoch != n.feed.epoch || !view.online { n.out.clear() }
     n.feed = feed.clone()
     n.feed.answers.clear()
+    if n.feed.visual.take() is .Some(v) { n.designer.visuals = designer_visuals(v) }
     if feed.picture.is_some() { n.picture = n.feed.picture.take() }
 }
 
@@ -505,6 +512,7 @@ priv fn native_want(n: NativeState, page: WindowPage) -> NativeWant {
     NativeWant {
         page
         scenes: page == .Designer || !designer_settled(n.designer), scene: n.designer.scene, key: n.designer.keying
+        visual: if page == .Designer { designer_visual_wish(n.designer) } else { .None }
         titles: page == .Titles || n.titles.flight.is_some(), title: n.titles.title
         mixer: page == .Mixer || native_mixing(n.mixer) || keys_want_levels(n.console), patch: native_patch(n.mixer, page)
         cues: page == .Cues || n.cues.flight.is_some(), list: n.cues.list, go: if page == .Cues { cue_board_wish(n.cues) } else { .None }
@@ -524,12 +532,14 @@ priv struct NativeLink {
     wish: Option<freemix.studio_admin.TitlePreviewWish> = .None
     // The version of the picture the window has.
     pictured: u64 = 0
+    visual_version: u64 = 0
 }
 
 /// The window took this frame.
 priv fn native_delivered(mut l: NativeLink, feed: NativeFeed) {
     l.answers.clear()
     if feed.picture is .Some(p) { l.pictured = p.version }
+    if feed.visual is .Some(v) { l.visual_version = v.version }
 }
 
 // A command waits this long for another one's answer or a refreshing show.

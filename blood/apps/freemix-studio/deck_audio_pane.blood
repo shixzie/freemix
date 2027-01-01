@@ -1,0 +1,231 @@
+namespace freemix_studio_main
+
+// The lower part of Replay shows export jobs, the music editor or the
+// sound source. The two decks stay visible and usable throughout.
+
+priv const TAG_DECK_MUSIC: i64 = 350
+priv const TAG_DECK_SOUND: i64 = 351
+priv const TAG_AUDIO_APPLY: i64 = 352
+priv const TAG_AUDIO_REMOVE: i64 = 353
+priv const TAG_AUDIO_CLOSE: i64 = 354
+
+priv struct DeckAudioPane {
+    music: Ref
+    sound: Ref
+    apply: Ref
+    remove: Ref
+    close: Ref
+    source: Ref
+    file: Ref
+    levels: Vec<Ref>
+    repeat: Ref
+    ordinary: Vec<Ref>
+    music_views: Vec<Ref>
+    sound_views: Vec<Ref>
+    draft: Option<DeckAudioDraft> = .None
+    titles: DeckTitles = DeckTitles {}
+}
+
+priv fn deck_audio_visible(p: DeckAudioPane, mode: Option<DeckAudioMode>) needs { OutputKit } {
+    for control in p.ordinary { OutputKit.hide(control, mode.is_some()) }
+    for control in p.music_views { OutputKit.hide(control, mode != .Some(.Music)) }
+    for control in p.sound_views { OutputKit.hide(control, mode != .Some(.Sound)) }
+    OutputKit.hide(p.apply, mode.is_none())
+    OutputKit.hide(p.close, mode.is_none())
+}
+
+priv fn deck_audio_pane(root: Ref, picks: Ref, move ordinary: Vec<Ref>) -> DeckAudioPane needs { OutputKit, StudioWords } {
+    let music = deck_button(root, picks, "Music…", "Edit reel music", TAG_DECK_MUSIC, 286.0, 570.0, 104.0)
+    let sound = deck_button(root, picks, "Sound…", "Edit reel sound", TAG_DECK_SOUND, 386.0, 570.0, 108.0)
+    ordinary.push(music)
+    ordinary.push(sound)
+    let apply = deck_button(root, picks, "Apply", "Apply reel audio change", TAG_AUDIO_APPLY, 14.0, 570.0, 136.0)
+    let remove = deck_button(root, picks, "Remove Music", "", TAG_AUDIO_REMOVE, 146.0, 570.0, 212.0)
+    let close = deck_button(root, picks, "Close", "Close the audio editor", TAG_AUDIO_CLOSE, 354.0, 570.0, 140.0)
+    let file = deck_field(root, "File name inside the daemon's music folder", 92.0, 542.0, 398.0)
+    let music_views: Vec<Ref> = [remove, file, deck_line(root, 20.0, 544.0, 70.0, "Track").view]
+    let levels: Vec<Ref> = []
+    let fields: Vec<(str, f64, f64, f64, f64)> = [
+        ("Level %", 510.0, 466.0, 78.0, 56.0), ("Duck %", 656.0, 466.0, 80.0, 56.0),
+        ("Start ms", 510.0, 496.0, 106.0, 110.0), ("End ms", 752.0, 496.0, 110.0, 118.0),
+        ("Fade in ms", 510.0, 526.0, 106.0, 110.0), ("Fade out ms", 752.0, 526.0, 110.0, 118.0)
+    ]
+    for (label, x, y, w, width) in fields {
+        let field = deck_field(root, label, x + w, y, width)
+        music_views.push(deck_line(root, x, y + 2.0, w, label).view)
+        music_views.push(field)
+        levels.push(field)
+    }
+    let repeat = deck_popup(root, "Music playback", spot(800.0, 464.0, 184.0, 26.0, DECK_H))
+    for title in ["Play once", "Repeat music"] { OutputKit.add_choice(repeat, words(title)) }
+    music_views.push(repeat)
+    music_views.push(deck_line(root, 510.0, 555.0, 470.0, "Duck is the music level while clips have sound.").view)
+    music_views.push(deck_line(root, 510.0, 577.0, 470.0, "Empty times use the whole track and a 1 s fade out.").view)
+    let source = deck_popup(root, "Clip audio source", spot(90.0, 540.0, 404.0, 26.0, DECK_H))
+    let sound_views: Vec<Ref> = [
+        source, deck_line(root, 20.0, 544.0, 70.0, "Source").view,
+        deck_line(root, 510.0, 468.0, 470.0, "Clip audio source", true).view,
+        deck_line(root, 510.0, 494.0, 470.0, "Use each clip's angle, one input for all clips, or no clip audio.").view,
+        deck_line(root, 510.0, 518.0, 470.0, "Every audible event must include the chosen input.").view,
+        deck_line(root, 510.0, 542.0, 470.0, "Mute individual clips in Highlights.").view,
+        deck_line(root, 510.0, 566.0, 470.0, "Changing clip audio keeps the backing track.").view,
+    ]
+    let p = DeckAudioPane { music, sound, apply, remove, close, source, file, levels, repeat, ordinary: move ordinary, music_views, sound_views }
+    deck_audio_visible(p, .None)
+    move p
+}
+
+priv fn deck_audio_start(mut p: DeckAudioPane, view: DeckView, move draft: DeckAudioDraft) needs { OutputKit, StudioWords } {
+    if draft.mode == .Music {
+        let text = deck_music_text(draft.base.music)
+        let initial = [text.level, text.duck, text.start, text.end, text.fade_in, text.fade_out]
+        for i in 0..initial.len() { put_field(p.levels[i], initial[i]) }
+        put_field(p.file, "")
+        OutputKit.choose(p.repeat, if text.repeat { 1 } else { 0 })
+    } else {
+        OutputKit.clear_choices(p.source)
+        let selected: i64 = 0
+        for i in 0..draft.sources.len() {
+            let title = match draft.sources[i] {
+                .Angle => words("Each clip's angle"),
+                .Off => words("No clip audio"),
+                .Input { input } => given(deck_input_name(view, input.value)),
+            }
+            OutputKit.add_choice(p.source, title)
+            if draft.sources[i] == (draft.base.sound ?? .Angle) { selected = i.to_i64() }
+        }
+        OutputKit.choose(p.source, selected)
+    }
+    deck_audio_visible(p, .Some(draft.mode))
+    p.draft = .Some(move draft)
+}
+
+priv fn deck_audio_close(mut p: DeckAudioPane) needs { OutputKit } {
+    p.draft = .None
+    put_field(p.file, "")
+    OutputKit.clear_choices(p.source)
+    deck_audio_visible(p, .None)
+}
+
+priv fn deck_audio_collect(p: DeckAudioPane) -> DeckMusicText needs { OutputKit } {
+    DeckMusicText {
+        file: exact_text(p.file), level: exact_text(p.levels[0]), duck: exact_text(p.levels[1]),
+        start: exact_text(p.levels[2]), end: exact_text(p.levels[3]), fade_in: exact_text(p.levels[4]),
+        fade_out: exact_text(p.levels[5]), repeat: OutputKit.chosen(p.repeat) == 1
+    }
+}
+
+priv fn deck_audio_press(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Press needs { OutputKit, StudioWords } {
+    if tag == TAG_AUDIO_CLOSE {
+        if b.audio.draft.is_none() || deck_keep_open(mut b, view, now, false) { return .Armed }
+        b.armed = ""
+        deck_audio_close(mut b.audio)
+        return .Armed
+    }
+    if tag == TAG_DECK_MUSIC || tag == TAG_DECK_SOUND {
+        if b.audio.draft.is_some() { return .Not("close the audio editor first") }
+        let mode = if tag == TAG_DECK_MUSIC { DeckAudioMode.Music } else { DeckAudioMode.Sound }
+        match deck_audio_open(view, menu_id(b.reels), mode) {
+            .Err(why) => return .Not(why.clone()),
+            .Ok(draft) => {
+                b.armed = ""
+                deck_audio_start(mut b.audio, view, draft.clone())
+                return .Armed
+            }
+        }
+    }
+    let .Some(draft) = b.audio.draft else { return .Armed }
+    if menu_id(b.reels) != draft.base.id || deck_audio_state(draft, view) != .Editing { return .Armed }
+    let change: DeckAudioChange = if tag == TAG_AUDIO_REMOVE {
+        if draft.mode != .Music || draft.base.music.is_none() { return .Armed }
+        if !deck_confirm(mut b, "music", now) { return .Armed }
+        .Music(.None)
+    } else if draft.mode == .Sound {
+        let at = OutputKit.chosen(b.audio.source)
+        if at < 0 || at.to_u64() >= draft.sources.len() { return .Not("choose a clip audio source") }
+        .Sound(draft.sources[at.to_u64()])
+    } else {
+        match deck_music_cue(draft.base.music, deck_audio_collect(b.audio)) {
+            .Ok(music) => .Music(.Some(music.clone())),
+            .Err(why) => return .Not(why.clone()),
+        }
+    }
+    let .Some(held) = b.audio.draft.take() else { return .Armed }
+    b.armed = ""
+    let press = deck_audio_apply(mut held, view, move change, now)
+    b.audio.draft = .Some(move held)
+    move press
+}
+
+/// Return the text to show in place of the reel summary while editing.
+priv fn paint_deck_audio(mut p: DeckAudioPane, view: DeckView, now: u64, edit: bool, armed: bool) -> Option<str> needs { OutputKit, StudioWords } {
+    OutputKit.enable(p.music, edit && !view.busy)
+    OutputKit.enable(p.sound, edit && !view.busy)
+    let .Some(draft) = p.draft.take() else { return .None }
+    if now >= draft.until { draft.pending = .None }
+    let state = deck_audio_state(draft, view)
+    if state == .Applied || state == .Lost {
+        deck_audio_close(mut p)
+        return .None
+    }
+    let open = state == .Editing && !view.busy && edit
+    for field in p.levels { OutputKit.enable(field, open) }
+    OutputKit.enable(p.apply, open)
+    OutputKit.enable(p.remove, open && draft.base.music.is_some())
+    OutputKit.enable(p.source, open)
+    OutputKit.enable(p.file, open)
+    OutputKit.enable(p.repeat, open)
+    deck_title(mut p.titles, p.remove, if armed { "Confirm Removal" } else { "Remove Music" }, "Music playback", true)
+    let note = if state == .Sending { "Waiting for the reel audio change" }
+        else if state == .Waiting { "Waiting for the replay status" }
+        else if state == .Changed { "The reel changed. Close the editor and reopen it." }
+        else if draft.mode == .Sound { "Choose where this reel gets its clip audio." }
+        else if draft.base.music.is_some() { "Leave Track empty to keep the current file." }
+        else { "Enter a file name inside the daemon's music folder." }
+    p.draft = .Some(move draft)
+    .Some(note)
+}
+
+/// Part of the window's own check. Exercise the actual fields, menus,
+/// buttons and queued edits without opening a file or sending commands.
+priv fn check_deck_audio(mut b: DeckBoard, view: DeckView, server: freemix.protocol.ServerIdentity) -> bool needs { OutputKit, StudioWords } {
+    let clip = freemix.protocol.ReelClip {
+        event: 3, angle: deck_wire(2), trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0
+    }
+    let spec = freemix.protocol.ReelSpec { id: 7, name: "Best of", clips: [clip], music: .None }
+    let row = freemix.protocol.ReelStatus { id: 7, spec: spec.clone(), total_frames: .Some(40), error: .None }
+    let with_reel = view.clone()
+    with_reel.reels = .Some(freemix.protocol.ReelStatusMessage { server: server.clone(), sequence: 2, request_id: .None, reels: [row], exports: [] })
+    paint_deck(mut b, with_reel, 10)
+    if menu_id(b.reels) != 7 || !OutputKit.enabled(b.audio.music) || !OutputKit.enabled(b.audio.sound) { return false }
+    OutputKit.click(b.audio.music, .None)
+    if !take_deck(mut b, with_reel, 11).actions.is_empty() { return false }
+    paint_deck(mut b, with_reel, 12)
+    if !deck_layout(b) { return false }
+    if !OutputKit.enabled(b.audio.apply) || OutputKit.enabled(b.audio.remove) || OutputKit.enabled(b.reels.view) { return false }
+    put_field(b.audio.file, "Bed.wav")
+    put_field(b.audio.levels[0], "64")
+    OutputKit.choose(b.audio.repeat, 1)
+    OutputKit.click(b.audio.apply, .None)
+    let music = take_deck(mut b, with_reel, 13)
+    if music.actions.len() != 1 { return false }
+    let .Reel(.Music { edit }) = music.actions[0] else { return false }
+    let .Some(track) = edit.music else { return false }
+    if edit.reel != 7 || edit.fingerprint != spec.fingerprint() || track.level_percent != 64 || track.repeat != .Some(true) { return false }
+    OutputKit.click(b.audio.close, .None)
+    if !take_deck(mut b, with_reel, 14).actions.is_empty() || b.audio.draft.is_none() { return false }
+    OutputKit.click(b.audio.close, .None)
+    if !take_deck(mut b, with_reel, 14).actions.is_empty() || !exact_text(b.audio.file).is_empty() { return false }
+    paint_deck(mut b, with_reel, 15)
+    OutputKit.click(b.audio.sound, .None)
+    if !take_deck(mut b, with_reel, 16).actions.is_empty() { return false }
+    paint_deck(mut b, with_reel, 17)
+    if !deck_layout(b) { return false }
+    OutputKit.choose(b.audio.source, 1)
+    OutputKit.click(b.audio.apply, .None)
+    let sound = take_deck(mut b, with_reel, 18)
+    let mute = freemix.protocol.ReelSoundEdit { reel: 7, fingerprint: spec.fingerprint(), sound: .Off }
+    deck_audio_close(mut b.audio)
+    paint_deck(mut b, view, 19)
+    sound.actions == [DeckAction.Reel(.Sound { edit: mute })].to_vec()
+}

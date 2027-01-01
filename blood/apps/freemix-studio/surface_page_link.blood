@@ -328,8 +328,12 @@ priv fn surface_link_send(mut s: SurfaceLink, epoch: u64, order: SurfacePageOrde
     s.last_token = token
     if s.phase != .Live || s.sent.is_some() { return surface_link_report(mut s, token, .Unsent) }
     let .Some(status) = s.status else { return surface_link_report(mut s, token, .Unsent) }
+    if !s.current || status.version != order.version {
+        s.poll_at = 0
+        return surface_link_report(mut s, token, .Refused { issue: "surface_changed" })
+    }
     let id = "${s.nonce}-surface-${token}"
-    let action = surface_link_versioned(order.action, status.version)
+    let action = surface_link_versioned(order.action, order.version)
     let line = freemix.protocol.encode_client_line(.SurfaceDeskRequest(freemix.protocol.SurfaceDeskRequest { request_id: id.clone(), action: action.clone() })) catch { _ => return surface_link_report(mut s, token, .Unsent) }
     if action is .Learn { .. } { s.learns = true }
     if action is .LearnEnd { s.learns = false }
@@ -421,6 +425,7 @@ priv fn surface_mount_take(mut m: SurfaceMount, move frame: SurfaceLinkFrame) {
 
 /// Call once per pass, also while another page is shown and before any press.
 priv fn surface_mount_pull(mut m: SurfaceMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<SurfaceLinkJob>, frames: std.sync.Channel<SurfaceLinkFrame>) {
+    if !visible { surface_review_clear(mut m.state) }
     while frames.try_recv() is .Ok(frame) {
         surface_mount_take(mut m, move frame)
         surface_page_sync(mut m.state, m.data, now_ms)
@@ -432,6 +437,7 @@ priv fn surface_mount_pull(mut m: SurfaceMount, visible: bool, now_ms: u64, jobs
 
 priv fn surface_mount_press(mut m: SurfaceMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<SurfaceLinkJob>) {
     if tag == SP_REFRESH {
+        surface_review_clear(mut m.state)
         let _ = jobs.try_send(.Refresh)
         return
     }

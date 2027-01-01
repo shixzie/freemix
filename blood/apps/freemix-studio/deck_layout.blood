@@ -1,0 +1,46 @@
+namespace freemix_studio_main
+
+// Shared by the one-time binding of menu hints and the offscreen check.
+// All controls are siblings, including alternate editor panels.
+priv fn deck_targets(b: DeckBoard) -> Vec<Ref> {
+    let targets: Vec<Ref> = [
+        b.name, b.events.view, b.older, b.newer, b.newest, b.rename, b.drop_event, b.keep, b.tag, b.reel_of_tag, b.join,
+        b.bins.names.view, b.bins.speed, b.bins.create, b.bins.add, b.bins.remove, b.bins.first, b.bins.second, b.bins.apply,
+        b.pages.first, b.pages.back, b.pages.next, b.pages.recent, b.pages.jobs_back, b.pages.jobs_next,
+        b.reels.view, b.file, b.export, b.drop_reel, b.audio.music, b.audio.sound, b.audio.apply, b.audio.remove, b.audio.close,
+        b.audio.source, b.audio.file, b.audio.repeat, b.setup.open, b.setup.source.view, b.setup.add, b.setup.remove,
+        b.setup.retention, b.setup.back, b.setup.fade, b.setup.apply, b.setup.close,
+        b.recorded.open, b.recorded.copy, b.recorded.apply, b.recorded.close,
+    ]
+    for field in deck_recorded_fields(b.recorded) { targets.push(field) }
+    targets.push(b.playlist.names.view)
+    targets.push(b.playlist.rows.view)
+    for (_, button) in b.playlist.buttons { targets.push(button) }
+    for button in b.capture { targets.push(button) }
+    for job in b.jobs { targets.push(job.button) }
+    for field in b.audio.levels { targets.push(field) }
+    for p in b.players {
+        for control in [p.angle.view, p.speed, p.back.view, p.cue, p.live, p.take_back, p.reel] { targets.push(control) }
+        for button in p.buttons { targets.push(button) }
+    }
+    targets
+}
+
+priv fn deck_layout(b: DeckBoard) -> bool needs { OutputKit } {
+    let targets = deck_targets(b)
+    let area = OutputKit.bounds(OutputKit.content(b.win))
+    if !targets_fit(area, targets.view_of()) { return false }
+    if OutputKit.covered(b.name) || OutputKit.covered(b.players[0].cue) || OutputKit.covered(b.players[1].cue) { return false }
+    if b.playlist.draft.is_some() {
+        return !OutputKit.covered(b.playlist.names.view) && !OutputKit.covered(b.playlist.rows.view) && OutputKit.covered(b.reels.view)
+    }
+    if b.recorded.draft.is_some() {
+        return !OutputKit.covered(b.recorded.session) && !OutputKit.covered(b.recorded.apply) && OutputKit.covered(b.reels.view)
+    }
+    if b.setup.draft.is_some() { return !OutputKit.covered(b.setup.source.view) && OutputKit.covered(b.reels.view) }
+    if b.audio.draft is .Some(draft) {
+        let field = if draft.mode == .Music { b.audio.file } else { b.audio.source }
+        return !OutputKit.covered(field) && OutputKit.covered(b.file)
+    }
+    !OutputKit.covered(b.reels.view) && !OutputKit.covered(b.file) && !OutputKit.covered(b.setup.open)
+}

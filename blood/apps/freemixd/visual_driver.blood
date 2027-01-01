@@ -5,6 +5,10 @@ namespace freemixd_main
 priv fn visual_result(mut b: VisualBinding, slot: u64, tick: u64) -> Option<freemix.live_video.VisualPicture>
     needs { freemix.live_effects.Effects } {
     b.state = freemix.live_effects.Effects.state(slot)
+    b.restarts = freemix.live_effects.Effects.restarts(slot)
+    if b.state is .Warming | .On | .Slow {
+        if freemix.live_effects.Effects.controls(slot) is .Some(rows) { b.controls = .Some(move rows) }
+    } else { b.controls = .None }
     if b.rearm && b.cue.is_some() {
         b.rearm = false
         if b.state == .Disabled { freemix.live_effects.Effects.release(slot) }

@@ -1,0 +1,24 @@
+namespace freemix.studio_admin
+
+test "Studio refusals: import capacity and protected inputs explain recovery without publishing paths" {
+    for (code, issue, phrase) in [
+        ("resource_exhausted", "bounds_exceeded", "64-input"),
+        ("conflict", "source_granted", "capture or network"),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = start(.Admin)?
+            let op = freemix.protocol.InputCommand.Rename { input: freemix.protocol.WireInputId { value: 1 }, name: "New" }
+            assert s.act(.Inputs { operation: move op, revision: 5 }, 3)
+            let cmd = last_command()?
+            answer(.Rejected { id: cmd.id, code: code.clone(), message: "/private/denied",
+                fields: [freemix.protocol.FieldIssue.new("inputs", issue, "/private/show.mp4")],
+                current_revision: 5, retryable: false, reason: .None })?
+            s.step(target()?, 4)
+            let view = s.view()
+            assert !view.busy && view.revision == 5 && view.note.contains(phrase) && !view.note.contains("private")
+            let .Some(why) = freemix.ui.input_refusal_text(issue) else { return assert false }
+            assert freemix.ui.guide_split(why).is_some() && view.note.contains(why)
+        }
+    }
+    assert freemix.ui.input_refusal_text("outcome_unknown").is_none()
+}

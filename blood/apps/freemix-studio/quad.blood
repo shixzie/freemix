@@ -112,7 +112,7 @@ priv enum QuadOrder {
     Retry
 }
 
-priv enum QuadResult { Done, Refused(str), Unconfirmed }
+priv enum QuadResult { Done, Refused(freemix.ui.GuideText), Unconfirmed }
 
 /// One decoded picture, as a bitmap file that AppKit can load.
 priv struct QuadShot { want: QuadWant, info: QuadInfo, bitmap: Vec<u8> }
@@ -225,7 +225,7 @@ priv fn quad_view_take(mut v: QuadView, move event: QuadEvent, now_ms: u64) {
                     v.draft = .None
                     v.note = ""
                 }
-                .Refused(why) => v.note = "Not changed: ${why} / Sin cambios.",
+                .Refused(why) => v.note = "Not changed: ${why.en} / Sin cambios: ${why.es}",
                 .Unconfirmed => v.note = "No answer. The view may have changed; check it. / Sin respuesta: compruebe la vista.",
             }
         }
@@ -350,15 +350,15 @@ priv fn quad_flush(mut v: QuadView, orders: std.sync.Channel<QuadOrder>) {
 
 // ---- Words ----------------------------------------------------------------
 
-priv fn quad_camera_name(v: QuadView, camera: u64) -> str {
+priv fn quad_camera_name(v: QuadView, camera: u64, lang: freemix.ui.GuideLanguage) -> str needs { StudioWords } {
     for row in v.names { if row.0 == camera { return row.1.clone() } }
-    "Camera ${camera}"
+    StudioWords.say(freemix.ui.guide_text("Camera ${camera}", "Cámara ${camera}").pick(lang))
 }
 
 /// The place in the view, then the name. Empty hides the button.
-priv fn quad_row_title(v: QuadView, row: u64) -> str {
+priv fn quad_row_title(v: QuadView, row: u64, lang: freemix.ui.GuideLanguage = .En) -> str needs { StudioWords } {
     let .Some(camera) = quad_row_camera(v, row) else { return "" }
-    let name = quad_camera_name(v, camera)
+    let name = quad_camera_name(v, camera, lang)
     let angles = quad_chosen(v)
     for i in 0..angles.len() { if angles[i] == camera { return "${i + 1} · ${name}" } }
     name
@@ -379,12 +379,18 @@ priv fn quad_button_title(v: QuadView, tag: i64, plain: str) -> str {
     if on { "▸ ${plain}" } else { plain.clone() }
 }
 
-priv fn quad_summary(v: QuadView) -> str {
+priv fn quad_summary(v: QuadView, lang: freemix.ui.GuideLanguage = .En) -> str needs { StudioWords } {
     let deck = if v.want.second { "B" } else { "A" }
-    let .Some(shot) = v.picture else { return "Replay ${deck}" }
-    let what = if shot.info.live { "live angles" } else if shot.info.event is .Some(id) { "event ${id}" } else { "recorded" }
-    let sync = if shot.info.in_sync { "in sync" } else { "${shot.info.skew_ns / 1_000_000} ms apart" }
-    "Replay ${deck}: ${what}, ${sync}, on ${quad_camera_name(v, shot.info.selected)}"
+    let title = StudioWords.say(freemix.ui.guide_text("Replay ${deck}", "Repetición ${deck}").pick(lang))
+    let .Some(shot) = v.picture else { return title }
+    let what = if shot.info.live { freemix.ui.guide_text("live angles", "ángulos en directo") }
+        else if shot.info.event is .Some(id) { freemix.ui.guide_text("event ${id}", "evento ${id}") }
+        else { freemix.ui.guide_text("recorded", "grabado") }
+    let gap = shot.info.skew_ns / 1_000_000
+    let sync = if shot.info.in_sync { freemix.ui.guide_text("in sync", "sincronizado") }
+        else { freemix.ui.guide_text("${gap} ms apart", "${gap} ms de desfase") }
+    let camera = studio_named(freemix.ui.guide_text("on {name}", "en {name}").pick(lang), [("name", quad_camera_name(v, shot.info.selected, lang))])
+    "${title}: ${StudioWords.say(what.pick(lang))}, ${StudioWords.say(sync.pick(lang))}, ${camera}"
 }
 
 /// What covers the empty picture.
@@ -400,13 +406,20 @@ priv fn quad_cover(v: QuadView) -> str {
 }
 
 /// The angles that have no picture, and why.
-priv fn quad_caption(v: QuadView) -> str {
+priv fn quad_caption(v: QuadView, lang: freemix.ui.GuideLanguage = .En) -> str needs { StudioWords } {
     let .Some(shot) = v.picture else { return "" }
     let out = ""
     for a in shot.info.angles {
         let .Some(problem) = a.problem else { continue }
         if !out.is_empty() { out.push(" · ") }
-        out.push("${quad_camera_name(v, a.camera)}: ${std.text.ascii_lower_str(problem)}")
+        let why = match problem {
+            "NOT RECORDED" => freemix.ui.guide_text("not recorded", "sin grabar"),
+            "NO MEDIA" => freemix.ui.guide_text("no media", "sin material"),
+            "NO SIGNAL" => freemix.ui.guide_text("no signal", "sin señal"),
+            "DAMAGED" => freemix.ui.guide_text("damaged", "dañado"),
+            _ => freemix.ui.guide_text("picture unavailable", "imagen no disponible"),
+        }
+        out.push("${quad_camera_name(v, a.camera, lang)}: ${StudioWords.say(why.pick(lang))}")
     }
     out
 }
@@ -416,16 +429,29 @@ priv fn quad_time_left(seconds: u64) -> str {
 }
 
 /// The recording disk, and whether it needs attention.
-priv fn quad_health(v: QuadView) -> (str, bool) {
+priv fn quad_health(v: QuadView, lang: freemix.ui.GuideLanguage = .En) -> (str, bool) {
     let .Some(s) = v.status else { return ("", false) }
     if v.now_ms.saturating_sub(v.status_ms) >= QV_STATUS_MS { return ("", false) }
-    if !s.running { return ("Replay recording is not running. / La grabación no está en marcha.", true) }
-    let out = "Recording ${s.recording.len()} cameras"
-    if s.free_bytes is .Some(free) { out.push(", ${free / 1_000_000_000} GB free") }
-    if s.remaining_seconds is .Some(left) { out.push(", ${quad_time_left(left)} left") }
-    if s.storage != "ok" && s.storage != "unknown" { out.push(", disk ${s.storage}") }
-    if s.lost_frames > 0 { out.push(", ${freemix.ui.guide_count(s.lost_frames, "{n} frame lost", "{n} frames lost", "{n} fotograma perdido", "{n} fotogramas perdidos").en}") }
-    (out, !s.healthy || s.lost_frames > 0 || (s.storage != "ok" && s.storage != "unknown"))
+    if !s.running { return (freemix.ui.guide_text("Replay recording is not running.", "La grabación no está en marcha.").pick(lang), true) }
+    let out = freemix.ui.guide_count(s.recording.len(), "Recording {n} camera", "Recording {n} cameras", "Grabando {n} cámara", "Grabando {n} cámaras").pick(lang)
+    if s.free_bytes is .Some(free) {
+        let gb = free / 1_000_000_000
+        out.push(", ${freemix.ui.guide_text("${gb} GB free", "${gb} GB libres").pick(lang)}")
+    }
+    if s.remaining_seconds is .Some(left) {
+        let time = quad_time_left(left)
+        out.push(", ${freemix.ui.guide_text("${time} left", "quedan ${time}").pick(lang)}")
+    }
+    let warning = match s.storage {
+        "ok" | "unknown" => freemix.ui.guide_text("", ""),
+        "warning" => freemix.ui.guide_text("disk warning", "aviso de disco"),
+        "critical" => freemix.ui.guide_text("disk critical", "disco en estado crítico"),
+        "full" => freemix.ui.guide_text("disk full", "disco lleno"),
+        _ => freemix.ui.guide_text("check storage", "revisa el almacenamiento"),
+    }
+    if !warning.en.is_empty() { out.push(", ${warning.pick(lang)}") }
+    if s.lost_frames > 0 { out.push(", ${freemix.ui.guide_count(s.lost_frames, "{n} frame lost", "{n} frames lost", "{n} fotograma perdido", "{n} fotogramas perdidos").pick(lang)}") }
+    (out, !s.healthy || s.lost_frames > 0 || !warning.en.is_empty())
 }
 
 priv fn quad_hint(v: QuadView) -> str {
@@ -440,7 +466,10 @@ priv fn quad_hint(v: QuadView) -> str {
 }
 
 priv fn quad_menu() -> Vec<MenuRow> {
-    [menu_row("Replay A", QV_DECK_A), menu_row("Replay B", QV_DECK_B), menu_row("Follow Deck", QV_FOLLOW), menu_row("Live Angles", QV_LIVE),
+    let rows = [menu_row("Replay A", QV_DECK_A), menu_row("Replay B", QV_DECK_B), menu_row("Follow Deck", QV_FOLLOW), menu_row("Live Angles", QV_LIVE),
         menu_row("Recorded Angles", QV_RECORDED), menu_row("Change Detail", QV_DETAIL), menu_row("Show Angles", QV_APPLY),
-        menu_row("Automatic Angles", QV_AUTO), menu_row("Discard Angle Draft", QV_REVERT), menu_row("Try Again", QV_RETRY)].to_vec()
+        menu_row("Automatic Angles", QV_AUTO), menu_row("Discard Angle Draft", QV_REVERT), menu_row("Try Again", QV_RETRY),
+        menu_row("More Cameras", QV_MORE)].to_vec()
+    for i in 0..QV_ANGLES { rows.push(menu_row("Toggle Angle Button ${i + 1}", QV_ANGLE + i.to_i64())) }
+    move rows
 }

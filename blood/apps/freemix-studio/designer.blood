@@ -64,6 +64,7 @@ priv enum DesignerAnswer {
 priv struct DesignerDraft {
     scene: u64, layer: u32, section: DesignerSection, base: Vec<str>, mine: Vec<str>, conflict: bool = false
     routes: Option<freemix.types.LayerModulation> = .None
+    pin: Option<VisualPin> = .None
     reference: Option<freemix.types.SceneReference> = .None
 }
 
@@ -75,6 +76,7 @@ priv struct DesignerPending {
     before: Option<freemix.protocol.WireLayerChange>
     reference: Option<freemix.types.SceneReference>
     canvas: Option<u64> = .None
+    pin: Option<VisualPin> = .None
     tries: u64 = 0
     stale_at: u64 = 0
 }
@@ -92,6 +94,7 @@ priv struct DesignerState {
     section: DesignerSection = .Position
     motion_row: u64 = 0
     visual_row: u64 = 0
+    visuals: DesignerVisuals = DesignerVisuals {}
     drafts: Vec<DesignerDraft> = []
     mattes: MatteState = MatteState {}
     grip: Option<MatteGrip> = .None
@@ -267,6 +270,7 @@ priv fn designer_install(mut s: DesignerState, layout: freemix.protocol.SceneLay
 }
 
 priv fn designer_disconnect(mut s: DesignerState) {
+    s.visuals = DesignerVisuals {}
     if !s.stale && !designer_settled(s) { designer_say(mut s, "Connection lost. Check whether the last change was saved.") }
     // Ends a drag. Everything unanswered is dropped by the next layout.
     s.grip = .None
@@ -461,6 +465,8 @@ priv fn designer_typed(mut s: DesignerState, section: DesignerSection, layer: u3
     if !s.loaded || layer == 0 || layer != designer_chosen(s) || values == designer_shown(s, section) { return }
     if routed_section(section) && motion_select(mut s, section, layer, values) { return }
     if designer_draft_at(s, section, layer) is .Some(i) {
+        let pin = visual_edit_pin(s, s.drafts[i], values)
+        s.drafts[i].pin = move pin
         s.drafts[i].mine = values.clone()
         if values == s.drafts[i].base { let _ = s.drafts.try_remove(i) }
         return
@@ -469,7 +475,8 @@ priv fn designer_typed(mut s: DesignerState, section: DesignerSection, layer: u3
     let routes: Option<freemix.types.LayerModulation> = .None
     if routed_section(section) && designer_layer(s) is .Some(held) { routes = held.modulation.clone() }
     let reference = designer_reference(s)
-    s.drafts.push(DesignerDraft { scene: s.scene, layer, section, base, mine: values.clone(), routes: move routes, reference })
+    let pin = visual_pin(s, section, values)
+    s.drafts.push(DesignerDraft { scene: s.scene, layer, section, base, mine: values.clone(), routes: move routes, reference, pin: move pin })
 }
 
 // A drag sets the position itself, so typed positions of those layers go.
@@ -621,6 +628,7 @@ priv fn designer_sheet_changes(s: DesignerState, id: u32, layer: freemix.protoco
         if routed_section(s.section) { return .Err(MOTION_STALE.clone()) }
         return .Err("Another operator changed these settings. Reload them, or keep yours.")
     }
+    check_visual_choice(s, id)?
     let changes = designer_changes(s.section, designer_shown(s, s.section), layer, layout.width, layout.height)?
     if changes.is_empty() { return .Err("These settings are already saved.") }
     if !motion_targets_survive(layer, changes) { return .Err(MOTION_TARGET_GONE.clone()) }
@@ -755,12 +763,14 @@ priv fn designer_queue(mut s: DesignerState, edits: Vec<freemix.protocol.SceneEd
     let batch = designer_token(mut s)
     for i in 0..edits.len() {
         let before: Option<freemix.protocol.WireLayerChange> = .None
+        let pin: Option<VisualPin> = .None
         if edits[i].operation is .Layer { layer, change, .. } {
+            if change is .Modulation { .. } { pin = visual_active_pin(s, layer.value) }
             before = designer_current(after, layer.value, change)
             designer_land(mut after, layer.value, change)
         }
         let canvas: Option<u64> = if i < sequences.len() { .Some(sequences[i]) } else { .None }
-        s.pending.push(DesignerPending { token: designer_token(mut s), batch, edit: edits[i].clone(), before: move before, reference, canvas })
+        s.pending.push(DesignerPending { token: designer_token(mut s), batch, edit: edits[i].clone(), before: move before, reference, canvas, pin: move pin })
     }
 }
 
@@ -796,6 +806,7 @@ priv fn designer_fail(mut s: DesignerState, failed: DesignerPending, reason: str
 // After a rejected revision only retry against the value the person saw.
 // A second desk may already have made the same absolute checkbox change.
 priv fn designer_replaced(s: DesignerState, pending: DesignerPending) -> Option<str> {
+    if pending.pin is .Some(pin) && !visual_pin_matches(s, pin) { return .Some(VISUAL_CHANGED.clone()) }
     if s.layout is .Some(layout) && layout.reference != pending.reference {
         return .Some("Another operator changed the reference canvas. Nothing was replaced. / Otro operador cambió el lienzo de referencia. No se reemplazó nada.")
     }

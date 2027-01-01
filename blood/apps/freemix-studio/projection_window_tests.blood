@@ -1,0 +1,57 @@
+namespace freemix_studio_main
+
+test "projection editor: AppKit drags, cancels on unplug, and waits for the exact display readback" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn, freemix.desktop.AppKit } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            assert check_output_page(.Projection)?
+        }
+    }
+}
+
+test "projection editor: an invalid drag is visible, a conflict allows discard and lost authority clears the canvas" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_board()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            set_page(mut b, .Projection)
+            let f = BoardFrame { view: warp_test_view(), inventory: .Some(warp_fixture()) }
+            warp_turn(mut b.warp, f, true, 1)
+            assert warp_check_mouse(mut b, 1, 11.0, 10.0)
+            assert warp_check_mouse(mut b, 6, WARP_W, WARP_H)
+            assert warp_check_mouse(mut b, 2, WARP_W, WARP_H)
+            warp_turn(mut b.warp, f, true, 2)
+            assert b.warp.status.text == warp_fault(.Fold).en
+            assert !warp_dirty(b.warp)
+            OutputKit.choose(b.warp.grid, 1)
+            warp_turn(mut b.warp, f, true, 3)
+            assert warp_check_press(mut b, f, WARP_UPDATE, 4)?.is_none()
+            let inv = warp_fixture()
+            let .Some(settings) = inv.settings.clone() else { return assert false }
+            settings.saved[0].config.source = .Preview
+            settings.revision += 1
+            inv.settings = .Some(settings)
+            f.inventory = .Some(inv)
+            f.view.revision += 1
+            warp_turn(mut b.warp, f, true, 5)
+            assert b.warp.conflict && warp_dirty(b.warp)
+            assert warp_button_press(mut b.warp, f, WARP_SAVE, 6).is_none() && b.warp.armed == 0
+            assert warp_check_press(mut b, f, WARP_RELOAD, 7)?.is_none()
+            warp_turn(mut b.warp, f, true, 8)
+            assert b.warp.armed == WARP_RELOAD
+            assert warp_check_press(mut b, f, WARP_RELOAD, 9)?.is_none()
+            warp_turn(mut b.warp, f, true, 10)
+            assert b.warp.desk is .Some(d) && d.base.source == .Preview && !d.edit.map.test_grid
+            assert !warp_dirty(b.warp)
+            f.view.can_inspect = false
+            warp_turn(mut b.warp, f, false, 11)
+            assert b.warp.desk.is_none() && warp_typed(b.warp) == WarpForm {} && b.warp.summary.text.is_empty()
+        }
+    }
+}

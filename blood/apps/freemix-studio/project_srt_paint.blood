@@ -1,0 +1,93 @@
+namespace freemix_studio_main
+
+priv fn srt_details(s: PickerSrt, target: freemix.types.SrtGrantTarget) -> freemix.ui.GuideText {
+    if target.issue is .Some(issue) { return srt_cannot_grant(issue) }
+    if srt_check_route(target, s.draft) is .Some(why) { return why }
+    if target.session.is_some() {
+        return freemix.ui.guide_text("Fill in any credentials below before allowing this route. They stay in memory.",
+            "Introduce las credenciales abajo antes de permitir la ruta. Solo se guardan en memoria.")
+    }
+    if target.input_mode.is_some() {
+        return freemix.ui.guide_text("Receive settings apply to this input. The project supplies its mode and latency.",
+            "Los ajustes de recepción se aplican a esta entrada. El proyecto fija el modo y la latencia.")
+    }
+    freemix.ui.guide_text("Use a bus or combine channels, e.g. aux:A.l+aux:B.r. Apply each track before allowing.",
+        "Usa un bus o combina canales, p. ej. aux:A.l+aux:B.r. Aplica cada pista antes de permitir.")
+}
+
+priv fn srt_status(s: PickerSrt, target: freemix.types.SrtGrantTarget) -> freemix.ui.GuideText {
+    if target.issue is .Some(issue) { return srt_cannot_grant(issue) }
+    for a in s.allowed {
+        if a.target != target { continue }
+        if a.route != s.draft {
+            return freemix.ui.guide_text("Old settings still apply. Allow the route again to replace them.",
+                "Se mantienen los ajustes anteriores. Vuelve a permitir la ruta para cambiarlos.")
+        }
+        return freemix.ui.guide_text("This route is allowed with the settings shown.", "Se permite esta ruta con los ajustes visibles.")
+    }
+    freemix.ui.guide_text("This route stays off until you allow it.", "La ruta sigue desactivada hasta que la permitas.")
+}
+
+priv fn srt_track_choices(r: PickerRoute, first: str) -> Vec<(u64, str)> {
+    let rows: Vec<(u64, str)> = [(0u64, first.clone())]
+    for i in 0..r.tracks.len() {
+        let track = r.tracks[i]
+        rows.push((i + 1, "${i + 2} · ${project_plain(track.name)} · ${track.buses}"))
+    }
+    rows
+}
+
+priv fn srt_paint(mut w: PickerSrtWindow, state: ProjectPicker) needs { OutputKit, StudioWords } {
+    let .Some(project) = state.launcher.chosen else { return }
+    let s = state.srt
+    let lang = state.form.lang
+    let choice = srt_pick(project, s.selected)
+    srt_candidates(mut w, project, s, lang)
+    srt_credential_fields(mut w, s, choice)
+    pick_value(w.target, s.selected)
+    OutputKit.enable(w.target.view, !project.srt.is_empty())
+    let ready = choice is .Some(row) && row.issue.is_none()
+    let input = choice is .Some(row) && row.input_mode.is_some()
+    let sending = ready && !input
+    for item in [w.mode.view, w.latency, w.video.view, w.audio.view, w.name, w.buses, w.presets.view, w.tracks.view] {
+        OutputKit.enable(item, sending)
+    }
+    OutputKit.enable(w.confirm, ready)
+    OutputKit.enable(w.aes.view, ready && choice is .Some(t) && t.encrypted)
+    OutputKit.enable(w.media.view, ready && input)
+    OutputKit.enable(w.channels.view, ready && input && s.draft.media != "video")
+    pick_value(w.mode, s.draft.mode)
+    pick_value(w.aes, s.draft.key)
+    pick_value(w.media, s.draft.media)
+    pick_value(w.channels, s.draft.channels)
+    pick_value(w.video, s.draft.video)
+    pick_value(w.audio, s.draft.audio)
+    pick_value(w.presets, "")
+    fill_picker(mut w.tracks, srt_track_choices(s.draft, w.new_track), true)
+    pick_value(w.tracks, s.track)
+    put_field(w.latency, s.draft.latency)
+    put_field(w.confirm, s.confirmation)
+    put_field(w.name, s.sound.name)
+    put_field(w.buses, s.sound.buses)
+    for (press, view) in w.buttons {
+        let .Srt(action) = press else { continue }
+        OutputKit.enable(view, picker_refusal(state, press).is_none() && (action != .Clear || !s.allowed.is_empty()))
+        if action == .Qualify {
+            OutputKit.hide(view, s.draft.mode != "rendezvous")
+            OutputKit.set_state(view, if s.draft.qualified { 1 } else { 0 })
+        }
+    }
+    let address = if choice is .Some(t) { t.address.clone() } else { "" }
+    tool_line(mut w.address, address)
+    let detail = if choice is .Some(t) { srt_details(s, t).pick(lang) }
+        else { freemix.ui.guide_text("Only saved numeric SRT routes can be approved here.", "Solo se admiten rutas SRT numéricas guardadas.").pick(lang) }
+    tool_line(mut w.detail, detail)
+    tool_line(mut w.count, srt_permission_count(s).pick(lang))
+    let message = if state.note is .Some(note) { note.pick(lang) }
+        else if choice is .Some(t) { srt_status(s, t).pick(lang) }
+        else if project.srt.is_empty() {
+            if picker_refusal(state, .Srt(.NewTarget)) is .Some(why) { why.pick(lang) } else { srt_picker_words(.NewTarget).1.pick(lang) }
+        }
+        else { srt_no_choice().pick(lang) }
+    tool_line(mut w.message, message)
+}

@@ -87,6 +87,10 @@ priv layer DeliveryEditors: freemix.ingress.Editors {
         -> Option<freemix.protocol.SceneLayoutMessage> {
         let server = test_server_identity()
         if request.request_id == "foreign" { server.log_id = "old-project" }
+        if request.query is .Visual { scene, layer } {
+            return .Some(freemix.protocol.SceneLayoutMessage { request_id: request.request_id.clone(), server,
+                revision: 10, reply: .Visual { scene, layer, inventory: .None } })
+        }
         .Some(freemix.protocol.SceneLayoutMessage { request_id: request.request_id.clone(), server,
             revision: 10, reply: .Index { offset: 0, total: 0, scenes: [] } })
     }
@@ -113,6 +117,26 @@ priv layer DeliveryEditors: freemix.ingress.Editors {
     fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer { .Missing }
     fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
         -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
+}
+
+test "visual names: server rejects a control page outside the requested scene and layer" {
+    let scene = freemix.protocol.WireSceneId { value: 3 }
+    let layer = freemix.protocol.WireSceneLayerId { value: 8 }
+    let server = test_server_identity()
+    let request = freemix.protocol.SceneLayoutRequest { request_id: "controls", query: .Visual { scene, layer } }
+    let reply = freemix.protocol.SceneLayoutMessage { request_id: "controls", server: server.clone(), revision: 7,
+        reply: .Visual { scene, layer, inventory: .None } }
+    assert scoped_scene_reply(request, reply, .Some(server.clone()))
+    assert !scoped_scene_reply(request, reply, .None)
+    let layout = freemix.protocol.SceneLayoutRequest { query: .Layout { scene }, ..request.clone() }
+    assert !scoped_scene_reply(layout, reply, .Some(server.clone()))
+    let wrong: Vec<freemix.protocol.SceneReply> = [.Unavailable { scene, fault: .UnknownScene },
+        .Visual { scene: freemix.protocol.WireSceneId { value: 4 }, layer, inventory: .None },
+        .Visual { scene, layer: freemix.protocol.WireSceneLayerId { value: 9 }, inventory: .None }]
+    for page in wrong {
+        let foreign = freemix.protocol.SceneLayoutMessage { reply: page.clone(), ..reply.clone() }
+        assert !scoped_scene_reply(request, foreign, .Some(server.clone()))
+    }
 }
 
 test "editor delivery: page requests enforce roles and identity without moving the durable cursor" {

@@ -107,6 +107,9 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
     fn visual_button(p: freemix.types.VisualParameter, revision: u64) -> Option<freemix.protocol.SceneEdit> {
         state.with { core => surface_visual_edit(core, p, revision) }
     }
+    fn visual_move(axis: freemix.automation.SurfaceAxis, motion: freemix.automation.SurfaceAxisChange, revision: u64) -> VisualMotion {
+        state.with { core => surface_visual_move(core, axis, motion, revision) }
+    }
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
     }

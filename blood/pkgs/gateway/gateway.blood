@@ -240,6 +240,7 @@ priv fn answer(ctx: Context, session: Session, copies: std.sync.Mutex<DeskCopies
         let state = freemix.api.page_status(auth)?
         PageHand.spent(.Status, std.sys.Clock.now().saturating_sub(began))
         if posting {
+            if !single_operation(form) { return problem(400, es) }
             let .Some(id) = nonce() else { return problem(503, es) }
             let rev = try { std.num.parse_u64(field(form, "revision"))? } catch { _ => return problem(400, es) }
             if unconfirmed(form) { return confirm_action(ctx, caller, state, form, rev)? }

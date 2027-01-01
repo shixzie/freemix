@@ -142,9 +142,9 @@ test "keymap: search, pages of the list and a set merged over one's own keys" {
 
 test "keymap: a system-wide key is asked for once, and only then" {
     let s = kp_page([kp_bind("Control+Alt+F5", "cut", "system")?, kp_bind("F6", "cut")?])
-    assert keys_system_wanted(s.map, .Mac) == [KeysSystemKey { code: 96, modifiers: 0x1800, stroke: freemix.automation.KeyStroke { key: "F5", modifiers: freemix.automation.Modifiers { bits: freemix.automation.MOD_CONTROL | freemix.automation.MOD_ALT } } }].to_vec()
+    assert keys_system_wanted(s) == [KeysSystemKey { code: 96, modifiers: 0x1800, stroke: freemix.automation.KeyStroke { key: "F5", modifiers: freemix.automation.Modifiers { bits: freemix.automation.MOD_CONTROL | freemix.automation.MOD_ALT } } }].to_vec()
     s.map.bindings[0].enabled = false
-    assert keys_system_wanted(s.map, .Mac).is_empty()
+    assert keys_system_wanted(s).is_empty()
 }
 
 test "keymap: the file is this console's own, and nobody's change is lost" {

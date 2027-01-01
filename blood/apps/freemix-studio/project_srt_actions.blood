@@ -1,0 +1,96 @@
+namespace freemix_studio_main
+
+@derive(Copy, Eq, Show)
+priv enum SrtPress { Open, Allow, Remove, Clear, Qualify, SaveTrack, DropTrack, Back, NewTarget, EditTarget, SaveTarget, CancelTarget }
+
+priv fn srt_picker_words(press: SrtPress) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match press {
+        .Open => (freemix.ui.guide_text("SRT settings…", "Ajustes de SRT…"),
+            freemix.ui.guide_text("Review saved SRT addresses and allow individual routes for this launch.",
+                "Revisa las direcciones SRT guardadas y permite rutas individuales para este inicio.")),
+        .Allow => (freemix.ui.guide_text("Allow route", "Permitir ruta"),
+            freemix.ui.guide_text("Approve the displayed settings for this launch. This replaces the previous approval for this route.",
+                "Aprueba los ajustes visibles para este inicio. Sustituye el permiso anterior de esta ruta.")),
+        .Remove => (freemix.ui.guide_text("Revoke route", "Revocar ruta"),
+            freemix.ui.guide_text("Withdraw permission for this route and discard its changes.", "Retira el permiso de esta ruta y descarta sus cambios.")),
+        .Clear => (freemix.ui.guide_text("Revoke all", "Revocar todo"),
+            freemix.ui.guide_text("Remove all SRT permissions for this launch.", "Quita todos los permisos SRT de este inicio.")),
+        .Qualify => (freemix.ui.guide_text("This FFmpeg supports SRT rendezvous", "Este FFmpeg admite rendezvous de SRT"),
+            freemix.ui.guide_text("Confirm only after checking that this FFmpeg can bind both peers.", "Confírmalo solo si este FFmpeg puede enlazar ambos extremos.")),
+        .SaveTrack => (freemix.ui.guide_text("Apply track", "Aplicar pista"),
+            freemix.ui.guide_text("Add a track or replace the selected one. Allow the route to use the change.", "Añade o sustituye la pista seleccionada. Permite la ruta para usar el cambio.")),
+        .DropTrack => (freemix.ui.guide_text("Remove track", "Quitar pista"),
+            freemix.ui.guide_text("Remove this extra track. Program is always the first track.", "Quita esta pista adicional. Programa siempre es la primera pista.")),
+        .Back => (freemix.ui.guide_text("Back to project", "Volver al proyecto"),
+            freemix.ui.guide_text("Keep allowed routes and discard unfinished changes.", "Conserva las rutas permitidas y descarta los cambios sin confirmar.")),
+        .NewTarget => (freemix.ui.guide_text("New target…", "Nuevo destino…"),
+            freemix.ui.guide_text("Add a stopped SRT stream to the private project.", "Añade una emisión SRT detenida al proyecto privado.")),
+        .EditTarget => (freemix.ui.guide_text("Edit target…", "Editar destino…"),
+            freemix.ui.guide_text("Replace the selected stopped SRT destination.", "Sustituye el destino SRT detenido seleccionado.")),
+        .SaveTarget => (freemix.ui.guide_text("Save target", "Guardar destino"),
+            freemix.ui.guide_text("Save to this project and clear SRT permissions for this launch.", "Guarda en este proyecto y borra los permisos SRT de este inicio.")),
+        .CancelTarget => (freemix.ui.guide_text("Discard edits", "Descartar cambios"),
+            freemix.ui.guide_text("Clear the form and return to SRT permissions.", "Vacía el formulario y vuelve a los permisos SRT.")),
+    }
+}
+
+priv fn srt_allowed(s: PickerSrt, target: freemix.types.SrtGrantTarget) -> bool {
+    s.allowed.any({ a => a.target == target })
+}
+
+priv fn srt_refusal(s: PickerSrt, project: freemix.studio.LauncherProject, native: bool, press: SrtPress) -> Option<freemix.ui.GuideText> {
+    if !native { return .Some(freemix.ui.guide_text("Allow native media for SRT.", "Permite los medios nativos para SRT.")) }
+    if press == .Open && !s.open { return .None }
+    if !s.open || press == .Open { return .Some(srt_no_choice()) }
+    if s.editor.is_some() {
+        if press is .CancelTarget | .SaveTarget { return .None }
+        return .Some(srt_problem(.Confirm))
+    }
+    if press is .CancelTarget | .SaveTarget { return .Some(srt_problem(.Target)) }
+    if press is .NewTarget | .EditTarget {
+        let .Some(basis) = project.srt_edit else { return .Some(srt_problem(.Changed)) }
+        if basis.locked { return .Some(srt_problem(.Locked)) }
+        if basis.outputs.is_empty() { return .Some(srt_problem(.Output)) }
+        if press == .NewTarget { return if basis.next_id.is_some() { .None } else { .Some(srt_problem(.Target)) } }
+        let .Some(row) = srt_pick(project, s.selected) else { return .Some(srt_problem(.Target)) }
+        if row.input_mode.is_some() || row.issue == .Some(.Backup) { return .Some(srt_problem(.Target)) }
+        return if row.running { .Some(srt_problem(.Running)) } else { .None }
+    }
+    if press is .Back | .Clear { return .None }
+    let .Some(target) = srt_pick(project, s.selected) else { return .Some(srt_no_choice()) }
+    if press == .Remove { return if srt_allowed(s, target) { .None } else { .Some(srt_no_choice()) } }
+    if target.issue is .Some(issue) { return .Some(srt_cannot_grant(issue)) }
+    if press == .Qualify && s.draft.mode != "rendezvous" { return .Some(srt_no_choice()) }
+    if press is .SaveTrack | .DropTrack {
+        if target.input_mode.is_some() || (press == .DropTrack && s.track == 0) { return .Some(srt_track_hint()) }
+    }
+    .None
+}
+
+priv fn srt_action(mut s: PickerSrt, project: freemix.studio.LauncherProject, native: bool, press: SrtPress) -> Option<freemix.ui.GuideText> {
+    if srt_refusal(s, project, native, press) is .Some(why) { return .Some(why) }
+    let at = s.selected
+    match press {
+        .NewTarget => s.editor = .Some(0),
+        .EditTarget => s.editor = .Some(at),
+        .CancelTarget => s.editor = .None,
+        // The AppKit form submits one separate private request on Save.
+        .SaveTarget => return .Some(srt_problem(.Confirm)),
+        .Open | .Back | .Clear => {
+            if press == .Clear { s.allowed.clear() }
+            s.open = press != .Back
+            srt_choose(mut s, project, 0)
+        }
+        .Remove => {
+            if srt_pick(project, at) is .Some(target) { s.allowed.retain { a => a.target != target } }
+            srt_choose(mut s, project, at)
+        }
+        .Qualify => s.draft.qualified = !s.draft.qualified,
+        .Allow => return srt_allow(mut s, project, native),
+        .SaveTrack | .DropTrack => {
+            let .Some(target) = srt_pick(project, at) else { return .Some(srt_no_choice()) }
+            return srt_make_track(mut s, target, press == .DropTrack)
+        }
+    }
+    .None
+}

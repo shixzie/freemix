@@ -46,6 +46,22 @@ pub layer RejoinChoice.Mac(es: bool): RejoinChoice needs { OutputKit, StudioWord
     }
 }
 
+/// Finder users cannot see the terminal warning that a rejoin kept the
+/// existing settings. This is informational and never asks the show to stop.
+priv fn joined_notice_alert(note: freemix.ui.GuideText, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords, RejoinAlertKit } {
+    if std.os.target() is .MacOs {
+        if OutputKit.main_thread() == 0 { return }
+        let pool = OutputKit.pool()
+        defer OutputKit.drain(pool)
+        let app = OutputKit.shared(OutputKit.app_class())
+        let _ = OutputKit.policy(app, 0)
+        OutputKit.activate(app, true)
+        let title = freemix.ui.guide_text("Connected to the running show", "Conectado a la producción en marcha")
+        let next = freemix.ui.guide_text("Continue", "Continuar")
+        let _ = rejoin_alert(title.pick(lang), note.pick(lang), [next.pick(lang)].to_vec())
+    }
+}
+
 /// `spoken`: the detail is in the operator's language already and holds words that no one may translate.
 priv fn rejoin_alert(title: str, detail: str, buttons: Vec<str>, spoken: bool = false) -> i64 needs { OutputKit, StudioWords, RejoinAlertKit } {
     if std.os.target() is .MacOs {

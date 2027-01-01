@@ -62,34 +62,6 @@ priv fn alert_severity(es: bool, severity: freemix.protocol.HealthSeverity) -> s
 
 /// The same words as on Studio's Statistics & Alerts page.
 priv fn alert_name(es: bool, rule: freemix.protocol.HealthAlertRule) -> str {
-    match rule {
-        .CpuSaturated => tr(es, "Processor busy", "Procesador ocupado"),
-        .DiskLow => tr(es, "Disk space low", "Poco espacio en disco"),
-        .FrameLate => tr(es, "Frames late", "Fotogramas tarde"),
-        .FramesDropped => tr(es, "Frames dropped", "Fotogramas perdidos"),
-        .GpuSaturated => tr(es, "Graphics busy", "Gráficos ocupados"),
-        .OutputFailed => tr(es, "Output failed", "Falló una salida"),
-        .EncoderSaturated => tr(es, "Encoder behind", "Codificador retrasado"),
-        .StreamReconnecting => tr(es, "Stream reconnecting", "Emisión reconectando"),
-        .SyncDegraded => tr(es, "Sync degraded", "Sincronía degradada"),
-        .DiskFilling => tr(es, "Disk full soon", "Disco lleno pronto"),
-        .DiskWriteFailed => tr(es, "Disk write failed", "Falló la escritura en disco"),
-        .InputLost => tr(es, "Input lost", "Entrada perdida"),
-        .ProgramClipping => tr(es, "Program audio clipping", "Audio de Programa saturado"),
-        .ProgramSilent => tr(es, "Program audio silent", "Programa en silencio"),
-        .MemoryHigh => tr(es, "Memory high", "Memoria alta"),
-        .JournalFenced => tr(es, "Project cannot be saved", "No se puede guardar el proyecto"),
-        .HelperRestarted => tr(es, "Helper restarted", "Se reinició un auxiliar"),
-        .CertificateExpiring => tr(es, "Certificate expiring", "Certificado por caducar"),
-        .InputStutter => tr(es, "Input stutters", "Una entrada va a saltos"),
-        .TimecodeLost => tr(es, "Timecode lost", "Código de tiempo perdido"),
-        .TimecodeJump => tr(es, "Timecode jumped", "El código de tiempo saltó"),
-        .OmtAddressClaimed => tr(es, "OMT address claimed by another", "Otro anuncia una dirección OMT"),
-        .RecordingBehind => tr(es, "Recording waits for its disk", "La grabación espera al disco"),
-        .RecordingGap => tr(es, "Frames missing in a recording", "Faltan fotogramas en una grabación"),
-        .SoundStopped => tr(es, "Sound does not get through", "El sonido no llega"),
-        .TBarStuck => tr(es, "T-bar stuck: finish or cancel it", "Palanca atascada: termínala o cancélala"),
-        .RecordingsOpen => tr(es, "Recordings still open after a crash", "Grabaciones abiertas tras un fallo"),
-        .TBarLeft => tr(es, "T-bar left: finish or cancel it", "Palanca abandonada: termínala o cancélala"),
-    }
+    let name = freemix.ui.station_rule_name(rule)
+    tr(es, name.en, name.es)
 }

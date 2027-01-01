@@ -1,0 +1,116 @@
+namespace freemix_studio_main
+
+// The server owns the recording directories. The form and its confirmation
+// contain only source IDs, time in seconds and lengths in show frames.
+@derive(Eq)
+priv struct DeckSetupText { retention: str, back: str, fade: str }
+
+priv struct DeckSetup {
+    server: freemix.protocol.ServerIdentity
+    base: freemix.protocol.ReplaySettings
+    sources: Vec<freemix.protocol.WireInputId>
+    confirm: Option<freemix.protocol.ReplaySettings> = .None
+    pending: Option<freemix.protocol.ReplaySettings> = .None
+    until: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum DeckSetupState { Editing, Waiting, Changed, Sending, Applied, Lost }
+
+priv fn deck_setup_text(settings: freemix.protocol.ReplaySettings) -> DeckSetupText {
+    DeckSetupText {
+        retention: "${settings.retention_seconds}", back: if settings.auto_return is .Some(frames) { "${frames}" } else { "" },
+        fade: "${settings.transition.duration_frames}"
+    }
+}
+
+priv fn deck_setup_open(view: DeckView) -> Result<DeckSetup, str> {
+    if view.edit_refusal is .Some(why) { return .Err(why.clone()) }
+    if view.project_locked { return .Err(freemix.ui.PROJECT_LOCKED_REASON.clone()) }
+    if !view.online || view.busy { return .Err("wait for the replay status") }
+    let .Some(report) = view.status else { return .Err("wait for the replay status") }
+    let base = deck_merge(report.settings, DeckSettingsEdit {})
+    .Ok(DeckSetup { server: report.server.clone(), sources: base.sources.clone(), base })
+}
+
+priv fn deck_setup_source(view: DeckView, id: u64) -> bool {
+    let .Some(report) = view.status else { return false }
+    id != 0 && !report.players.any({ p => p.input.value == id }) && view.inputs.any({ row => row.id == id })
+}
+
+priv fn deck_same_settings(a: freemix.protocol.ReplaySettings, b: freemix.protocol.ReplaySettings) -> bool {
+    a.sources == b.sources && a.retention_seconds == b.retention_seconds && a.auto_return == b.auto_return && a.transition == b.transition
+}
+
+priv fn deck_setup_state(draft: DeckSetup, view: DeckView) -> DeckSetupState {
+    if !view.online { return .Waiting }
+    let .Some(report) = view.status else { return .Waiting }
+    if report.server != draft.server || view.edit_refusal.is_some() || view.project_locked { return .Lost }
+    if draft.pending is .Some(pending) && deck_same_settings(report.settings, pending) { return .Applied }
+    if !deck_same_settings(draft.base, report.settings) { return .Changed }
+    if draft.pending.is_some() { .Sending } else { .Editing }
+}
+
+priv fn deck_setup_pick(mut draft: DeckSetup, view: DeckView, id: u64, add: bool) -> bool {
+    if id == 0 || view.busy || deck_setup_state(draft, view) != .Editing { return false }
+    let input = deck_wire(id)
+    if draft.sources.contains(input) == add { return false }
+    if add {
+        if draft.sources.len() >= freemix.protocol.MAX_REPLAY_RECORD_SOURCES || !deck_setup_source(view, id) { return false }
+        draft.sources.push(input)
+    } else {
+        draft.sources.retain { row => row != input }
+    }
+    draft.confirm = .None
+    true
+}
+
+/// Blank disables return. Zero is a cut. Only decimal show frames are
+/// accepted. No free-form command or path passes through the editor.
+priv fn deck_setup_plan(draft: DeckSetup, view: DeckView, fields: DeckSetupText) -> Result<freemix.protocol.ReplaySettings, str> {
+    let retention = std.num.parse_u64(fields.retention.trim()) ?? std.u64.MAX
+    if retention < freemix.protocol.MIN_REPLAY_RETENTION_SECONDS.to_u64() || retention > freemix.protocol.MAX_REPLAY_RETENTION_SECONDS.to_u64() {
+        return .Err("choose a retention of 10 to 3600 seconds")
+    }
+    let back: Option<u32> = .None
+    if !freemix.protocol.no_control_bytes(fields.back) { return .Err("leave return empty or enter 0 to 300 frames") }
+    if !fields.back.trim().is_empty() {
+        let frames = std.num.parse_u64(fields.back.trim()) ?? std.u64.MAX
+        if frames > freemix.protocol.MAX_REPLAY_AUTO_RETURN_FRAMES.to_u64() { return .Err("leave return empty or enter 0 to 300 frames") }
+        back = .Some(frames.to_u32())
+    }
+    let fade = std.num.parse_u64(fields.fade.trim()) ?? std.u64.MAX
+    if fade > freemix.protocol.MAX_REPLAY_TRANSITION_FRAMES.to_u64() { return .Err("enter 0 to 600 transition frames") }
+    for source in draft.sources {
+        if !deck_setup_source(view, source.value) { return .Err("a source is missing or is a replay player. Remove it first.") }
+    }
+    let transition = if fade == 0 { freemix.protocol.ReplayTransition.cut() }
+        else { freemix.protocol.ReplayTransition { kind: .Fade, duration_frames: fade.to_u32() } }
+    let next = deck_merge(draft.base, DeckSettingsEdit {
+        sources: .Some(draft.sources.clone()), retention: .Some(retention.to_u32()), auto_return: .Some(back), transition: .Some(transition)
+    })
+    if !next.is_valid() { return .Err("choose up to eight different replay sources") }
+    if next == draft.base { return .Err("the recording settings are unchanged") }
+    .Ok(next)
+}
+
+priv fn deck_setup_apply(mut draft: DeckSetup, view: DeckView, fields: DeckSetupText, now: u64) -> Press {
+    if view.busy || draft.pending.is_some() { return .Not("wait for the last command") }
+    if deck_setup_state(draft, view) != .Editing { return .Not("the recording settings changed. Close and reopen the editor.") }
+    let next = match deck_setup_plan(draft, view, fields) {
+        .Err(why) => {
+            draft.confirm = .None
+            return .Not(why.clone())
+        }
+        .Ok(settings) => settings.clone(),
+    }
+    if now >= draft.until || draft.confirm != .Some(next.clone()) {
+        draft.confirm = .Some(next)
+        draft.until = now.saturating_add(CONFIRM_NS)
+        return .Armed
+    }
+    draft.confirm = .None
+    draft.pending = .Some(next.clone())
+    draft.until = now.saturating_add(8_000_000_000)
+    .Act(.Settings { base: draft.base.clone(), settings: next })
+}

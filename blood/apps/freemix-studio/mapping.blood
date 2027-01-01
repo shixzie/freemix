@@ -51,10 +51,10 @@ priv fn studio_stream_http_request(
     target: freemix.protocol.WireStreamTargetId,
     path: str,
 ) -> Result<StudioHttpRequest, str> {
-    if target.value == 0u64 || target.value > 255u64 {
+    if target.value == 0 {
         return Result.Err("stream target is out of range")
     }
-    let body: str = std.json.encode(freemix.api.ApiStreamRequest { target: target.value.to_u8() })
+    let body: str = std.json.encode(freemix.api.ApiStreamRequest { target: target.value })
     Result.Ok(StudioHttpRequest { method: "POST".clone(), path: path.clone(), body })
 }
 

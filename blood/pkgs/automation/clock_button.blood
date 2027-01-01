@@ -1,0 +1,134 @@
+namespace freemix.automation
+
+// The same words are separated by spaces on the console, dots on a MIDI
+// surface and slashes in an OSC address. No button edits the saved grid.
+@derive(Copy, Eq, Show)
+pub enum ClockButton {
+    Tap, Slower, Faster, Halve, Double, Resync, Start, Stop, Continue
+    Pad { column: u64, layer: Option<u64>, quantum: Option<freemix.types.BeatQuantum> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClockPress {
+    Beat(freemix.types.BeatAction)
+    Grid(freemix.types.ClipAction)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClockButtonFault {
+    BadPad, MissingGrid, Empty, Pending, Stopped
+    Unavailable { input: u64, reason: freemix.types.ClipReason }
+}
+
+pub fn ClockButtonFault.message(f: ClockButtonFault) -> str {
+    match f {
+        .BadPad => "Choose a pad on the grid",
+        .MissingGrid => "Set up the clip grid first",
+        .Empty => "Bind an input to this pad or column first",
+        .Pending => "Cancel the pending launch first",
+        .Stopped => "Start the beat clock first",
+        .Unavailable { input, reason } => "Input ${input} is unavailable (${reason})",
+    }
+}
+
+pub fn clock_button(words: [str]) -> Option<ClockButton> {
+    if words.len() < 2 || words.len() > 4 { return .None }
+    if words[0] == "beat" && words.len() == 2 {
+        return match words[1] {
+            "tap" => .Some(.Tap), "slower" => .Some(.Slower), "faster" => .Some(.Faster),
+            "halve" => .Some(.Halve), "double" => .Some(.Double), "resync" => .Some(.Resync),
+            "start" => .Some(.Start), "stop" => .Some(.Stop), "continue" => .Some(.Continue),
+            _ => .None,
+        }
+    }
+    let layer: Option<u64> = .None
+    let at = 1u64
+    if words[0] == "pad" {
+        layer = .Some(surface_number(words[1], 1, freemix.types.GRID_LAYERS)?)
+        at = 2
+    } else if words[0] != "column" { return .None }
+    if words.len() <= at || words.len() > at + 2 { return .None }
+    let column = surface_number(words[at], 1, freemix.types.GRID_COLUMNS)?
+    let quantum: Option<freemix.types.BeatQuantum> = .None
+    if words.len() == at + 2 {
+        quantum = match words[at + 1] {
+            "beat" => .Some(.Beat), "bar" => .Some(.Bar), "phrase" => .Some(.Phrase),
+            _ => return .None,
+        }
+    }
+    .Some(.Pad { column, layer, quantum })
+}
+
+pub fn ClockButton.text(b: ClockButton) -> str {
+    match b {
+        .Tap => "beat tap", .Slower => "beat slower", .Faster => "beat faster",
+        .Halve => "beat halve", .Double => "beat double", .Resync => "beat resync",
+        .Start => "beat start", .Stop => "beat stop", .Continue => "beat continue",
+        .Pad { column, layer, quantum } => {
+            let place = if layer is .Some(n) { "pad ${n} ${column}" } else { "column ${column}" }
+            let when = match quantum { .Some(.Beat) => " beat", .Some(.Bar) => " bar", .Some(.Phrase) => " phrase", .None => "" }
+            "${place}${when}"
+        }
+    }
+}
+
+/// Tempo gestures go to the clock at once. The engine refuses a disabled
+/// clock, an external MIDI master or a change outside the tempo range.
+pub fn ClockButton.gesture(b: ClockButton) -> Option<freemix.types.BeatAction> {
+    match b {
+        .Tap => .Some(.Tap), .Slower => .Some(.Nudge { milli_bpm: -100 }), .Faster => .Some(.Nudge { milli_bpm: 100 }),
+        .Halve => .Some(.Halve), .Double => .Some(.Double), .Resync => .Some(.Resync),
+        .Start => .Some(.Start), .Stop => .Some(.Stop), .Continue => .Some(.Continue),
+        .Pad { .. } => .None,
+    }
+}
+
+/// A button number is meaningful only on its original, operator-granted device.
+pub fn SurfaceLayout.clock_press(layout: SurfaceLayout, device: u64, button: u64) -> Option<ClockButton> {
+    if device >= layout.devices.len() || button >= layout.buttons.len() { return .None }
+    let d = layout.devices[device]
+    if !d.operator || !d.link.is_midi() || d.graphics || d.replay { return .None }
+    let row = layout.buttons[button]
+    if row.device != device { return .None }
+    if row.action is .Clock(b) { .Some(b) } else { .None }
+}
+
+/// Like Studio's Clips page, a second press of a Hold pad releases the exact
+/// press on that layer. A whole column remains one command to the engine.
+priv fn clock_pad_ready(status: freemix.types.ClipStatus, layer: Option<u64>, column: u64) -> Option<u64> fails { ClockButtonFault } {
+    let found = false
+    for pad in status.grid.pads {
+        if pad.column != column || (layer.is_some() && layer != .Some(pad.layer)) { continue }
+        found = true
+        if layer.is_some() && pad.trigger == .Hold {
+            for voice in status.voices {
+                if voice.layer == pad.layer && voice.column == column && voice.input == pad.input { return .Some(voice.press) }
+            }
+        }
+        for issue in status.issues {
+            if issue.input == pad.input { fail ClockButtonFault.Unavailable { input: issue.input, reason: issue.reason } }
+        }
+    }
+    if !found { fail ClockButtonFault.Empty }
+    .None
+}
+
+/// The caller binds the resulting command to the revision of this reading.
+pub fn ClockButton.press(b: ClockButton, grid: Option<freemix.types.ClipStatus>, launches: Option<freemix.types.BeatLaunches>,
+    tempo: Option<freemix.types.TempoStatus>) -> ClockPress fails { ClockButtonFault } {
+    if b.gesture() is .Some(action) { return .Beat(action) }
+    let .Pad { column, layer, quantum } = b else { fail ClockButtonFault.BadPad }
+    if !freemix.types.valid_grid_target(column, layer) { fail ClockButtonFault.BadPad }
+    let .Some(status) = grid else { fail ClockButtonFault.MissingGrid }
+    let target = freemix.types.BeatTarget.Pad { column, layer }
+    if launches is .Some(log) && log.armed is .Some(pending) {
+        if pending.target == target { return .Beat(.Cancel) }
+        fail ClockButtonFault.Pending
+    }
+    if clock_pad_ready(status, layer, column)? is .Some(press) { return .Grid(.Release { press }) }
+    if quantum is .Some(when) {
+        if !(tempo is .Some(t) && t.running && (!t.setup.follow_midi || t.locked)) { fail ClockButtonFault.Stopped }
+        return .Beat(.Arm { quantum: when, target })
+    }
+    .Grid(.Press { column, layer })
+}

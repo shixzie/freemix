@@ -31,7 +31,7 @@ priv shareable service OscWire {
     fn view() -> (Option<std.sys.SocketAddr>, bool, u64, u64, u64)
 }
 
-priv layer OscWire.Memory: OscWire {
+priv layer OscMemory: OscWire {
     let state: std.sync.Mutex<OscWireState> = std.sync.Mutex.new(OscWireState {})
     fn deliver(from: std.sys.SocketAddr, bytes: [u8]) { state.with { mut s => s.mail.push(OscMail { from, bytes: bytes.to_vec() }) } }
     fn bound(addr: std.sys.SocketAddr) { state.with { mut s => s.bound = .Some(addr) } }
@@ -46,7 +46,11 @@ priv layer OscWire.Memory: OscWire {
 
 priv fn osc_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
 
-priv layer OscNet: std.sys.Net needs { OscWire } {
+// ControlSurface and OscReceiver share this test network. An ordinary
+// fixture has no live clock authority. Clock tests opt in explicitly.
+priv bundle OscNet = { OscNetwork, SurfaceClock.Off }
+
+priv layer OscNetwork: std.sys.Net needs { OscWire } {
     fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
         if !(kind is .Datagram) { fail osc_io(.Invalid) }
         std.os.from_raw(900)
@@ -89,7 +93,7 @@ priv layer OscNet: std.sys.Net needs { OscWire } {
 
 test "lighting: bounded nonblocking intake and a failed send keep the resumed link black" {
     let plan = lighting_plan(lighting_fixture(), rend_project()?, [], .None)?
-    provide { std.os.Libc, OscWire.Memory, OscNet, FsStalledClock } {
+    provide { std.os.Libc, OscMemory, OscNet, FsStalledClock } {
         assert lighting_open(mut plan.ports).is_none()
         let (at, polling, _, _, _) = OscWire.view()
         assert at == .Some(plan.ports[0].bind) && polling
@@ -197,7 +201,7 @@ test "osc receiver: only one exact message with the operator token is a trigger"
 }
 
 test "osc receiver: a saved shortcut fires once, at its revision, for the operator" {
-    provide { OscWire.Memory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+    provide { OscMemory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
         provide { OscNet } {
             provide { OscReceiver.Live(osc_config()) } {
                 let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
@@ -231,7 +235,7 @@ test "osc receiver: a saved shortcut fires once, at its revision, for the operat
 }
 
 test "osc receiver: work per turn, per second and after a stall is bounded" {
-    provide { OscWire.Memory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+    provide { OscMemory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
         provide { OscNet } {
             provide { OscReceiver.Live(osc_config()) } {
                 let _ = OscReceiver.open()?
@@ -266,7 +270,7 @@ test "osc receiver: work per turn, per second and after a stall is bounded" {
 }
 
 test "osc receiver: it opens only when asked, on loopback, and never answers" {
-    provide { OscWire.Memory, freemix.ingress.Authority.Unavailable } {
+    provide { OscMemory, freemix.ingress.Authority.Unavailable } {
         provide { OscNet } {
             provide { OscReceiver.Live(OscConfig { listen: .None, ..osc_config() }) } {
                 assert OscReceiver.open()? is .None
@@ -293,13 +297,13 @@ test "osc receiver: it opens only when asked, on loopback, and never answers" {
     }
 }
 
-priv fn osc_args(parts: [str]) -> Result<(Vec<str>, Option<u16>), freemix.daemon_arguments.ArgError> { try take_osc_option(parts.to_vec()) }
+priv fn osc_args(parts: [str]) -> Result<(Vec<str>, Option<u16>, bool), freemix.daemon_arguments.ArgError> { try take_osc_option(parts.to_vec()) }
 
 test "osc receiver: the option is one explicit loopback port with a private token" {
-    assert osc_args(["serve", "a.freemix"]) == .Ok((["serve", "a.freemix"].to_vec(), .None))
-    assert osc_args(["serve", "--osc-listen", "127.0.0.1:9100", "a.freemix"]) == .Ok((["serve", "a.freemix"].to_vec(), .Some(9_100)))
+    assert osc_args(["serve", "a.freemix"]) == .Ok((["serve", "a.freemix"].to_vec(), .None, false))
+    assert osc_args(["serve", "--osc-listen", "127.0.0.1:9100", "a.freemix"]) == .Ok((["serve", "a.freemix"].to_vec(), .Some(9_100), false))
     let none: Vec<str> = []
-    assert osc_args(["--osc-listen=127.0.0.1:65535"]) == .Ok((none, .Some(65_535)))
+    assert osc_args(["--osc-listen=127.0.0.1:65535"]) == .Ok((none, .Some(65_535), false))
     for bad in ["9100", ":9100", "0.0.0.0:9100", "localhost:9100", "[::1]:9100", "127.0.0.2:9100", "192.0.2.7:9100", "127.0.0.1:0", "127.0.0.1:09100",
         "127.0.0.1:65536", "127.0.0.1:", "127.0.0.1:9100 ", "127.0.0.1"] {
         assert osc_args(["--osc-listen=${bad}"]) is .Err(e) && e.message == "--osc-listen requires 127.0.0.1 and a port from 1 to 65535"
@@ -318,7 +322,7 @@ test "osc receiver: the option is one explicit loopback port with a private toke
 }
 
 test "osc receiver: a trigger on a slow disk is counted when its answer comes, and holds nobody up" {
-    provide { OscWire.Memory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+    provide { OscMemory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
         provide { OscSlow } { provide { OscNet } {
             provide { OscReceiver.Live(osc_config()) } {
                 let input = freemix.ingress.Authority.snapshot()?.inputs[1].input

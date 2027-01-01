@@ -1,0 +1,44 @@
+namespace freemix.protocol
+
+priv fn vi_message(controls: [freemix.types.VisualControlName]) -> SceneLayoutMessage {
+    let inventory = VisualInventory { input: WireInputId { value: 9 }, key: "wash", controls: controls.to_vec() }
+    SceneLayoutMessage { request_id: "fx1", server: sl_server(), revision: 3, reply: .Visual {
+        scene: sl_scene(), layer: WireSceneLayerId { value: 4 }, inventory: .Some(inventory)
+    } }
+}
+
+test "visual names: exact native scene query and scoped control list stay out of layouts" {
+    let layer = WireSceneLayerId { value: 4 }
+    let ask = SceneLayoutRequest { request_id: "fx1", query: .Visual { scene: sl_scene(), layer } }
+    let wire = r#"{"request_id":"fx1","query":{"Visual":{"scene":7,"layer":4}}}"#
+    assert std.json.encode(ask) == wire && std.json.decode<SceneLayoutRequest>(wire)? == ask
+    assert decode_client_line(encode_client_line(.SceneLayoutRequest(ask.clone()))?)? == .SceneLayoutRequest(ask.clone())
+    let page = vi_message([freemix.types.VisualControlName { index: 255, name: "Tint G" }])
+    assert std.json.encode(page.reply) == r#"{"Visual":{"scene":7,"layer":4,"inventory":{"input":9,"key":"wash","controls":[{"index":255,"name":"Tint G"}]}}}"#
+    assert decode_server_line(encode_server_line(.SceneLayout(page.clone()))?)? == .SceneLayout(page.clone())
+    let view = SceneLayoutView.new(sl_server(), sl_scene(), 1)
+    assert !view.install(page)? && view.needs_query() && view.revision == 1
+    let cold = SceneReply.Visual { scene: sl_scene(), layer, inventory: .None }
+    assert std.json.encode(cold) == r#"{"Visual":{"scene":7,"layer":4,"inventory":null}}"#
+    for query in [SceneQuery.Visual { scene: WireSceneId { value: 0 }, layer }, .Visual { scene: sl_scene(), layer: WireSceneLayerId { value: 0 } }] {
+        assert (try SceneLayoutRequest { request_id: "x", query }.validate()).is_err()
+    }
+}
+
+test "visual names: bounded labels reject controls, paths, unknown fields, duplicate and excessive indices" {
+    for name in ["", " edge", "line\nbreak", "bad\u{202e}index", "/tmp/file", "C:\\file", std.text.repeat("x", 81)] {
+        assert (try vi_message([freemix.types.VisualControlName { index: 0, name: name.clone() }]).validate()).is_err()
+    }
+    assert (try std.json.decode<freemix.types.VisualControlName>(r#"{"index":0,"name":"Gain","path":"bad"}"#)).is_err()
+    let valid = freemix.types.VisualControlName { index: 3, name: "لون" }
+    assert valid.is_valid() && (try vi_message([valid.clone(), valid.clone()]).validate()).is_err()
+    assert (try vi_message([freemix.types.VisualControlName { index: 256, name: "Width" }]).validate()).is_err()
+    let controls: Vec<freemix.types.VisualControlName> = []
+    for index in 0..freemix.types.MAX_VISUAL_VALUES {
+        controls.push(freemix.types.VisualControlName { index, name: std.text.repeat("\"", freemix.types.MAX_VISUAL_CONTROL_NAME_BYTES) })
+    }
+    let line = encode_server_line(.SceneLayout(vi_message(controls)))?
+    assert line.len() < MAX_LINE_BYTES && decode_server_line(line)? == .SceneLayout(vi_message(controls))
+    controls.push(valid.clone())
+    assert (try vi_message(controls).validate()).is_err()
+}

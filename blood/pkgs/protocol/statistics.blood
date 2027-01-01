@@ -166,6 +166,8 @@ pub fn default_alert_rule(rule: HealthAlertRule) -> AlertRuleConfig {
         .RecordingsOpen => alert_row(rule, .Warning, 1_000, 0, 0),
         // The thirty seconds are over when it counts.
         .TBarLeft => alert_row(rule, .Warning, 1_000, 0, 0),
+        // The MIDI follower has already waited out its pulse tolerance.
+        .MidiClockLost | .ShowPressRefused => alert_row(rule, .Warning, 1_000, 0, 0),
     }
 }
 

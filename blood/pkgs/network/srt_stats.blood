@@ -26,9 +26,10 @@ pub const SRT_PACKET_LINES_AVFORMAT: u64 = 62
 /// `avformat` is the major version of FFmpeg's libavformat, 0 if not known.
 priv fn srt_packet_lines(avformat: u64) -> bool { avformat >= SRT_PACKET_LINES_AVFORMAT }
 
-/// FFmpeg options that write both to the child's standard error.
-pub fn srt_receive_stats_args(avformat: u64) -> Vec<str> {
-    if srt_packet_lines(avformat) { ["-loglevel", "repeat+level+warning", "-y"] }
+/// Keep warnings even when the only output is a joined PCM stream.
+/// Without a counting copy, progress would measure uncompressed sound.
+pub fn srt_receive_stats_args(avformat: u64, count: bool = true) -> Vec<str> {
+    if !count || srt_packet_lines(avformat) { ["-loglevel", "repeat+level+warning", "-y"] }
     else { ["-loglevel", "repeat+level+warning", "-progress", "pipe:2", "-stats_period", "0.5", "-y"] }
 }
 

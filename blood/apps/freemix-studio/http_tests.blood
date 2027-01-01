@@ -124,15 +124,16 @@ test "http mapping: preview cut fade transition overlay record stream and FTB pa
         .Err(_) => assert false,
     }
     match studio_command_for_http(t_command(freemix.protocol.CommandPayload.StreamStart {
-        target: freemix.protocol.WireStreamTargetId { value: 2u64 },
+        target: freemix.protocol.WireStreamTargetId { value: 9_007_199_254_740_993u64 },
     }), rate) {
         .Ok(request) => {
             assert request.path == "/api/stream/start"
             let body = std.json.decode<freemix.api.ApiStreamRequest>(request.body.clone())?
-            assert body.target == 2u8
+            assert body.target == 9_007_199_254_740_993u64
         },
         .Err(_) => assert false,
     }
+    assert studio_command_for_http(t_command(.StreamStop { target: freemix.protocol.WireStreamTargetId { value: 0 } }), rate).is_err()
     match studio_command_for_http(t_command(freemix.protocol.CommandPayload.RenameInput {
         input: freemix.protocol.WireInputId { value: 1u64 },
         name: "Renamed".clone(),

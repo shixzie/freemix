@@ -1,0 +1,124 @@
+namespace freemix_studio_main
+
+// Bins and reels can each overflow the ordinary report. They have separate
+// page positions and request IDs. Neither page is a source of deck state.
+@derive(Copy, Eq)
+priv enum DeckLibraryList { Bins, Reels }
+
+priv struct DeckPageState {
+    book: LibraryBrowser = LibraryBrowser {}
+    ask: Option<DeckAsk> = .None
+    after: u64 = 0
+    asked_at: u64 = 0
+    shown_at: u64 = 0
+}
+
+priv fn deck_recent(mut s: DeckSession, list: DeckLibraryList) {
+    if list == .Bins {
+        s.bin_pages = DeckPageState {}
+        s.view.bin_page = .None
+        s.view.turning_bins = false
+    } else {
+        s.reel_pages = DeckPageState {}
+        s.view.reel_page = .None
+        s.view.turning_reels = false
+    }
+}
+
+priv fn deck_page_missed(mut s: DeckSession, list: DeckLibraryList) {
+    if list == .Bins {
+        s.bin_pages.ask = .None
+        s.view.turning_bins = false
+    } else {
+        s.reel_pages.ask = .None
+        s.view.turning_reels = false
+    }
+    if s.sent.is_none() && s.view.tone != .Bad {
+        deck_say(mut s, .Warn, if list == .Bins { "Could not read this page of bins. Try again." } else { "Could not read this page of reels. Try again." })
+    }
+}
+
+priv fn deck_page_asked(mut p: DeckPageState, after: u64, id: str, now_ms: u64) {
+    p.ask = .Some(DeckAsk { id: id.clone(), at: now_ms })
+    p.after = after
+    p.asked_at = now_ms
+}
+
+priv fn deck_page_request(mut s: DeckSession, list: DeckLibraryList, after: u64, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    s.serial += 1
+    let request_id = "${s.nonce}-q${s.serial}"
+    let request: freemix.protocol.ClientMessage = if list == .Bins {
+        // No events. The deck positions and event list keep coming from
+        // the normal reports, even if a delayed page arrives out of order.
+        if after > std.u32.MAX.to_u64() { return false }
+        let page = freemix.protocol.ReplayPage { after: std.u32.MAX, limit: 1, bins_after: after.to_u32() }
+        .ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: request_id.clone(), page: .Some(page) })
+    } else {
+        .ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: request_id.clone(), page: .Some(freemix.protocol.ReelPage { after }) })
+    }
+    let line = freemix.protocol.encode_client_line(request) catch { _ => return false }
+    if !deck_send(mut s, line) {
+        deck_offline(mut s, "the control connection was lost", now_ms)
+        return false
+    }
+    if list == .Bins { deck_page_asked(mut s.bin_pages, after, request_id, now_ms) }
+    else { deck_page_asked(mut s.reel_pages, after, request_id, now_ms) }
+    true
+}
+
+/// A new turn may supersede a refresh. Two presses for the same cursor
+/// cannot turn twice, even if its first answer arrives between them.
+priv fn deck_list_allows(p: DeckPageState, open: bool, after: u64) -> bool {
+    if !open { return after == 0 }
+    let current = p.book.window
+    after != current.after && (after == 0 || after == current.previous || current.next == .Some(after))
+}
+
+priv fn deck_turn_list(mut s: DeckSession, list: DeckLibraryList, target: Option<u64>, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    if s.phase != .Live { return false }
+    if list == .Bins {
+        if s.view.status.is_none() || s.view.turning_bins { return false }
+    } else if s.view.reels.is_none() || s.view.turning_reels { return false }
+    let .Some(after) = target else {
+        deck_recent(mut s, list)
+        return true
+    }
+    let offered = if list == .Bins { deck_list_allows(s.bin_pages, s.view.bin_page.is_some(), after) }
+        else { deck_list_allows(s.reel_pages, s.view.reel_page.is_some(), after) }
+    if !offered || !deck_page_request(mut s, list, after, now_ms) { return false }
+    if list == .Bins { s.view.turning_bins = true } else { s.view.turning_reels = true }
+    true
+}
+
+priv enum DeckPageWork { Idle, Timeout, Stale, Refresh(u64) }
+
+priv fn deck_page_work(p: DeckPageState, available: bool, open: bool, now_ms: u64) -> DeckPageWork {
+    if (open || p.ask.is_some()) && !available { return .Stale }
+    if open && now_ms.saturating_sub(p.shown_at) >= DECK_STALE_MS { return .Stale }
+    if p.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at) >= DECK_ANSWER_MS { return .Timeout }
+    } else if open && now_ms.saturating_sub(p.asked_at) >= DECK_ASK_MS {
+        return .Refresh(p.book.window.after)
+    }
+    .Idle
+}
+
+priv fn deck_page_tick(mut s: DeckSession, list: DeckLibraryList, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let work = if list == .Bins { deck_page_work(s.bin_pages, s.view.status.is_some(), s.view.bin_page.is_some(), now_ms) }
+        else { deck_page_work(s.reel_pages, s.view.reels.is_some(), s.view.reel_page.is_some(), now_ms) }
+    match work {
+        .Idle => (),
+        .Timeout => deck_page_missed(mut s, list),
+        .Stale => deck_recent(mut s, list),
+        .Refresh(after) => { let _ = deck_page_request(mut s, list, after, now_ms) },
+    }
+}
+
+/// Move the cursor only when its answer has passed all checks. On a
+/// failure the previous page and its history are still available.
+priv fn deck_page_answer(mut p: DeckPageState) -> Option<LibraryBrowser> {
+    if p.ask.take().is_none() { return .None }
+    let book = p.book.clone()
+    if book.window.after != p.after && !library_turn(mut book, p.after) { return .None }
+    .Some(move book)
+}

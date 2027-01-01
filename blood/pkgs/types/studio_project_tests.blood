@@ -1,0 +1,20 @@
+namespace freemix.types
+
+test "Studio launch permissions: project identity is exact and never displayed" {
+    let directory = std.sys.FileId { dev: 123, high: 0, low: std.u64.MAX }
+    let check = StudioProjectCheck { project: 9007199254740993, directory }
+    let .Some(arg) = check.option() else { return assert false }
+    assert arg == "--studio-project-check=9007199254740993:123:0:18446744073709551615"
+    assert studio_project_check(arg) == .Some(check.clone())
+    assert std.text.show(check) == "[private Studio project]"
+    assert check.matches(check.project, .Some(directory))
+    assert !check.matches(check.project + 1, .Some(directory)) && !check.matches(check.project, .None)
+    assert !check.matches(check.project, .Some(std.sys.FileId { dev: 123, high: 1, low: std.u64.MAX }))
+    assert !check.matches(check.project, .Some(std.sys.FileId { dev: 124, high: 0, low: std.u64.MAX }))
+    assert !check.matches(check.project, .Some(std.sys.FileId { dev: 123, high: 0, low: std.u64.MAX - 1 }))
+    for bad in ["", "1:2:3", "1:2:3:4:", "1:2:3:4:5", "0:2:3:4", "1:2:0:0", "01:2:3:4", "1::3:4", "1:0:-1:0",
+        "1:2:3:4 ", "1:2:3:4\n", "18446744073709551616:2:3:4", "1:18446744073709551616:3:4",
+        "1:2:18446744073709551616:4", "1:2:3:18446744073709551616"] {
+        assert studio_project_check("--studio-project-check=${bad}").is_none()
+    }
+}

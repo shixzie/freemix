@@ -1,0 +1,109 @@
+namespace freemix_studio_main
+
+priv fn dz_named_layer() -> freemix.protocol.WireSceneLayer {
+    let layer = dz_layer(1)
+    let fx = freemix.types.VisualEffect { key: "lava", values: [freemix.types.VisualValue { index: 23, millionths: 700_000 }] }
+    layer.modulation = .Some(freemix.types.LayerModulation { routes: [], visual: .Some(move fx) })
+    layer
+}
+
+priv fn dz_labels(name: str = "Ink", key: str = "lava", version: u64 = 1) -> freemix.studio_admin.VisualSnapshot {
+    let wish = freemix.studio_admin.VisualWish { scene: 7, layer: 1, input: 1 }
+    let inventory = freemix.protocol.VisualInventory { input: input_wire(1), key: key.clone(), controls: [
+        freemix.types.VisualControlName { index: 23, name: "Flow" }, freemix.types.VisualControlName { index: 0, name: "Flow" },
+        freemix.types.VisualControlName { index: 255, name: name.clone() }] }
+    freemix.studio_admin.VisualSnapshot { version, wish: .Some(wish), inventory: .Some(move inventory) }
+}
+
+test "visual names: Studio chooses sparse approved indices, edits the right base and labels route targets" {
+    let data = dz_data([dz_named_layer()], 5)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    assert designer_visual_wish(s).is_none()
+    s.section = .Visual
+    s.visuals = designer_visuals(dz_labels())
+    assert designer_visual_wish(s) == s.visuals.wish && visual_current(s)
+    let menu = visual_options(s.visuals, true, .En)
+    assert menu.len() == 4 && menu[0].0 == std.u64.MAX
+    assert menu[1].0 == 0 && menu[2].0 == 23 && menu[3].1 == "fx.255 · Ink"
+    assert visual_choices(s, [], 0)[0].1 == "fx.23 · Flow · 70 %"
+    assert visual_pick(mut s, 255)
+    assert designer_shown(s, .Visual)[5] == "255" && designer_shown(s, .Visual)[6].is_empty()
+    assert !visual_pick(mut s, 23)
+    dz_type(mut s, .Visual, 6, "50")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+    designer_press(mut s, data, DS_APPLY, 1)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert dz_layers(data)[0].modulation is .Some(p) && p.visual is .Some(fx) && fx.values.len() == 2 &&
+        fx.values[1].index == 255 && fx.values[1].millionths == 500_000
+    assert visual_pick(mut s, 23) && designer_shown(s, .Visual)[6] == "70" && s.drafts.is_empty()
+    s.section = .Motion
+    assert motion_targets(s).any { row => row.0 == "fx.255" && row.1 == "lava · fx.255 · Ink" }
+    dz_type(mut s, .Motion, 2, "level")
+    dz_type(mut s, .Motion, 1, "fx.255")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+    s.visuals = designer_visuals(dz_labels("Heat", "lava", 2))
+    assert dz_why(s, data, DS_APPLY) == VISUAL_CHANGED
+}
+
+test "visual names: Studio guards named drafts and queued saves across a helper change" {
+    let data = dz_data([dz_named_layer()], 5)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    s.section = .Visual
+    s.visuals = designer_visuals(dz_labels())
+    assert visual_pick(mut s, 255)
+    s.visuals = designer_visuals(dz_labels("Heat", "lava", 2))
+    dz_type(mut s, .Visual, 6, "42")
+    assert dz_why(s, data, DS_APPLY) == VISUAL_CHANGED
+    s.visuals = DesignerVisuals {}
+    assert dz_why(s, data, DS_APPLY) == VISUAL_CHANGED
+    s.visuals = designer_visuals(dz_labels("Ink", "lava", 3))
+    designer_press(mut s, data, DS_APPLY, 1)
+    assert s.pending.len() == 1 && s.pending[0].pin.is_some()
+    s.visuals = designer_visuals(dz_labels("Ink", "wave", 4))
+    assert designer_next(mut s, data, 2).is_none() && s.pending.is_empty() && s.flight.is_none()
+    assert !s.drafts.is_empty() && !visual_current(s)
+}
+
+test "visual names: Studio rejects an absent approved index and preserves cold manual entry" {
+    let data = dz_data([dz_named_layer(), dz_layer(2)], 5)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    s.section = .Visual
+    s.visuals = designer_visuals(dz_labels())
+    assert !visual_pick(mut s, 7) && s.drafts.is_empty()
+    dz_type(mut s, .Visual, 5, "7")
+    assert dz_why(s, data, DS_APPLY) == VISUAL_UNKNOWN
+    designer_press(mut s, data, DS_RELOAD, 1)
+    let _ = s.canvas.select([2])
+    assert !visual_current(s) && !visual_pick(mut s, 255) && designer_visual_wish(s).is_none()
+    let _ = s.canvas.select([1])
+    s.visuals = designer_visuals(dz_labels("private/file"))
+    assert !visual_current(s) && s.visuals.names.is_empty()
+    dz_type(mut s, .Visual, 5, "7")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+    designer_press(mut s, data, DS_APPLY, 2)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert dz_layers(data)[0].modulation is .Some(p) && p.visual is .Some(fx) && fx.values[0].index == 7
+    designer_disconnect(mut s)
+    assert designer_visual_wish(s).is_none()
+}
+
+test "visual names: an approval with no editable controls still allows bypass and removal" {
+    let data = dz_data([dz_named_layer()], 5)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    s.section = .Visual
+    let empty = freemix.protocol.VisualInventory { input: input_wire(1), key: "lava", controls: [] }
+    s.visuals = designer_visuals(freemix.studio_admin.VisualSnapshot { inventory: .Some(move empty), ..dz_labels() })
+    assert visual_current(s) && visual_options(s.visuals, true, .En).len() == 1
+    dz_type(mut s, .Visual, 6, "35")
+    assert dz_why(s, data, DS_APPLY) == VISUAL_UNKNOWN
+    designer_press(mut s, data, DS_RELOAD, 1)
+    dz_type(mut s, .Visual, 2, "off")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+    designer_press(mut s, data, DS_RELOAD, 2)
+    dz_type(mut s, .Visual, 7, "on")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+}

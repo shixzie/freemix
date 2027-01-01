@@ -179,6 +179,14 @@ dist/freemix-studio --help
 # --window: Switcher, Scene Editor, Multiview, VJ, Mapping and Color.
 # For the newsroom created above, start or rejoin its local daemon:
 # dist/freemix-studio --project evening.freemix --window
+# --projects opens the project picker. Choose the Switcher, Multiview,
+# Replay, PTZ cameras or a particular control page, in English or Spanish.
+# In a supervised Switcher, Tools opens a companion on the same show.
+# Command-Option-V opens Multiview, Command-Option-R Replay and
+# Command-Option-P cameras. Close the companion to open a different
+# window. The Switcher keeps its live controls while the companion is open.
+# The Tools pages include Layer Designer, Grades, Clocks and Projection
+# Mapping. A standalone --url session has no paired control connection.
 # In Switcher, open Graphics. Select a key and a source, then Take.
 # Selection leaves Preview alone. Off clears just the selected key.
 # If the selected source closes, disappears or is replaced, pick a source
@@ -219,6 +227,66 @@ dist/freemix-studio --help
 # --multiview with --control opens the separate editor for two saved grids
 # with up to sixteen cells each. Use it to configure individual cell meters,
 # clocks, labels, tally and confidence views for the show.
+# To start directly on a control page use --project with --designer,
+# --grades, --clocks, --routing, --projection, --highlights, --scripts, etc.
+# See --help for all page names and their offscreen variants.
+#
+# Save a display assignment in Routing & Displays before mapping it.
+# Projection Mapping edits that display by ID. Choose a slice and drag
+# a mesh point, or enter the values and click Update draft. Undo map and
+# Redo map stay local. Confirm Save map twice. An alignment grid replaces
+# the picture until you save Picture again. If the assignment changes,
+# Reload discards the local draft after confirmation. A presenter launched
+# with --display-presenter must be available to see the result live.
+#
+# Camera movement needs individual VISCA grants. For example, --ptz-window
+# --project evening.freemix --ptz 2=192.0.2.4:52381,presets=3. This allows
+# movement of input 2 and recall of presets 0 through 2. The project picker
+# grants no devices automatically.
+#
+# In Replay, choose Music or Sound to edit one reel's backing track or clip
+# sound. Track names refer to files in the daemon's --replay-music-dir.
+# Highlights can edit clips anywhere in a long reel. Console Keys accepts
+# actions such as "replay step.-1 id:5" for an off-air player.
+#
+# To authorize local effects and a MIDI clock for a supervised show:
+# dist/freemix-studio --project evening.freemix --window \
+#   --visual-plugins /private/show/visuals.json --tempo-midi "Stage clock"
+# Use an existing, trusted approval file outside all project bundles.
+# Visual effects require the 8-bit pipeline. Open Layer Designer to see
+# approved controls for a running effect. FFGL retains its parameter
+# numbers. ISF points and colors have separate controls per component.
+# --audio-plugins, --lighting, --data-feeds, --input-triggers, --alerts
+# and --social each need their own absolute file. --timecode-midi names
+# the MTC device. No device or file is selected by opening a page.
+# For Import files in Inputs, pass --allow-import /media/intro.mov once
+# per media file (up to 64). This does not grant the rest of its folder.
+#
+# SRT example for a matching stream already saved as target 5 in the show:
+# dist/freemix-studio --project evening.freemix --window --allow-stream 5 \
+#   --srt-output 5=caller:192.0.2.1:9000 --srt-output-codec 5=hevc \
+#   --srt-output-latency 5=120 --stream-track 5:English=aux:A
+# H.264 and the project's latency are the defaults. The latency override
+# is in milliseconds. --stream-track-codec 5=ac3 changes extra tracks
+# from AAC to AC-3. For an input, grant its address with --srt-input and
+# select --srt-input-media ID=av|video|audio and --srt-input-channels ID=N
+# as needed. For the first stereo pair of each of N audio tracks in
+# stream order, replace --srt-input-channels with --srt-input-pairs ID=N
+# (1 to 4). Explicit --srt-input-key or --srt-output-key sizes (128, 192
+# or 256 bits) require an encrypted route. Keep credentials off the command
+# line. Rejoining a running show does not apply new startup grants.
+
+# In --projects, open a private project and choose Allow native media,
+# SRT settings, then New target or Edit target. Save the stopped target.
+# Reopen SRT settings to approve the output, connection mode, codec and
+# tracks. Check the exact address. Enter the caller's stream ID and, for
+# encrypted routes, a passphrase. Choose Allow route, Back to project,
+# Start Project. Start the stream separately in Outputs.
+#
+# New and converted targets store only the policy. Studio passes credentials
+# through a private pipe to the adjacent freemixd for that launch. Rejoining
+# and --daemon overrides are unavailable for this workflow. A pre-existing
+# project, its history and its copies may still hold earlier credentials.
 
 # freemix-capture-node — capture node, broker wire, camera/audio routing
 dist/freemix-capture-node --help
@@ -325,6 +393,16 @@ lines. One absolute OSC float, zero or one, controls each lamp.
   ]
 }
 ```
+
+On a MIDI device with the operator role, a button action of `beat.tap`
+sets the tempo by tapping. Use `pad.4.8.bar` to launch layer 4, column 8
+on the next bar. Configure the grid in Studio before assigning buttons.
+For OSC, clock and grid controls require the separate `--osc-clock`
+grant alongside the listener and the authenticated press.
+
+On a graphics device, a fader or encoder target of `visual.1.2.wash.0`
+controls parameter 0 of the effect named `wash` on scene 1, layer 2.
+Use the index shown in Studio. The binding stays tied to that effect key.
 
 A fader of a MIDI controller can be the T-bar of a mix. Its device
 needs `"role":"operator"`, and the row goes into `faders`:

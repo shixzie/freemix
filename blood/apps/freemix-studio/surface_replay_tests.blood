@@ -1,0 +1,161 @@
+namespace freemix_studio_main
+
+priv fn srp_data(role: str = "operator", version: str = "v1") -> SurfacePageData {
+    let status = spt_status()
+    status.version = version.clone()
+    status.devices = [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: role.clone(), connected: true }]
+    status.rows = [freemix.protocol.SurfaceDeskRow { device: "desk", kind: "button", control: "note.1.1", target: "replay.pause" }]
+    status.total = 1
+    SurfacePageData { online: true, current: true, epoch: 1, role: .Some(.Admin), status: .Some(move status) }
+}
+
+test "surface replay: localize the control and keep literal show labels, controller models and identifiers" {
+    let files = loaded_files([
+        ("Preview", "معاينة"), ("Program", "البرنامج"), ("Button", "زر"), ("Mute {name}", "كتم {name}"),
+        ("Replay A", "الإعادة A"), ("note.1.1", "خطأ"),
+    ])
+    let name = "Preview / Program"
+    let use = SurfaceUse { kind: "button", target: "mute.strip.4" }
+    provide { StudioWords.Loaded(studio_speech(files)) } {
+        let title = surface_use_title(use, [(4, name.clone())], .En)
+        assert title.starts_with("زر: كتم ") && title.contains(name)
+        assert surface_profile_word("cdj-3000-a") == "CDJ-3000 / 3000X (MIDI 1, الإعادة A)"
+        assert surface_profile_word(name) == name
+        let data = srp_data()
+        let page = SurfacePageState {}
+        surface_page_sync(mut page, data, 0)
+        let .Some(pick) = page.pick else { return assert false }
+        assert surface_pick_title(page, data, pick, [], .En).starts_with("زر note.1.1: ")
+    }
+}
+
+test "surface replay: menu captions refresh for changed ports, files, source names and learned controls" {
+    let m = SurfaceMount { data: srp_data() }
+    surface_page_sync(mut m.state, m.data, 0)
+    let cache = SurfaceChoices { epoch: m.state.epoch, version: "v1", midi: m.state.midi.clone(), pick: m.state.pick.clone(), use: m.state.use.clone(), names: [(2, "Camera")] }
+    assert surface_choices_current(cache, m.state, cache.names, "v1")
+    assert !surface_choices_current(cache, m.state, cache.names, "v2")
+    assert !surface_choices_current(cache, m.state, [(2, "Wide")], "v1")
+    let before = surface_page_picks(m.state, m.data)
+    assert surface_heard_current(before.view_of(), m)
+    let status = spt_status()
+    status.learning = .Some(m.state.midi.clone())
+    status.heard = [freemix.protocol.SurfaceDeskHeard { control: "note.1.2", kind: "button", sure: true, seen: 1 }]
+    m.data.status = .Some(status.clone())
+    assert !surface_heard_current(before.view_of(), m)
+    let learned = surface_page_picks(m.state, m.data)
+    status.heard[0].seen += 1
+    m.data.status = .Some(status.clone())
+    assert surface_heard_current(learned.view_of(), m)
+    status.heard[0].control = "note.1.3"
+    m.data.status = .Some(move status)
+    assert !surface_heard_current(learned.view_of(), m)
+    m.state.midi = "Other"
+    assert !surface_choices_current(cache, m.state, cache.names, "v1")
+}
+
+test "surface replay: every advertised button and lamp binds through the station parser" {
+    let doc = freemix.automation.SurfaceDocument.empty()
+    doc.device("desk", "Controller", "operator")?
+    let choices = surface_page_uses(SurfacePick { heard: true, kind: "button", control: "note.1.1" }, [])
+    let buttons: Vec<freemix.automation.SurfaceReplayAction> = []
+    let lamps: Vec<freemix.automation.SurfaceReplaySign> = []
+    for use in choices {
+        if !use.target.starts_with("replay.") { continue }
+        let word = surface_target_word(use.kind, use.target, [])
+        assert word.en != use.target && word.en != word.es && surface_replay_access(use, "operator").is_ok()
+        assert surface_replay_access(use, "audio").is_err() && surface_replay_access(use, "graphics").is_err()
+        let .Some(kind) = freemix.automation.SurfaceRowKind.from_token(use.kind) else { return assert false }
+        let control = if kind == .Button { "note.1.1" } else { "cc.1.2" }
+        doc.bind(freemix.automation.SurfaceBinding { kind, device: "desk", control, target: use.target.clone() })?
+        if kind == .Button {
+            let .Some(.Replay(action)) = freemix.automation.surface_action(use.target) else { return assert false }
+            assert !buttons.contains(action) && surface_replay_access(use, "replay").is_err() == action.needs_operator()
+            buttons.push(action)
+        } else {
+            let .Some(.Replay(sign)) = freemix.automation.surface_sign(use.target) else { return assert false }
+            assert !lamps.contains(sign) && surface_replay_access(use, "replay").is_ok()
+            lamps.push(sign)
+        }
+    }
+    assert buttons.len() == 20 && lamps.len() == 28
+    assert lamps.contains(.Preset { deck: .B, percent: 75 }) && lamps.contains(.Position(.Selected))
+    assert buttons.contains(.Last(20)) && buttons.contains(.SelectOther)
+}
+
+test "surface replay: fixed controller profiles reject selection and Program takes and keep their own decks" {
+    let doc = freemix.automation.SurfaceDocument.empty()
+    doc.use_profile(freemix.automation.SurfaceProfileUse { profile: .Cdj3000A, id: "left", midi: "Left", inputs: [] })?
+    doc.use_profile(freemix.automation.SurfaceProfileUse { profile: .Cdj3000B, id: "right", midi: "Right", inputs: [] })?
+    for id in ["left", "right"] {
+        let row = freemix.automation.SurfaceBinding { device: id.clone(), kind: .Button, control: "note.1.0", target: "replay.speed.75" }
+        doc.bind(row)?
+        let before = doc.text()
+        for target in ["replay.deck.a", "replay.deck.b", "replay.deck.other", "replay.program", "replay.exit"] {
+            row.target = target.clone()
+            assert (try doc.bind(row)).is_err() && doc.text() == before
+        }
+    }
+    let plan = doc.plan()?
+    assert plan.layout.devices[0].deck == .A && plan.layout.devices[1].deck == .B
+}
+
+test "surface replay: typed targets and learned controls use the saved role and the right kind" {
+    let data = srp_data("replay")
+    let page = SurfacePageState {}
+    surface_page_sync(mut page, data, 0)
+    page.role = "operator"
+    for target in ["replay.program", "replay.exit"] {
+        page.typed = target.clone()
+        let why = surface_page_off(page, data, SP_BIND)
+        assert why.en.contains("operator") && why.es.contains("operador")
+    }
+    for target in ["replay.last.8", "replay.position.a", "replay.speed.150", "replay.deck.selected", "jog"] {
+        page.typed = target.clone()
+        assert surface_page_plan(page, data, SP_BIND).is_err()
+    }
+    assert surface_replay_access(SurfaceUse { kind: "wheel", target: "jog" }, "audio").is_err()
+    assert surface_replay_access(SurfaceUse { kind: "wheel", target: "shuttle" }, "replay").is_ok()
+    page.typed = "replay.last.5"
+    assert surface_page_plan(page, data, SP_BIND) is .Ok(.Bind { row, .. }) && row.target == "replay.last.5"
+    page.typed = ""
+    page.use = .Some(SurfaceUse { kind: "button", target: "replay.program" })
+    assert surface_page_press(mut page, data, SP_BIND, 10).is_none() && page.review.is_none()
+}
+
+test "surface replay: live button confirmations expire on a changed target, version, connection or timeout" {
+    let data = srp_data()
+    let page = SurfacePageState {}
+    surface_page_sync(mut page, data, 0)
+    page.typed = "replay.program"
+    assert surface_page_press(mut page, data, SP_BIND, 10).is_none() && page.note.en.contains("put replay")
+    page.typed = "replay.exit"
+    assert surface_page_press(mut page, data, SP_BIND, 20).is_none() && page.note.en.contains("return Program")
+    data = srp_data("operator", "v2")
+    assert surface_page_press(mut page, data, SP_BIND, 30).is_none()
+    data.epoch += 1
+    surface_page_sync(mut page, data, 40)
+    assert page.review.is_none() && surface_page_press(mut page, data, SP_BIND, 40).is_none()
+    let now = 40 + SURFACE_PAGE_AGAIN_MS
+    assert surface_page_press(mut page, data, SP_BIND, now).is_none()
+    let .Some(order) = surface_page_press(mut page, data, SP_BIND, now + 10) else { return assert false }
+    assert order.version == "v2" && order.action is .Bind { row, .. } && row.target == "replay.exit"
+    assert page.review.is_none() && page.flight == .Some(order.token)
+}
+
+test "surface replay: a worker with newer station bindings cannot silently rebase a confirmed edit" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Operator)?
+        let .Some(status) = srp_data().status else { return assert false }
+        r.status = status.clone()
+        let _ = spt_serve(mut r)?
+        r.page.state.typed = "replay.program"
+        assert !spt_press(mut r, SP_BIND)
+        let .Some(order) = surface_page_press(mut r.page.state, r.page.data, SP_BIND, r.now + 10) else { return assert false }
+        r.status.version = "v2"
+        r.link.status = .Some(r.status.clone())
+        surface_link_job(mut r.link, .Send { epoch: r.page.data.epoch, order: move order }, r.now + 11)
+        assert r.link.sent.is_none() && spt_serve(mut r)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.note.en.contains("changed the bindings first")
+    }
+}

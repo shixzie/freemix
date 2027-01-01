@@ -1,0 +1,21 @@
+namespace freemix_cli_main
+
+test "visual faders: agent graphics devices and axes require edit and resolve only those calls to admin" {
+    let catalogue = agent_catalogue()
+    let .Some(devices) = catalogue.find({ s => s.path == "surfaces.device" }) else { return assert false }
+    let .Some(bindings) = catalogue.find({ s => s.path == "surfaces.bind" }) else { return assert false }
+    let device = r#""version":"v","device":"g","midi":"Desk","access":"graphics""#
+    acm_needs("media", "surfaces.device", device, "edit")
+    assert agent_call_role(devices, std.json.decode<std.json.Value>("{${device}}")?)? == .Admin
+    let audio = device.replace("graphics", "audio")
+    assert agent_call_role(devices, std.json.decode<std.json.Value>("{${audio}}")?)? == .Operator
+    for (kind, target) in [("button", "visual.1.2.wash.0.250000"), ("fader", "visual.1.2.wash.0"), ("encoder", "visual.1.2.wash.1")] {
+        let more = if kind == "encoder" { r#","style":"offset""# } else { "" }
+        let args = r#""version":"v","device":"g","control":"cc.1.6","kind":"KIND","target":"TARGET""#.replace("KIND", kind).replace("TARGET", target)
+        args.push(more)
+        acm_needs("media", "surfaces.bind", args, "edit")
+        assert agent_call_role(bindings, std.json.decode<std.json.Value>("{${args}}")?)? == .Admin
+    }
+    assert (try agent_surface_grant("fader", "visual.1.2.wash.02")).is_err()
+    assert agent_call_role(bindings, std.json.decode<std.json.Value>(r#"{"target":"master"}"#)?)? == .Operator
+}

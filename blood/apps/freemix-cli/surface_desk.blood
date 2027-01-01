@@ -212,6 +212,7 @@ priv fn surface_remote_help() -> str {
     let out: str = "\nControl surfaces of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
     out.push("  ${SURFACE_USAGE}\n")
     out.push("  Use operator access and start the daemon with --control-surface FILE. Graphics devices and visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS buttons require admin.\n")
+    out.push("  On a graphics device an admin can bind visual.SCENE.LAYER.KEY.INDEX to a fader without motor or touch, or an encoder with style=offset, sign-bit or twos-complement. Cross the current value to take over.\n")
     out.push("  refresh sends every lamp, display and motor its state again.\n")
     out.push("  learn listens while you move one control and prints its name; meanwhile that device moves nothing.\n")
     out.push("  brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd.\n")
@@ -236,13 +237,13 @@ priv fn agent_surface_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("surfaces.learn", "Listen to one device while the operator moves a control; read the result with surfaces.list. That device moves nothing until surfaces.learn with stop, or 30 seconds without a question.",
         .Operator, "media", true, [midi.clone(), agent_param("stop", .Flag, "True ends learning.", true)]))
     out.push(agent_spec("surfaces.refresh", "Sends every lamp, display and motor of the controllers its state again, for one that was switched off or shows something wrong.", .Operator, "media", true, []))
-    out.push(agent_spec("surfaces.bind", "Bind a control, or change what it does. Not in the project and not undoable. A target needs its own launch grant as well: audio for levels and mutes, switch for a T-bar, automation for a shortcut, replay for replay and wheels.", .Operator, "media", true, [version.clone(), device.clone(), kind.clone(), control.clone(),
+    out.push(agent_spec("surfaces.bind", "Bind a control or change what it does on this station. The change cannot be undone. Levels and mutes need audio, a T-bar needs switch, a shortcut needs automation, replay and wheels need replay. Operator buttons accept beat.tap with clocks and pad.2.5 or column.4.bar with media. Graphics devices need edit and admin for visual.SCENE.LAYER.KEY.INDEX on a plain fader or encoder and for a button with .MILLIONTHS appended.", .Operator, "media", true, [version.clone(), device.clone(), kind.clone(), control.clone(),
         agent_param("target", .Text { bytes: freemix.protocol.MAX_SURFACE_DESK_TEXT }, "Fader and encoder: strip.INPUT, bus.BUS, aux.1 to aux.7, group.1 to group.4 or master. A fader can also be a T-bar: tbar.EFFECT for the main mix or tbar.EFFECT.MIX for mix 2 to 16, with an effect of mixes.tbarStart, on a device with operator access and without touch and motor. Button: mute.master, mute.group.1, shortcut.ID, replay.play-pause, camera.left.300.INPUT to move a PTZ camera while it is held, camera.recall.PRESET.INPUT or camera.stop.INPUT. Lamp: on-air.INPUT, mute.strip.INPUT or recording. Wheel: jog or shuttle. Pad: input.INPUT."),
         agent_param("touch", .Text { bytes: 32 }, "Touch sensor of a fader.", true), agent_param("motor", .Flag, "The fader has a motor.", true),
         agent_param("style", .Choice(["twos-complement", "offset", "sign-bit", "absolute"]), "How an encoder or wheel counts, as learned.", true)]))
     out.push(agent_spec("surfaces.unbind", "Remove one binding.", .Operator, "media", true, [version.clone(), device.clone(), kind, control]))
     out.push(agent_spec("surfaces.device", "Add a MIDI device, or change the name or role of one. Its access needs the same launch grant as well, and operator needs audio, replay, switch and automation.", .Operator, "media", true, [version.clone(), device.clone(), midi.clone(),
-        agent_param("access", .Choice(["audio", "replay", "operator"]), "What its controls may reach: the mixer, the replay decks, or both, shortcuts and PTZ cameras.")]))
+        agent_param("access", .Choice(["audio", "replay", "operator", "graphics"]), "What its controls may reach. Graphics requires admin and the edit grant for saved visual parameters.")]))
     out.push(agent_spec("surfaces.brightness", "Set the brightness of a Stream Deck.", .Operator, "media", true, [version.clone(), device.clone(),
         agent_param("percent", .Int { low: 1, high: 100 }, "Percent of full brightness.")]))
     out.push(agent_spec("surfaces.remove", "Remove a device with all its bindings.", .Operator, "media", true, [version.clone(), device.clone()]))

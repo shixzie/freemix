@@ -1,0 +1,99 @@
+namespace freemix_studio_main
+
+// A recording belongs to a session, whose frame rate and inputs may differ
+// from the current show. Only the server can check frame numbers, skipped
+// labels, coverage and the length of a range crossing midnight.
+@derive(Eq)
+priv struct DeckRecordedText {
+    session: str = ""
+    start: str = ""
+    end: str = ""
+    inputs: str = ""
+    name: str = ""
+}
+
+priv struct DeckRecorded {
+    server: freemix.protocol.ServerIdentity
+    connection: u64
+    pending: Option<u64> = .None
+}
+
+priv fn deck_recorded_open(view: DeckView) -> Result<DeckRecorded, str> {
+    if view.replay_refusal is .Some(why) { return .Err(why.clone()) }
+    if !view.online || view.busy { return .Err("wait for the replay status") }
+    let .Some(report) = view.status else { return .Err("wait for the replay status") }
+    .Ok(DeckRecorded { server: report.server.clone(), connection: view.connection })
+}
+
+priv fn deck_recorded_current(draft: DeckRecorded, view: DeckView) -> bool {
+    view.online && view.replay_refusal.is_none() && view.connection == draft.connection &&
+        view.status is .Some(report) && report.server == draft.server
+}
+
+// A blank selection lets the recording choose its inputs. Never turn an
+// invalid or overlong field into a blank selection.
+priv fn deck_recorded_inputs(text: str, mut range: freemix.protocol.RecordedRange) -> Result<Vec<freemix.protocol.WireInputId>, str> {
+    let inputs: Vec<freemix.protocol.WireInputId> = []
+    if text.is_empty() { return .Ok(inputs) }
+    let invalid = "Use up to eight distinct input IDs, for example 1,2 or 1,2=-40."
+    if text.len() > 320 || text.contains("\n") || text.contains("\r") { return .Err(invalid) }
+    for raw in text.split(",") {
+        let word = raw.trim().clone()
+        if word.is_empty() || inputs.len() >= freemix.protocol.MAX_REPLAY_RECORD_SOURCES { return .Err(invalid.clone()) }
+        let input = if word.contains("=") {
+            let .Some(delay) = freemix.protocol.direct_delay_word(word) else { return .Err("Enter a delay in milliseconds from -10000 to 10000 after =.") }
+            range.delays.push(delay)
+            delay.input
+        } else { deck_wire(std.num.parse_u64(word) ?? 0) }
+        if input.value == 0 || inputs.contains(input) { return .Err(invalid.clone()) }
+        inputs.push(input)
+    }
+    .Ok(inputs)
+}
+
+// RecordedRange.is_valid checks the shape before these fixed offsets.
+priv fn deck_recorded_clock(text: str) -> bool {
+    (std.num.parse_u64(text[0..2]) ?? 24) < 24 && text.byte(3) < '6' && text.byte(6) < '6'
+}
+
+priv fn deck_recorded_plan(fields: DeckRecordedText) -> Result<freemix.protocol.ReplayOperation, str> {
+    let range = freemix.protocol.RecordedRange { session: fields.session.clone(), in_timecode: fields.start.clone(), out_timecode: fields.end.clone() }
+    if !range.is_valid() { return .Err("Enter a session ID and two different timecodes in HH:MM:SS:FF or HH:MM:SS;FF.") }
+    if !deck_recorded_clock(fields.start) || !deck_recorded_clock(fields.end) || fields.start.byte(8) != fields.end.byte(8) {
+        return .Err("Check the clock values and use the same frame separator for In and Out.")
+    }
+    let inputs = deck_recorded_inputs(fields.inputs, mut range)?
+    let name: Option<str> = if fields.name.is_empty() { .None } else { .Some(fields.name.clone()) }
+    let operation = freemix.protocol.ReplayOperation.CaptureRecorded { range, inputs, name }
+    if !operation.is_valid() { return .Err("enter a name of 1 to 64 bytes") }
+    .Ok(move operation)
+}
+
+priv fn deck_recorded_apply(mut draft: DeckRecorded, view: DeckView, fields: DeckRecordedText, ticket: u64) -> Press {
+    if draft.pending.is_some() || view.busy { return .Not("wait for the last command") }
+    if view.recorded_reply is .Some(reply) && ticket <= reply.ticket { return .Not("wait for the last command") }
+    if !deck_recorded_current(draft, view) { return .Not("Check the connection and reopen the recording session form.") }
+    match deck_recorded_plan(fields) {
+        .Err(why) => .Not(why.clone()),
+        .Ok(operation) => {
+            draft.pending = .Some(ticket)
+            .Act(.Replay(operation.clone()))
+        }
+    }
+}
+
+// Copy only the public session and timecodes. Restore explicit angles so an
+// edit of the copied range cannot silently add cameras from the recording.
+priv fn deck_recorded_example(view: DeckView, id: u64) -> Option<DeckRecordedText> {
+    let .Some(event) = deck_event(view, id) else { return .None }
+    let .Some(range) = event.recorded else { return .None }
+    if event.angles.is_empty() || event.angles.len() > freemix.protocol.MAX_REPLAY_RECORD_SOURCES || !range.is_valid() { return .None }
+    let choices: Vec<str> = []
+    for angle in event.angles {
+        let word = "${angle.value}"
+        for delay in range.delays { if delay.input == angle { word.push("=${delay.ms}") } }
+        choices.push(move word)
+    }
+    .Some(DeckRecordedText { session: range.session.clone(), start: range.in_timecode.clone(), end: range.out_timecode.clone(),
+        inputs: std.text.join(choices, ",") })
+}

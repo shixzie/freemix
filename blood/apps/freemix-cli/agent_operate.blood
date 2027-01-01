@@ -22,7 +22,7 @@ priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
         .Graphics, "edit", true, [agent_param("shortcut", .Id, "Unused ID for a new shortcut, or the ID of a saved one."),
             agent_param("create", .Flag, "True for a new shortcut, false to replace a saved one."),
             agent_param("name", .Text { bytes: freemix.protocol.MAX_SHORTCUT_NAME_BYTES }, "Name on buttons."), agent_param("enabled", .Flag, "False keeps it from running."),
-            agent_param("steps", .Array { limit: freemix.protocol.MAX_SHORTCUT_ACTIONS }, "1 to 16 texts, run in order. A step needs the launch grant that it needs by itself: switch for cut, take, fade, preview, overlay and black, media for media, automation for cue, script:ID for script. ${freemix.routing.SHORTCUT_ACTION_USAGE}")]))
+            agent_param("steps", .Array { limit: freemix.protocol.MAX_SHORTCUT_ACTIONS }, "1 to 16 texts, run in order. Each step requires a grant. Use switch for cut, take, fade, preview, overlay and black, media for media and page, edit for title and visual, automation for cue, script:ID for script. ${freemix.routing.SHORTCUT_ACTION_USAGE}")]))
     out.push(agent_spec("shortcuts.remove", "Removes a shortcut. Refused while a trigger or drawing button uses it.", .Graphics, "edit", true, [shortcut]))
 
     let input = agent_param("input", .Id, "Input ID from inputs.list.")

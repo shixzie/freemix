@@ -1,0 +1,52 @@
+namespace freemix_studio_main
+
+// On a Mac, mount the actual pane offscreen with synthetic routes. No worker,
+// network session, media reader, project or encoder is involved.
+test "Studio AppKit: SRT permissions and audio tracks use the native picker event queue in both languages" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let app = OutputKit.shared(OutputKit.app_class())
+            let w = build_project_picker()?
+            defer OutputKit.release(w.win)
+            defer OutputKit.close(w.win)
+            for lang in freemix.ui.GUIDE_LANGUAGES {
+                let d = srt_pick_drive()
+                d.state.form.lang = lang
+                paint_project_picker(mut w, app, d.state)
+                assert !OutputKit.visible(w.win) && OutputKit.covered(w.root)
+                let .Some(pane) = w.srt else { return assert false }
+                assert selected(pane.target) == .Some(0) && !OutputKit.enabled(pane.mode.view)
+                pick_value(pane.target, 2u64)
+                srt_form_read(pane, mut d.state)
+                paint_project_picker(mut w, app, d.state)
+                let .Some(form) = w.srt else { return assert false }
+                assert OutputKit.enabled(form.mode.view) && !OutputKit.enabled(form.channels.view)
+                pick_value(form.mode, "caller")
+                pick_value(form.video, "hevc")
+                put_field(form.name, "French")
+                pick_value(form.presets, "aux:B")
+                srt_form_read(form, mut d.state)
+                for press in [SrtPress.SaveTrack, .Allow, .Back] {
+                    paint_project_picker(mut w, app, d.state)
+                    let .Some(live) = w.srt else { return assert false }
+                    if press == .Allow {
+                        put_field(live.confirm, "192.0.2.10:9011")
+                        srt_form_read(live, mut d.state)
+                    }
+                    for (tag, button) in live.buttons {
+                        if tag == .Srt(press) { OutputKit.click(button, .None) }
+                    }
+                    assert picker_presses(w) == [ProjectPickerPress.Srt(press)].to_vec()
+                    let _ = pick_press(mut d, .Srt(press))
+                    assert d.state.note.is_none()
+                }
+                paint_project_picker(mut w, app, d.state)
+                assert !OutputKit.covered(w.root) && !d.state.srt.open && d.state.srt.allowed.len() == 1
+                let route = d.state.srt.allowed[0].route
+                assert route.video == "hevc" && route.tracks[0].name == "French" && route.tracks[0].buses == "aux:B"
+            }
+        }
+    }
+}

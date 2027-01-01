@@ -7,3 +7,14 @@ test "srt send limit: a status without the count is one without stalls, and a fi
     assert new.send_stalls == 3 && new.role == .Listener
     assert std.json.decode<StreamSrtStatus>(std.json.encode(new))? == new
 }
+
+test "srt codec: the status names the requested video codec and refuses unknown codecs" {
+    let status = StreamSrtStatus { role: .Caller, latency_ms: 200, encrypted: true, video_codec: .Hevc }
+    let line = r#"{"role":"Caller","latency_ms":200,"encrypted":true,"queued_ms":0,"audio_tracks":1,"send_stalls":0,"video_codec":"Hevc"}"#
+    assert std.json.encode(status) == line
+    assert std.json.decode<StreamSrtStatus>(line)? == status
+    assert std.json.decode<StreamSrtStatus>(r#"{"role":"Listener","latency_ms":120,"encrypted":false}"#)?.video_codec == .H264
+    assert (try std.json.decode<StreamSrtStatus>(std.text.replace(line, "Hevc", "Vp9"))).is_err()
+    for codec in [StreamSrtCodec.H264, .Hevc] { assert StreamSrtCodec.from_token(codec.token()) == .Some(codec) }
+    assert StreamSrtCodec.from_token("ffv1").is_none()
+}

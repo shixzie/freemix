@@ -1,0 +1,39 @@
+namespace freemixd_main
+
+test "visual names: approved current source only, cold helper and source replacement have no inventory" {
+    let show = visual_test_show()
+    let dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    let rack = VisualRack { slots: [select_visual(show, visual_test_entry(), dims)?] }
+    let scene = freemix.protocol.WireSceneId { value: 1 }
+    let layer = freemix.protocol.WireSceneLayerId { value: 1 }
+    visual_test_edit(mut show, true, false, 0, .Program)
+    reconcile_visuals(mut rack, show, 1)
+    assert visual_inventory(rack, show, scene, layer).is_none()
+    let labels = [freemix.types.VisualControlName { index: 0, name: "Tint" }, freemix.types.VisualControlName { index: 8, name: "Speed" }]
+    rack.slots[0].controls = .Some(labels.to_vec())
+    let .Some(v) = visual_inventory(rack, show, scene, layer) else { assert false; return }
+    assert v.input.value == 1 && v.key == "wash" && v.controls == labels.to_vec()
+    assert !std.json.encode(v).contains("/fx") && !std.json.encode(v).contains("wash.fs")
+    assert visual_inventory(rack, show, scene, freemix.protocol.WireSceneLayerId { value: 2 }).is_none()
+    assert visual_inventory(rack, show, freemix.protocol.WireSceneId { value: 2 }, layer).is_none()
+    rack.slots[0].key = "other"
+    assert visual_inventory(rack, show, scene, layer).is_none()
+    rack.slots[0].key = "wash"
+    show.inputs[0].generation += 1
+    assert visual_inventory(rack, show, scene, layer).is_none()
+}
+
+test "visual names: progress owned by a transition is hidden and a malformed inventory fails closed" {
+    let show = visual_test_show()
+    let e = visual_test_entry()
+    e.inputs = 2
+    e.other = .Some(2)
+    e.point = .Transition { mix: 1, progress: 2 }
+    let dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    let b = select_visual(show, e, dims)?
+    let gain = freemix.types.VisualControlName { index: 8, name: "Gain" }
+    let progress = freemix.types.VisualControlName { index: 2, name: "Progress" }
+    let .Some(inventory) = visual_inventory_controls(b, [gain.clone(), progress]) else { assert false; return }
+    assert inventory.controls == [gain.clone()].to_vec()
+    assert visual_inventory_controls(b, [gain.clone(), gain.clone()]).is_none()
+}

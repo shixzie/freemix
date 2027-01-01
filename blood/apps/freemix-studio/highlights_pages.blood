@@ -1,0 +1,114 @@
+namespace freemix_studio_main
+
+// The page menu, the selected reel and the selected event have different
+// lifetimes. Never infer deletion from a full page or reuse a late answer to
+// one question as an answer to another.
+
+@derive(Copy, Eq)
+priv struct HbFocus { reel: u64 = 0, event: u32 = 0 }
+
+priv fn hb_focus(s: HbState) -> HbFocus {
+    let .Some(draft) = s.draft else { return HbFocus {} }
+    HbFocus { reel: draft.base.id, event: if hb_clip(s) is .Some(c) { c.event } else { 0 } }
+}
+
+priv fn hb_page_tag(tag: i64) -> bool { tag >= HB_REELS_FIRST && tag <= HB_REELS_NEXT }
+
+priv fn hb_page_loading() -> freemix.ui.GuideText { freemix.ui.guide_text("Reading the reels.", "Leyendo los resúmenes.") }
+
+priv fn hb_page_target(s: HbState, data: HbData, tag: i64) -> Result<u64, freemix.ui.GuideText> {
+    let why = hb_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    if highlights_unsaved(s) { return .Err(freemix.ui.guide_text("Save or discard the draft first.", "Guarda o descarta antes el borrador.")) }
+    let .Some(picture) = s.picture else { return .Err(hb_page_loading()) }
+    if tag == HB_REELS_NEXT {
+        if picture.page.next is .Some(next) { return .Ok(next) }
+        return .Err(freemix.ui.guide_text("There are no more reels.", "No hay más resúmenes."))
+    }
+    if picture.page.after == 0 { return .Err(freemix.ui.guide_text("This is the first page of reels.", "Esta es la primera página de resúmenes.")) }
+    .Ok(if tag == HB_REELS_FIRST { 0 } else { picture.page.previous })
+}
+
+/// A page turn is a read. It cannot spend a retry key, strand an unsaved
+/// clip or turn a second time when the operator double-clicks.
+priv fn hb_page_press(mut s: HbState, data: HbData, tag: i64, seen: HbSeen, jobs: std.sync.Channel<HighlightsJob>) {
+    let .Some(picture) = s.picture else { return }
+    if seen.stamp != s.stamp || seen.page != picture.page { return }
+    match hb_page_target(s, data, tag) {
+        .Err(why) => hb_say(mut s, why.en, why.es),
+        .Ok(after) => {
+            let stamp = s.stamp + 1
+            if jobs.try_send(.Browse { epoch: s.epoch, stamp, after }) is .Err(_) {
+                return hb_say(mut s, "Not sent. Try again.", "No se envió. Inténtalo otra vez.")
+            }
+            s.stamp = stamp
+            s.turning = .Some(stamp)
+            hb_say(mut s, "", "")
+        }
+    }
+}
+
+/// An old event can be absent even when its reel fits in one status. Read
+/// at most one more screenful, starting with the chosen event. Fast scrolling
+/// coalesces into one request and leaves the regular deck reports alone.
+priv const HB_FOCUS_MS: u64 = 120
+
+priv fn hb_link_focus(mut s: HbLink, focus: HbFocus, now_ms: u64) {
+    if s.focus == focus { return }
+    s.focus = focus
+    if !(s.extra.any { event => event.id == focus.event }) {
+        s.extra_at = now_ms.saturating_add(HB_FOCUS_MS)
+    }
+    // Its page might have changed before the worker heard the choice.
+    if focus.reel != 0 && s.reels is .Some(rows) && !(rows.any { row => row.id == focus.reel }) {
+        s.reels_at = 0
+    }
+}
+
+priv fn hb_link_needs_event(s: HbLink, now_ms: u64) -> bool {
+    if now_ms < s.extra_at || !s.replay_fresh || s.focus.event == 0 { return false }
+    let .Some(report) = s.replay else { return false }
+    !(report.events.any { e => e.id == s.focus.event })
+}
+
+priv fn hb_link_events(s: HbLink, replay: freemix.protocol.ReplayStatusMessage) -> Vec<freemix.protocol.ReplayEventStatus> {
+    let events = replay.events.clone()
+    for event in s.extra { if !(replay.events.any { e => e.id == event.id }) { events.push(event.clone()) } }
+    move events
+}
+
+/// Extra rows can fill in the names beside the chosen clip. Only the
+/// regular status supplies the deck positions and the rest of the events.
+priv fn hb_link_take_events(mut s: HbLink, event: u32, m: freemix.protocol.ReplayStatusMessage, now_ms: u64) {
+    if s.focus.event != event { return }
+    if m.events.len() > HB_ROWS { return hb_link_unreadable(mut s, now_ms) }
+    let previous = event.saturating_sub(1)
+    for row in m.events {
+        if row.id <= previous { return hb_link_unreadable(mut s, now_ms) }
+        previous = row.id
+    }
+    if s.extra != m.events {
+        s.extra = m.events.clone()
+        s.changed = true
+    }
+    s.extra_at = now_ms.saturating_add(HB_LINK_REELS_MS)
+}
+
+/// The chosen reel can move to the following page when a preceding one
+/// grows. Check it by ID before showing a conflict or replacing the draft.
+priv fn hb_link_keep(s: HbLink, m: freemix.protocol.ReelStatusMessage) -> bool {
+    let .Some(last) = s.book.window.next else { return false }
+    s.focus.reel > last && !(m.reels.any { row => row.id == s.focus.reel })
+}
+
+priv fn hb_link_turned(mut s: HbLink, epoch: u64, stamp: u64, after: u64) {
+    if s.epoch != epoch || s.phase != .Live { return }
+    s.turned = stamp
+    if s.wait.is_some() || s.sent.is_some() || !library_turn(mut s.book, after) { return }
+    s.focus = HbFocus {}
+    s.extra = []
+    s.reels = .None
+    s.reels_fresh = false
+    s.reels_at = 0
+    s.ask = .None
+}

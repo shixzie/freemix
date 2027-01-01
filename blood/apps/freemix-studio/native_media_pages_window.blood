@@ -107,7 +107,7 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_
         .VirtualSet => virtual_set_button(mut p.virtual, mut n.virtual.state, tag, now),
         .Plugins => plugin_desk_pressed(mut p.plugins, mut n.plugins, tag, now / 1_000_000, w.plugin_jobs),
         .Devices => devices_press(mut n.devices, tag, now / 1_000_000),
-        .Clocks => clock_page_pressed(mut p.clocks, mut n.clocks, tag, now / 1_000_000, w.clock_jobs),
+        .Clocks => clock_page_pressed(mut p.clocks, mut n.clocks, tag, now / 1_000_000, view, w.clock_jobs),
         .Mics => mic_board_pressed(mut p.mics, mut n.mics, tag, now / 1_000_000, w.mic_jobs),
         .Scoreboard => score_desk_pressed(mut p.scoreboard, mut n.scoreboard, view, tag, now / 1_000_000, w.score_jobs),
         .Browser => browser_desk_pressed(mut p.browser, mut n.browser, tag, now / 1_000_000, w.browser_jobs),
@@ -163,7 +163,7 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
     media_devices_follow(mut n)
     devices_frame(mut p.devices, mut n.devices, seen && page == .Devices, sight.offscreen, now_ms, w.device_jobs, w.device_replies)
     let clock_names: Vec<(u64, str)> = if seen && page == .Clocks { media_names(view) } else { [] }
-    clock_page_turn(mut p.clocks, mut n.clocks, seen && page == .Clocks, now_ms, clock_names.view_of(), w.clock_jobs, w.clock_frames)
+    clock_page_turn(mut p.clocks, mut n.clocks, seen && page == .Clocks, now_ms, clock_names.view_of(), view, w.clock_jobs, w.clock_frames)
     let stage = if (seen && page == .Mics) || n.mics.told { mic_board_stage(view) } else { MicBoardStage {} }
     mic_board_turn(mut p.mics, mut n.mics, seen && page == .Mics, stage, now_ms, w.mic_jobs, w.mic_frames)
     score_desk_turn(mut p.scoreboard, mut n.scoreboard, view, seen && page == .Scoreboard, now_ms, w.score_jobs, w.score_frames)

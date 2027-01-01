@@ -1,0 +1,35 @@
+namespace freemix.automation
+
+test "replay keys: a saved transport names one input and only play, speed, pause or jog" {
+    for word in ["play", "pause", "speed.25", "speed.50", "speed.75", "step.-10", "step.-1", "step.1", "step.10"] {
+        let text = "replay ${word} id:12"
+        let .Ok(binding) = keymap_binding("F6", text, "replay", "", "Deck A") else { assert false; return }
+        let map = Keymap { bindings: [binding.clone()] }
+        assert Keymap.read(map.text())? == map && keymap_action_text(binding.action) == text
+        let .Ok(order) = keymap_order(binding.action, kt_show()) else { assert false; return }
+        assert order is .Deck { input: 12, .. } && keymap_order_text(order, kt_show()).contains("12")
+    }
+    assert kt_order("replay speed.100 id:12", kt_show()) == .Ok(.Deck { input: 12, act: .Play(100) })
+    assert kt_order("replay step.-1 id:11", kt_show()) == .Err(.OnProgram)
+    assert kt_order("replay pause id:3", kt_show()) == .Err(.NoInput)
+    for bad in ["play", "speed.50", "play 2", "play selected", "play program", "pause preview", "pause id:0", "step.0 id:12", "step.11 id:12",
+        "program id:12", "exit id:12", "cue id:12", "speed.51 id:12", "play id:12 now"] {
+        assert keymap_action("replay ${bad}").is_none()
+    }
+}
+
+test "replay keys: typing, system keys and a different page cannot start a deck" {
+    let text = "replay speed.50 id:12"
+    assert keymap_binding("Alt+J", text, "system", "", "") is .Err(.Page)
+    let .Ok(binding) = keymap_binding("Alt+J", text, "replay", "", "") else { assert false; return }
+    let map = Keymap { bindings: [binding] }
+    let h = KeymapHand {}
+    let key = kt_key("Alt+J")
+    assert h.press(map, key, .Some("replay"), .Typing, .Mac, 1) == .Pass
+    assert h.press(map, key, .Some("mixer"), .Free, .Mac, 2) == .Pass
+    assert h.press(map, key, .Some("replay"), .Free, .Mac, 3) == .Run(0)
+    key.system = true
+    map.bindings[0].scope = .System
+    assert h.press(map, key, .None, .Free, .Mac, 4) == .Pass
+    assert kt_hard(map, .Mac).any({ issue => issue.problem == .System })
+}

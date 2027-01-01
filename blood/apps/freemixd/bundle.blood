@@ -22,12 +22,16 @@ pub struct BundleReady {
 pub enum BootError {
     Persistence { detail: str }
     Model { detail: str }
+    StudioProject
+    StudioLocked
 }
 
 pub fn boot_error_message(error: BootError) -> str {
     match error {
         .Persistence { detail } => detail.clone(),
         .Model { detail } => detail.clone(),
+        .StudioProject => STUDIO_PROJECT_REFUSAL.clone(),
+        .StudioLocked => "the approved Studio project could not be locked",
     }
 }
 

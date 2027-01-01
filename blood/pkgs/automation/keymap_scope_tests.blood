@@ -1,0 +1,50 @@
+namespace freemix.automation
+
+test "console scopes: page names round trip in the local key file without aliases" {
+    for scope in ["color", "media", "overlays"] {
+        let raw = "{\"kind\":\"freemix-keymap\",\"version\":1,\"bindings\":[{\"keys\":\"F8\",\"do\":\"cut\",\"page\":\"${scope}\"}]}"
+        let map = Keymap.read(raw)?
+        assert map.bindings.len() == 1 && map.bindings[0].scope == .Page(scope.clone())
+        assert map.text().replace(" ", "").replace("\n", "").replace("\t", "") == raw
+        let hand = KeymapHand {}
+        for page in KEYMAP_PAGES {
+            let answer = hand.press(map, kt_key("F8"), .Some(page.clone()), .Free, .Mac, 1)
+            assert answer == (if page == scope { KeymapAnswer.Run(0) } else { .Pass })
+        }
+        for bad in ["grades", "audio", "overlay", "media-window", "Media", "color "] {
+            assert (try Keymap.read(raw.replace(scope, bad))) == .Err(.Row { row: 1, field: .Page })
+        }
+    }
+}
+
+test "console scopes: a chord cannot borrow the first stroke of another page or focus" {
+    let map = kt_map([("G Ctrl+J", "preview 1", "color"), ("G Ctrl+J", "cut", "overlays")])
+    assert kt_hard(map, .Mac).is_empty()
+    let hand = KeymapHand {}
+    assert hand.press(map, kt_key("G"), .Some("color"), .Free, .Mac, 1) == .Used
+    assert hand.press(map, kt_key("Ctrl+J"), .Some("overlays"), .Free, .Mac, 2) == .Pass
+    assert hand.press(map, kt_key("G"), .Some("color"), .Free, .Mac, 3) == .Used
+    assert hand.press(map, kt_key("Ctrl+J"), .Some("color"), .Typing, .Mac, 4) == .Pass
+    assert hand.press(map, kt_key("G"), .Some("overlays"), .Free, .Mac, 5) == .Used
+    assert hand.press(map, kt_key("Ctrl+J"), .Some("overlays"), .Free, .Mac, 6) == .Run(1)
+    assert hand.begun.is_empty()
+}
+
+test "console scopes: duplicate and prefix conflicts never choose a live action by row order" {
+    let hand = KeymapHand {}
+    for overlap in ["F8", "F8 G"] {
+        let map = kt_map([("F8", "preview 1", ""), ("F8", "take 2", "media"), (overlap.clone(), "cut", "media")])
+        assert !kt_hard(map, .Mac).is_empty()
+        assert hand.press(map, kt_key("F8"), .Some("media"), .Free, .Mac, 1) == .Used
+        assert hand.begun.is_empty() && hand.press(map, kt_key("F8"), .Some("color"), .Free, .Mac, 2) == .Run(0)
+        map.bindings[2].enabled = false
+        assert hand.press(map, kt_key("F8"), .Some("media"), .Free, .Mac, 3) == .Run(1)
+    }
+    let map = kt_map([("MouseMiddle", "take pointed", "tile")])
+    map.bindings[0].scope = .Page("overlays")
+    assert kt_hard(map, .Mac).any({ issue => issue.problem == .Region })
+    assert hand.press(map, kt_click("MouseMiddle", .Some(1)), .Some("overlays"), .Free, .Mac, 4) == .Pass
+    map.bindings[0].scope = .Page("multiview")
+    assert kt_hard(map, .Mac).is_empty()
+    assert hand.press(map, kt_click("MouseMiddle", .Some(1)), .Some("multiview"), .Free, .Mac, 5) == .Run(0)
+}

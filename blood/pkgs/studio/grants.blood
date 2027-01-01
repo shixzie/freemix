@@ -7,7 +7,8 @@ namespace freemix.studio
 @derive(Eq, Show)
 pub struct StudioGrantError { pub message: str }
 
-@derive(Eq, Show)
+/// No Show: the arguments include private paths and network addresses.
+@derive(Eq)
 pub struct StudioDaemonGrants {
     /// Daemon arguments, in the order given.
     pub args: Vec<str> = []
@@ -15,14 +16,22 @@ pub struct StudioDaemonGrants {
 }
 
 @derive(Copy, Eq)
-priv enum GrantKind { Switch, Encoder, Decoder, Path, Movie, Id, Listen, Loopback, Number(u64, u64) }
+priv enum GrantKind { Switch, Encoder, Decoder, Path, Manifest, Import, Midi, Movie, Id, Listen, Loopback, Number(u64, u64), Srt, StreamDepth }
 
 priv fn grant_kind(option: str) -> Option<GrantKind> {
     match option {
-        "--record-wav" | "--record-on-start" | "--videotoolbox"
+        "--record-wav" | "--record-on-start" | "--videotoolbox" | "--linear-video" | "--srt-rendezvous-ffmpeg"
         | "--display-presenter" | "--display-presenter-if-available" => .Some(.Switch),
         "--video-encoder" => .Some(.Encoder),
         "--video-decoder" => .Some(.Decoder),
+        "--srt-output" | "--srt-output-codec" | "--srt-output-key" | "--srt-output-latency"
+        | "--srt-input" | "--srt-input-key" | "--srt-input-channels" | "--srt-input-pairs" | "--srt-input-media"
+        | "--stream-track" | "--stream-track-codec" => .Some(.Srt),
+        "--stream-depth" => .Some(.StreamDepth),
+        "--visual-plugins" | "--audio-plugins" | "--lighting" | "--data-feeds"
+        | "--input-triggers" | "--alerts" | "--social" => .Some(.Manifest),
+        "--tempo-midi" | "--timecode-midi" => .Some(.Midi),
+        "--allow-import" => .Some(.Import),
         "--record-program" | "--record-program-2" => .Some(.Movie),
         "--record-fallback-dir" | "--web-state-dir" | "--stills-dir" | "--diagnostic-display-inventory"
         | "--diagnostic-capture-inventory" | "--camera-helper" | "--control-surface" => .Some(.Path),
@@ -38,38 +47,68 @@ priv fn grant_kind(option: str) -> Option<GrantKind> {
     }
 }
 
-priv fn grant_repeats(option: str) -> bool { option.starts_with("--allow-") }
+priv fn grant_repeats(option: str) -> bool { option.starts_with("--allow-") || grant_kind(option) == .Some(.Srt) }
 
 pub fn StudioDaemonGrants.has(grants: StudioDaemonGrants, option: str) -> bool { grants.args.contains(option) }
 
 pub fn StudioDaemonGrants.is_empty(grants: StudioDaemonGrants) -> bool { grants.args.is_empty() && !grants.native_media }
 
+/// Studio and the daemon share one argument list. Never consume a switch as
+/// another option's value, even when that value is an otherwise opaque path.
+pub fn studio_missing_value(args: Vec<str>, at: u64) -> bool {
+    if at >= args.len() || at + 1 >= args.len() { return true }
+    let value = args[at + 1]
+    value.starts_with("--") || value == "-h" || value == "-V" || value.trim().is_empty()
+}
+
 /// Takes the grant at `args[at]` and returns the index after it, or None if
 /// that argument is not a daemon grant.
 pub fn StudioDaemonGrants.take(mut grants: StudioDaemonGrants, args: Vec<str>, at: u64) -> Option<u64> fails { StudioGrantError } {
+    if at >= args.len() { return .None }
     let option = args[at].clone()
     if option == "--native-media" {
         grants.native_media = true
         return .Some(at + 1)
     }
     let .Some(kind) = grant_kind(option) else { return .None }
-    if grants.has(option) && !grant_repeats(option) {
+    if !grant_repeats(option) && grants.has(option) {
         fail StudioGrantError { message: "option ${option} was provided more than once" }
     }
-    // Pairing storage and the time limit work with a simulated daemon too.
-    if option != "--web-state-dir" && option != "--orphan-stop-after" { grants.native_media = true }
     if kind == .Switch {
+        grants.native_media = true
         grants.args.push(option)
         return .Some(at + 1)
     }
-    if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
+    if studio_missing_value(args, at) {
         fail StudioGrantError { message: "missing value for ${option}" }
     }
     let value = args[at + 1].clone()
     validate_grant_value(kind, option, value)?
+    // These options also work with a simulated daemon. Never change the
+    // media mode for a grant that does not need it.
+    match option {
+        "--web-state-dir" | "--orphan-stop-after" | "--input-triggers" | "--alerts" => {}
+        _ => grants.native_media = true,
+    }
     grants.args.push(option)
     grants.args.push(value)
     .Some(at + 2)
+}
+
+/// The daemon still resolves links and checks private permissions. Studio
+/// rejects ambiguous paths before a child or any new device is started.
+priv fn grant_manifest(path: str) -> bool {
+    if !freemix.protocol.valid_import_path(path) { return false }
+    for part in path.split("/") {
+        if std.text.ascii_lower_str(part).ends_with(".freemix") { return false }
+    }
+    true
+}
+
+priv fn grant_midi(name: str) -> bool {
+    if name.len() > 128 || name.trim().is_empty() { return false }
+    for c in name.chars() { if c < 32 || c == 127 { return false } }
+    true
 }
 
 priv fn validate_grant_value(kind: GrantKind, option: str, value: str) fails { StudioGrantError } {
@@ -89,6 +128,11 @@ priv fn validate_grant_value(kind: GrantKind, option: str, value: str) fails { S
             "software" | "auto" | "cuda" | "qsv" | "vaapi" | "videotoolbox" | "d3d11va" => "",
             _ => "software, auto, cuda, qsv, vaapi, videotoolbox or d3d11va",
         },
+        .StreamDepth => if value == "8" || value == "10" { "" } else { "8 or 10" },
+        .Manifest => if grant_manifest(value) { "" } else { "an absolute file outside project bundles" },
+        .Import => if freemix.protocol.valid_import_path(value) { "" } else { "an absolute media file path" },
+        .Midi => if grant_midi(value) { "" } else { "a MIDI device name of at most 128 bytes" },
+        .Srt => srt_grant_problem(option, value),
         .Id => if number == 0 { "a positive ID" } else { "" },
         .Number(low, high) => if number < low || number > high { "a number from ${low} to ${high}" } else { "" },
         .Movie => if value.ends_with("/") { "a movie file path" } else { "" },
@@ -106,6 +150,11 @@ priv fn validate_grant_value(kind: GrantKind, option: str, value: str) fails { S
 }
 
 pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGrantError } {
+    check_stream_grants(grants)?
+    if grants.has("--visual-plugins") && grants.has("--linear-video") {
+        fail StudioGrantError { message: "--visual-plugins requires the 8-bit video pipeline" }
+    }
+    check_grant_files(grants.args.view_of())?
     if grants.has("--videotoolbox") && grants.has("--video-encoder") {
         fail StudioGrantError { message: "--videotoolbox cannot be combined with --video-encoder" }
     }
@@ -131,6 +180,28 @@ pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGra
     let records = grants.has("--record-program") || grants.has("--record-program-2")
     for option in ["--record-wav", "--record-on-start", "--record-fallback-dir", "--record-keyframe-seconds"] {
         if grants.has(option) && !records { fail StudioGrantError { message: "${option} requires --record-program" } }
+    }
+}
+
+/// Keep local approval documents separate from files the operator can
+/// import into the project. The app also checks media suffixes against the
+/// model's decoder list. The daemon owns the final identity check.
+priv fn check_grant_files(args: [str]) fails { StudioGrantError } {
+    let files: Vec<str> = []
+    let imports = 0u64
+    for i in 0..args.len() {
+        let kind = grant_kind(args[i])
+        if kind != .Some(.Manifest) && kind != .Some(.Import) { continue }
+        if kind == .Some(.Import) {
+            imports += 1
+            if imports > freemix.protocol.MAX_BATCH_IMPORT_ITEMS {
+                fail StudioGrantError { message: "--allow-import accepts up to 64 distinct files" }
+            }
+        }
+        if i + 1 >= args.len() || files.contains(args[i + 1]) {
+            fail StudioGrantError { message: "${args[i]} requires a separate file" }
+        }
+        files.push(args[i + 1].clone())
     }
 }
 

@@ -41,9 +41,11 @@ priv fn visual_choices(s: DesignerState, inputs: [(str, str)], at: u64) -> Vec<(
     let out: Vec<(str, str)> = []
     if at != 0 { return out }
     if designer_layer(s) is .Some(l) && l.modulation is .Some(p) && p.visual is .Some(fx) {
+        let current = visual_current(s)
+        if designer_draft_at(s, .Visual, l.id.value) is .Some(draft) && s.drafts[draft].mine[1] != fx.key { current = false }
         for i in 0..fx.values.len() {
             let v = fx.values[i]
-            out.push(("${i}", "${v.target()} · ${designer_decimal(v.millionths, 4)} %"))
+            out.push(("${i}", "${visual_caption(s.visuals, current, v)} · ${designer_decimal(v.millionths, 4)} %"))
         }
     }
     if out.len() < freemix.types.MAX_VISUAL_VALUES { out.push(("${out.len()}", "New control")) }

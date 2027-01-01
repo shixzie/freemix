@@ -1,0 +1,46 @@
+namespace freemixd_main
+
+/// OSC and MIDI can resolve just one press. Sessions without a clock desk
+/// refuse even tempo gestures and keep serving their other controls.
+pub service SurfaceClock default SurfaceClock.Off {
+    fn read_press(button: freemix.automation.ClockButton, expected: u64) -> Option<freemix.automation.ClockPress>
+}
+
+pub layer SurfaceClock.Off: SurfaceClock {
+    fn read_press(button: freemix.automation.ClockButton, expected: u64) -> Option<freemix.automation.ClockPress> { .None }
+}
+
+pub layer SurfaceClock.Live: SurfaceClock needs { freemix.server.ProductionHost } {
+    /// The last offset skips unrelated timer rows. A tempo gesture needs no desk round trip.
+    fn read_press(button: freemix.automation.ClockButton, expected: u64) -> Option<freemix.automation.ClockPress> {
+        if button.gesture() is .Some(action) { return .Some(.Beat(action)) }
+        let request = freemix.protocol.ClockDeskRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "clock-button", offset: freemix.protocol.MAX_CLOCK_DESK_CLOCKS,
+        }
+        let page = freemix.server.ProductionHost.clock_desk(request)?
+        if page.current_revision != expected || page.request_id != request.request_id || page.offset != request.offset ||
+            (try page.validate()).is_err() { return .None }
+        let .Ok(press) = (try button.press(page.clip_grid, page.launches, page.tempo)) else { return .None }
+        .Some(press)
+    }
+}
+
+priv fn clock_control_payload(button: freemix.automation.ClockButton, expected: u64) -> Option<freemix.protocol.CommandPayload>
+    needs { SurfaceClock } {
+    let press = SurfaceClock.read_press(button, expected)?
+    let operation: freemix.protocol.ClockDeskCommand = match press {
+        .Beat(action) => .Beat { action },
+        .Grid(action) => .PlayGrid { action },
+    }
+    .Some(.ProductionClock { operation })
+}
+
+priv fn surface_clock(layout: freemix.automation.SurfaceLayout, order: freemix.automation.SurfaceOrder,
+    button: u64, id: str, expected: u64) -> Result<u64, SurfaceMiss> needs { freemix.ingress.Authority, SurfaceClock } {
+    if !order.operator || order.replay || order.millionths.is_some() || (order.command != .Clock { button }) {
+        return .Err(.Refused)
+    }
+    let .Some(binding) = layout.clock_press(order.device, button) else { return .Err(.Refused) }
+    let .Some(payload) = clock_control_payload(binding, expected) else { return .Err(.Refused) }
+    surface_result(try freemix.ingress.submit_now(surface_deck_caller(true), surface_deck_command(id, .Some(expected), payload)))
+}

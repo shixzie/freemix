@@ -49,11 +49,15 @@ pub enum HealthAlertRule {
     RecordingsOpen,
     /// Held T-bars that nobody has moved for thirty seconds and whose last mover is gone.
     TBarLeft,
+    /// The show follows a MIDI beat clock and that clock is unavailable.
+    MidiClockLost,
+    /// Presses in the current refusal notice. Lifetime statistics do not keep the warning active.
+    ShowPressRefused,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 28
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 30
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 28] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 30] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -83,6 +87,8 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 28] {
         .TBarStuck,
         .RecordingsOpen,
         .TBarLeft,
+        .MidiClockLost,
+        .ShowPressRefused,
     ]
 }
 
@@ -116,6 +122,8 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .TBarStuck => "tbar_stuck",
         .RecordingsOpen => "recordings_open",
         .TBarLeft => "tbar_left",
+        .MidiClockLost => "midi_clock_lost",
+        .ShowPressRefused => "show_press_refused",
     }
 }
 

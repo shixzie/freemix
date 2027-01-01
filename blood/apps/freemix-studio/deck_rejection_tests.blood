@@ -1,0 +1,77 @@
+namespace freemix_studio_main
+
+// Only the memory transport sees these requests. There is no recording,
+// export worker, file, server or socket behind the replies.
+priv fn drt_action(word: str) -> DeckAction {
+    if word == "export_storage_full" { return .Reel(.Export { job: 8, reel: 2, destination: "/private/unused.mp4" }) }
+    if word == "storage_full" { return .Replay(.CaptureLast { seconds: 5 }) }
+    let range = freemix.protocol.RecordedRange { session: "private-session", in_timecode: "10:00:00;00", out_timecode: "10:00:05;00" }
+    .Replay(.CaptureRecorded { range, inputs: [], name: .None })
+}
+
+test "replay refusals: an export or recorded capture uses the replay field without disclosing server details" {
+    let spanish = studio_own("es")
+    for (word, en, es) in [
+        ("export_storage_full", "The export destination is low on space. Check free space there before exporting again.", "Queda poco espacio en el destino de exportación. Comprueba el espacio libre antes de volver a exportar."),
+        ("storage_full", "Replay storage is low. Check free space before capturing again.", "Queda poco espacio para las repeticiones. Comprueba el espacio libre antes de volver a capturar."),
+        ("no_recordings", "The server has no recordings available for replay. Check the recording source.", "El servidor no tiene grabaciones disponibles para repetición. Revisa la fuente de grabación."),
+        ("session_unusable", "This recording has an unsupported frame rate or no known start time. Choose another session.", "La frecuencia de esta grabación no es compatible o se desconoce la hora de inicio. Elige otra sesión."),
+        ("timecode_invalid", "Check the session frame rate and the In and Out timecodes. Choose a shorter range if needed.", "Comprueba la frecuencia de la sesión y los códigos de tiempo de entrada y salida. Acorta el intervalo si es necesario."),
+        ("unknown_session", "The recording session was not found. Check the session ID.", "No se encontró la sesión de grabación. Comprueba su identificador."),
+        ("direct_delay_needed", "Enter the delay for this direct recording or choose a synchronized input.", "Indica el retardo de esta grabación directa o elige una entrada sincronizada."),
+        ("direct_uncertain", "This direct recording cannot be synchronized reliably. Choose another input.", "Esta grabación directa no se puede sincronizar con precisión. Elige otra entrada."),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = td_start(.Operator)?
+            assert s.act(drt_action(word), 4)
+            let command = td_command()?
+            let fields = [freemix.protocol.FieldIssue.new("other", "marks_missing", "private field"),
+                freemix.protocol.FieldIssue.new("replay", word, "private details")].to_vec()
+            td_answer(.Rejected { id: command.id.clone(), code: "conflict", message: "private server details", fields, current_revision: 5, retryable: false, reason: .None })?
+            s.step(td_target()?, 5)
+            let view = s.view()
+            assert view.tone == .Warn && !view.busy && !view.note.contains("private")
+            assert view.note.ends_with(en) && spanish.say(view.note).ends_with(es)
+            assert !(td_sent()?.any { item => item is .Command(_) })
+        }
+        provide { freemix.client.ClientTransport.Memory } {
+            let hint = hrt_hint(false, "conflict", word)?
+            assert hint.en == en && hint.es == es
+        }
+    }
+}
+
+test "replay refusals: a pending replay write is unconfirmed, unknown fields stay general and a rejection never retries" {
+    for word in ["not_saved_yet", "new_code", "unknown_music"] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = td_start(.Operator)?
+            assert s.act(.Replay(.MarkIn), 4)
+            let command = td_command()?
+            let fields = [freemix.protocol.FieldIssue.new("replay", word, "private details")].to_vec()
+            td_answer(.Rejected { id: command.id.clone(), code: "conflict", message: "private details", fields, current_revision: 5, retryable: false, reason: .None })?
+            s.step(td_target()?, 5)
+            let view = s.view()
+            assert !view.busy && !view.note.contains("private") && !view.note.contains(word)
+            if word == "not_saved_yet" { assert view.tone == .Bad && view.note.contains("UNCONFIRMED") }
+            if word == "new_code" { assert view.note.ends_with(hb_reason("conflict", false).en) }
+            if word == "unknown_music" { assert view.note.contains("backing track") }
+            assert !(td_sent()?.any { item => item is .Command(_) })
+        }
+    }
+}
+
+test "replay refusals: uncertain server errors suppress arbitrary strings and file paths" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Operator)?
+        assert s.act(.Replay(.MarkIn), 4)
+        let command = td_command()?
+        td_inject(.Error(freemix.protocol.ErrorMessage {
+            request_id: .Some(command.id.clone()), current_revision: .None,
+            error: freemix.protocol.StructuredError.new("unavailable", "private details", false),
+        }))?
+        s.step(td_target()?, 5)
+        let view = s.view()
+        assert view.tone == .Bad && view.note.contains("UNCONFIRMED") && !view.note.contains("private")
+        assert !(td_sent()?.any { item => item is .Command(_) })
+    }
+}

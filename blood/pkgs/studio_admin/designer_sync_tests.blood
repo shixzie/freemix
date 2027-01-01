@@ -372,6 +372,7 @@ test "designer sync: any order of edits, delays and losses ends at the daemon's 
             // The layout on screen is always one the show had at that revision or later.
             if s.next(now) is .Some(request) && (calm || t.pick(8) != 0) {
                 let reply: freemix.protocol.SceneReply = match request.query {
+                    .Visual { scene, layer } => .Visual { scene, layer, inventory: .None },
                     .Layout { scene } => .Layout { layout: dy_layout(scene.value, counts[1], x)? },
                     .Index { offset } => {
                         let from = std.num.min(offset.to_u64(), counts.len())

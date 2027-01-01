@@ -20,7 +20,7 @@ test "input inspection: superimposed RGB waveforms preserve horizontal alignment
 }
 
 // Reuse the same hidden window and surface as the real Switcher controls.
-priv fn monitor_window_test(root: Obj, canvas: Surface, before: Vec<Tile>) needs { AppKit } fails { DesktopError } {
+priv fn monitor_window_test(root: Obj, canvas: Surface, before: Vec<Tile>) needs { AppKit, SwitcherWords } fails { DesktopError } {
     let desk = color_desk()
     inspect_inputs(mut desk)
     assert next_command(mut desk, .Select(3)).is_none()

@@ -29,9 +29,34 @@ test "alerts: the browser's status and operator pages name what is wrong, in bot
     }
 }
 
+test "MIDI clock alert: the browser strip and room statistics identify the lost beat rather than house timecode" {
+    let row = freemix.protocol.HealthAlert { rule: .MidiClockLost, severity: .Warning, since_ms: 1, value_milli: .Some(1_000), acknowledged_until_ms: .None }
+    let alerts = web_alerts([row].to_vec())
+    for es in [true, false] {
+        let html = freemix.catalog.catalog_unmark(alert_strip(es, alerts), es)
+        assert html.contains(if es { "Reloj MIDI perdido" } else { "MIDI clock lost" })
+    }
+    let known = freemix.catalog.catalog_script_texts(ROOM_SCRIPT)
+    for metric in ["tempo.input_lost", "tempo.missed_pulses"] {
+        let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
+        assert known.contains((name.en.clone(), name.es.clone()))
+    }
+}
+
 test "alerts: the browser's pages stay as they were while nothing is wrong" {
     assert alert_strip(false, []).is_empty()
     let old = freemix.protocol.HealthAlert { rule: .MemoryHigh, severity: .Critical, since_ms: 1, value_milli: .Some(912), acknowledged_until_ms: .None }
     let rows = web_alerts([old].to_vec())
     assert rows == [WebAlert { rule: .MemoryHigh, severity: .Critical, seen: false }].to_vec() && !alert_strip(false, rows).contains("912")
+}
+
+test "refused press alert: web pages give the same retry advice as Studio without a numeric reading" {
+    let row = freemix.protocol.HealthAlert { rule: .ShowPressRefused, severity: .Warning, since_ms: 1,
+        value_milli: .Some(37_000), acknowledged_until_ms: .None }
+    let alerts = web_alerts([row].to_vec())
+    let name = freemix.ui.station_rule_name(row.rule)
+    for es in [true, false] {
+        let html = freemix.catalog.catalog_unmark(alert_strip(es, alerts), es)
+        assert html.contains(if es { name.es } else { name.en }) && !html.contains("37000")
+    }
 }

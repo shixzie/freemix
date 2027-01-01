@@ -84,6 +84,7 @@ priv fn es_open_scene(mut s: OutputSession, now: u64) needs { freemix.client.Cli
         s.step(target()?, now + i * 100)
         let .Some(.SceneLayoutRequest(request)) = es_client()? else { break }
         let reply: freemix.protocol.SceneReply = match request.query {
+            .Visual { scene, layer } => .Visual { scene, layer, inventory: .None },
             .Layout { .. } => .Layout { layout: dy_layout(2, 2)? },
             .Index { .. } => dy_page(0, 3, dy_rows(1, 3)),
         }

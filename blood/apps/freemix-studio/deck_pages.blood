@@ -33,9 +33,9 @@ priv struct DeckBrowse {
 @derive(Copy, Eq)
 priv enum DeckSeek { Older, Newer, Again }
 
-/// What the event list shows: a page that somebody turned to, or the newest events.
-priv fn deck_listed(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> Vec<freemix.protocol.ReplayEventStatus> {
-    if view.page is .Some(p) { p.events.clone() } else { status.events.clone() }
+/// The title, menu and navigation share these rows on every repaint.
+priv fn deck_listed(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> [freemix.protocol.ReplayEventStatus] {
+    if view.page is .Some(p) { p.events.view_of() } else { status.events.view_of() }
 }
 
 priv fn deck_total(status: freemix.protocol.ReplayStatusMessage) -> u64 {
@@ -45,15 +45,15 @@ priv fn deck_total(status: freemix.protocol.ReplayStatusMessage) -> u64 {
 priv fn deck_events_title(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> str {
     let shown = deck_listed(view, status)
     let total = deck_total(status)
-    if shown.is_empty() || (view.page.is_none() && total <= shown.len()) { return "Events" }
-    "Events ${shown[0].id} to ${shown[shown.len() - 1].id}, of ${total}"
+    if shown.len == 0 || (view.page.is_none() && total <= shown.len) { return "Events" }
+    "Events ${shown[0].id} to ${shown[shown.len - 1].id}, of ${total}"
 }
 
 /// Whether anything can be there. The first event is told apart by its ID only, so the last turn may find nothing.
 priv fn deck_turns(view: DeckView, status: freemix.protocol.ReplayStatusMessage, turn: DeckTurn) -> bool {
     if turn != .Older { return view.page.is_some() }
     let shown = deck_listed(view, status)
-    !view.oldest && !shown.is_empty() && shown[0].id > 1 && deck_total(status) > shown.len()
+    !view.oldest && shown.len > 0 && shown[0].id > 1 && deck_total(status) > shown.len
 }
 
 /// Turns the page. Nothing changes on screen until the daemon has answered.
@@ -65,12 +65,12 @@ pub fn DeckSession.turn(mut s: DeckSession, turn: DeckTurn, now_ms: u64) needs {
         return
     }
     let shown = deck_listed(s.view, status)
-    if shown.is_empty() || !deck_turns(s.view, status, turn) { return }
+    if shown.len == 0 || !deck_turns(s.view, status, turn) { return }
     if turn == .Older {
         let below = shown[0].id
         deck_seek_older(mut s, DeckBrowse { id: "", at: now_ms, from: 0, after: 0, below: .Some(below), step: DECK_PAGE, bare: below - 1, kind: .Older })
     } else {
-        let last = shown[shown.len() - 1].id
+        let last = shown[shown.len - 1].id
         deck_browse(mut s, DeckBrowse { id: "", at: now_ms, from: last, after: last, below: .None, kind: .Newer })
     }
 }

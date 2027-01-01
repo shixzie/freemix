@@ -1,0 +1,40 @@
+namespace freemix.automation
+
+// A transport key names one Replay input by ID. No selection, toggle,
+// cue, link or Program operation depends on which deck was last active.
+@derive(Copy, Eq, Show)
+pub enum KeymapTransport { Play(u8), Pause, Step(i32) }
+
+pub fn KeymapTransport.word(act: KeymapTransport) -> str {
+    match act {
+        .Play(100) => "play",
+        .Play(percent) => "speed.${percent}",
+        .Pause => "pause",
+        .Step(frames) => "step.${frames}",
+    }
+}
+
+pub fn KeymapTransport.label(act: KeymapTransport, input: u64) -> str {
+    match act {
+        .Play(percent) => "Play replay input ${input} at ${percent}%",
+        .Pause => "Pause replay input ${input}",
+        .Step(frames) => "Step replay input ${input} by ${frames} frames",
+    }
+}
+
+priv fn keymap_transport(word: str, target: str) -> Option<KeymapAction> {
+    let .Some(.Id(input)) = keymap_input(target) else { return .None }
+    let act: KeymapTransport = match word {
+        "play" | "speed.100" => .Play(100),
+        "speed.25" => .Play(25),
+        "speed.50" => .Play(50),
+        "speed.75" => .Play(75),
+        "pause" => .Pause,
+        "step.-10" => .Step(-10),
+        "step.-1" => .Step(-1),
+        "step.1" => .Step(1),
+        "step.10" => .Step(10),
+        _ => return .None,
+    }
+    .Some(.Deck { input, act })
+}

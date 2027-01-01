@@ -337,6 +337,10 @@ Unless a section says otherwise: no question is asked before an action, the gate
   and confirm. Stop also drops an armed GO, and confirm releases a hold.
 - **Shows:** the cue on standby, the ones that ran, waits, time to an armed GO, faults.
   The daemon keeps the time, so an armed GO fires even if Studio is closed.
+- In **Cue Editor**, add a **Go to page** step, choose a slideshow and enter
+  a page from 1 to 16384. Preview, Program and Selected input resolve when
+  the cue runs. Save writes the zero-based index in the existing cue step.
+  It leaves the slide on screen unchanged until the cue runs.
 - **After a restart** running timers are held until somebody confirms them.
 - **Refuses:** GO without a cue on standby; an edit that names an old revision.
 - **Evidence:** `freemix.control#cue desk: a GO needs the rights of its waits, follows
@@ -350,6 +354,21 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Rules:** a shortcut belongs to the show and travels with it. It cannot take a key
   that Studio keeps for itself. It does not fire while text is typed or while a key
   repeats. Some shortcuts need a selected input.
+- In **Shortcuts**, choose **Everywhere** or the page where the key should
+  work. Studio checks that the window is visible and has focus. For example,
+  `F8@replay` answers on Replay Angles only. Outputs, Routing and Projection
+  share `outputs`. A binding for a separate window stays inactive here.
+  Renaming the shortcut keeps that binding intact.
+- For **Go to page**, choose a slideshow and enter an absolute page from 1
+  to 16384. Use `page:TARGET:NUMBER` in the CLI or an agent step, with
+  `first` allowed in place of 1. Relative turns are available in Console Keys.
+- For **Visual control**, enter `scene/layer/key/index`, for example
+  `1/3/tint/0`, and a value from 0 to 1 with up to six decimal places.
+  The equivalent CLI or agent step for 0.5 is `visual:1:3:tint:0:500000`.
+  Applying it requires `edit_project` and the same effect and control.
+  Press **Add Step** for each action. **Save** stores the steps without
+  running them. An agent saving these steps needs the `edit` grant and
+  also `media` for a page step.
 - **Evidence:** `freemix.ui#shortcut control: Studio names conflicts before sending and
   keeps its own keys first`.
 
@@ -366,6 +385,28 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Evidence:** `freemix.ui#studio: project guides need an editor and an unlocked project,
   and follow the event`.
 
+### 3.15 Visual controls in Layer Designer
+
+An editor selects a visible input layer and opens **Visual plug-in**. Save the local
+effect key with **Active** on. Once the daemon has an approved helper for that
+layer, **Approved controls** lists the editable indices by name. Choosing a saved
+control opens its base value. Choosing another index starts a draft with an empty
+**Base %**. Enter a value from 0 to 100 and save. Save or reload before switching
+controls. **Use default** removes an override after its routes have been removed.
+
+**Modulation** offers saved control targets as `fx.N` with their names. The numeric
+index distinguishes controls with the same name. A transition's progress control
+belongs to the transition and stays off the list. The project stores the key,
+indices, values and routes. Helper names stay on the live connection.
+
+Studio requests names only for the inspected layer, every two seconds while
+either section is open. It clears unanswered names after five seconds. Before
+approval or while the helper is cold, the operator can enter an **Index** from
+0 to 255 manually. An edit started with a named control requires the same scene,
+layer, input, key, index and label at Save and again before submission. If that
+control changed, reload and inspect the new list. Existing edit permissions,
+padlocks and revision checks still apply.
+
 ## 4. Keys, MIDI, HID and OSC
 
 ### 4.1 Keys of the console
@@ -379,9 +420,26 @@ console (`freemix-keymap`, version 1).
   Preview, Shift with `1` to `9` takes, Space cuts, Enter fades and `B` fades to black.
 - vMix shortcut templates can be imported, with a reason for each shortcut left out.
 - Conflicts are shown before saving. `freemix-cli keymap` edits the same file.
+- Choose Grades (`page=color`), Media Lists (`page=media`) or Overlays
+  (`page=overlays`) to limit a key to that page. The same key can have a
+  different action on each page. Omit `page=` for a binding across Studio.
+  For `keymap FILE press`, quote a sequence such as `"G 2"` as one argument.
 - A key can move a PTZ camera while it is held (`camera left 300 2`), stop it, send it
   to its middle or to a preset, and keep a position in a virtual input (`camera store`,
   `camera go`). See 4.3.
+- In **Console Keys**, `page next id:5` advances a slideshow or disc chapter.
+  Replace `next` with `previous`, `first`, `last` or a page number from 1 to
+  16384. The target can also be a place, an unambiguous name such as
+  `name:Opening slides`, `preview`, `program`, `selected` or a `pointed` tile.
+  Operator and Admin can turn pages. Each turn requires a fresh local press
+  within 400 ms at the displayed revision. It never repeats while held,
+  runs while typing, works system-wide or waits behind another command.
+  The command line accepts the same actions. Agents need the media grant
+  to bind one. Shortcuts saved with a show still store an absolute page.
+- Use `page=clocks` to limit a key to Clocks. Tempo and clip keys require Operator
+  or Admin access. They ignore key repeat, typing focus and system-wide bindings.
+  A fresh press expires in 400 ms, including any wait for the grid. A busy console
+  asks for a new press instead of queueing a late beat.
 - System-wide keys work on Linux with X11 and GNOME 48. On macOS they are only
   type-checked.
 
@@ -397,6 +455,110 @@ The daemon reads controllers, so they work without Studio.
 | MIDI | Profiles, learn and bind, lamps, motors, displays; page Control Surfaces | No maker's controller was connected |
 | HID | Shuttle devices and Stream Deck on Linux | Tested with stand-ins on real kernel nodes |
 | OSC | `--osc-listen`: `/freemix/user/NAME` fires a saved shortcut | This machine only. Each packet carries the Operator token. 20 commands a second |
+
+#### Beat clock and clip grid
+
+The same control has a name in Console Keys, a button target in Control Surfaces
+and an address on the local OSC receiver.
+
+| Console key action | MIDI button target | OSC address |
+|---|---|---|
+| `beat tap` | `beat.tap` | `/freemix/beat/tap` |
+| `pad 2 5` | `pad.2.5` | `/freemix/pad/2/5` |
+| `column 4 bar` | `column.4.bar` | `/freemix/column/4/bar` |
+
+- Other beat verbs are `slower`, `faster`, `halve`, `double`, `resync`, `start`,
+  `stop` and `continue`. Slower and faster move by 0.1 BPM.
+- Pads take layer 1–4 and column 1–8. Columns launch as one command. Append
+  `beat`, `bar` or `phrase` to schedule a launch on a running beat clock. An
+  external clock must be locked. Press the same armed target again to cancel it.
+  A different pending target stays armed. Pressing an active Hold pad again
+  releases its exact press. The daemon checks the grid at the requested revision.
+- An accepted launch protects the chosen clips from Stinger eviction while it
+  waits for its beat. The host keeps one reference per distinct input in the
+  selected pad or column, up to four. Cancellation, revocation or a missed beat
+  releases the reservation. A playing layer keeps its own clip after launch.
+  A Stinger that cannot fit waits for space within the existing cache limits.
+- Choose Operator access on a MIDI controller and bind a **button**. The menu
+  offers every immediate control. Use **Another target** for a timed launch.
+- Start the daemon with `--osc-listen 127.0.0.1:PORT --osc-clock` and an operator
+  token of at least 32 random bytes. Without `--osc-clock`, the receiver only
+  accepts saved shortcuts. Send one OSC message with type tags `,ssss`, carrying
+  the token, a unique request ID, the decimal show revision and the literal `-`.
+  An optional fifth argument (`,ssssi`) is a nonnegative sequence number. The
+  receiver drops a repeated sequence among the last 256. Each new press needs
+  a new request ID. The receiver never sends a reply.
+
+The `clock buttons:` tests cover keyboard events, MIDI bindings and OSC messages
+in memory. Physical timing and controller operation still need certification.
+
+#### Setting up clips in Studio
+
+Open **Clocks → Clips**. Graphics and Admin can switch the **Launch** menu
+to one of three editing views. Each has its own **Apply** button state.
+
+| View | What to set |
+|---|---|
+| **Output** | Choose a colour input that no pad uses. Changing or clearing the output requires all layers to be stopped. Clearing removes pads, layer settings and fader motion. |
+| **Pad** | Choose a layer, a column and an input. Set the trigger to Retrigger, Toggle, Hold or One shot. Choose Loop or Ping-pong and enter the speed and length. Unbind removes just this pad. |
+| **Layer** | Assign the layer to group A or B. Set the blend mode, opacity, solo, bypass, brightness, contrast, saturation and blur. |
+
+Speed ranges from 0.25 to 4 in either direction. For a length of 1–64 beats,
+use speed 1 or −1. Zero beats keeps the entered speed. Zero frames uses the
+full prepared movie or one second of a still or live source. A positive
+length can be up to 3600 frames.
+
+Press **Apply** twice to set or clear the output, replace a bound pad or
+unbind it. Stop the selected pad before editing it. A pending beat launch
+blocks setup changes. If the selected input changes, select its new source
+explicitly. If another editor changes the same pad, layer or output, use
+**Reload saved** to discard the draft and see the current settings.
+
+Return to **Launch** to use the 32 pads, eight column buttons, timing menu
+and crossfader. The command field accepts up to 4096 bytes, including
+`stop 1` to stop the first layer. **Launch** keeps the previous command
+when another view is open.
+
+#### Crossfader motion
+
+In Studio, open **Clocks → Clips**, choose a colour input for the grid
+output and return to **Launch**. Open **Fader motion**. Graphics and Admin can load the saved
+routes or stage a preset. The menu fills the command field. Edit it and
+press **Apply**. Replacing or clearing saved routes takes a second press.
+If another editor changes the output or routes first, reload the saved
+settings or choose a preset. An operator can still move the manual fader.
+
+| Command in Clips | What it does |
+|---|---|
+| `motion triangle ms=4000` | Sweep from A to B and back in four seconds with the manual fader at A. |
+| `motion fall beats=1 amount=0.75` | Pulse towards B on each beat. |
+| `motion steps:0,0.5,1,0.5 beats=1 glide=0.1` | Hold each step for a beat and glide for its last tenth. |
+| `motion level tap=strip:7 rise=30 fall=350` | Follow input 7 with separate rise and fall times in milliseconds. |
+| `motion triangle beats=4 amount=0.6 + onset amount=0.4` | Combine a slow sweep with sound transients. |
+| `motion clear` | Remove all routes and expose the manual fader. |
+
+Use the same text after `clock grid` on the command line or as the
+`edit` argument of `clocks.editGrid`. The agent returns the editable text
+in `clocks.list`. A command sets the complete list of up to four routes.
+Use a space on either side of each `+`. Each route adds an offset to the
+manual fader. The renderer rounds and clamps their sum once. The displayed
+base remains the manual position. A missing audio block or unavailable beat
+contributes nothing from the corresponding route. Locking the project or
+the grid output suspends modulation.
+
+- Timed sources take `beats=0.01..256` or `ms=10..600000`. Waves are
+  `sine`, `triangle`, `rise`, `fall`, `square:DUTY` and `random:SEED`,
+  with optional `phase`. A sequence takes 1–64 values and optional `glide`.
+  For `envelope:ATTACK,HOLD,RELEASE`, the fractions must sum to at most one.
+- Audio sources are `level`, `follower`, `onset`, `band:0..7` and `bin:0..512`.
+  The first route sets the shared `tap` to `program` (default), `master`,
+  `monitor`, `aux:1..7`, `strip:INPUT_ID` or `bus:BUS_ID`. It also accepts
+  `trim=0..16` and `follow=on|off`.
+- Set `amount` and `offset` from −1 to 1. Fractions including `low`,
+  `high`, duty and phase are in [0, 1] with up to six decimal places.
+  `curve` accepts `straight`, `slow`, `fast` or `inverted`. `rise` and
+  `fall` are 0–10000 milliseconds. `enabled=off` keeps a route muted.
+  Scene layers and the fader share 64 saved routes and four active analyses.
 
 `freemix.studio` also has decoders for direct OSC routes (`/freemix/switcher/...`,
 `/freemix/cue/...`, `/freemix/page/...`), MIDI and HID inside Studio. No program uses

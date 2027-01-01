@@ -55,3 +55,18 @@ test "visual cue: shortcut grammar parses the exact control and rejects out-of-r
         assert (try shortcut_step(text)).is_err()
     }
 }
+
+test "show shortcuts: page numbers are one-based and no relative turn or malformed target is saved" {
+    let saved = parse(["shortcut", "add", "3", "Opening", "do", "page:2:first", "page:selected:1", "page:preview:16384"])?
+    let .Shortcut(.Create { spec, .. }) = saved else { assert false; return }
+    assert spec.action == .Actions([
+        .Page { input: .Input(freemix.protocol.WireInputId { value: 2 }), navigation: .First },
+        .Page { input: .Selected, navigation: .Goto(0) },
+        .Page { input: .Preview, navigation: .Goto(16_383) },
+    ])
+    for bad in ["page:2", "page::1", "page:2:", "page:0:1", "page:02:1", "page:2:0", "page:2:01", "page:2:+1", "page:2:16385",
+        "page:2:next", "page:2:previous", "page:2:last", "page:2:2\n", "page:2:2:3", "page:2\u{0}:5", "page:2:SECRET"] {
+        let .Err(why) = (try shortcut_step(bad)) else { assert false; return }
+        assert !why.message.contains("SECRET")
+    }
+}

@@ -1,0 +1,95 @@
+namespace freemix.studio_admin
+
+priv fn kclock_key(button: freemix.automation.ClockButton, at: u64) -> OutputAction {
+    .Keymap(KeymapAsk { action: .Clock(button), pressed_at_ms: .Some(at) })
+}
+
+priv fn kclock_read() -> Option<freemix.protocol.ClockDeskRequest> needs { freemix.client.ClientTransport } {
+    let .Some(line) = freemix.client.ClientTransport.outbound_take() else { return .None }
+    if (try freemix.protocol.decode_client_line(line)) is .Ok(.ClockDeskRequest(request)) { .Some(request.clone()) } else { .None }
+}
+
+priv fn kclock_page(request: freemix.protocol.ClockDeskRequest, revision: u64) -> freemix.protocol.ClockDeskResponse {
+    let grid = freemix.types.ClipGrid { output: 4, layers: Vec.filled(4, freemix.types.ClipMix {}),
+        pads: [freemix.types.ClipPad { layer: 2, column: 5, input: 3, trigger: .Hold }] }
+    let picture = freemix.types.ClipStatus { grid, position: 0,
+        voices: [freemix.types.ClipVoice { layer: 2, column: 5, input: 3, press: 27, frame: 0 }] }
+    freemix.protocol.ClockDeskResponse { protocol: request.protocol, request_id: request.request_id.clone(), current_revision: revision,
+        frame: 15, offset: request.offset, total: 0, clocks: [], clip_grid: .Some(picture) }
+}
+
+test "clock buttons: fresh console gestures go straight to the authority once at the current revision" {
+    let cases: Vec<(freemix.automation.ClockButton, freemix.types.BeatAction)> = [
+        (.Tap, .Tap), (.Faster, .Nudge { milli_bpm: 100 }), (.Slower, .Nudge { milli_bpm: -100 }),
+        (.Halve, .Halve), (.Double, .Double), (.Resync, .Resync), (.Start, .Start), (.Stop, .Stop), (.Continue, .Continue),
+    ]
+    for (button, action) in cases {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(.Operator)?
+            assert s.act(kclock_key(button, 10), 10)
+            let cmd = last_command()?
+            assert cmd.expected_revision == .Some(5) && cmd.payload == .ProductionClock { operation: .Beat { action } }
+            assert s.keys.clock_press.is_none()
+            assert !s.act(kclock_key(button, 11), 11) && !keymap_busy(s.keys) && ks_none()
+        }
+    }
+}
+
+test "clock buttons: clip keys read the grid once and release only the press they found" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        let pad = freemix.automation.ClockButton.Pad { layer: .Some(2), column: 5, quantum: .None }
+        assert s.act(kclock_key(pad, 11), 11) && !s.settled() && s.view().busy
+        let .Some(request) = kclock_read() else { assert false; return }
+        assert request.offset == freemix.protocol.MAX_CLOCK_DESK_CLOCKS && request.check_zones.is_none()
+        assert !s.act(kclock_key(.Tap, 12), 12) && ks_none()
+        let reply = kclock_page(request, 5)
+        inject(.ClockDesk(reply.clone()))?
+        inject(.ClockDesk(reply))?
+        s.step(target()?, 13)
+        let cmd = last_command()?
+        assert cmd.expected_revision == .Some(5) && cmd.payload == .ProductionClock { operation: .PlayGrid { action: .Release { press: 27 } } }
+        assert !keymap_busy(s.keys) && ks_none()
+    }
+}
+
+test "clock buttons: a replacement snapshot retires a grid read even in the same millisecond and revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        let pad = freemix.automation.ClockButton.Pad { layer: .Some(2), column: 5, quantum: .None }
+        assert s.act(kclock_key(pad, 12), 12)
+        let .Some(request) = kclock_read() else { assert false; return }
+        inject(es_snapshot(5))?
+        inject(.ClockDesk(kclock_page(request, 5)))?
+        s.step(target()?, 12)
+        assert s.settled() && ks_none()
+    }
+}
+
+test "clock buttons: stale, late and unprivileged keyboard presses never launch a clip" {
+    let pad = freemix.automation.ClockButton.Pad { layer: .Some(2), column: 5, quantum: .None }
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics, .Replay] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(role)?
+            assert !s.act(kclock_key(pad, 5), 5) && !s.act(kclock_key(.Tap, 6), 6) && ks_none()
+        }
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert !s.act(.Live { order: .Clock { button: pad } }, 3) && ks_none()
+        assert !s.act(.Live { order: .Clock { button: .Tap } }, 3) && ks_none()
+        assert !s.act(kclock_key(.Tap, 1), 3) && !s.act(kclock_key(pad, 10), 500) && ks_none()
+        assert s.act(kclock_key(pad, 501), 501)
+        let .Some(request) = kclock_read() else { assert false; return }
+        inject(.ClockDesk(kclock_page(request, 6)))?
+        s.step(target()?, 502)
+        assert s.settled() && ks_none()
+        assert s.act(kclock_key(pad, 503), 503)
+        let .Some(next) = kclock_read() else { assert false; return }
+        s.step(target()?, 910)
+        assert s.settled() && !keymap_busy(s.keys)
+        inject(.ClockDesk(kclock_page(next, 5)))?
+        s.step(target()?, 911)
+        assert ks_none()
+    }
+}

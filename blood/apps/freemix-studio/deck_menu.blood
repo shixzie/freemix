@@ -1,0 +1,55 @@
+namespace freemix_studio_main
+
+// Every menu press goes through the same selection, confirmation and role
+// checks as the corresponding button. No unmodified key takes over typing.
+priv fn deck_menu_rows(name: str) -> Vec<MenuRow> {
+    if name == "Playlist" { return deck_playlist_menu() }
+    if name is "Bins" | "Events" | "Marks" { return deck_library_menu(name) }
+    if name == "Replay" {
+        return [
+            menu_row("Undo Replay Change", TAG_DECK_UNDO, "z"), menu_row("Redo Replay Change", TAG_DECK_REDO, "Z", 0x120000),
+            menu_row("Older Events", TAG_OLDER, "["), menu_row("Newer Events", TAG_NEWER, "]"), menu_row("Newest Events", TAG_NEWEST, "n"),
+            menu_row("Mark In", TAG_MARK_IN, "i"), menu_row("Mark Out", TAG_MARK_OUT, "o"), menu_row("Capture Marks", TAG_CAPTURE, "k"),
+            menu_row("Capture Last 5 Seconds", TAG_LAST, "5"), menu_row("Capture Last 10 Seconds", TAG_LAST + 1, "0"),
+            menu_row("Capture Last 20 Seconds", TAG_LAST + 2, "0", 0x180000),
+            menu_row("Capture from a recording session", TAG_RECORDED),
+            menu_row("Copy the selected event's recorded range", TAG_RECORDED_COPY),
+            menu_row("Capture the recorded range", TAG_RECORDED_APPLY),
+            menu_row("Close the recording session form", TAG_RECORDED_CLOSE),
+            menu_row("Link or Unlink Players", TAG_LINK),
+            menu_row("Edit replay recording", TAG_SETUP), menu_row("Add replay source", TAG_SETUP_ADD),
+            menu_row("Remove replay source", TAG_SETUP_REMOVE), menu_row("Apply recording settings", TAG_SETUP_APPLY),
+            menu_row("Close recording settings", TAG_SETUP_CLOSE),
+        ].to_vec()
+    }
+    if name == "Reels" {
+        return [
+            menu_row("First page of reels", TAG_REELS_FIRST), menu_row("Previous page of reels", TAG_REELS_BACK, "[", 0x120000),
+            menu_row("Next page of reels", TAG_REELS_NEXT, "]", 0x120000), menu_row("Recent reels", TAG_REELS_RECENT),
+            menu_row("Edit reel music", TAG_DECK_MUSIC), menu_row("Edit reel sound", TAG_DECK_SOUND),
+            menu_row("Apply reel audio change", TAG_AUDIO_APPLY), menu_row("Remove Music", TAG_AUDIO_REMOVE),
+            menu_row("Close the audio editor", TAG_AUDIO_CLOSE), menu_row("Export Reel", TAG_EXPORT), menu_row("Delete Reel", TAG_DROP_REEL),
+            menu_row("Previous export jobs", TAG_JOBS_BACK), menu_row("Next export jobs", TAG_JOBS_NEXT),
+        ].to_vec()
+    }
+    if name != "Player 1" && name != "Player 2" { return [] }
+    let a = name == "Player 1"
+    let key = if a { "1" } else { "2" }
+    let base = if a { TAG_PLAYER } else { TAG_PLAYER + 100 }
+    let flags: u64 = if a { 0x100000 } else { 0x120000 }
+    [
+        menu_row("Play Player ${key}", base + OP_PLAY, key), menu_row("Pause Player ${key}", base + OP_PAUSE, key, 0x180000),
+        menu_row("Cue Event on Player ${key}", base + OP_CUE, if a { "e" } else { "E" }, flags),
+        menu_row("Set Angle", base + OP_ANGLE, if a { "j" } else { "J" }, flags),
+        menu_row("Show Live or Replay", base + OP_LIVE, if a { "l" } else { "L" }, flags),
+        menu_row("Back 10 Frames", base + OP_STEP, "\u{F702}", flags | 0x40000),
+        menu_row("Back 1 Frame", base + OP_STEP + 1, "\u{F702}", flags | 0x80000),
+        menu_row("Forward 1 Frame", base + OP_STEP + 2, "\u{F703}", flags | 0x80000),
+        menu_row("Forward 10 Frames", base + OP_STEP + 3, "\u{F703}", flags | 0x40000),
+        menu_row("Previous Playlist Event", base + OP_PREV), menu_row("Next Playlist Event", base + OP_NEXT),
+        menu_row("Add to Playlist", base + OP_ADD), menu_row("Clear Playlist", base + OP_CLEAR),
+        menu_row("Edit playlist of Player ${key}", base + OP_EDIT_LIST),
+        menu_row("Load Bin", if a { BIN_A } else { BIN_B }), menu_row("Playlist to Reel", base + OP_REEL),
+        menu_row("Return Program from Player ${key}", base + OP_RETURN, if a { "r" } else { "R" }, flags),
+    ].to_vec()
+}

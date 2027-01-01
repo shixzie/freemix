@@ -358,7 +358,11 @@ priv fn remote_stream_text(s: freemix.protocol.StreamStatusSample) -> str {
     let out = "state=${s.realized.token()} uptime_ms=${s.uptime_ms} bitrate_kbps=${s.bitrate_kbps} dropped=${s.dropped_pairs} reconnects=${s.reconnects}"
     if s.local is .Some(local) { out.push(" segments=${local.segments} free_bytes=${local.free_bytes}") }
     if s.failure is .Some(f) { out.push(" failure=${f.token()}") }
-    if s.srt is .Some(link) && link.send_stalls > 0 { out.push(" send_stalls=${link.send_stalls}") }
+    if s.srt is .Some(link) {
+        out.push(" srt_role=${link.role.token()} latency_ms=${link.latency_ms} encrypted=${link.encrypted}")
+        out.push(" queued_ms=${link.queued_ms} audio_tracks=${link.audio_tracks} video_codec=${link.video_codec.token()}")
+        if link.send_stalls > 0 { out.push(" send_stalls=${link.send_stalls}") }
+    }
     out
 }
 

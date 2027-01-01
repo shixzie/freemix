@@ -359,3 +359,18 @@ test "dsp board: snapshot of the stage list in both languages" {
         "Gate: off   ·   -50 dB, 40 dB", "Compressor: -18 dB, 3:1", "Limiter: off   ·   -1 dB, 50 ms"].to_vec()
     assert es[0] == "Retardo: apagado   ·   0 ms" && es[1] == "Invertir polaridad: activo" && es[6] == "Compresor: -18 dB, 3:1"
 }
+
+test "Studio refusals: the project bus rack limit names both controls and keeps the draft" {
+    let bus = freemix.protocol.DspDeskBus.Project { bus: freemix.protocol.WireBusId { value: 9 } }
+    let data = DspBoardData { message: .Some(dlt_bus(bus, 5, 90, dlt_flat())), ..dbt_data(.Audio) }
+    let s = DspBoardState { input: dsp_board_key(input_wire(0), .Some(bus)) }
+    dsp_board_sync(mut s, data, 1_000)
+    let _ = dbt_press(mut s, data, DB_ROW_ON + 12)
+    let .Some(sent) = dbt_press(mut s, data, DB_SAVE) else { return assert false }
+    assert sent.command.bus == .Some(bus)
+    assert dsp_board_answer(mut s, sent.token, .Refused { issue: "too_many_bus_racks" })
+    let note = dsp_board_hint(s, data)
+    assert note.en.contains("Reset all") && note.en.contains("Save")
+    assert note.es.contains("Restablecer") && note.es.contains("Guardar")
+    assert s.flight.is_none() && s.doubt.is_none() && dbt_draft(s).limiter.enabled && dsp_board_unsaved(s)
+}

@@ -12,7 +12,7 @@ priv struct Entry {
     priv action: Action
 }
 
-priv fn entries(spanish: bool = false) -> Vec<Entry> {
+priv fn entries(spanish: bool = false, tools: [ToolItem] = []) -> Vec<Entry> {
     let list: Vec<Entry> = []
     let cmd = 0x100000u64
     let shift = 0x20000u64
@@ -31,6 +31,9 @@ priv fn entries(spanish: bool = false) -> Vec<Entry> {
     }
     for i in 0..STYLES.len() {
         add_entry(mut list, "Switcher", "Select ${style_label(i)} / Elegir ${style_label(i)}", "", 0, .TransitionStyle(i))
+    }
+    for item in tools {
+        add_entry(mut list, if spanish { "Herramientas" } else { "Tools" }, item.title, item.key, item.flags, .Tool(item.tool))
     }
     for i in 0..8 { add_entry(mut list, "Preview", "Preview Input ${i + 1} / Entrada ${i + 1} al previo", "${i + 1}", 0, .Select(i)) }
     add_entry(mut list, "Preview", "Previous Page / Página anterior", "", 0, .Previous)
@@ -102,6 +105,7 @@ priv fn entries(spanish: bool = false) -> Vec<Entry> {
     add_entry(mut list, "Workspace", "VJ: Tap Tempo / VJ: Marcar tempo", "", 0, .TapTempo)
     add_entry(mut list, "Workspace", "VJ: Set One-Beat Transition / VJ: Transición de un pulso", "", 0, .UseBeat)
     for i in 0..list.len() {
+        if list[i].action is .Tool(_) { continue }
         if spanish { list[i].menu = switcher_caption(list[i].menu) }
         list[i].title = switcher_text(list[i].title, spanish)
     }
@@ -114,6 +118,8 @@ priv fn add_entry(mut list: Vec<Entry>, menu: str, title: str, key: str, flags: 
 
 priv struct Menu {
     priv bar: Obj, priv chosen: Obj, priv entries: Vec<Entry>, priv items: Vec<Obj>, priv ticks: Vec<bool>
+    // The bar owns each holder, which owns its submenu.
+    priv groups: Vec<(u64, Obj, Obj)> = []
     priv selected: Option<Favorite> = .None
     priv online: bool = false
     priv slots: Vec<freemix.protocol.StingerStatus> = []
@@ -125,38 +131,83 @@ priv fn selector(name: str) -> Obj needs { AppKit } {
     AppKit.selector(bytes.view_of())
 }
 
+// A companion owns the spelling of its own menu items. Its names can
+// already be localized and may contain a literal " / ".
+priv fn screen_menu_title(entry: Entry) -> str needs { SwitcherWords } {
+    if entry.action is .Tool(_) { return entry.title.clone() }
+    screen_text(entry.title)
+}
+
+priv fn menu_caption(item: Obj, entry: Entry, spanish: bool) needs { AppKit, SwitcherWords } {
+    let hint = switcher_text(action_hint(entry.action), spanish)
+    if hint.len > 0 { AppKit.tip(item, .Some(ns(screen_text(hint)))) }
+}
+
 // Items send addObject: to a mutable array, so a choice becomes data that the
 // event loop reads. No Objective-C class or callback is needed.
-priv fn build_menu(spanish: bool = false) -> Menu needs { AppKit } {
-    let list = entries(spanish)
+priv fn build_menu(spanish: bool = false, tools: [ToolItem] = []) -> Menu needs { AppKit, SwitcherWords } {
+    let list = entries(spanish, tools)
     let chosen = AppKit.array(AppKit.array_class())
     let add = selector("addObject:")
     let bar = AppKit.autorelease(AppKit.menu(AppKit.alloc(AppKit.menu_class()), ns("")))
     let current = bar
     let items: Vec<Obj> = []
+    let groups: Vec<(u64, Obj, Obj)> = []
     let ticks: Vec<bool> = []
     for i in 0..list.len() {
         let entry = list[i]
         if i == 0 || list[i - 1].menu != entry.menu {
-            let holder = AppKit.menu_item(AppKit.alloc(AppKit.item_class()), ns(entry.menu), add, ns(""))
-            current = AppKit.autorelease(AppKit.menu(AppKit.alloc(AppKit.menu_class()), ns(entry.menu)))
+            // Group by the original menu identity above, even when a file
+            // gives two menus the same caption.
+            let title = ns(screen_text(entry.menu))
+            let holder = AppKit.menu_item(AppKit.alloc(AppKit.item_class()), title, add, ns(""))
+            current = AppKit.autorelease(AppKit.menu(AppKit.alloc(AppKit.menu_class()), title))
             AppKit.submenu(holder, current)
             AppKit.add_item(bar, holder)
+            groups.push((i, holder, current))
             AppKit.release(holder)
         }
-        let item = AppKit.menu_item(AppKit.alloc(AppKit.item_class()), ns(entry.title), add, ns(entry.key))
+        let item = AppKit.menu_item(AppKit.alloc(AppKit.item_class()), ns(screen_menu_title(entry)), add, ns(entry.key))
         AppKit.key_mask(item, entry.flags)
         AppKit.set_tag(item, i.to_i64())
         AppKit.target(item, chosen)
-        let hint = switcher_text(action_hint(entry.action), spanish)
-        if hint.len > 0 { AppKit.tip(item, .Some(ns(hint))) }
+        menu_caption(item, entry, spanish)
         AppKit.add_item(current, item)
         // The menu keeps the item alive.
         items.push(item)
         ticks.push(false)
         AppKit.release(item)
     }
-    Menu { bar, chosen, entries: move list, items: move items, ticks: move ticks }
+    Menu { bar, chosen, entries: move list, items: move items, ticks: move ticks, groups: move groups }
+}
+
+// A language change must preserve every target and menu shortcut, including
+// a choice that AppKit already put into chosen in this event burst.
+priv fn same_menu_bindings(before: [Entry], after: [Entry]) -> bool {
+    if before.len != after.len { return false }
+    for i in 0..before.len {
+        if before[i].action != after[i].action || before[i].key != after[i].key || before[i].flags != after[i].flags { return false }
+        if i > 0 && (before[i - 1].menu != before[i].menu) != (after[i - 1].menu != after[i].menu) { return false }
+    }
+    true
+}
+
+// Keep the existing menu and target array alive. A fresh autoreleased
+// menu built during a companion turn would die with that turn's pool.
+priv fn relabel_menu(mut menu: Menu, spanish: bool, tools: [ToolItem]) -> bool needs { AppKit, SwitcherWords } {
+    let next = entries(spanish, tools)
+    if !same_menu_bindings(menu.entries.view_of(), next.view_of()) { return false }
+    for (at, holder, group) in menu.groups {
+        let name = ns(screen_text(next[at].menu))
+        AppKit.title(holder, name)
+        AppKit.title(group, name)
+    }
+    for i in 0..next.len() {
+        AppKit.title(menu.items[i], ns(screen_menu_title(next[i])))
+        menu_caption(menu.items[i], next[i], spanish)
+    }
+    menu.entries = move next
+    true
 }
 
 priv fn menu_needs_update(menu: Menu, desk: Desk, ticked: bool) -> bool {
@@ -207,14 +258,14 @@ priv fn live_menu_title(desk: Desk, action: Action) -> Option<str> {
 }
 
 // Check marks follow the state however it was changed.
-priv fn tick_menu(mut menu: Menu, desk: Desk) needs { AppKit } {
+priv fn tick_menu(mut menu: Menu, desk: Desk) needs { AppKit, SwitcherWords } {
     menu.online = desk.online
     menu.selected = .Some(current_favorite(desk))
     if desk.status is .Some(status) { menu.slots = status.stingers.clone() }
     for i in 0..menu.entries.len() {
         let action = menu.entries[i].action
         if live_menu_title(desk, action) is .Some(title) && menu.entries[i].title != title {
-            AppKit.title(menu.items[i], ns(title))
+            AppKit.title(menu.items[i], ns(screen_text(title)))
             menu.entries[i].title = title.clone()
         }
         let on = match action {

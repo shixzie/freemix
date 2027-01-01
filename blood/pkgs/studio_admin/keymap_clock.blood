@@ -1,0 +1,80 @@
+namespace freemix.studio_admin
+
+// A beat gesture must not wait behind another key. A pad needs one fresh
+// clock reading to learn which press it holds and which launch is armed.
+priv struct KeyClockRead {
+    id: str
+    button: freemix.automation.ClockButton
+    revision: u64
+    at: u64
+}
+
+priv fn ask_clock_key(mut s: OutputSession, ask: KeymapAsk, button: freemix.automation.ClockButton, now: u64) -> bool
+    needs { freemix.client.ClientTransport } {
+    if keymap_gesture_gate(s, ask, now) is .Some(why) {
+        keymap_warn(mut s, ask.action, why)
+        return false
+    }
+    let at = ask.pressed_at_ms ?? 0
+    if button.gesture() is .Some(action) { return send_clock_key(mut s, button, .Beat(action), now) }
+    s.wall.serial += 1
+    let id = "${s.nonce}-pad${s.wall.serial}"
+    // Read only the status common to every page. No timer rows or zone file checks.
+    let request = freemix.protocol.ClockDeskRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), offset: freemix.protocol.MAX_CLOCK_DESK_CLOCKS,
+    }
+    let line = freemix.protocol.encode_client_line(.ClockDeskRequest(request)) catch {
+        _ => { keymap_warn(mut s, ask.action, "cannot request the clip grid"); return false }
+    }
+    if !deliver(mut s, line) {
+        offline(mut s, "the control connection was lost", now)
+        return false
+    }
+    s.keys.clock = .Some(KeyClockRead { id, button, revision: s.model.revision, at })
+    true
+}
+
+priv fn clock_key_refused(mut s: OutputSession, id: str, why: str) -> bool {
+    let .Some(read) = s.keys.clock else { return false }
+    if read.id != id { return false }
+    let button = read.button
+    s.keys.clock = .None
+    keymap_warn(mut s, .Clock(button), why)
+    true
+}
+
+priv fn clock_key_reply(mut s: OutputSession, reply: freemix.protocol.ClockDeskResponse, now: u64)
+    needs { freemix.client.ClientTransport } {
+    if !(s.keys.clock is .Some(pending) && pending.id == reply.request_id) { return }
+    let .Some(read) = s.keys.clock.take() else { return }
+    if now.saturating_sub(read.at) > KEYMAP_GESTURE_MS || s.synced_at > read.at ||
+        read.revision != s.model.revision || read.revision != reply.current_revision ||
+        reply.offset != freemix.protocol.MAX_CLOCK_DESK_CLOCKS || (try reply.validate()).is_err() {
+        return keymap_warn(mut s, .Clock(read.button), "the show changed or the grid reply was late. Press the key again.")
+    }
+    if keymap_operator_gate(s) is .Some(why) { return keymap_warn(mut s, .Clock(read.button), why) }
+    let chosen = read.button.press(reply.clip_grid, reply.launches, reply.tempo) catch {
+        why => return keymap_warn(mut s, .Clock(read.button), why.message())
+    }
+    let _ = send_clock_key(mut s, read.button, chosen, now)
+}
+
+/// A raw Live order cannot supply a release ID, cancel a cue, or bypass
+/// the key's deadline. Even a refused send forgets its decision immediately.
+priv fn send_clock_key(mut s: OutputSession, button: freemix.automation.ClockButton, press: freemix.automation.ClockPress, now: u64) -> bool
+    needs { freemix.client.ClientTransport } {
+    s.keys.clock_press = .Some((button, press))
+    let sent = s.act(.Live { order: .Clock { button } }, now)
+    s.keys.clock_press = .None
+    sent
+}
+
+priv fn clock_key_payload(s: OutputSession, button: freemix.automation.ClockButton) -> Result<freemix.protocol.CommandPayload, str> {
+    let .Some((checked, press)) = s.keys.clock_press else { return .Err("press the key again") }
+    if checked != button { return .Err("the key changed") }
+    let operation: freemix.protocol.ClockDeskCommand = match press {
+        .Beat(action) => .Beat { action },
+        .Grid(action) => .PlayGrid { action },
+    }
+    .Ok(.ProductionClock { operation })
+}

@@ -1,0 +1,59 @@
+namespace freemix.types
+
+// A restriction on existing permissions. This is not a credential and never
+// authorizes a new file, device or route. It is local to the supervisor pair.
+pub const STUDIO_PROJECT_CHECK: str = "--studio-project-check"
+pub const STUDIO_PROJECT_REFUSAL: str = "the approved Studio project changed or could not be verified. Reopen it and grant access again"
+
+// Private start results. The supervisor consumes these only from its own
+// guarded child. A log, even a complete line, cannot signal a refusal.
+@derive(Copy, Eq, Show)
+pub enum StudioStartIssue { Project, Locked, Files, Srt, Media, Recovery }
+
+pub fn StudioStartIssue.status(issue: StudioStartIssue) -> u8 {
+    match issue { .Project => 70, .Locked => 71, .Files => 72, .Srt => 73, .Media => 74, .Recovery => 75 }
+}
+
+pub fn studio_start_issue(status: u8) -> Option<StudioStartIssue> {
+    for issue in [StudioStartIssue.Project, .Locked, .Files, .Srt, .Media, .Recovery] {
+        if issue.status() == status { return .Some(issue) }
+    }
+    .None
+}
+
+@derive(Eq)
+pub struct StudioProjectCheck {
+    pub project: u64
+    pub directory: std.sys.FileId
+}
+
+impl std.Show for StudioProjectCheck {
+    fn show(_check: Self, mut out: str) { out.push("[private Studio project]") }
+}
+
+pub fn StudioProjectCheck.valid(check: StudioProjectCheck) -> bool {
+    check.project != 0 && (check.directory.high != 0 || check.directory.low != 0)
+}
+
+pub fn StudioProjectCheck.option(check: StudioProjectCheck) -> Option<str> {
+    if !check.valid() { return .None }
+    let d = check.directory
+    .Some("${STUDIO_PROJECT_CHECK}=${check.project}:${d.dev}:${d.high}:${d.low}")
+}
+
+pub fn studio_project_check(arg: str) -> Option<StudioProjectCheck> {
+    let prefix = "${STUDIO_PROJECT_CHECK}="
+    if !arg.starts_with(prefix) || arg.len() > prefix.len() + 83 { return .None }
+    let fields = arg[prefix.len()..].clone().split(":")
+    if fields.len() != 4 { return .None }
+    let check = StudioProjectCheck { project: std.num.parse_u64(fields[0]) ?? 0,
+        directory: std.sys.FileId { dev: std.num.parse_u64(fields[1]) ?? 0, high: std.num.parse_u64(fields[2]) ?? 0,
+            low: std.num.parse_u64(fields[3]) ?? 0 } }
+    let .Some(expected) = check.option() else { return .None }
+    if arg != expected { return .None }
+    .Some(move check)
+}
+
+pub fn StudioProjectCheck.matches(check: StudioProjectCheck, project: u64, directory: Option<std.sys.FileId>) -> bool {
+    check.project == project && directory == .Some(check.directory) && check.valid()
+}

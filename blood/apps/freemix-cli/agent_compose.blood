@@ -69,6 +69,7 @@ priv fn agent_compose_guard(access: AgentAccess, spec: AgentSpec, args: std.json
         // What the bindings that are there already may reach from now on.
         "surfaces.device" => {
             let reach = agent_text(args, "access")?
+            if reach == "graphics" { agent_need(access, "edit", "A device that changes saved visuals")? }
             for grant in ["audio", "replay", "switch", "automation"] {
                 if reach == "operator" || reach == grant { agent_need(access, grant, "A device with ${reach} access")? }
             }
@@ -189,6 +190,10 @@ priv fn agent_bound_shortcut(spec: AgentSpec, args: std.json.Value) -> Option<u6
 
 /// None for what only lights up.
 priv fn agent_surface_grant(kind: str, target: str) -> Option<str> fails { AgentError } {
+    if target.starts_with("visual.") && (kind is "fader" | "encoder") {
+        if freemix.types.visual_axis(target).is_none() { fail agent_bad("target") }
+        return .Some("edit")
+    }
     match kind {
         // The other kinds of target have a level.
         "fader" => .Some(if target.starts_with("tbar.") { "switch" } else { "audio" }),
@@ -199,6 +204,8 @@ priv fn agent_surface_grant(kind: str, target: str) -> Option<str> fails { Agent
             .Some(match action {
                 .Visual(_) => "edit",
                 .Mute(_) => "audio",
+                .Clock(.Pad { .. }) => "media",
+                .Clock(_) => "clocks",
                 .Shortcut(_) => "automation",
                 // Onto Program and off it again, as replay.returnTo does.
                 .Replay(what) => if what is .Program | .Exit { "switch" } else { "replay" },
@@ -233,8 +240,10 @@ priv fn agent_key_guard(access: AgentAccess, action: freemix.automation.KeymapAc
     let grant = match action {
         .Preview(_) | .Cut | .Auto(_) | .Take(_) | .Fade { .. } | .Black(_) | .Overlay { .. } | .OverlayOff(_) => "switch",
         .Level { .. } | .Mute(_) => "audio",
-        .Media { .. } => "media",
-        .Replay(_) => "replay",
+        .Media { .. } | .Page { .. } => "media",
+        .Replay(_) | .Deck { .. } => "replay",
+        .Clock(.Pad { .. }) => "media",
+        .Clock(_) => "clocks",
         .Shortcut(_) => "automation",
         .Camera { act, .. } => agent_camera_grant(act),
         // From a cut to a stream start and a script of any number.

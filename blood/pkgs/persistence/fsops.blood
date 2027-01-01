@@ -141,10 +141,20 @@ priv fn sync_folder(path: str) needs { std.sys.Fs } fails { PersistenceError } {
 /// possible on crash (and detected by the journal checksum), never silently
 /// acknowledged.
 pub fn append_bytes_durable(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { PersistenceError } {
+    append_bytes_checked(path, bytes, .None)?
+}
+
+/// With a private journal, check the same descriptor that receives the bytes.
+/// In particular an intervening replacement or a new hard link is a refusal.
+priv fn append_bytes_checked(path: str, bytes: Vec<u8>, expected: Option<std.sys.Stat>) needs { std.sys.Fs } fails { PersistenceError } {
     let fd = try {
         std.sys.Fs.open(path, .ReadWriteNoFollow)?
     } catch {
         e => fail fs_io_error(path, e)
+    }
+    if expected is .Some(wanted) && (!private_project_file(wanted) || (try std.sys.Fs.stat_fd(fd)) != .Ok(wanted)) {
+        std.sys.Fs.close_quiet(move fd)
+        fail private_journal_refusal(path)
     }
     let outcome: Result<u64, std.sys.IoError> = try {
         let count = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, bytes.view_of())?

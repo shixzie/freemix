@@ -341,7 +341,7 @@ test "native pages: a session without a connection answers a command at once and
     }
 }
 
-test "studio pages: Settings and the authoring pages own their range, one menu and one key, and no scope" {
+test "studio pages: Settings and the authoring pages own their range, one menu, one key and only their saved scopes" {
     let pages: [WindowPage; 9] = [.Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates]
     let menus = native_menus()
     let keys: Vec<(str, u64)> = []
@@ -350,7 +350,9 @@ test "studio pages: Settings and the authoring pages own their range, one menu a
     for menu in menus { for row in menu.1 { assert row.key.is_empty() || !keys.contains((row.key.clone(), row.flags)) } }
     for i in 0..pages.len() {
         let page = pages[i]
-        assert page_index(page) == 20 + i && native_page(page) && native_scope(page).is_none()
+        assert page_index(page) == 20 + i && native_page(page)
+        let scope: Option<str> = match page { .Grades => .Some("color"), .Overlays => .Some("overlays"), .MediaLists => .Some("media"), _ => .None }
+        assert native_scope(page) == scope && keys_scope(page) == scope
         let first = 2101 + 100 * i.to_i64()
         for tag in first..=first + 98 { assert native_tag_page(tag) == .Some(page) && tag_page(tag).is_none() }
         assert native_tag_page(first - 1) != .Some(page) && native_tag_page(first + 99) != .Some(page)

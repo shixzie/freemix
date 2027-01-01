@@ -1,0 +1,139 @@
+namespace freemix_studio_main
+
+// The sparse helper indices are stable, their order and labels are not.
+// Index the bounded list once per new inventory, outside the paint loop.
+priv struct DesignerVisuals {
+    version: u64 = 0
+    wish: Option<freemix.studio_admin.VisualWish> = .None
+    key: str = ""
+    names: Vec<str> = []
+    count: u64 = 0
+}
+
+@derive(Eq, Show)
+priv struct VisualPin {
+    wish: freemix.studio_admin.VisualWish
+    key: str
+    index: u64
+    name: str
+}
+
+priv fn designer_visuals(snapshot: freemix.studio_admin.VisualSnapshot) -> DesignerVisuals {
+    let out = DesignerVisuals { version: snapshot.version }
+    let .Some(w) = snapshot.wish else { return out }
+    let .Some(inventory) = snapshot.inventory else { return out }
+    if w.input != inventory.input.value || !inventory.is_valid() { return out }
+    out.wish = .Some(w)
+    out.key = inventory.key.clone()
+    out.names = Vec.filled(freemix.types.MAX_VISUAL_VALUES, "")
+    out.count = inventory.controls.len()
+    for c in inventory.controls { out.names[c.index] = c.name.clone() }
+    out
+}
+
+priv fn designer_visual_wish(s: DesignerState) -> Option<freemix.studio_admin.VisualWish> {
+    if s.stale || !routed_section(s.section) { return .None }
+    let layer = designer_chosen(s)
+    let at = designer_layer_at(s.layers, layer)?
+    let l = s.layers[at]
+    let .Input { input } = l.source else { return .None }
+    if !(l.enabled && l.modulation is .Some(p) && p.visual is .Some(fx) && fx.on) { return .None }
+    .Some(freemix.studio_admin.VisualWish { scene: s.scene, layer, input: input.value })
+}
+
+// Compare the saved key as well as the input. A reply can arrive just
+// before another operator changes the effect on this very same layer.
+priv fn visual_current(s: DesignerState) -> bool {
+    let .Some(w) = s.visuals.wish else { return false }
+    if designer_visual_wish(s) != .Some(w) { return false }
+    let .Some(at) = designer_layer_at(s.layers, w.layer) else { return false }
+    s.layers[at].modulation is .Some(p) && p.visual is .Some(fx) && fx.key == s.visuals.key
+}
+
+priv fn visual_caption(labels: DesignerVisuals, current: bool, v: freemix.types.VisualValue) -> str {
+    if current && v.index < labels.names.len() && !labels.names[v.index].is_empty() {
+        return "${v.target()} · ${labels.names[v.index]}"
+    }
+    v.target()
+}
+
+priv const VISUAL_CHANGED: str = "The approved controls changed. Reload and choose a control again."
+priv const VISUAL_UNKNOWN: str = "Choose an index offered by this effect."
+
+priv fn visual_index(section: DesignerSection, v: [str]) -> Option<u64> {
+    if section == .Visual && v.len() == 11 {
+        if designer_parse(v[5], 0) is .Some(n) && n >= 0 && n <= 255 { return .Some(n.to_u64()) }
+    }
+    if section == .Motion && v.len() == 19 && v[1].starts_with("fx.") {
+        let index: Option<u64> = try std.num.parse_u64(v[1][3..].clone())
+        return index
+    }
+    .None
+}
+
+// Manual entry stays available before activation and on an unapproved
+// machine. Once a named control is edited it must still mean the same thing
+// when we send the command, even after a helper restart or a stale retry.
+priv fn visual_pin(s: DesignerState, section: DesignerSection, v: [str]) -> Option<VisualPin> {
+    let index = visual_index(section, v)?
+    let w = s.visuals.wish?
+    if !visual_current(s) || index >= s.visuals.names.len() { return .None }
+    if section == .Visual && v[1] != s.visuals.key { return .None }
+    .Some(VisualPin { wish: w, key: s.visuals.key.clone(), index, name: s.visuals.names[index].clone() })
+}
+
+priv fn visual_pin_matches(s: DesignerState, pin: VisualPin) -> bool {
+    visual_current(s) && s.visuals.wish == .Some(pin.wish) && s.visuals.key == pin.key &&
+        pin.index < s.visuals.names.len() && s.visuals.names[pin.index] == pin.name && !pin.name.is_empty()
+}
+
+priv fn visual_edit_pin(s: DesignerState, d: DesignerDraft, v: [str]) -> Option<VisualPin> {
+    if !routed_section(d.section) { return .None }
+    if d.pin.is_some() && v[1] == d.mine[1] && visual_index(d.section, v) == visual_index(d.section, d.mine) {
+        return d.pin.clone()
+    }
+    visual_pin(s, d.section, v)
+}
+
+priv fn visual_active_pin(s: DesignerState, id: u32) -> Option<VisualPin> {
+    if !routed_section(s.section) { return .None }
+    let at = designer_draft_at(s, s.section, id)?
+    let d = s.drafts[at]
+    if d.mine[4] == "on" { return .None }
+    // A saved override may no longer be offered after an upgrade. It
+    // must still be possible to bypass the effect or drop that override.
+    if s.section == .Visual && (d.mine[7] == "on" || (d.mine[5] == d.base[5] && d.mine[6] == d.base[6])) { return .None }
+    if d.pin.is_some() { return d.pin.clone() }
+    visual_pin(s, s.section, d.mine)
+}
+
+priv fn check_visual_choice(s: DesignerState, id: u32) -> Result<(), str> {
+    if visual_active_pin(s, id) is .Some(pin) {
+        if pin.name.is_empty() { return .Err(VISUAL_UNKNOWN.clone()) }
+        if !visual_pin_matches(s, pin) { return .Err(VISUAL_CHANGED.clone()) }
+    }
+    .Ok(())
+}
+
+priv fn visual_pick(mut s: DesignerState, index: u64) -> bool {
+    if s.section != .Visual || !visual_current(s) || index >= s.visuals.names.len() || s.visuals.names[index].is_empty() { return false }
+    let id = designer_chosen(s)
+    if designer_draft_at(s, .Visual, id).is_some() { return false }
+    let .Some(l) = designer_layer(s) else { return false }
+    let .Some(p) = l.modulation else { return false }
+    let .Some(fx) = p.visual else { return false }
+    for i in 0..fx.values.len() {
+        if fx.values[i].index == index {
+            s.visual_row = i
+            designer_say(mut s, "")
+            return true
+        }
+    }
+    if fx.values.len() >= freemix.types.MAX_VISUAL_VALUES { return false }
+    s.visual_row = fx.values.len()
+    let values = visual_values(l.modulation, s.visual_row)
+    values[5] = "${index}"
+    designer_typed(mut s, .Visual, id, values)
+    designer_say(mut s, "")
+    true
+}

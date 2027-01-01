@@ -353,6 +353,7 @@ def everything():
         got = frames(path)
         check("caller output: connection %d to srt-live-transmit" % n, got[0] == "h264" and got[1] > 30 and d["muxed_bytes"] >= before["muxed_bytes"],
               "%s, %d frames, %d reconnects, %d bytes" % (got[0], got[1], d["reconnects"], d["muxed_bytes"]))
+        check("caller output: default codec matches the decoded video", (d.get("srt") or {}).get("video_codec") == "H264")
     show.wait("caller output: the second loss is counted too", 15, lambda: show.output(7)["reconnects"] > d["reconnects"])
 
     # Listener output, called by srt-live-transmit with the wrong and then twice with the right passphrase.
@@ -390,6 +391,78 @@ def everything():
     end(server)
 
 
+def check_hevc(path, name, tracks):
+    """Count decoded pictures and sound from the independent receiver, not the sender's counters."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-threads", "1", "-count_frames", "-show_entries",
+                            "format=format_name:stream=codec_type,codec_name,width,height,profile,channels,nb_read_frames",
+                            "-of", "json", path], capture_output=True, text=True, timeout=20)
+    data = json.loads(probe.stdout) if probe.returncode == 0 else {}
+    video = [s for s in data.get("streams", []) if s["codec_type"] == "video"]
+    audio = [s for s in data.get("streams", []) if s["codec_type"] == "audio"]
+
+    def decoded(s):
+        count = s.get("nb_read_frames", "")
+        return count.isdigit() and int(count) > 30
+
+    check(name + " carries decodable HEVC in MPEG-TS",
+          data.get("format", {}).get("format_name") == "mpegts" and len(video) == 1 and decoded(video[0])
+          and (video[0]["codec_name"], video[0]["width"], video[0]["height"]) == ("hevc", 640, 360), video)
+    check(name + " carries %d AAC-LC stereo tracks" % tracks, len(audio) == tracks and
+          all(decoded(s) and (s["codec_name"], s.get("profile"), s["channels"]) == ("aac", "LC", 2) for s in audio), audio)
+
+
+def hevc_outputs():
+    """A caller reconnects to a fresh receiver. A listener sends all eight channels as stereo pairs."""
+    call, listen = ports(2)
+
+    def change(p):
+        canvas(p, 640, 360, 30)
+        o = p["outputs"][0]["id"]
+        p["stream_targets"] = [target(5, call, PUBLISH, o), target(6, listen, "unused", o)]
+
+    def options(_):
+        return ["--allow-stream", "5", "--srt-output-codec", "5=hevc", "--srt-output-latency", "5=240", "--srt-output", "5=caller:127.0.0.1:%d" % call,
+                "--allow-stream", "6", "--srt-output", "6=listener:127.0.0.1:%d" % listen, "--srt-output-codec", "6=hevc",
+                "--stream-track", "6:First=aux:A", "--stream-track", "6:Second=aux:B", "--stream-track", "6:Third=aux:C"]
+
+    show = Show("hevc-output", change, options)
+    watch = Watch(show.p.pid)
+    watch.start()
+    for t, port, role, receiver, tracks, latency in ((5, call, "Caller", "listener", 1, 240), (6, listen, "Listener", "caller", 4, 120)):
+        if role == "Listener":
+            show.ask("/api/stream/start", {"target": t})
+        for n in range(2 if role == "Caller" else 1):
+            name = "HEVC %s connection %d" % (role, n + 1)
+            path = "%s/hevc-%s-%d.ts" % (WORK, role, n)
+            with open(path, "wb") as out:
+                peer = transmit(srt(port, receiver), "file://con", out)
+            if role == "Caller" and n == 0:
+                show.ask("/api/stream/start", {"target": t})
+            # Over two seconds at the faster mux rate, enough for a closed group even on a late join.
+            received = show.wait(name, 30, lambda: os.path.getsize(path) >= 700_000 and show.output(t)["state"] == "live")
+            status = show.output(t)
+            end(peer)
+            link = status.get("srt") or {}
+            check(name + " reports its role, codec, encryption and tracks",
+                  (link.get("role"), link.get("video_codec"), link.get("encrypted"), link.get("audio_tracks")) == (role, "Hevc", True, tracks))
+            check(name + " retains its own latency in milliseconds", link.get("latency_ms") == latency)
+            if not received:
+                break
+            check_hevc(path, name, tracks)
+            if n:
+                check(name + " counted the loss of the first receiver", status["reconnects"] > first)
+            first = status["reconnects"]
+        show.ask("/api/stream/stop", {"target": t})
+        show.wait("HEVC " + role + " stops", 20, lambda: show.output(t)["state"] in ("off", "stopped"))
+    watch.on = False
+    watch.join()
+    check("HEVC secrets stay out of arguments and environment", not watch.leaks and len(watch.seen) >= 3)
+    check("the HEVC daemon ends", show.stop() == 0)
+    with open(show.log.name) as f:
+        log = f.read()
+    check("HEVC secrets stay out of the log", GOOD not in log and "m=publish" not in log)
+
+
 def uhd():
     """What a UHD show receives."""
     for fps, codec in ((15, "libx265"), (15, "libx264"), (30, "libx264")):
@@ -419,6 +492,7 @@ def uhd():
 
 try:
     everything()
+    hevc_outputs()
     uhd()
 finally:
     end(*peers)

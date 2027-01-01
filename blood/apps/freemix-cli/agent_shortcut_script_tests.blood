@@ -9,11 +9,12 @@ priv fn asg_save(grants: Vec<str>, steps: str) -> str {
 }
 
 test "agent shortcut steps: each one is saved only with the grant that it needs by itself" {
-    let rows: [(str, str); 16] = [
+    let rows: [(str, str); 18] = [
         ("cut", "switch"), ("take:2", "switch"), ("fade:2:30", "switch"), ("preview:2", "switch"), ("overlay:1:2", "switch"),
         ("overlay-off:1", "switch"), ("to-black:10", "switch"), ("from-black:10", "switch"), ("media:2:play", "media"),
         ("media:selected:seek@9", "media"), ("cue:1:go", "automation"), ("cue:1:go@2", "automation"), ("cue:1:reset", "automation"),
         ("script:4", "script:4"), ("title:2:1:Hello", "edit"), ("visual:1:2:tint:0:500000", "edit"),
+        ("page:2:first", "media"), ("page:selected:16384", "media"),
     ]
     for (step, grant) in rows {
         // Every other grant together is not enough.

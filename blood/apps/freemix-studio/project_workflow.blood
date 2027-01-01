@@ -254,6 +254,7 @@ pub fn project_help() -> str {
     let out = "Project files (offline, absolute paths):\n"
     out.push("  --projects [--recent /path/list.json]\n")
     out.push("                     Open the macOS project picker. The app bundle opens it by default.\n")
+    out.push("                     Choose Switcher, a control page, Multiview, Replay or PTZ cameras.\n")
     out.push("  project new <new.freemix> --name <name> [--video WIDTHxHEIGHT@NUM/DEN]\n")
     out.push("  project new <new.freemix> --template <show.freemix> [--name <name>]\n")
     out.push("  project open <show.freemix> [--allow-missing] [-- STUDIO OPTIONS]\n")

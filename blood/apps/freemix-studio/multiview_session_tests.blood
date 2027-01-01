@@ -1,0 +1,104 @@
+namespace freemix_studio_main
+
+test "multiview session: reconnect invalidates queued presses and pictures, even if the window missed the outage" {
+    let feed = WallFeed {}
+    wall_follow(mut feed, .Some(td_server()))
+    let first = feed.clone()
+    let point: freemix.studio_admin.OutputAction = .Point { target: pane_target(1, 0), x: 40, y: 60, grid: new_grid(1) }
+    wall_follow(mut feed, .Some(td_server()))
+    assert feed == first && wall_picture_current(feed, first.epoch, 1, 2)
+    wall_follow(mut feed, .None)
+    assert !wall_admit(mut feed, first.epoch, 1, point, 2)
+    assert !wall_picture_current(feed, first.epoch, 1, 2)
+    let lost = feed.epoch
+    wall_follow(mut feed, .None)
+    assert feed.epoch == lost
+    wall_follow(mut feed, .Some(td_server()))
+    assert !wall_new_show(first, feed) && feed.up && feed.epoch != first.epoch
+    assert !wall_picture_current(feed, first.epoch, 1, 3)
+    assert !wall_admit(mut feed, first.epoch, 2, point, 3)
+    let epoch = feed.epoch
+    assert wall_admit(mut feed, epoch, 2, point, 3)
+    assert feed.refused == 2 && feed.done == 3
+}
+
+test "multiview session: a new project or server generation retires both drafts even when grid numbers match" {
+    let feed = WallFeed {}
+    wall_follow(mut feed, .Some(td_server()))
+    let first = feed.clone()
+    let other = td_server()
+    other.project_id = "8"
+    wall_follow(mut feed, .Some(other))
+    assert wall_new_show(first, feed) && !wall_admit(mut feed, first.epoch, 1, .Undo, 2)
+    let next = td_server()
+    next.state_epoch += 1
+    wall_follow(mut feed, .Some(next))
+    assert wall_new_show(first, feed) && !wall_picture_current(feed, first.epoch, 1, 2)
+}
+
+test "multiview session: decoding and queued time count towards expiry, and clock reversal cannot revive a picture" {
+    let feed = WallFeed {}
+    wall_follow(mut feed, .Some(td_server()))
+    let epoch = feed.epoch
+    assert !wall_picture_current(feed, epoch, 0, 1) && !wall_picture_current(feed, epoch, 3, 2)
+    assert wall_picture_current(feed, epoch, 3, 2 + STALE_NS)
+    assert !wall_picture_current(feed, epoch, 3, 3 + STALE_NS)
+    assert wall_picture_current(feed, epoch, std.u64.MAX - 1, std.u64.MAX)
+    let age = NATIVE_WAIT_MS * 1_000_000
+    assert wall_admit(mut feed, epoch, 3, .Undo, 2 + age)
+    assert !wall_admit(mut feed, epoch, 3, .Redo, 3 + age)
+    assert !wall_admit(mut feed, epoch, 3, .Undo, 2)
+}
+
+test "multiview session: an unsent clear cannot discard a draft when another operator cleared the same grid" {
+    let feed = WallFeed {}
+    wall_follow(mut feed, .Some(td_server()))
+    let epoch = feed.epoch
+    let saved = wmt_grid([1u64, 2], [])
+    let draft = wmt_draft(saved, wmt_grid([1u64, 2], [1u64]))
+    let clear: freemix.studio_admin.OutputAction = .Grid { slot: 1, definition: .None, base: .Some(saved) }
+    let order = WallOrder { slot: 1, serial: 1, definition: .None }
+    assert !wall_admit(mut feed, epoch, 2, clear, 2 + STALE_NS)
+    // A second refusal may be in the same news update.
+    assert !wall_admit(mut feed, epoch, 2, .Undo, 2 + STALE_NS)
+    assert feed.done == 2 && feed.refused == 2 && feed.refused_grid == order.serial
+    assert wall_result(feed, order, wmt_view(.None)) is .Settled
+    assert !wall_draft_settle(mut draft, .None, .None) && wall_draft_dirty(draft)
+    let fresh = WallOrder { slot: 1, serial: 3, definition: .None }
+    assert wall_admit(mut feed, epoch, 3 + STALE_NS, clear, 4 + STALE_NS)
+    assert wall_result(feed, fresh, wmt_view(.None)) is .Saved
+}
+
+test "multiview session: a held camera can always stop on its own connection but never in another session" {
+    let feed = WallFeed {}
+    wall_follow(mut feed, .Some(td_server()))
+    let epoch = feed.epoch
+    let ask = freemix.studio_admin.KeymapAsk {
+        action: .Camera { act: .Move { pan: 200, tilt: 0, zoom: 0 }, input: .Id(7) }, hold: .Down(11),
+    }
+    assert !wall_admit(mut feed, epoch, 1, .Keymap(ask.clone()), STALE_NS)
+    ask.hold = .Still(11)
+    assert !wall_admit(mut feed, epoch, 1, .Keymap(ask.clone()), STALE_NS)
+    ask.hold = .Up(11)
+    assert wall_admit(mut feed, epoch, 1, .Keymap(ask.clone()), STALE_NS)
+    wall_follow(mut feed, .None)
+    wall_follow(mut feed, .Some(td_server()))
+    assert !wall_admit(mut feed, epoch, 1, .Keymap(ask), STALE_NS)
+}
+
+test "multiview session: a refusal in the control session cannot be mistaken for a matching grid save" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = freemix.studio_admin.OutputSession.new("wall")
+        defer s.close()
+        let feed = WallFeed {}
+        wall_follow(mut feed, .Some(td_server()))
+        let epoch = feed.epoch
+        let grid = new_grid(1)
+        // The window had a live view. The session itself is already offline.
+        let action: freemix.studio_admin.OutputAction = .Grid { slot: 1, definition: .Some(grid.clone()), base: .None }
+        wall_apply(mut s, mut feed, epoch, 1, action, 2)
+        assert feed.done == 1 && feed.refused_grid == 1 && feed.refused == 0
+        let order = WallOrder { slot: 1, serial: 1, definition: .Some(grid.clone()) }
+        assert wall_result(feed, order, wmt_view(.Some(grid))) is .Settled
+    }
+}

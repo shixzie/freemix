@@ -10,6 +10,7 @@ pub const MAX_SCENE_INDEX_ROWS: u64 = 64
 pub enum SceneQuery {
     Index { offset: u32 }
     Layout { scene: WireSceneId }
+    Visual { scene: WireSceneId, layer: WireSceneLayerId }
 }
 
 @derive(Eq, Show, std.Json)
@@ -40,6 +41,21 @@ pub enum SceneReply {
     Index { offset: u32, total: u32, scenes: Vec<SceneSummary> }
     Layout { layout: SceneLayout }
     Unavailable { scene: WireSceneId, fault: SceneLayoutFault }
+    Visual { scene: WireSceneId, layer: WireSceneLayerId, inventory: Option<VisualInventory> }
+}
+
+/// A transient list for the layer's current local approval. The helper's
+/// executable, file names and the rest of the machine's catalog stay local.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VisualInventory {
+    pub input: WireInputId
+    pub key: str
+    pub controls: Vec<freemix.types.VisualControlName>
+}
+
+pub fn VisualInventory.is_valid(v: VisualInventory) -> bool {
+    v.input.value > 0 && freemix.types.valid_visual_key(v.key) && freemix.types.valid_visual_controls(v.controls)
 }
 
 @derive(Eq, Show, std.Json)
@@ -53,6 +69,26 @@ pub struct SceneLayoutMessage {
 pub fn SceneLayoutRequest.validate(req: SceneLayoutRequest) fails { WireError } {
     validate_request_id(req.request_id)?
     if req.query is .Layout { scene } && scene.value == 0 { fail bad_scene("scene") }
+    if req.query is .Visual { scene, layer } && (scene.value == 0 || layer.value == 0) { fail bad_scene("visual") }
+}
+
+priv fn validate_scene_rows(offset: u32, total: u32, scenes: [SceneSummary]) fails { WireError } {
+    if scenes.len() > MAX_SCENE_INDEX_ROWS {
+        fail WireError.TooManyItems { field: "scenes", count: scenes.len(), maximum: MAX_SCENE_INDEX_ROWS }
+    }
+    if offset > total || scenes.len() > (total - offset).to_u64() { fail bad_scene("scenes") }
+    let shown: Vec<WireInputId> = []
+    for i in 0..scenes.len() {
+        let row = scenes[i]
+        if row.scene.value == 0 || !valid_label(row.name, MAX_SCENE_LAYER_NAME_BYTES) ||
+            row.layers.to_u64() > MAX_SCENE_LAYERS { fail bad_scene("scenes") }
+        for j in 0..i { if scenes[j].scene == row.scene { fail bad_scene("scenes") } }
+        for input in row.inputs {
+            // An input shows one scene.
+            if input.value == 0 || shown.contains(input) || shown.len() >= MAX_LIST_ITEMS { fail bad_scene("scenes") }
+            shown.push(input)
+        }
+    }
 }
 
 pub fn SceneLayoutMessage.validate(msg: SceneLayoutMessage) fails { WireError } {
@@ -60,24 +96,11 @@ pub fn SceneLayoutMessage.validate(msg: SceneLayoutMessage) fails { WireError } 
     match msg.reply {
         .Layout { layout } => layout.validate()?,
         .Unavailable { scene, .. } => if scene.value == 0 { fail bad_scene("scene") },
-        .Index { offset, total, scenes } => {
-            if scenes.len() > MAX_SCENE_INDEX_ROWS {
-                fail WireError.TooManyItems { field: "scenes", count: scenes.len(), maximum: MAX_SCENE_INDEX_ROWS }
-            }
-            if offset > total || scenes.len() > (total - offset).to_u64() { fail bad_scene("scenes") }
-            let shown: Vec<WireInputId> = []
-            for i in 0..scenes.len() {
-                let row = scenes[i]
-                if row.scene.value == 0 || !valid_label(row.name, MAX_SCENE_LAYER_NAME_BYTES) ||
-                    row.layers.to_u64() > MAX_SCENE_LAYERS { fail bad_scene("scenes") }
-                for j in 0..i { if scenes[j].scene == row.scene { fail bad_scene("scenes") } }
-                for input in row.inputs {
-                    // An input shows one scene.
-                    if input.value == 0 || shown.contains(input) || shown.len() >= MAX_LIST_ITEMS { fail bad_scene("scenes") }
-                    shown.push(input)
-                }
-            }
+        .Visual { scene, layer, inventory } => {
+            if scene.value == 0 || layer.value == 0 { fail bad_scene("visual") }
+            if inventory is .Some(v) && !v.is_valid() { fail bad_scene("controls") }
         },
+        .Index { offset, total, scenes } => validate_scene_rows(offset, total, scenes)?,
     }
 }
 

@@ -1,0 +1,99 @@
+namespace freemix_studio_main
+
+test "replay library: event angle sequences use actual cameras, stay ordered and reject repeats" {
+    let status = check_status(td_server())
+    let e = status.events[1].clone()
+    let first = deck_wire(1)
+    let second = deck_wire(2)
+    assert deck_event_plan(status, e, LIB_MAIN, 2, "") == .Ok(.MainAngle { event: 3, angle: second })
+    assert deck_event_plan(status, e, LIB_APPEND, 2, "") == .Ok(.Angles { event: 3, angles: [first, second] })
+    e.main_angle = .Some(second)
+    assert deck_event_plan(status, e, LIB_APPEND, 1, "") == .Ok(.Angles { event: 3, angles: [second, first] })
+    e.more_angles = [first]
+    assert deck_event_plan(status, e, LIB_ALL, 0, "") == .Ok(.Angles { event: 3, angles: [first, second] })
+    for bad in [0u64, 1, 2, 9] { assert deck_event_plan(status, e, LIB_APPEND, bad, "").is_err() }
+    assert deck_event_plan(status, e, LIB_NOTE, 2, "Wide") == .Ok(.AngleText { event: 3, angle: second, text: "Wide" })
+    assert deck_event_plan(status, e, LIB_NOTE, 2, "").is_err() && deck_event_plan(status, e, LIB_NOTE, 1, "a\nb").is_err()
+    assert deck_event_plan(status, e, LIB_CLEAR, 2, "Name") == .Ok(.AngleText { event: 3, angle: second, text: "" })
+    assert deck_event_plan(status, e, LIB_COPY, 0, "") == .Ok(.Copy { event: 3, range: .None })
+}
+
+test "replay library: each rating and colour changes one field of the selected event" {
+    let status = check_status(td_server())
+    let e = status.events[1].clone()
+    for i in 0..=5i64 {
+        assert deck_event_plan(status, e, LIB_RATE + i, 0, "") == .Ok(.Mark { events: [3], rating: .Some(i.to_u8()), colour: .None, keeper: .None })
+    }
+    assert deck_event_plan(status, e, LIB_COLOUR, 0, "") == .Ok(.Mark { events: [3], rating: .None, colour: .Some(.Clear), keeper: .None })
+    for i in 0..freemix.protocol.REPLAY_COLOURS.len() {
+        let .Some(colour) = freemix.protocol.ReplayColour.from_token(freemix.protocol.REPLAY_COLOURS[i]) else { assert false; return }
+        assert deck_event_plan(status, e, LIB_COLOUR + 1 + i.to_i64(), 0, "") ==
+            .Ok(.Mark { events: [3], rating: .None, colour: .Some(.Set { colour }), keeper: .None })
+    }
+}
+
+test "replay library: trims include the paused frame and never follow a moving player or expired click" {
+    let status = check_status(td_server())
+    let e = status.events[1].clone()
+    assert deck_event_plan(status, e, LIB_START, 0, "").is_err()
+    status.players[0].playing = false
+    let start = freemix.protocol.ReplayFrames { in_frame: 150, out_frame: 200 }
+    let end = freemix.protocol.ReplayFrames { in_frame: 100, out_frame: 151 }
+    assert deck_event_plan(status, e, LIB_START, 0, "") == .Ok(.Retime { event: 3, range: start })
+    assert deck_event_plan(status, e, LIB_END, 0, "") == .Ok(.Retime { event: 3, range: end })
+    let view = DeckView { online: true, status: .Some(status.clone()) }
+    let job = deck_job(view, .Replay(.Library { change: .Retime { event: 3, range: end } }), 9)
+    assert deck_job_current(view, job, 10) && !deck_job_current(view, job, 260)
+    status.players[0].frame = .Some(151)
+    view.status = .Some(status.clone())
+    assert !deck_job_current(view, job, 11)
+    status.players[0].frame = .Some(100)
+    assert deck_event_plan(status, e, LIB_START, 0, "").is_err()
+    status.players[0].frame = .Some(199)
+    assert deck_event_plan(status, e, LIB_END, 0, "").is_err()
+    status.players[0].event = .Some(2)
+    assert deck_event_plan(status, e, LIB_START, 0, "").is_err()
+}
+
+test "replay library: bin actions use stable IDs, whole server playlists and reject an obsolete bin" {
+    let status = check_status(td_server())
+    status.bins = [freemix.protocol.ReplayBin { id: 17, name: "Best" }]
+    let view = da_view(hbt_spec())
+    view.status = .Some(status.clone())
+    assert deck_bin_plan(view, LIB_RENAME, 17, 0, "Final") is .Act(.Replay(.Library { change: .RenameBin { bin: 17, name: "Final" } }))
+    assert deck_bin_plan(view, LIB_RENAME, 17, 0, "") is .Not(_)
+    assert deck_bin_plan(view, LIB_DELETE, 18, 0, "") is .Not(_)
+    let .Act(change) = deck_bin_plan(view, LIB_DELETE, 17, 0, "") else { assert false; return }
+    let job = deck_job(view, change, 100)
+    assert deck_job_current(view, job, 101)
+    status.bins[0].name = "New"
+    view.status = .Some(status)
+    assert !deck_job_current(view, job, 102)
+    let .Act(place) = deck_bin_plan(view, LIB_PLACE, 17, 3, "") else { assert false; return }
+    assert place == .Replay(.Library { change: .Place { bin: 17, from: .None, events: [], reels: [3] } })
+    assert deck_bin_plan(view, LIB_TAKE, 17, 3, "") is .Not(_)
+    let pending = deck_job(view, place, 103)
+    assert deck_job_current(view, pending, 104)
+    let .Some(reels) = view.reels.take() else { assert false; return }
+    reels.reels[0].bins = [17]
+    view.reels = .Some(reels)
+    assert !deck_job_current(view, pending, 105)
+    let .Act(take) = deck_bin_plan(view, LIB_TAKE, 17, 3, "") else { assert false; return }
+    assert take == .Replay(.Library { change: .Take { bin: 17, events: [], reels: [3] } })
+    let .Act(.Reel(.Build { build })) = deck_bin_plan(view, LIB_BUILD, 17, 0, "All goals") else { assert false; return }
+    assert build.filter.bin == .Some(17) && build.playlist_order == .Some(true) && build.name == "All goals"
+}
+
+test "replay library: a pending reel deletion checks clip identities as well as the visible edit" {
+    let spec = hbt_spec()
+    let view = da_view(spec)
+    let fingerprint = spec.fingerprint()
+    let pending = deck_job(view, .DeleteShown { reel: 3, fingerprint }, 40)
+    assert deck_job_current(view, pending, 41)
+    let .Some(reels) = view.reels.take() else { assert false; return }
+    reels.reels[0].spec.clips[0].id = .Some(99)
+    view.reels = .Some(reels)
+    assert deck_drop_current(view, 3, fingerprint) && !deck_job_current(view, pending, 42)
+    view.turning_reels = true
+    assert !deck_job_current(view, pending, 43)
+}

@@ -1,0 +1,118 @@
+namespace freemix.automation
+
+// A light desk sets an absolute level. A MIDI surface may also turn an
+// endless knob, or have a physical fader that must first meet the picture.
+pub struct SurfaceAxis {
+    pub device: u64
+    pub control: ControlId
+    pub target: freemix.types.VisualParameter
+    pub style: Option<SurfaceTurnStyle> = .None
+}
+
+/// Resolve only an index from this device's local graphics bindings.
+pub fn SurfaceLayout.visual_axis(layout: SurfaceLayout, device: u64, row: u64) -> Option<SurfaceAxis> {
+    if device >= layout.devices.len() || !layout.devices[device].graphics || !layout.devices[device].link.is_midi() ||
+        row >= layout.axes.len() || layout.axes[row].device != device { return .None }
+    .Some(layout.axes[row].clone())
+}
+
+@derive(Copy, Eq, Show)
+priv enum SurfaceSweep {
+    Fader { low: u16, high: u16, raw: u16 }
+    Turn(i32)
+}
+
+/// Each motion names a binding, never an arbitrary target or caller.
+@derive(Copy, Eq, Show)
+pub struct SurfaceAxisChange {
+    pub row: u64
+    pub started_ms: u64
+    priv sweep: SurfaceSweep
+}
+
+/// Match the base value saved on the layer, before any modulation. Absolute
+/// movement takes over when its path crosses that value, to one hardware
+/// step. This is checked again after an edit from another desk. A knob
+/// changes the current base by one percent of the full range per step.
+pub fn SurfaceAxisChange.value(change: SurfaceAxisChange, axis: SurfaceAxis, base: i64) -> Option<i64> {
+    let unit = freemix.types.MOD_UNIT
+    if base < 0 || base > unit { return .None }
+    let next = match change.sweep {
+        .Turn(steps) => {
+            if axis.style.is_none() { return .None }
+            std.num.min(unit, std.num.max(0i64, base + steps.to_i64() * (unit / 100)))
+        }
+        .Fader { low, high, raw } => {
+            if axis.style.is_some() { return .None }
+            let top = surface_top(axis.control).to_i64()
+            let wanted = (base * top + unit / 2) / unit
+            if wanted + 1 < low.to_i64() || wanted > high.to_i64() + 1 { return .None }
+            (raw.to_i64() * unit + top / 2) / top
+        }
+    }
+    if next == base { .None } else { .Some(next) }
+}
+
+@derive(Copy)
+priv struct SurfaceAxisState {
+    previous: Option<u16> = .None
+    pending: Option<SurfaceSweep> = .None
+    since_ms: u64 = 0
+    started_ms: u64 = 0
+    last_ms: Option<u64> = .None
+}
+
+priv fn surface_axis_heard(mut state: SurfaceAxisState, style: Option<SurfaceTurnStyle>, raw: u16, now_ms: u64) {
+    if state.pending.is_none() { state.since_ms = now_ms }
+    if !(state.last_ms is .Some(at) && now_ms.saturating_sub(at) <= SURFACE_RIDE_MS) { state.started_ms = now_ms }
+    state.last_ms = .Some(now_ms)
+    if style is .Some(turn) {
+        let steps = turn.steps(raw.to_u8())
+        if state.pending is .Some(.Turn(n)) { steps += n }
+        steps = std.num.max(0 - SURFACE_MAX_STEPS, std.num.min(steps, SURFACE_MAX_STEPS))
+        state.pending = if steps == 0 { .None } else { .Some(.Turn(steps)) }
+        return
+    }
+    let low = state.previous ?? raw
+    let high = low
+    if state.pending is .Some(.Fader { low: min, high: max, .. }) { low = min; high = max }
+    state.pending = .Some(.Fader { low: std.num.min(low, raw), high: std.num.max(high, raw), raw })
+    state.previous = .Some(raw)
+}
+
+priv fn surface_axis_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_ms: u64) -> bool {
+    if d.layout.axes.is_empty() || !d.layout.devices[device].graphics { return false }
+    let .Absolute { raw, .. } = event.value else { return false }
+    for i in 0..d.layout.axes.len() {
+        if d.layout.axes[i].device != device || d.layout.axes[i].control != event.control { continue }
+        d.stats.events += 1
+        surface_axis_heard(mut d.axes[i], d.layout.axes[i].style, raw, now_ms)
+        return true
+    }
+    false
+}
+
+/// Each edit reaches project history. Bound work independently of audio
+/// and rotate through busy controls without queuing individual MIDI bytes.
+priv const SURFACE_AXES_PER_FRAME: u64 = 4
+
+priv fn surface_axis_orders(mut d: SurfaceDesk, mut out: Vec<SurfaceOrder>, now_ms: u64, late: bool) {
+    let count = d.axes.len()
+    let first = d.axis_next
+    let room = SURFACE_AXES_PER_FRAME
+    for offset in 0..count {
+        let i = (first + offset) % count
+        let .Some(sweep) = d.axes[i].pending else { continue }
+        if late || now_ms.saturating_sub(d.axes[i].since_ms) > SURFACE_PRESS_MS {
+            d.stats.dropped += 1
+            d.axes[i] = SurfaceAxisState {}
+            continue
+        }
+        if room == 0 { continue }
+        let change = SurfaceAxisChange { row: i, started_ms: d.axes[i].started_ms, sweep }
+        d.axes[i].pending = .None
+        out.push(SurfaceOrder { device: d.layout.axes[i].device, operator: false, command: .VisualAxis(change) })
+        d.axis_next = (i + 1) % count
+        room -= 1
+    }
+}

@@ -31,6 +31,29 @@ test "alerts: Studio shows every rule in the unit people use and reads it back e
     for bad in ["", ".", "1.", "-1", "1e3", "1.2345", "1000001", "99999999999999999999", "1.2.3", "x"] { assert station_typed(.DiskLow, bad).is_none() }
 }
 
+test "MIDI clock alert: Studio names both counters, retains the rule order and offers acknowledgement only to an operator" {
+    let rule = freemix.protocol.HealthAlertRule.MidiClockLost
+    assert health_rule_rank(.TBarLeft) == 27 && health_rule_rank(rule) == 28
+    let page = sdt_alerts()
+    page.health.alerts.push(freemix.protocol.HealthAlert { rule, severity: .Warning, since_ms: 2,
+        value_milli: .Some(1_000), acknowledged_until_ms: .None })
+    let data = sdt_data()
+    data.alerts = .Some(move page)
+    let s = StationState {}
+    station_choose(mut s, rule)
+    station_sync(mut s, data, 1)
+    assert s.trigger == "1" && s.clear == "0" && s.hold == "0"
+    let lines = station_alert_lines(data)
+    assert lines.len() == 1 && lines[0].en.contains("MIDI clock lost") && lines[0].es.contains("Reloj MIDI perdido")
+    assert station_plan(s, data, .Acknowledge) is .Ok(.Acknowledge { rule: .MidiClockLost, .. })
+    data.role = .Some(.Viewer)
+    assert station_plan(s, data, .Acknowledge).is_err()
+    for metric in ["tempo.input_lost", "tempo.missed_pulses"] {
+        let words = station_row_text(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
+        assert words.en.contains("MIDI") && words.es.contains("MIDI") && !words.en.contains("tempo.")
+    }
+}
+
 test "alerts: Studio saves one checked rule and keeps what is being typed" {
     let s = StationState {}
     let data = sdt_data()
@@ -178,4 +201,24 @@ test "support bundle: Studio asks for a new zip file by its full path" {
     assert sent.work == .Bundle { path: "/tmp/help.zip", keep_addresses: false }
     data.bundle = .Gathering
     assert station_off(s, data, .Bundle).en.contains("being made") && station_off(s, data, .Toggle).en.is_empty()
+}
+
+test "refused press alert: Studio offers an operator the warning and a viewer the same advice without control" {
+    let rule = freemix.protocol.HealthAlertRule.ShowPressRefused
+    assert health_rule_rank(rule) == 29
+    let page = sdt_alerts()
+    page.health.alerts.push(freemix.protocol.HealthAlert { rule, severity: .Warning, since_ms: 1,
+        value_milli: .Some(2_000), acknowledged_until_ms: .None })
+    let data = sdt_data()
+    data.alerts = .Some(move page)
+    let state = StationState {}
+    station_choose(mut state, rule)
+    station_sync(mut state, data, 1)
+    assert state.trigger == "1" && state.clear == "0" && state.hold == "0"
+    let lines = station_alert_lines(data)
+    assert lines.len() == 1 && lines[0].en.contains("Check the show") && lines[0].es.contains("Comprueba el programa")
+    assert station_plan(state, data, .Acknowledge) is .Ok(.Acknowledge { rule: .ShowPressRefused, .. })
+    data.role = .Some(.Viewer)
+    assert station_plan(state, data, .Acknowledge).is_err()
+    assert station_alert_lines(data) == lines
 }

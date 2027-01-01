@@ -426,9 +426,9 @@ test "cue author desk: words, tags and keys are whole in both languages" {
 
 test "cue author desk: a page step is named by what it does, and only a script is said not to run" {
     let page = ca_step_form(.Page { input: .Input(freemix.protocol.WireInputId { value: 7 }), page: 3 })
-    assert page.kind == .Kept && ca_step_text(page, [(7, "Deck")], .En) == "Go to page 4  ·  7   Deck"
+    assert page.kind == .Page && ca_step_text(page, [(7, "Deck")], .En) == "Go to page 4  ·  7   Deck"
     assert ca_step_text(page, [(7, "Deck")], .Es) == "Ir a la página 4  ·  7   Deck"
-    assert ca_kept_text(page).en == "Page of a slideshow"
+    assert page.first == "4" && ca_first_text(page.kind).en == "Page"
     let script = ca_step_form(.Script { script: 4 })
     assert ca_step_text(script, [], .En) == "Script 4, cannot run from a cue" && ca_kept_text(script).en == "Cannot run from a cue"
 }

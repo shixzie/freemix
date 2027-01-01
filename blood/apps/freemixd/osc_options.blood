@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-pub const OSC_HELP: str = "  --osc-listen 127.0.0.1:PORT    fire saved OSC shortcuts from local UDP messages\n                                (requires a random operator token of at least 32 bytes)\n"
+pub const OSC_HELP: str = "  --osc-listen 127.0.0.1:PORT    fire saved OSC shortcuts from local UDP messages\n                                (requires a random operator token of at least 32 bytes)\n  --osc-clock                   also accept beat, pad and column controls on --osc-listen\n"
 
 priv const OSC_OPTION: str = "--osc-listen"
 
@@ -17,14 +17,20 @@ priv fn osc_port(text: str) -> Option<u16> {
     .Some(port.to_u16())
 }
 
-/// Takes `--osc-listen` out of `args` and returns the rest with its port.
-pub fn take_osc_option(args: Vec<str>) -> (Vec<str>, Option<u16>) fails { freemix.daemon_arguments.ArgError } {
+/// Read both options in one pass. The shortcut listener alone grants no clock controls.
+pub fn take_osc_option(args: Vec<str>) -> (Vec<str>, Option<u16>, bool) fails { freemix.daemon_arguments.ArgError } {
     let rest: Vec<str> = []
     let listen: Option<u16> = .None
+    let clock = false
     let at: u64 = 0
     while at < args.len() {
         let raw = args[at].clone()
         at += 1
+        if raw == "--osc-clock" {
+            if clock { fail osc_arg_error("duplicate option `--osc-clock`") }
+            clock = true
+            continue
+        }
         let joined = raw.starts_with("${OSC_OPTION}=")
         if raw != OSC_OPTION && !joined {
             rest.push(raw)
@@ -42,7 +48,8 @@ pub fn take_osc_option(args: Vec<str>) -> (Vec<str>, Option<u16>) fails { freemi
         let .Some(port) = osc_port(value) else { fail osc_arg_error("--osc-listen requires 127.0.0.1 and a port from 1 to 65535") }
         listen = .Some(port)
     }
-    (rest, listen)
+    if clock && listen.is_none() { fail osc_arg_error("--osc-clock requires --osc-listen") }
+    (rest, listen, clock)
 }
 
 /// Call after the tokens are resolved, so a refusal comes before startup.

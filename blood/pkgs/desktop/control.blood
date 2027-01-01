@@ -2,6 +2,7 @@ namespace freemix.desktop
 
 @derive(Copy, Eq, Show)
 priv enum Action {
+    Tool(StudioTool),
     GraphicsOpen, GraphicsBack, GraphicsPage(bool), GraphicsPress(GraphicsPress),
     Wall(WallOp),
     Scene(SceneOp), SetDuration(u32), Favorite(FavoriteOp),

@@ -12,7 +12,7 @@ priv fn hit_center(tiles: Vec<Tile>, expected: Action) -> Action {
 
 // Exercise the actual Switcher menu and NSTextField accessibility label, and
 // send native mouse events through the same hit test as a visible window.
-priv fn favorite_window_test() needs { AppKit } fails { DesktopError } {
+priv fn favorite_window_test() needs { AppKit, SwitcherWords } fails { DesktopError } {
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
     let win = make_window(Size { w: 800.0, h: 560.0 })?

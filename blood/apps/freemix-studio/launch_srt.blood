@@ -1,0 +1,105 @@
+namespace freemix_studio_main
+
+priv fn srt_launch_refusal(opts: StudioCliOptions) -> str needs { std.sys.Env } {
+    freemix.ui.guide_text("SRT credentials require a new launch with the daemon beside Studio.",
+        "Las credenciales SRT requieren un inicio nuevo con el servidor instalado junto a Studio.").pick(guidance_start(opts.language).language)
+}
+
+// Check that nobody holds the show before even asking for an attachment.
+// In particular a session must never ask an existing daemon to stop for it.
+priv fn srt_may_start(project: str, daemon: Option<str>) -> bool needs { DaemonDoor } {
+    if daemon.is_some() { return false }
+    let free = DaemonDoor.find(project) == .Free
+    DaemonDoor.leave()
+    free
+}
+
+priv fn open_picker_launch(project: str, opts: StudioCliOptions) -> Option<LaunchPlan>
+    needs { freemix.vetting.FileTrial, DaemonDoor, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { StudioUsageError } {
+    let lang = guidance_start(opts.language).language
+    let root = launch_bundle(project) catch { _ => fail StudioUsageError { message: permission_changed().pick(lang) } }
+    if !srt_may_start(root, opts.daemon) {
+        fail StudioUsageError { message: freemix.ui.guide_text("Launch permissions need a new server. Stop the running show first.",
+            "Los permisos de inicio requieren un servidor nuevo. Detén primero el programa en marcha.").pick(lang) }
+    }
+    let plan = plan_launch(project, .None, opts.grants) catch {
+        _ => fail StudioUsageError { message: launch_not_started().what.pick(lang) }
+    }
+    .Some(move plan)
+}
+
+// No PATH search or user-selected daemon for a credential-bearing launch.
+// Check the executable beside Studio and the approved bundle again on every
+// supervised restart. Nothing secret enters ProcSpec or a rejoin offer.
+priv fn session_binary(program: str, project: str, directory: std.sys.FileId) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if !program.starts_with("/") || !program.ends_with("/freemixd") { return .None }
+    let parent = program[0..program.len() - "/freemixd".len()].clone()
+    let folder = std.sys.Fs.lstat(parent) catch { _ => return .None }
+    if folder.kind != .Dir || (folder.mode & 0o022) != 0 { return .None }
+    let file = std.sys.Fs.lstat(program) catch { _ => return .None }
+    if file.kind != .File || file.file_id().is_none() || file.nlink != 1 || (file.mode & 0o022) != 0 { return .None }
+    let bundle = std.sys.Fs.lstat(project) catch { _ => return .None }
+    if bundle.kind != .Dir || bundle.file_id() != .Some(directory) { return .None }
+    .Some(file)
+}
+
+priv fn srt_child_spec(spec: freemix.process.ProcSpec, pipe: bool = true) -> Option<freemix.process.ProcSpec> {
+    if spec.stdin || spec.args.contains("--srt-session-stdin") || (pipe && !spec.args.contains("--native-media")) { return .None }
+    let next = spec.clone()
+    let .Some(env) = next.env.take() else { return .None }
+    env.retain { value => !value.starts_with("DYLD_") && !value.starts_with("LD_") }
+    next.env = .Some(move env)
+    if pipe { next.args.push("--srt-session-stdin") }
+    next.stdin = pipe
+    .Some(move next)
+}
+
+priv fn guarded_child_spec(spec: freemix.process.ProcSpec, check: freemix.types.StudioProjectCheck, rows: Vec<freemix.types.SrtSession>)
+    -> Option<freemix.process.ProcSpec> {
+    if !spec.args.contains("--rejoin") || spec.args.any({ arg => arg.starts_with(freemix.types.STUDIO_PROJECT_CHECK) }) { return .None }
+    if !rows.is_empty() && freemix.types.srt_session_packet(rows).is_none() { return .None }
+    for row in rows { if !check.matches(row.project, .Some(row.directory)) { return .None } }
+    let arg = check.option()?
+    if freemix.types.studio_project_check(arg) != .Some(check.clone()) { return .None }
+    let command = srt_child_spec(spec, !rows.is_empty())?
+    command.args.push(move arg)
+    .Some(move command)
+}
+
+priv fn prepare_picker_handoff(mut plan: LaunchPlan, daemon: Option<str>, move rows: Vec<freemix.types.SrtSession>,
+    guard: Option<freemix.types.StudioProjectCheck>)
+    -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(check) = guard else { return rows.is_empty() }
+    if plan.joined.is_some() || daemon.is_some() { return false }
+    let .Some(spec) = plan.spec else { return false }
+    let program = launch_program(.None) catch { _ => return false }
+    if spec.program != program { return false }
+    let .Some(file) = session_binary(program, plan.bundle, check.directory) else { return false }
+    let .Some(command) = guarded_child_spec(spec, check, rows) else { return false }
+    plan.spec = .Some(move command)
+    plan.srt_binary = .Some(file)
+    plan.studio_project = guard.clone()
+    plan.sessions = move rows
+    true
+}
+
+priv fn check_srt_child(plan: LaunchPlan, command: freemix.process.ProcSpec) -> bool needs { LaunchHost } {
+    let .Some(check) = plan.studio_project else { return plan.sessions.is_empty() }
+    let .Some(spec) = plan.spec else { return false }
+    if command != spec || command.stdin != !plan.sessions.is_empty() || command.args.is_empty() { return false }
+    let .Some(guard) = check.option() else { return false }
+    command.args[command.args.len() - 1] == guard && LaunchHost.approved_sibling(command.program, plan.bundle, check.directory, plan.srt_binary)
+}
+
+// A fresh pipe holds the whole packet. Refuse a blocked or partial handoff
+// without delaying the watchdog, then close the writing end on every path.
+priv fn send_srt_sessions(id: u64, rows: Vec<freemix.types.SrtSession>) -> bool needs { freemix.process.Processes } {
+    if rows.is_empty() { return true }
+    let sent = false
+    if freemix.types.srt_session_packet(rows) is .Some(packet) {
+        let data = std.bytes.of_str(packet)
+        sent = (try freemix.process.Processes.write(id, .Stdin, data)) is .Ok(.Moved { bytes }) && bytes == data.len()
+    }
+    (try freemix.process.Processes.close(id, .Stdin)).is_ok() && sent
+}

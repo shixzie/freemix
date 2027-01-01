@@ -65,7 +65,7 @@ test "keymap: any keymap written is read back the same" (seed: u64, mut t: std.T
         for _ in 0..t.uint_span(0, 8) {
             let keys = KT_STROKES[t.uint_span(0, 11)].clone()
             for _ in 0..t.uint_span(0, 3) { keys.push(" ${KT_STROKES[t.uint_span(0, 11)]}") }
-            let page = match t.uint_span(0, 3) { 0 => "", 1 => "system", _ => KEYMAP_PAGES[t.uint_span(0, 12)].clone() }
+            let page = match t.uint_span(0, 3) { 0 => "", 1 => "system", _ => KEYMAP_PAGES[t.uint_span(0, KEYMAP_PAGES.len() - 1)].clone() }
             let name = match t.uint_span(0, 2) { 0 => "", 1 => "Say \"hi\" \\ ñ", _ => "Cut" }
             let .Ok(b) = keymap_binding(keys, KT_ACTIONS[t.uint_span(0, 23)], page, if t.uint_span(0, 1) == 0 { "" } else { "tile" }, name) else { assert false; return }
             b.repeats = t.uint_span(0, 1) == 1

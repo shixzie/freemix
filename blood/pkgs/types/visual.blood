@@ -49,6 +49,16 @@ pub fn visual_shortcut(parts: [str]) -> Option<VisualParameter> {
 
 pub fn VisualValue.target(v: VisualValue) -> str { "fx.${v.index}" }
 
+/// A continuous control supplies its own value. The fixed address has the
+/// same spelling and bounds on a MIDI desk and a lighting universe.
+pub fn visual_axis(name: str) -> Option<VisualParameter> {
+    if name.len() > 96 || !name.starts_with("visual.") { return .None }
+    let parts = name.split(".")
+    if parts.len() != 5 { return .None }
+    parts.push("0")
+    visual_shortcut(parts.view_of())
+}
+
 /// A key selects an operator's local binding. A project never names
 /// a directory, executable, or file to be loaded.
 @derive(Eq, Show, std.Json)

@@ -102,16 +102,30 @@ priv fn stand_in_options(options: DaemonRuntimeOptions, root: str) -> DaemonRunt
 priv fn choose_project(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions
     needs { Vetting, std.sys.Fs, std.sys.Stdio } fails { BootError } {
     let root = options.bundle.clone()
+    if options.studio_project is .Some(check) {
+        if options.recover_to_checkpoint || !freemix.persistence.is_bundle_root(root) || !studio_folder_matches(check, root)
+            || !((try std.sys.Fs.lstat(freemix.persistence.manifest_path(root))) is .Ok(file) && file.kind == .File) {
+            fail BootError.StudioProject
+        }
+    }
+    if options.srt.session_stdin && (options.recover_to_checkpoint || !freemix.persistence.is_bundle_root(root)
+        || !((try std.sys.Fs.lstat(freemix.persistence.manifest_path(root))) is .Ok(file) && file.kind == .File)) {
+        fail BootError.Persistence { detail: "a private SRT launch requires the selected existing project" }
+    }
     if !freemix.persistence.is_bundle_root(root) { return options.clone() }
     // Held while it is read, or this could be a project in the middle of someone's save. Without it nothing was
     // checked, and whoever has it may let go before the daemon asks for it again.
     let lock = freemix.persistence.lock_project_writer(root) catch {
-        error => fail BootError.Persistence { detail: "project writer lock failed: ${error.message()}" }
+        error => {
+            if options.studio_project.is_some() { fail BootError.StudioLocked }
+            fail BootError.Persistence { detail: "project writer lock failed: ${error.message()}" }
+        }
     }
     let found = vet_bundle(root, if options.recover_to_checkpoint { .Checkpoint } else { .Project })
     std.sys.Fs.close_quiet(move lock)
     let .Some(fault) = found.fault else { return checked_options(options, found) }
-    if fault.passes_later() { fail BootError.Persistence { detail: "the project was not opened: ${fault.message()}" } }
+    if options.studio_project.is_some() { fail BootError.StudioProject }
+    if fault.passes_later() || options.srt.session_stdin { fail BootError.Persistence { detail: "the project was not opened: ${fault.message()}" } }
     for turn in 1..VET_STAND_INS + 1 {
         let path = stand_in_path(root, turn)
         let ours = false

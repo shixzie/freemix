@@ -1,0 +1,75 @@
+namespace freemixd_main
+
+/// Same observation path as the ticker, with no worker, device or system clock.
+priv fn measured_midi(mut watch: DiagnosticWatch, now_ms: u64) -> Option<i64> {
+    let reading = midi_clock_reading(mut watch)
+    measure_health(mut watch, [], .None, [], now_ms, [reading])
+    dgd_value(watch, .MidiClockLost, now_ms)
+}
+
+test "MIDI clock alert: an external source can disappear and recover without changing the held tempo or house timecode" {
+    let watch = new_diagnostics()
+    let show = freemix.engine.ShowState.demo()
+    let frames = freemix.clock.FrameCadence.new(freemix.types.FPS_50, freemix.clock.ClockTime.from_nanos(0))
+    let t = freemix.tempo.Transport.new(freemix.types.TempoSetup { milli_bpm: 90_000, follow_midi: true })?
+    t.connected(true)
+    t.receive(.Start, 0)
+    for n in 0..=50u64 {
+        t.receive(.Clock, n * 20)
+        t.sample(n, frames, n * 20)?
+    }
+    show.tempo = .Some(t.clone())
+    note_midi_clock(mut watch, midi_clock_facts(show))
+    assert measured_midi(mut watch, 1_000).is_none()
+    t.sample(100, frames, 2_000)?
+    assert t.frame.lost && t.frame.now.milli_bpm == 125_000
+    let held = t.frame.position
+    show.tempo = .Some(t.clone())
+    note_midi_clock(mut watch, midi_clock_facts(show))
+    assert measured_midi(mut watch, 2_000) == .Some(1_000)
+    assert dgd_value(watch, .TimecodeLost, 2_000).is_none() && dgd_value(watch, .SyncDegraded, 2_000).is_none()
+    t.sample(150, frames, 3_000)?
+    assert t.frame.position > held && t.frame.now.milli_bpm == 125_000
+    show.tempo = .Some(t.clone())
+    note_midi_clock(mut watch, midi_clock_facts(show))
+    assert measured_midi(mut watch, 3_000) == .Some(1_000) && watch.desk.history().len() == 1
+    for n in 151..=200u64 {
+        t.receive(.Clock, n * 20)
+        t.sample(n, frames, n * 20)?
+    }
+    show.tempo = .Some(move t)
+    note_midi_clock(mut watch, midi_clock_facts(show))
+    assert measured_midi(mut watch, 4_000).is_none()
+    let history = watch.desk.history()
+    assert history.len() == 2 && history[0].rule == .MidiClockLost && history[0].kind == .Firing && history[1].kind == .Resolved
+}
+
+test "MIDI clock alert: a short interruption is reported once, local and outgoing clocks never fire, opting out clears" {
+    let watch = new_diagnostics()
+    let show = freemix.engine.ShowState.demo()
+    let lost = MidiClockFacts { lost: true, missed_pulses: 4 }
+    let locked = MidiClockFacts { lost: false, missed_pulses: 4 }
+    assert midi_clock_facts(show).is_none()
+    note_midi_clock(mut watch, .Some(lost))
+    note_midi_clock(mut watch, .Some(locked))
+    assert measured_midi(mut watch, 1_000) == .Some(1_000)
+    note_midi_clock(mut watch, .Some(locked))
+    assert measured_midi(mut watch, 2_000).is_none()
+    note_midi_clock(mut watch, .Some(lost))
+    assert measured_midi(mut watch, 3_000) == .Some(1_000)
+    for send in [false, true] {
+        let t = freemix.tempo.Transport.new(freemix.types.TempoSetup { milli_bpm: 120_000, send_midi: send })?
+        t.frame.lost = send
+        show.tempo = .Some(move t)
+        assert midi_clock_facts(show).is_none()
+        note_midi_clock(mut watch, .Some(lost))
+        note_midi_clock(mut watch, midi_clock_facts(show))
+        assert measured_midi(mut watch, if send { 5_000 } else { 4_000 }).is_none()
+    }
+    let rows: Vec<freemix.protocol.StatisticsRow> = []
+    midi_clock_rows(.None, mut rows)
+    assert rows.is_empty()
+    midi_clock_rows(.Some(lost), mut rows)
+    assert rows.len() == 2 && rows[0].metric == "tempo.input_lost" && rows[0].value == .Some(1)
+    assert rows[1].metric == "tempo.missed_pulses" && rows[1].value == .Some(4) && rows[1].unit == "count"
+}

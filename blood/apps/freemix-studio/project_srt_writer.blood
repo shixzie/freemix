@@ -1,0 +1,79 @@
+namespace freemix_studio_main
+
+// The worker receives a destination and encryption policy only. The shared
+// launcher's Open task owns the recheck, cancellation and recent list.
+// Secure fields belong to launch approval and never enter this request.
+@derive(Eq)
+priv struct ProjectTargetWrite {
+    basis: freemix.types.SrtEditBasis
+    edit: freemix.persistence.SrtTargetEdit
+}
+
+priv service SrtTargetWriter default SrtDisabledWriter {
+    fn save(project: str, write: ProjectTargetWrite) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault }
+}
+
+priv fn srt_save_fault(why: freemix.persistence.SrtEditProblem) -> freemix.studio.LauncherFault {
+    freemix.studio.LauncherFault { kind: .Refused, message: srt_problem(why).en, clean: true }
+}
+
+priv layer SrtDisabledWriter: SrtTargetWriter {
+    fn save(_project: str, _write: ProjectTargetWrite) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
+        fail srt_save_fault(.Invalid)
+    }
+}
+
+priv layer SrtLocalWriter(stop: std.sync.Channel<bool>): SrtTargetWriter needs { freemix.vetting.FileTrial, std.sys.Fs } {
+    fn save(project: str, write: ProjectTargetWrite) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
+        project_trusted_path(project)?
+        let _ = freemix.persistence.save_srt_target(project, write.basis, write.edit, |_bytes| !stop.is_closed()) catch {
+            freemix.persistence.SrtSaveFailure.Workflow(e) => fail project_fault(e.fault, e.clean),
+            freemix.persistence.SrtSaveFailure.Problem(why) => fail srt_save_fault(why),
+        }
+        .Checked { project: project_after(project, "the SRT target was saved")? }
+    }
+}
+
+priv fn picker_execute(order: ProjectPickerOrder) -> freemix.studio.LauncherDone
+    needs { freemix.studio.ProjectDesk, SrtTargetWriter } fails { freemix.studio.LauncherFault } {
+    if order.write is .Some(write) {
+        let .Open { project } = order.task else { fail srt_save_fault(.Invalid) }
+        return SrtTargetWriter.save(project, write)?
+    }
+    freemix.studio.ProjectDesk.run(order.task)?
+}
+
+priv fn srt_target_at(project: freemix.studio.LauncherProject, index: u64) -> Option<freemix.types.SrtGrantTarget> {
+    if index != 0 { return srt_pick(project, index) }
+    let .Some(book) = project.srt_edit else { return .None }
+    let .Some(id) = book.next_id else { return .None }
+    .Some(freemix.types.SrtGrantTarget { id, encrypted: false, latency_ms: 200 })
+}
+
+priv fn picker_submit_target(mut d: ProjectPickerDrive, move edit: freemix.persistence.SrtTargetEdit) {
+    if d.end.is_some() || d.order.is_some() || picker_refusal(d.state, .Srt(.SaveTarget)).is_some() { return }
+    let .Some(project) = d.state.launcher.chosen else { return }
+    let .Some(basis) = project.srt_edit else { return }
+    let .Some(index) = d.state.srt.editor else { return }
+    let .Some(row) = srt_target_at(project, index) else { return }
+    if edit.create != (index == 0) || row.input_mode.is_some() || edit.id != row.id || basis.project_id != project.project_id
+        || basis.revision != project.revision || (index != 0 && index != d.state.srt.selected) {
+        d.state.note = .Some(srt_problem(.Changed))
+        return
+    }
+    if (try freemix.persistence.check_srt_edit(basis, project.srt, edit)) is .Err(why) {
+        d.state.note = .Some(srt_problem(why))
+        return
+    }
+    let request = ProjectTargetWrite { basis: basis.clone(), edit: move edit }
+    let task = freemix.studio.LauncherTask.Open { project: project.path.clone() }
+    let clean = d.state.clone()
+    clean.srt = PickerSrt {}
+    clean.note = .None
+    let (next, effects) = picker_task(move clean, task)
+    if effects.len() != 1 { return }
+    let .Run { ticket, task: recheck } = effects[0] else { return }
+    d.state = next
+    d.state.saving_srt = .Some(ticket)
+    d.order = .Some(ProjectPickerOrder { ticket, task: recheck.clone(), write: .Some(move request) })
+}

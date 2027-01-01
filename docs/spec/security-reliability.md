@@ -78,6 +78,67 @@ network errors using fixed messages. The sender discards free-form error
 text, which may quote part of a secret. Unrecognized failures retain the
 process exit status.
 
+Studio creates SRT outputs with a per-launch encryption policy. The project
+holds no new stream ID or passphrase. The operator separately approves each
+route. Studio sends up to five approvals in a single private stdin packet to
+its supervised sibling daemon. The daemon requires a packet of at most 4096
+bytes and end of input within 1500 ms. It compares the project directory
+identity, project ID, destination ID, output, address, port, mode and policy
+with the recovered project and explicit grants. A generic stream grant, a
+backup endpoint and a key/fill route cannot bypass this check. The supervisor
+can repeat the handoff for a restart of that show. It refuses a different
+daemon executable or an attachment to an existing daemon.
+
+The vault requirement remains open for existing projects. A stored stream
+key or passphrase can appear in plain text in the manifest, journal, backups
+and Save As copies. Converting a stopped SRT output requires confirmation
+before removing those values from its current settings. Conversion does
+not erase journal history or other copies. Protect those files and rotate
+any credential that may have been shared. Studio accepts an offline SRT
+edit only in a private bundle (0700) with unshared regular manifest and
+journal files (0600). It checks the writer lock and project again before
+committing, and checks the open descriptor before appending credentials-free
+settings to an existing journal.
+
+### Studio launch permissions
+
+After opening or creating a project, choose **Permissions…** to review one
+feature at a time. Select a configuration file or enter an exact MIDI device
+name. Only **Allow** or **Replace permission** approves the choice. Going
+back discards the draft. **Revoke** removes one approval. Clearing the list
+leaves SRT routes alone.
+
+| Feature | Approval | Native media required |
+| --- | --- | --- |
+| Beat clock or timecode | One MIDI device name per feature | Yes |
+| Visual or audio plug-ins | One trusted configuration file per feature | Yes |
+| Lighting, data feeds or social sources | One configuration file per feature | Yes |
+| Input triggers or alerts | One configuration file per feature | No |
+
+Use distinct absolute file paths outside project bundles. An approval
+covers the configuration at that path, including any services it names.
+Review the contents and protect the files against replacement. Device
+names and file paths can appear in the child process arguments. Keep
+credentials out of both. Disabling native media removes approvals that
+depend on it. A project change clears the approvals.
+
+Studio starts the sibling daemon for a newly approved launch. It refuses
+to attach these permissions to a running show. At startup and automatic
+restart, a private supervisor option binds the launch to the selected
+bundle directory and project ID. The daemon checks the identity under
+the writer lock before starting the approved services. A missing,
+unverifiable or different project stops the launch, including any
+fallback to a new project, checkpoint or stand-in. The check grants no
+access itself. It adds no project fields.
+
+Studio checks the project number in the first authenticated readiness
+reply before opening the show. A mismatch stops the supervised child.
+During startup, reserved exit codes 70 through 75 from a guarded child
+identify a project mismatch, lock failure, configuration error, SRT
+handoff failure, media failure or recovery failure, respectively. Each
+ends the launch with fixed guidance. Text from a child log cannot select
+one of these outcomes.
+
 ## 3. Roles and dangerous actions
 
 Authorization is command-level and resource-aware. A graphics operator may

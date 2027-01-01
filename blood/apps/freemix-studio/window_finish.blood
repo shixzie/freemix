@@ -59,6 +59,7 @@ priv fn window_drafts(b: Board, p: NativePanes, n: NativeState) -> Vec<WindowPag
     // Physical display selectors are removed on leaving the Routing page.
     if (b.panel.routes.number != 0 && draft_route(b.panel.routes) != b.panel.routes.initial) ||
         (b.panel.screens.slot_loaded.is_some() && draft_display(b.panel.screens) != b.panel.screens.initial) { pages.push(.Routing) }
+    if warp_dirty(b.warp) { pages.push(.Projection) }
     if b.loaded && read_draft(b) != lan_draft(b.base) { pages.push(.Controls) }
     if b.mixes.number != 0 && read_mix_edit(b.mixes) != b.mixes.initial { pages.push(.Mixes) }
     if b.stingers.number != 0 && read_stinger(b.stingers) != b.stingers.initial { pages.push(.Stingers) }

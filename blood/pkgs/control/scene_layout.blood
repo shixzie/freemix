@@ -378,6 +378,8 @@ pub fn scene_query_reply(show: freemix.engine.ShowState, server: freemix.protoco
         return .Err(ControlRefusal.invalid("scene", "invalid_scene_query", "the scene query is invalid"))
     }
     let reply: freemix.protocol.SceneReply = match request.query {
+        // Only the host can supply metadata from a locally approved helper.
+        .Visual { scene, layer } => .Visual { scene, layer, inventory: .None },
         .Index { offset } => scene_index_reply(show, offset),
         .Layout { scene } => match scene_layout_from_show(show, saved_scene_id(scene)) {
             .Some(layout) => .Layout { layout },

@@ -1,0 +1,139 @@
+namespace freemix_studio_main
+
+priv const TAG_REELS_FIRST: i64 = 334
+priv const TAG_REELS_BACK: i64 = 335
+priv const TAG_REELS_NEXT: i64 = 336
+priv const TAG_REELS_RECENT: i64 = 337
+priv const TAG_JOBS_BACK: i64 = 338
+priv const TAG_JOBS_NEXT: i64 = 339
+
+priv struct DeckReelControls {
+    title: TextLine
+    first: Ref
+    back: Ref
+    next: Ref
+    recent: Ref
+    jobs_back: Ref
+    jobs_next: Ref
+    jobs_at: u64 = 0
+    jobs_shown: u64 = 0
+}
+
+priv fn deck_reel_controls(root: Ref, picks: Ref) -> DeckReelControls needs { OutputKit, StudioWords } {
+    DeckReelControls {
+        title: deck_line(root, 20.0, 468.0, 136.0, "Reels", true)
+        first: deck_button(root, picks, "First", "First page of reels", TAG_REELS_FIRST, 154.0, 460.0, 74.0)
+        back: deck_button(root, picks, "Previous", "Previous page of reels", TAG_REELS_BACK, 224.0, 460.0, 94.0)
+        next: deck_button(root, picks, "Next", "Next page of reels", TAG_REELS_NEXT, 314.0, 460.0, 84.0)
+        recent: deck_button(root, picks, "Recent", "Recent reels", TAG_REELS_RECENT, 394.0, 460.0, 100.0)
+        jobs_back: deck_button(root, picks, "Previous", "Previous export jobs", TAG_JOBS_BACK, 782.0, 460.0, 102.0)
+        jobs_next: deck_button(root, picks, "Next", "Next export jobs", TAG_JOBS_NEXT, 880.0, 460.0, 104.0)
+    }
+}
+
+priv fn deck_reels_turn(view: DeckView, tag: i64) -> Option<DeckAction> {
+    if !view.online || view.turning_reels { return .None }
+    let .Some(recent) = view.reels else { return .None }
+    let .Some(page) = view.reel_page else {
+        if tag == TAG_REELS_FIRST && recent.library is .Some(info) && info.reels > recent.reels.len() {
+            return .Some(.Reels { after: .Some(0) })
+        }
+        return .None
+    }
+    match tag {
+        TAG_REELS_RECENT => .Some(.Reels { after: .None }),
+        TAG_REELS_FIRST if page.window.after > 0 => .Some(.Reels { after: .Some(0) }),
+        TAG_REELS_BACK if page.window.after > 0 => .Some(.Reels { after: .Some(page.window.previous) }),
+        TAG_REELS_NEXT if page.window.next.is_some() => .Some(.Reels { after: page.window.next }),
+        _ => .None,
+    }
+}
+
+priv fn deck_reels_title(view: DeckView) -> str {
+    if view.reel_page is .Some(page) { return "Reels ${page.rows.len()}/${page.window.total}" }
+    if view.reels is .Some(recent) && recent.library is .Some(info) && info.reels > recent.reels.len() {
+        return "Reels ${recent.reels.len()}/${info.reels}"
+    }
+    "Reels"
+}
+
+priv fn deck_job_first(at: u64, count: u64) -> u64 {
+    std.num.min(at, count.saturating_sub(1)) / JOB_ROWS * JOB_ROWS
+}
+
+priv fn paint_reel_controls(mut keys: DeckReelControls, view: DeckView, ready: bool) needs { OutputKit, StudioWords } {
+    put(mut keys.title, deck_reels_title(view))
+    OutputKit.enable(keys.first, ready && deck_reels_turn(view, TAG_REELS_FIRST).is_some())
+    OutputKit.enable(keys.back, ready && deck_reels_turn(view, TAG_REELS_BACK).is_some())
+    OutputKit.enable(keys.next, ready && deck_reels_turn(view, TAG_REELS_NEXT).is_some())
+    OutputKit.enable(keys.recent, ready && deck_reels_turn(view, TAG_REELS_RECENT).is_some())
+    let count = if view.reels is .Some(r) { r.exports.len() } else { 0 }
+    keys.jobs_at = deck_job_first(keys.jobs_at, count)
+    keys.jobs_shown = keys.jobs_at
+    OutputKit.enable(keys.jobs_back, ready && keys.jobs_at > 0)
+    OutputKit.enable(keys.jobs_next, ready && keys.jobs_at + JOB_ROWS < count)
+}
+
+priv fn deck_reel_menu(mut menu: IdMenu, rows: Vec<freemix.protocol.ReelStatus>) needs { OutputKit, StudioWords } {
+    let ids = rows.map { r => r.id }
+    let titles = rows.map { r => "${r.id}: ${r.spec.name}" }
+    menu_fill(mut menu, ids, titles, true)
+}
+
+/// A fixed-size summary. The console can list every clip. The window
+/// should never print 256 clips or a private music path on each repaint.
+priv struct DeckReelLabel { text: str, exportable: bool = false }
+
+priv fn deck_reel_label(rate: freemix.types.FrameRate, rows: Vec<freemix.protocol.ReelStatus>, id: u64) -> DeckReelLabel {
+    for row in rows {
+        if row.id != id { continue }
+        if row.error.is_some() { return DeckReelLabel { text: "Cannot export this reel. Check trims, angles and dissolves." } }
+        let span = if row.total_frames is .Some(frames) { deck_span(rate, frames) } else { "—" }
+        let text = if row.spec.clips.len() == 1 { "1 clip   ·   ${span}" } else { "${row.spec.clips.len()} clips   ·   ${span}" }
+        if row.spec.music.is_some() { text.push("   ·   Backing track") }
+        match row.spec.sound {
+            .Some(.Input { input }) => text.push("   ·   Sound of input ${input.value}"),
+            .Some(.Off) => text.push("   ·   Reel sound off"),
+            _ => (),
+        }
+        return DeckReelLabel { text, exportable: true }
+    }
+    DeckReelLabel { text: "No reels on this page" }
+}
+
+priv fn deck_turn_reel_press(mut b: DeckBoard, view: DeckView, tag: i64) -> Press {
+    b.armed = ""
+    if tag == TAG_JOBS_BACK || tag == TAG_JOBS_NEXT {
+        let .Some(recent) = view.reels else { return .Armed }
+        let at = b.pages.jobs_at
+        let turn = if tag == TAG_JOBS_BACK { at.saturating_sub(JOB_ROWS) } else { at + JOB_ROWS }
+        b.pages.jobs_at = deck_job_first(turn, recent.exports.len())
+        return .Armed
+    }
+    if deck_reels_turn(view, tag) is .Some(action) { .Act(action) } else { .Armed }
+}
+
+priv fn deck_press_export(view: DeckView, id: u64, text: str) -> Press {
+    let .Some(recent) = view.reels else { return .Not("the reels are not known yet") }
+    let .Some(row) = deck_shown_reel(view, id) else { return .Not("choose a reel to export") }
+    if row.error.is_some() { return .Not("this reel has an error. Check trims, angles and dissolves.") }
+    let .Some(destination) = deck_export_path(text) else { return .Not("enter a file name ending in .mp4 or .mkv") }
+    .Act(deck_export_action(recent, row.spec, destination))
+}
+
+priv fn deck_press_drop(mut b: DeckBoard, view: DeckView, id: u64, now: u64) -> Press {
+    let .Some(row) = deck_shown_reel(view, id) else { return .Not("choose a reel to delete") }
+    let fingerprint = row.spec.fingerprint()
+    if !deck_confirm(mut b, "reel ${id}/${fingerprint}", now) { return .Armed }
+    .Act(.DeleteShown { reel: id, fingerprint })
+}
+
+/// A turn and an immediately following button may arrive in the same
+/// AppKit batch. Never cancel a job on a page that has not been shown yet.
+priv fn deck_press_job(recent: freemix.protocol.ReelStatusMessage, shown: u64, wanted: u64, tag: i64) -> Press {
+    if shown != wanted || tag < TAG_JOB || (tag - TAG_JOB).to_u64() >= JOB_ROWS { return .Armed }
+    let at = shown.saturating_add((tag - TAG_JOB).to_u64())
+    if at >= recent.exports.len() { return .Armed }
+    let job = recent.exports[at]
+    .Act(.Reel(if deck_job_ended(job.state) { .ForgetExport { job: job.job } } else { .CancelExport { job: job.job } }))
+}

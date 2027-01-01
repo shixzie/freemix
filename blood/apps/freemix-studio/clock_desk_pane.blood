@@ -380,12 +380,13 @@ priv fn paint_clock_buttons(mut buttons: Vec<ClockPageButton>, lang: freemix.ui.
     }
 }
 
-priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit, StudioWords } {
+priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)],
+    view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
     paint_clock_names(mut p)
     tool_line(mut p.summary, clock_page_header(s, data).pick(p.lang))
     paint_clock_lines(mut p, s, data)
     paint_clock_tempo(mut p, s)
-    paint_clock_grid(mut p.grid, s, data, p.lang)
+    paint_clock_grid(mut p.grid, s, data, p.lang, view)
     put(mut p.pages, clock_page_pages_text(s).pick(p.lang))
     put(mut p.live, clock_page_live_text(s).pick(p.lang))
     paint_clock_form(mut p, s, data, names)
@@ -397,18 +398,23 @@ priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
 /// The whole page, once per pass of the window's loop, also while another page
 /// is shown: an answer still arrives. It reads and paints only when `shown`.
 /// `names` are the show's inputs, for the media menu.
-priv fn clock_page_turn(mut p: ClockPagePane, mut m: ClockMount, shown: bool, now_ms: u64, names: [(u64, str)],
+priv fn clock_page_turn(mut p: ClockPagePane, mut m: ClockMount, shown: bool, now_ms: u64, names: [(u64, str)], view: freemix.studio_admin.OutputView,
     jobs: std.sync.Channel<ClockLinkJob>, frames: std.sync.Channel<ClockLinkFrame>) needs { OutputKit, StudioWords } {
     if shown { clock_page_collect(mut p, mut m.state) }
     clock_mount_pull(mut m, shown, now_ms, jobs, frames)
-    if shown { paint_clock_page(mut p, m.state, m.data, names) }
+    if shown {
+        let _ = grid_setup_update(mut p.grid.setup, mut m.state, view)
+        paint_clock_page(mut p, m.state, m.data, names, view)
+    }
 }
 
 /// Handles the tag of a pressed control or menu item from CK_FIRST to CK_LAST,
 /// and sends what it asks for at once. Call only while the page is shown.
-priv fn clock_page_pressed(mut p: ClockPagePane, mut m: ClockMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<ClockLinkJob>) needs { OutputKit } {
+priv fn clock_page_pressed(mut p: ClockPagePane, mut m: ClockMount, tag: i64, now_ms: u64, view: freemix.studio_admin.OutputView,
+    jobs: std.sync.Channel<ClockLinkJob>) needs { OutputKit } {
     clock_page_collect(mut p, mut m.state)
     clock_page_sync(mut m.state, m.data, now_ms)
+    if grid_setup_update(mut p.grid.setup, mut m.state, view) && grid_tag(tag) { return }
     if tag == CK_REFRESH {
         let _ = jobs.try_send(.Refresh)
         return

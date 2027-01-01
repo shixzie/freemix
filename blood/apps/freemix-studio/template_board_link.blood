@@ -285,15 +285,17 @@ priv fn tps_ask(mut s: TplSession, now_ms: u64) needs { freemix.client.ClientTra
 
 priv fn tps_take(mut s: TplSession, msg: freemix.protocol.TitleDesignMessage, now_ms: u64) {
     if msg.reply is .Received { bytes } {
-        if s.load is .Some(load) && load.id == msg.request_id && s.server == .Some(msg.server.clone()) { tps_loaded(mut s, bytes, now_ms) }
+        if !msg.request_id.is_empty() && s.load is .Some(load) && load.id == msg.request_id &&
+            s.held is .Some(order) && order.command.input() == msg.input && s.server is .Some(server) && server == msg.server {
+            tps_loaded(mut s, bytes, now_ms)
+        }
         return
     }
     let ours = s.ask is .Some(ask) && ask.request_id == msg.request_id && ask.query.input == msg.input
     if !ours || s.server != .Some(msg.server.clone()) { return }
     s.ask = .None
     s.asked_at = .None
-    let .Some(old) = s.view.clone() else { return }
-    let view = old.clone()
+    let .Some(view) = s.view.take() else { return }
     let used = view.install(msg) catch { _ => false }
     // A page that cannot be used is asked for again, but not at once.
     if !used { s.asked_at = .Some(now_ms) }
@@ -363,33 +365,38 @@ priv fn tps_send(mut s: TplSession, now_ms: u64) needs { freemix.client.ClientTr
 // Whether pieces of the held order are still on their way. Sends the next one
 // if it is due. Only an order too large for one message has any.
 priv fn tps_loading(mut s: TplSession, now_ms: u64) -> bool needs { freemix.client.ClientTransport, TemplateWire } {
-    let .Some(order) = s.held.clone() else { return false }
+    let .Some(order) = s.held else { return false }
+    let token = order.token
+    let input = order.command.input()
     if s.load.is_none() {
         let .Edit { edits, .. } = order.command else { return false }
         if (try order.command.validate()).is_ok() || (try order.command.check()).is_err() { return false }
         let text = std.json.encode(edits)
         s.load = .Some(TplLoad { sha256: freemix.persistence.sha256_text(text), data: std.bytes.of_str(text), until_ms: now_ms.saturating_add(TPS_SEND_MS) })
     }
-    let .Some(load) = s.load.clone() else { return false }
-    if load.id.is_empty() && load.have == load.data.len() { return false }
-    if now_ms >= load.until_ms || load.again > TPS_AGAIN {
+    // The waiting path runs every poll. Borrow the drawing until the next
+    // request is due, then move it once. Encode only the outgoing piece.
+    let .Some(pending) = s.load else { return false }
+    if pending.id.is_empty() && pending.have == pending.data.len() { return false }
+    if now_ms >= pending.until_ms || pending.again > TPS_AGAIN {
         s.held = .None
         s.load = .None
-        tps_refuse(mut s, order.token, TPS_LOAD)
+        tps_refuse(mut s, token, TPS_LOAD)
         return true
     }
-    if !load.id.is_empty() || now_ms < s.ask_at { return true }
+    if !pending.id.is_empty() || now_ms < s.ask_at { return true }
+    let .Some(load) = s.load.take() else { return true }
     s.serial += 1
     load.id = "${s.nonce}-template-${s.serial}"
     let end = std.num.min(load.have + freemix.protocol.MAX_DESIGN_PIECE, load.data.len())
     let piece = freemix.protocol.DesignPiece { sha256: load.sha256.clone(), bytes: load.data.len(), offset: load.have,
         data: std.enc.base64_str(load.data[load.have..end], .Standard) }
     let line = TemplateWire.ask(freemix.protocol.TitleDesignRequest { request_id: load.id.clone(),
-        query: freemix.protocol.TitleDesignQuery { input: order.command.input(), part: .Overview, offset: 0 }, piece: .Some(move piece) })
+        query: freemix.protocol.TitleDesignQuery { input, part: .Overview, offset: 0 }, piece: .Some(move piece) })
     let .Some(text) = line else {
         s.held = .None
         s.load = .None
-        tps_refuse(mut s, order.token, TPS_BUILD)
+        tps_refuse(mut s, token, TPS_BUILD)
         return true
     }
     s.load = .Some(move load)
@@ -400,10 +407,14 @@ priv fn tps_loading(mut s: TplSession, now_ms: u64) -> bool needs { freemix.clie
 
 // What the server has of the edits now.
 priv fn tps_loaded(mut s: TplSession, have: u64, now_ms: u64) {
-    let .Some(load) = s.load.clone() else { return }
+    let .Some(load) = s.load.take() else { return }
+    if have > load.data.len() {
+        if s.held.take() is .Some(order) { tps_refuse(mut s, order.token, tps_reason("invalid_piece", "")) }
+        return
+    }
     load.id = ""
-    if have > load.have && have <= load.data.len() { load.until_ms = now_ms.saturating_add(TPS_SEND_MS) } else { load.again += 1 }
-    load.have = if have <= load.data.len() { have } else { 0 }
+    if have > load.have { load.until_ms = now_ms.saturating_add(TPS_SEND_MS) } else { load.again += 1 }
+    load.have = have
     // The time that the order may wait begins when its edits are there.
     s.held_until = now_ms.saturating_add(TPS_HOLD_MS)
     s.load = .Some(move load)
@@ -412,7 +423,7 @@ priv fn tps_loaded(mut s: TplSession, have: u64, now_ms: u64) {
 /// What a refusal means to the operator. The server's own words are for logs
 /// and may name what the page does not show, so they are left out.
 priv fn tps_reason(code: str, issue: str) -> str {
-    let which = if code == "revision_conflict" { code.clone() } else { issue.clone() }
+    let which = if issue.is_empty() || code == "revision_conflict" { code.clone() } else { issue.clone() }
     match which {
         "revision_conflict" | "missing_revision" => "The show changed first. Nothing was done; try again. / El proyecto cambió antes. No se hizo nada; repite.",
         "permission_denied" => TPL_ROLE.clone(),
@@ -421,6 +432,8 @@ priv fn tps_reason(code: str, issue: str) -> str {
         "not_designed" => TPL_NOT_DESIGNED.clone(),
         "unsupported_design" => "This design is from a newer version and cannot be edited. / Este diseño es de una versión más nueva y no se puede editar.",
         "edits_not_sent" => TPS_LOAD.clone(),
+        "invalid_drawing" => "This SVG cannot be used. Simplify the drawing or choose another file. / No se puede usar este SVG. Simplifica el dibujo o elige otro archivo.",
+        "invalid_piece" => "Part of the design could not be verified. Check the title and send the complete edit again. / No se pudo verificar una parte del diseño. Revisa el título y vuelve a enviar la edición completa.",
         "unknown_group" | "empty_group" => "This group is gone or empty. / Este grupo ya no está o está vacío.",
         "unknown_element" | "duplicate_element" => "The elements changed first. Look again. / Los elementos cambiaron antes. Revísalo.",
         "unknown_field" => "This field is gone. / Este campo ya no está.",
@@ -442,7 +455,10 @@ priv fn tps_result(mut s: TplSession, result: freemix.protocol.CommandResult, no
     let ours = s.sent is .Some(sent) && sent.id == id
     if !ours {
         // A read can be refused this way too.
-        if result is .Rejected { code, retryable, .. } { tps_read_refused(mut s, id, code, retryable) }
+        if result is .Rejected { code, retryable, fields, .. } {
+            let issue = if fields.is_empty() { "" } else { fields[0].code.clone() }
+            tps_read_refused(mut s, id, code, retryable, issue)
+        }
         return
     }
     let .Some(sent) = s.sent.take() else { return }
@@ -455,7 +471,7 @@ priv fn tps_result(mut s: TplSession, result: freemix.protocol.CommandResult, no
         }
         .Rejected { code, message, fields, .. } => {
             // The daemon says so when its store may or may not have acted.
-            if message.contains("outcome unknown") { return tps_unsure(mut s, now_ms) }
+            if code == "outcome_unknown" || message.contains("outcome unknown") { return tps_unsure(mut s, now_ms) }
             let issue: str = if fields.is_empty() { "" } else { fields[0].code.clone() }
             tps_refuse(mut s, sent.token, tps_reason(code, issue))
         }
@@ -464,12 +480,12 @@ priv fn tps_result(mut s: TplSession, result: freemix.protocol.CommandResult, no
 
 // Without an answer a question is asked again by itself, so one that may
 // succeed later needs nothing here.
-priv fn tps_read_refused(mut s: TplSession, id: str, code: str, retryable: bool) {
+priv fn tps_read_refused(mut s: TplSession, id: str, code: str, retryable: bool, issue: str = "") {
     if s.phase != .Live || id.is_empty() { return }
     if s.load is .Some(load) && load.id == id {
         if retryable {
             // The same piece again, a little later.
-            let next = load.clone()
+            let .Some(next) = s.load.take() else { return }
             next.id = ""
             next.again += 1
             s.load = .Some(move next)
@@ -477,7 +493,7 @@ priv fn tps_read_refused(mut s: TplSession, id: str, code: str, retryable: bool)
             return
         }
         s.load = .None
-        if s.held.take() is .Some(order) { tps_refuse(mut s, order.token, tps_reason(code, "")) }
+        if s.held.take() is .Some(order) { tps_refuse(mut s, order.token, tps_reason(code, issue)) }
         return
     }
     if id == s.titles.id {

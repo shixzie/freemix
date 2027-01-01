@@ -1,0 +1,35 @@
+namespace freemix_studio_main
+
+// The menu passes these names directly to the native text API. Keep the
+// stable ID visible even if a misleading or unprintable name is received.
+priv fn grid_setup_input_title(id: u64, name: str) -> str {
+    if name.is_empty() || name.len() > 256 { return "${id}" }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c < 160) || c == 0x061c || c == 0xfeff ||
+            (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return "${id}" }
+    }
+    "${id} · ${name}"
+}
+
+priv fn grid_setup_inputs(d: GridSetupDraft, view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage)
+    -> Vec<(freemix.studio_admin.InputIdentity, str)> {
+    let none = freemix.studio_admin.InputIdentity {}
+    let prompt = freemix.ui.guide_text("Choose an input", "Elige una entrada").pick(lang)
+    let rows: Vec<(freemix.studio_admin.InputIdentity, str)> = [(none, prompt)]
+    if !grid_setup_catalogue(view, d.server) { return rows }
+    let held = d.fields.input
+    let found = held.id == 0
+    for i in 0..view.catalogue.len() {
+        let row = view.catalogue[i]
+        let source = view.input_identity(row, i)
+        if source.id == 0 { continue }
+        if d.base is .Some(g) && d.place.mode == .Pad && source.id == g.output { continue }
+        if source == held { found = true }
+        rows.push((source, grid_setup_input_title(source.id, row.name)))
+    }
+    if !found {
+        let label = freemix.ui.guide_text("Input changed", "Entrada cambiada").pick(lang)
+        rows.push((held, "${held.id} · ${label}"))
+    }
+    rows
+}

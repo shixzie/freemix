@@ -1,0 +1,19 @@
+namespace freemix.webui
+
+test "web streams: room start, stop and retry preserve a full target ID without widening other slots" {
+    let model = freemix.ui.StudioModel.new()
+    for n in [1u64, 256, 4_294_967_295, 9_007_199_254_740_993, std.u64.MAX] {
+        let target = freemix.protocol.WireStreamTargetId { value: n }
+        assert room_message(model, RoomPress { op: "stream", slot: n }) == .Some(.StreamStart(n))
+        assert room_message(model, RoomPress { op: "stream-stop", slot: n }) == .Some(.StreamStop(n))
+        let .Some(.OutputGroup(group)) = room_message(model, RoomPress { op: "stream-retry", slot: n }) else { return assert false }
+        assert group.action == .Retry && group.outputs == [.Stream { target }]
+    }
+    for op in ["stream", "stream-stop", "stream-retry"] {
+        assert room_message(model, RoomPress { op: op.clone() }).is_none()
+        assert room_answer(model, RoomPress { op: op.clone(), slot: 256 }) is .Refused { .. }
+    }
+    for op in ["record", "record-stop", "record-retry", "mix-cut", "overlay-off"] {
+        assert room_message(model, RoomPress { op: op.clone(), slot: 257 }).is_none()
+    }
+}

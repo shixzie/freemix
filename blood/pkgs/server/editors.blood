@@ -9,6 +9,15 @@ priv enum EditorPage {
     Cue(freemix.protocol.CueDeskRequest)
 }
 
+priv fn scoped_scene_reply(request: freemix.protocol.SceneLayoutRequest, reply: freemix.protocol.SceneLayoutMessage,
+    server: Option<freemix.protocol.ServerIdentity>) -> bool {
+    if request.request_id != reply.request_id || server != .Some(reply.server.clone()) { return false }
+    if request.query is .Visual { scene, layer } {
+        return reply.reply is .Visual { scene: got, layer: at, .. } && scene == got && layer == at
+    }
+    !(reply.reply is .Visual { .. })
+}
+
 priv fn dispatch_editor(mut core: ServerCore, index: u64, session_id: u64, page: EditorPage, now_ms: u64)
     -> SubmitReport needs { freemix.ingress.Editors } {
     let id = match page {
@@ -39,7 +48,7 @@ priv fn dispatch_editor(mut core: ServerCore, index: u64, session_id: u64, page:
             let .Some(reply) = freemix.ingress.Editors.scene_layout(caller, request) else {
                 return media_refusal(mut core, index, session_id, id, "unavailable", "no scene service", now_ms)
             }
-            if reply.request_id != id || core.sessions[index].server != .Some(reply.server.clone()) {
+            if !scoped_scene_reply(request, reply, core.sessions[index].server) {
                 return media_refusal(mut core, index, session_id, id, "internal", "foreign scene page", now_ms)
             }
             .SceneLayout(move reply)

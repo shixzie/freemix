@@ -129,7 +129,7 @@ test "grade page: every control works in its state, and sends its one command or
 }
 
 test "grade page: a refusal stands on the page in both languages, and the draft stays" {
-    for word in ["lut_grid", "lut_truncated", "lut_domain", "lut_not_finite", "lut_unknown_format", "lut_link", "unknown_asset", "checker_failed", "input_locked", "grade_in_use"] {
+    for word in ["invalid_lut", "lut_grid", "lut_truncated", "lut_domain", "lut_not_finite", "lut_unknown_format", "lut_link", "unknown_asset", "checker_failed", "input_locked", "grade_in_use"] {
         let s = gct_ready(GB_LUT_IMPORT)
         assert gb_type(mut s, .Exposure, "2")
         gb_press(mut s, GB_LUT_IMPORT, 1)

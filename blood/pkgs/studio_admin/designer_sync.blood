@@ -80,6 +80,7 @@ pub struct DesignerSync {
     revision: u64 = 0
     version: u64 = 0
     flight: Option<DsFlight> = .None
+    visuals: VisualSync = VisualSync {}
     asked_layout: bool = false
 
     scenes: Vec<freemix.protocol.SceneSummary> = []
@@ -186,6 +187,7 @@ pub fn DesignerSync.retry(mut s: DesignerSync) {
 }
 
 priv fn ds_drop_requests(mut s: DesignerSync) {
+    visual_reset(mut s.visuals)
     s.flight = .None
     s.pages = .None
     s.list_retry = DsRetry {}
@@ -193,6 +195,7 @@ priv fn ds_drop_requests(mut s: DesignerSync) {
 }
 
 priv fn ds_open_view(mut s: DesignerSync) {
+    visual_reset(mut s.visuals)
     s.view = .None
     s.due = false
     // The operator waits for the layout more than for the list.
@@ -245,6 +248,10 @@ pub fn DesignerSync.commit(mut s: DesignerSync, server: freemix.protocol.ServerI
     }
     if list { ds_lose_list(mut s, revision) }
     if layout { ds_lose_layout(mut s, revision) }
+    if list || layout {
+        let watched = s.visuals.wish
+        visual_reset(mut s.visuals, watched)
+    }
     ds_publish(mut s)
     if gap { .Gap } else { .Applied }
 }
@@ -333,6 +340,7 @@ priv fn ds_fail(mut s: DesignerSync, layout: bool, reason: str, now_ms: u64, slo
 /// Call on every pass while connected, whether or not anything changed.
 pub fn DesignerSync.next(mut s: DesignerSync, now_ms: u64) -> Option<freemix.protocol.SceneLayoutRequest> {
     if !s.online { return .None }
+    visual_expire(mut s.visuals, now_ms)
     if s.flight is .Some(f) {
         if now_ms.saturating_sub(f.at) < DS_ANSWER_MS { return .None }
         let layout = ds_layout_of(f.query)
@@ -349,7 +357,7 @@ pub fn DesignerSync.next(mut s: DesignerSync, now_ms: u64) -> Option<freemix.pro
     let layout = s.view.is_some() && s.due && now_ms >= s.layout_retry.at
     let reading = match s.pages { .Some(p) => p.done.is_none(), .None => true }
     let list = ds_list_wanted(s) && reading && now_ms >= s.list_retry.at
-    if !layout && !list { return .None }
+    if !layout && !list { return ds_ask_visual(mut s, now_ms) }
     // Take turns, so that neither can hold up the other.
     let query: freemix.protocol.SceneQuery = if layout && !(list && s.asked_layout) {
         .Layout { scene: freemix.protocol.WireSceneId { value: s.scene } }
@@ -362,12 +370,16 @@ pub fn DesignerSync.next(mut s: DesignerSync, now_ms: u64) -> Option<freemix.pro
 }
 
 priv fn ds_layout_of(query: freemix.protocol.SceneQuery) -> Option<u64> {
-    match query { .Layout { scene } => .Some(scene.value), .Index { .. } => .None }
+    match query { .Layout { scene } => .Some(scene.value), .Index { .. } | .Visual { .. } => .None }
 }
 
 /// The daemon answered a request with an error. `reason` is shown to the
 /// operator. False when it is not about the request in flight.
 pub fn DesignerSync.refuse(mut s: DesignerSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    if s.visuals.flight is .Some(ask) && ask.id == request_id {
+        visual_refused(mut s.visuals, retryable, now_ms)
+        return true
+    }
     let .Some(f) = s.flight.clone() else { return false }
     if !s.online || f.id != request_id { return false }
     s.flight = .None
@@ -380,6 +392,7 @@ pub fn DesignerSync.refuse(mut s: DesignerSync, request_id: str, reason: str, re
 /// Takes an answer. Everything but the one to the request in flight, from the
 /// connected server, is ignored.
 pub fn DesignerSync.receive(mut s: DesignerSync, message: freemix.protocol.SceneLayoutMessage, now_ms: u64) -> DesignerReceipt {
+    if s.visuals.flight is .Some(ask) && ask.id == message.request_id { return ds_receive_visual(mut s, message, now_ms) }
     let .Some(f) = s.flight.clone() else { return .Ignored }
     if !s.online || f.id != message.request_id || s.server != .Some(message.server.clone()) { return .Ignored }
     s.flight = .None
@@ -389,6 +402,7 @@ pub fn DesignerSync.receive(mut s: DesignerSync, message: freemix.protocol.Scene
     if message.revision < f.base || (try message.validate()).is_err() { return ds_reject(mut s, layout.is_some(), now_ms) }
     match f.query {
         .Layout { scene } => ds_take_layout(mut s, scene, message, now_ms),
+        .Visual { .. } => .Ignored,
         .Index { offset } => match message.reply {
             .Index { offset: at, total, scenes } => ds_take_page(mut s, offset, at, total, scenes, message.revision, now_ms),
             _ => ds_reject(mut s, false, now_ms),

@@ -54,6 +54,7 @@ pub layer SurfaceMidi.Off: SurfaceMidi {
 /// owns it: `surface_view(core, media, targets)`.
 pub service SurfaceShow {
     fn visual_button(p: freemix.types.VisualParameter, revision: u64) -> Option<freemix.protocol.SceneEdit>
+    fn visual_move(axis: freemix.automation.SurfaceAxis, motion: freemix.automation.SurfaceAxisChange, revision: u64) -> VisualMotion
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView
     /// In the order asked, and nothing for an input that is gone.
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>>
@@ -238,7 +239,7 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
 
 priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> Option<freemix.protocol.CommandPayload> {
     let payload: freemix.protocol.CommandPayload = match command {
-        .Replay(_) | .Visual { .. } => return .None
+        .Replay(_) | .Visual { .. } | .VisualAxis(_) | .Clock { .. } => return .None
         .Shortcut { shortcut } => .Shortcut { operation: .Invoke { shortcut, selected: .None } }
         .Gain { target, gain_millidb } => .Mixer { operation: match target {
             .Strip(input) => .Strip { input: freemix.protocol.WireInputId { value: input.value }, change: .Gain { gain_millidb } }
@@ -306,6 +307,11 @@ priv fn surface_visual(layout: freemix.automation.SurfaceLayout, device: u64, bu
     -> Result<u64, SurfaceMiss> needs { SurfaceShow, freemix.ingress.Authority } {
     let .Some(p) = layout.visual_press(device, button) else { return .Err(.Refused) }
     let .Some(edit) = SurfaceShow.visual_button(p, revision) else { return .Err(.Refused) }
+    surface_send_visual(move edit, id, revision)
+}
+
+priv fn surface_send_visual(move edit: freemix.protocol.SceneEdit, id: str, revision: u64)
+    -> Result<u64, SurfaceMiss> needs { freemix.ingress.Authority } {
     let command = surface_deck_command(id, .Some(revision), .Scene { edit })
     let caller = freemix.ingress.CallerContext {
         principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Graphics, via: .Some(.Surface),
@@ -410,7 +416,7 @@ priv fn surface_send_turns(mut s: SurfaceState, mut parts: SurfaceParts, view: f
 }
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
-    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority, SurfaceClock } {
     let stood = s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS
     if stood { s.late = true }
     parts.cameras.pace(stood)
@@ -491,14 +497,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         s.next_request += 1
         if order.command is .Gain { .. } { room = room.saturating_sub(1) }
         let id = "surface:${run}:${s.next_request}"
-        let result: Result<u64, SurfaceMiss> = match order.command {
-            .Replay(command) => surface_press_replay(order, command, id, expected, now_ms)
-            // Of the show that the operator saw, and sent with the revision of now: others may have changed something else.
-            .Shortcut { shortcut } => if SurfaceShow.missed_step(shortcut, pressed) { .Err(.Refused) } else { surface_submit(order, id, .Some(expected)) }
-            .Bar { .. } => surface_submit(order, id, .Some(expected))
-            .Visual { button } => surface_visual(parts.desk.layout, order.device, button, id, expected)
-            _ => surface_submit(order, id, .None)
-        }
+        let .Some(result) = surface_dispatch(parts.desk.layout, order, id, expected, pressed, view.revision, now_ms) else { continue }
         if result is .Ok(revision) {
             s.report.accepted += 1
             if revision != expected { changed = true }
@@ -632,7 +631,7 @@ priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk, 
 }
 
 pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
-    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority, SurfaceClock } {
     let state: std.sync.Mutex<SurfaceState> = std.sync.Mutex.new(SurfaceState {})
 
     fn open() -> u64 fails { SurfaceOpenError } {

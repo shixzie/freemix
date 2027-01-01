@@ -1,0 +1,77 @@
+namespace freemix_studio_main
+
+priv const WARP_X: f64 = 20.0
+priv const WARP_Y: f64 = 128.0
+priv const WARP_W: f64 = 348.0
+priv const WARP_H: f64 = 204.0
+
+// The same fitted rectangle drives painting and hit testing. Leave a rim
+// so the operator can grab a corner even on a full-canvas slice.
+@derive(Copy)
+priv struct WarpBox { x: f64, y: f64, scale: f64 }
+
+priv fn warp_box(map: freemix.types.DisplayProjection) -> WarpBox {
+    let scale = std.f64.min((WARP_W - 20.0) / map.width.to_f64(), (WARP_H - 20.0) / map.height.to_f64())
+    WarpBox { x: (WARP_W - map.width.to_f64() * scale) / 2.0, y: (WARP_H - map.height.to_f64() * scale) / 2.0, scale }
+}
+
+priv fn warp_xy(box: WarpBox, p: freemix.types.ProjectionPoint) -> (f64, f64) {
+    (box.x + p.x.to_f64() * box.scale, box.y + p.y.to_f64() * box.scale)
+}
+
+priv fn warp_place(map: freemix.types.DisplayProjection, x: f64, y: f64) -> freemix.types.ProjectionPoint {
+    let box = warp_box(map)
+    freemix.types.ProjectionPoint {
+        x: std.f64.round(std.f64.clamp((x - box.x) / box.scale, 0.0, map.width.to_f64())).to_u32(),
+        y: std.f64.round(std.f64.clamp((y - box.y) / box.scale, 0.0, map.height.to_f64())).to_u32(),
+    }
+}
+
+priv fn warp_pick(edit: WarpEdit, x: f64, y: f64) -> Option<u64> {
+    let box = warp_box(edit.map)
+    let points = edit.map.slices[edit.layer].points.view_of()
+    let best = 9.0 * 9.0
+    let found: Option<u64> = .None
+    for i in 0..points.len() {
+        let (px, py) = warp_xy(box, points[i])
+        let distance = (px - x) * (px - x) + (py - y) * (py - y)
+        if distance <= best { found = .Some(i); best = distance }
+    }
+    found
+}
+
+// Draw drafts at a fixed size, independent of the destination resolution.
+// The active slice is painted last so duplicate edges stay editable.
+priv fn warp_draw_slice(mut image: KfPicture, box: WarpBox, slice: freemix.types.ProjectionSlice, active: Option<u64>) {
+    let color = if active.is_some() { KF_CURVE_INK } else { KF_LINE_INK }
+    let w = slice.columns.to_u64()
+    for i in 0..slice.points.len() {
+        let pos = warp_xy(box, slice.points[i])
+        if i % w != 0 { kf_line(mut image, pos, warp_xy(box, slice.points[i - 1]), 1.0, color) }
+        if i >= w { kf_line(mut image, pos, warp_xy(box, slice.points[i - w]), 1.0, color) }
+    }
+    if active is .Some(chosen) {
+        for i in 0..slice.points.len() {
+            let (x, y) = warp_xy(box, slice.points[i])
+            if i == chosen { kf_diamond(mut image, x, y, 6.0, KF_PICK_INK) }
+            else { kf_fill(mut image, x - 2.0, y - 2.0, 4.0, 4.0, KF_KEY_INK) }
+        }
+    }
+}
+
+priv fn warp_picture(edit: WarpEdit, drag: Option<freemix.types.ProjectionPoint>) -> KfPicture {
+    let pic = kf_blank(WARP_W, WARP_H)
+    let box = warp_box(edit.map)
+    kf_fill(mut pic, box.x, box.y, WARP_W - box.x * 2.0, WARP_H - box.y * 2.0, KF_BAND_INK)
+    for i in 0..edit.map.slices.len() {
+        if i != edit.layer { warp_draw_slice(mut pic, box, edit.map.slices[i], .None) }
+    }
+    if drag is .Some(point) {
+        let slice = edit.map.slices[edit.layer].clone()
+        slice.points[edit.point] = point
+        warp_draw_slice(mut pic, box, slice, .Some(edit.point))
+    } else {
+        warp_draw_slice(mut pic, box, edit.map.slices[edit.layer], .Some(edit.point))
+    }
+    move pic
+}

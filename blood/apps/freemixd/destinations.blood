@@ -227,6 +227,7 @@ priv fn file_target(path: str, wav: bool, n: u64) -> freemix.live_sink.SinkTarge
 
 priv fn stream_target(t: freemix.model.StreamTarget, endpoint: str) -> freemix.live_sink.SinkTarget
     fails { MediaError } {
+    if t.srt_session.is_some() { fail destination_error(t.id, "this destination needs an approved SRT launch") }
     let scheme = t.protocol.scheme()
     if !endpoint.starts_with("${scheme}://") { fail destination_error(t.id, "endpoint scheme mismatch") }
     let key = freemix.live_sink.SinkSecret.new(t.key ?? "")
@@ -334,8 +335,10 @@ priv fn check_new_path(path: str, mut used: Vec<str>, id: u64) needs { std.sys.F
 
 priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
     t: freemix.model.StreamTarget, srt: SrtLaunch) -> freemix.live_sink.SinkSpec fails { MediaError } {
+    if approved_srt_spec(srt, t, p.id.value, |target| sink_spec(p, config, target, t.video_bitrate_kbps, 160))? is .Some(approved) {
+        return move approved
+    }
     let spec = sink_spec(p, config, stream_target(t, t.endpoint)?, t.video_bitrate_kbps, 160)
-    if srt_output_spec(srt, t, spec)? is .Some(approved) { return move approved }
     // A connection that takes nothing for this long is dead. Its own buffers hide the first seconds.
     if spec.target is .Rtmp { .. } { spec.stall_ms = 6_000 }
     move spec

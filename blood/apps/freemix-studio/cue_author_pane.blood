@@ -146,8 +146,9 @@ priv fn ca_collect(mut p: CaPane, mut s: CaState, data: CaData) needs { OutputKi
         let text = exact_text(p.entries[i].view)
         if text == p.entries[i].shown { continue }
         p.entries[i].shown = text.clone()
-        // Too long to read. Painting brings the last good text back.
-        if text == "\n" { continue }
+        // A truncated or malformed page field must invalidate Save before
+        // a click in this same turn can send the old page number.
+        if text == "\n" && !(p.entries[i].field == .First && ca_step(s) is .Some(step) && step.kind == .Page) { continue }
         match p.entries[i].field {
             .ListName => ca_type_name(mut s, data, text),
             .Name => if ca_shown(s) is .Some(form) {
@@ -238,7 +239,14 @@ priv fn paint_ca_step(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str
     fill_picker(mut p.kind, kinds)
     pick_value(p.kind, step.kind)
     p.kind_shown = step.kind
-    fill_picker(mut p.target, ca_targets(names, step.target, p.lang))
+    let targets = ca_targets(names, step.target, p.lang)
+    // The first choices are dynamic roles. Remaining labels include literal
+    // input names, including slashes that may look like language separators.
+    for i in 0..targets.len() {
+        if targets[i].0 is .Input(_) { break }
+        targets[i].1 = StudioWords.say(targets[i].1)
+    }
+    fill_picker(mut p.target, targets, true)
     pick_value(p.target, step.target)
     p.target_shown = step.target
     let plays: Vec<(CaPlay, str)> = []
@@ -317,7 +325,7 @@ priv fn paint_ca(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) n
     tool_line(mut p.summary, ca_header(s, data).pick(p.lang))
     let lists: Vec<(u64, str)> = []
     for row in s.lists { lists.push((row.list, "${row.list}   ${row.name}")) }
-    fill_picker(mut p.lists, lists)
+    fill_picker(mut p.lists, lists, true)
     pick_value(p.lists, s.list)
     // What the menu shows, which is another list while the open one is gone.
     p.list_shown = selected(p.lists) ?? s.list

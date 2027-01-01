@@ -11,6 +11,7 @@ priv fn dsp_board_reason(issue: str) -> freemix.ui.GuideText {
         "project_locked" => freemix.ui.guide_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
         "input_locked" => freemix.ui.guide_text("A closed padlock holds this strip.", "Un candado cerrado protege este canal."),
         "unknown_input" => freemix.ui.guide_text("This input is no longer in the show.", "Esta entrada ya no está en el proyecto."),
+        "too_many_bus_racks" => freemix.ui.guide_text("All project bus racks are in use. Free one with Reset all, then Save.", "Todos los racks de los buses del proyecto están en uso. Libera uno con Restablecer y luego Guardar."),
         "out_of_range" | "invalid_dsp_command" => freemix.ui.guide_text("The server does not take these values.", "El servidor no admite estos valores."),
         "live_dsp_unsupported" => freemix.ui.guide_text("A stage of this strip holds a value that cannot be saved. Press Repair.", "Una etapa de este canal tiene un valor que no se puede guardar. Pulsa Reparar."),
         "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),

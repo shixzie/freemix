@@ -1,0 +1,77 @@
+namespace freemix_studio_main
+
+test "page keys: Studio binds a turn to the displayed revision and refuses to rehearse without permission" {
+    let s = kp_page([kp_bind("F9", "page next selected")?])
+    keys_choose(mut s, 0)
+    let d = kp_data()
+    d.selected = .Some(3)
+    d.view.role = "viewer"
+    assert keys_try(s, d) is .Err(why) && why.en.contains("operator") && !why.es.is_empty()
+    d.view.role = "operator"
+    d.view.busy = true
+    assert keys_try(s, d).is_err()
+    d.view.busy = false
+    assert keys_try(s, d) is .Ok(words) && words.contains("Cam 3")
+    let .Some(press) = keys_from_key(KeyFacts { code: 101 }) else { assert false; return }
+    let .Ask(ask) = keys_event(mut s, press, .None, .Free, .Some(3), 200, .Some(91)) else { assert false; return }
+    assert ask.selected == .Some(3) && ask.pressed_at_ms == .Some(200) && ask.page_revision == .Some(91) && !ask.system
+    press.repeated = true
+    s.map.bindings[0].repeats = true
+    assert keys_event(mut s, press, .None, .Free, .Some(3), 201, .Some(91)) == .Used
+    for text in ["page next selected\n", "page 1\r id:3", "page 3 id:2\u{0}7", "page 4 id:2\t"] {
+        s.draft.does = text.clone()
+        assert keys_binding(s.draft).is_err()
+    }
+}
+
+test "page keys: focus loss drops a page, a partial sequence and wheel residue but keeps system keys and camera releases" {
+    let s = kp_page([kp_bind("F9", "page next selected")?, kp_bind("G 2", "page previous selected")?,
+        kp_bind("F5", "cut", "system")?, kp_bind("Left", "camera left 300 2")?])
+    let .Ask(page) = kp_type(mut s, 101, "", 0, 1) else { assert false; return }
+    let .Ask(camera) = kp_type(mut s, 123, "", 0, 2) else { assert false; return }
+    let release = freemix.studio_admin.KeymapAsk { hold: .Up(123), ..camera }
+    let .Some(hot) = keys_from_key(KeyFacts { code: 96 }) else { assert false; return }
+    hot.system = true
+    let .Ask(cut) = keys_event(mut s, hot, .None, .Free, .None, 3) else { assert false; return }
+    assert cut.system
+    assert kp_type(mut s, 5, "g", 0, 4) == .Used && !s.hand.begun.is_empty()
+    let input = BoardInput {}
+    let wheel = WheelRest { x: 1.0, y: -4.0 }
+    board_send_keys(mut s, mut wheel, [page.clone(), cut.clone(), release.clone()], false, mut input)
+    assert input.actions.len() == 2 && input.actions[0] == .Keymap(cut) && input.actions[1] == .Keymap(release)
+    assert s.hand.begun.is_empty() && wheel == (WheelRest {}) && kp_type(mut s, 19, "2", 0, 5) == .Pass
+    board_send_keys(mut s, mut wheel, [page.clone()], true, mut input)
+    assert input.actions.len() == 3 && input.actions[2] == .Keymap(page)
+}
+
+test "page keys: an external replacement cannot inherit an old removal confirmation or the operator's draft" {
+    let s = kp_page([kp_bind("F9", "page next 2")?])
+    keys_choose(mut s, 0)
+    s.draft.does = "page last 3"
+    keys_press(mut s, kp_data(), KY_REMOVE, 10)
+    assert s.again == KY_REMOVE
+    let replacement = freemix.automation.Keymap { bindings: [kp_bind("F8", "page next 3")?] }
+    keys_answer(mut s, .Loaded(.Ok(replacement.clone())))
+    assert s.chosen.is_none() && s.again == 0 && s.draft.does == "page last 3" && !s.note.es.is_empty()
+    keys_press(mut s, kp_data(), KY_REMOVE, 20)
+    assert s.map == replacement && s.out.is_empty()
+    let .Ok(next) = keys_with(s) else { assert false; return }
+    assert next.bindings.len() == 2 && next.bindings[0] == replacement.bindings[0]
+}
+
+test "page keys: a pending or failed save cannot leave a new turn active" {
+    for reply in [KeysReply.Overtaken, .Failed("unavailable")] {
+        let s = kp_page([kp_bind("F9", "cut")?])
+        let before = s.map.clone()
+        keys_choose(mut s, 0)
+        s.draft.does = "page first 2"
+        keys_press(mut s, kp_data(), KY_SAVE, 10)
+        assert !s.out.is_empty() && kp_type(mut s, 101, "", 0, 11) == .Used
+        assert keys_reload(reply)
+        keys_answer(mut s, reply)
+        assert s.file == .Loading && s.out.is_empty() && kp_type(mut s, 101, "", 0, 12) == .Used
+        keys_answer(mut s, .Loaded(.Ok(before)))
+        assert s.file == .Ready && kp_does(kp_type(mut s, 101, "", 0, 13)) == "cut"
+        assert s.draft.does == "page first 2" && s.chosen.is_none()
+    }
+}

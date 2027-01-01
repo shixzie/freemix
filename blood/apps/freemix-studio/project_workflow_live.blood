@@ -99,12 +99,12 @@ priv fn project_view(check: freemix.persistence.ProjectCheck) -> freemix.studio.
     }
     freemix.studio.LauncherProject {
         path: check.root.clone(), name: check.name.clone(), inputs: check.inputs, revision: check.revision,
-        interrupted: check.interrupted, missing,
+        interrupted: check.interrupted, missing, project_id: check.project_id, srt: check.srt.clone(), srt_edit: check.srt_edit.clone(),
     }
 }
 
 priv fn project_checked(path: str) -> freemix.studio.LauncherProject needs { std.sys.Fs } fails { freemix.studio.LauncherFault } {
-    project_view(freemix.persistence.check_project(path) catch { fault => fail project_fault(fault, true) })
+    project_view(freemix.persistence.check_project(path, true) catch { fault => fail project_fault(fault, true) })
 }
 
 priv fn project_private(report: freemix.persistence.TemplateReport) -> u64 {

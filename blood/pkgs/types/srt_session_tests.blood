@@ -1,0 +1,55 @@
+namespace freemix.types
+
+priv fn srt_packet_fixture() -> SrtSession {
+    SrtSession { project: 7, directory: std.sys.FileId { dev: 11, high: 22, low: 33 }, target: 5, output: 1,
+        mode: "caller", address: "192.0.2.5:9001", policy: .Encrypted, stream_id: "cam 1", passphrase: "test-private" }
+}
+
+test "SRT target editor: canonical private packet is bounded, strict and never displayed" {
+    let row = srt_packet_fixture()
+    let packet = "7\t11\t22\t33\t5\t1\tcaller\t192.0.2.5:9001\tencrypted\tcam 1\ttest-private\t.\n!\n"
+    assert srt_session_packet([row.clone()].to_vec()) == .Some(packet.clone())
+    assert read_srt_sessions(packet) == .Some([row.clone()].to_vec())
+    for cut in 0..packet.len() { assert read_srt_sessions(packet[0..cut]).is_none() }
+    assert "${row}" == "[private SRT session]"
+    for bad in ["", "${packet}${packet}", packet.trim().clone(), packet.replace("encrypted", "plain"),
+        packet.replace("encrypted", "none"), packet.replace("cam 1", "cam\t1"), packet.replace("7\t11", "07\t11"),
+        packet.replace("9001", "0"), packet.replace("test-private", ""), "x".repeat(SRT_SESSION_BYTES + 1)] {
+        assert read_srt_sessions(bad).is_none()
+    }
+    let other = SrtSession { target: 2, project: 8, ..row.clone() }
+    assert srt_session_packet([row.clone(), other.clone()].to_vec()).is_none()
+    other.project = row.project
+    other.directory = std.sys.FileId { dev: 11, high: 22, low: 34 }
+    assert srt_session_packet([row.clone(), other].to_vec()).is_none()
+}
+
+test "SRT target editor: effective role, encryption and transport credential limits" {
+    let row = srt_packet_fixture()
+    for bad in ["", "****", "line\nbreak", "a".repeat(513)] {
+        row.stream_id = bad.clone()
+        assert row.issue() == .Some(.StreamId)
+    }
+    row.stream_id = "a".repeat(512)
+    for bad in ["short", "contains spaces", "a".repeat(80)] {
+        row.passphrase = bad.clone()
+        assert row.issue() == .Some(.Passphrase)
+    }
+    row.passphrase = "a".repeat(79)
+    let rows: Vec<SrtSession> = []
+    for target in 1..=SRT_SESSION_MAX { rows.push(SrtSession { target, ..row.clone() }) }
+    let .Some(text) = srt_session_packet(rows) else { return assert false }
+    assert text.len() <= SRT_SESSION_BYTES && read_srt_sessions(text) == .Some(rows.clone())
+    rows.push(SrtSession { target: 6, ..row.clone() })
+    assert srt_session_packet(rows).is_none()
+    row.mode = "listener"
+    assert row.issue() == .Some(.StreamId)
+    row.stream_id = ""
+    row.passphrase = ""
+    row.policy = .Plain
+    assert row.issue() == .Some(.Passphrase)
+    row.address = "127.0.0.1:9001"
+    assert row.issue().is_none()
+    let .Some(local) = srt_session_packet([row.clone()].to_vec()) else { return assert false }
+    assert read_srt_sessions(local) == .Some([row.clone()].to_vec())
+}

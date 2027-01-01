@@ -26,6 +26,7 @@ priv fn picker_launcher_refusal(refusal: freemix.studio.LauncherRefusal) -> free
 priv fn picker_panel_words(ask: ProjectPickerAsk) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
     let create = freemix.ui.guide_text("Create", "Crear")
     match ask {
+        .PermissionFile { kind } => (permission_name(kind), freemix.ui.guide_text("Choose file", "Elegir archivo")),
         .NewAt { .. } => (freemix.ui.guide_text("Where to create the new project", "Dónde crear el proyecto nuevo"), create),
         .TemplateFrom => (freemix.ui.guide_text("Choose the .freemix folder to use as a template", "Elige la carpeta .freemix que servirá de plantilla"),
             freemix.ui.guide_text("Use as Template", "Usar como plantilla")),
@@ -72,7 +73,10 @@ priv fn picker_press_words(press: ProjectPickerPress) -> (freemix.ui.GuideText, 
         .Accept => (freemix.ui.guide_text("Start even though media is missing", "Iniciar aunque falten archivos"),
             freemix.ui.guide_text("Inputs without their file cannot play it.", "Las entradas sin su archivo no podrán reproducirlo.")),
         .Native => (freemix.ui.guide_text("Allow native media", "Permitir medios nativos"),
-            freemix.ui.guide_text("Adds --native-media. Cameras, displays, recording and streams stay off.", "Añade --native-media. Cámaras, pantallas, grabación y emisión siguen desactivadas.")),
+            freemix.ui.guide_text("Turning this off revokes SRT routes and permissions that require native media.",
+                "Al desactivarlo se revocan las rutas SRT y los permisos que requieren medios nativos.")),
+        .Permissions(action) => permission_words(action),
+        .Srt(action) => srt_picker_words(action),
         .Launch => (freemix.ui.guide_text("Start Project", "Iniciar proyecto"),
             freemix.ui.guide_text("Start a local daemon on this project and open the chosen window.", "Inicia un servidor local con este proyecto y abre la ventana elegida.")),
         .Cancel => (freemix.ui.guide_text("Cancel Operation", "Cancelar operación"),
@@ -86,15 +90,28 @@ priv fn picker_press_words(press: ProjectPickerPress) -> (freemix.ui.GuideText, 
 priv fn picker_surface_words(surface: ProjectPickerSurface) -> freemix.ui.GuideText {
     match surface {
         .Switcher => freemix.ui.guide_text("Switcher", "Mezclador de video"),
-        .Outputs => freemix.ui.guide_text("Outputs and control pages", "Salidas y páginas de control"),
+        .Outputs => freemix.ui.guide_text("Control pages", "Páginas de control"),
         .Multiview => freemix.ui.guide_text("Multiview", "Multiview"),
+        .Replay => freemix.ui.guide_text("Replay", "Repetición"),
+        .Cameras => freemix.ui.guide_text("PTZ cameras", "Cámaras PTZ"),
     }
 }
 
-priv fn picker_surfaces() -> [ProjectPickerSurface; 3] { [.Switcher, .Outputs, .Multiview] }
+priv fn picker_surfaces() -> [ProjectPickerSurface; 5] { [.Switcher, .Outputs, .Multiview, .Replay, .Cameras] }
+
+// Reuse the same order and keys as the control window. The translated
+// labels are only for display and are never used as options.
+priv fn picker_pages(lang: freemix.ui.GuideLanguage) -> Vec<(OutputPage, str)> {
+    let rows: Vec<(OutputPage, str)> = []
+    for flag in OUTPUT_PAGE_FLAGS {
+        let page = output_page(flag)
+        rows.push((page, guide_page_name(window_page(page)).pick(lang)))
+    }
+    rows
+}
 
 // Pop-up items need unique titles, so every row starts with its number.
-priv fn picker_recent_rows(state: ProjectPicker) -> Vec<(str, str)> {
+priv fn picker_recent_rows(state: ProjectPicker) -> Vec<(str, str)> needs { StudioWords } {
     let rows: Vec<(str, str)> = []
     let lang = state.form.lang
     for i in 0..state.launcher.recent.len() {
@@ -104,7 +121,8 @@ priv fn picker_recent_rows(state: ProjectPicker) -> Vec<(str, str)> {
             .Missing => freemix.ui.guide_text(" (not found)", " (no encontrado)"),
             .NotAProject => freemix.ui.guide_text(" (not a project)", " (no es un proyecto)"),
         }
-        rows.push((entry.path.clone(), "${i + 1}. ${project_plain(entry.name)}${presence.pick(lang)} — ${project_plain(entry.path)}"))
+        let note = StudioWords.say(presence.pick(lang))
+        rows.push((entry.path.clone(), "${i + 1}. ${project_plain(entry.name)}${note} — ${project_plain(entry.path)}"))
     }
     rows
 }
@@ -148,17 +166,18 @@ priv fn picker_missing_text(state: ProjectPicker) -> freemix.ui.GuideText {
 }
 
 /// The lines that describe the chosen project.
-priv fn picker_project_text(state: ProjectPicker) -> (freemix.ui.GuideText, str) {
-    let .Some(project) = state.launcher.chosen else { return (freemix.ui.guide_text("No project is open.", "No hay un proyecto abierto."), "") }
-    let name = project_plain(project.name)
+priv fn picker_project_text(state: ProjectPicker) -> (str, str) needs { StudioWords } {
+    let lang = state.form.lang
+    let .Some(project) = state.launcher.chosen else { return (StudioWords.say(freemix.ui.guide_text("No project is open.", "No hay un proyecto abierto.").pick(lang)), "") }
     let inputs = freemix.ui.guide_count(project.inputs, "{n} input", "{n} inputs", "{n} entrada", "{n} entradas")
-    let en = "${name}: ${inputs.en}, revision ${project.revision}"
-    let es = "${name}: ${inputs.es}, revisión ${project.revision}"
+    let en = "{name}: ${inputs.en}, revision ${project.revision}"
+    let es = "{name}: ${inputs.es}, revisión ${project.revision}"
     if project.interrupted {
         en.push(". The last write was interrupted; starting drops it")
         es.push(". La última escritura se interrumpió; al iniciar se descarta")
     }
-    (freemix.ui.guide_text(en, es), project_plain(project.path))
+    let title = studio_named(freemix.ui.guide_text(en, es).pick(lang), [("name", project_plain(project.name))])
+    (title, project_plain(project.path))
 }
 
 priv fn picker_copy_text(copy: freemix.studio.LauncherCopy) -> freemix.ui.GuideText {
@@ -207,6 +226,7 @@ priv fn picker_replay_camera(message: str) -> Option<u64> {
 }
 
 priv fn picker_fault_text(fault: freemix.studio.LauncherFault) -> freemix.ui.GuideText {
+    if fault.kind == .Refused && fault.clean && srt_save_message(fault.message) is .Some(words) { return words }
     if picker_replay_camera(fault.message) is .Some(input) {
         return freemix.ui.guide_text("This project was not opened or changed: replay.sources lists input ${input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input.",
             "Este proyecto no se abrió ni se cambió: replay.sources contiene la entrada ${input}, que muestra la repetición. Una cámara de la repetición no puede mostrar la repetición: ni como copia, ni en una escena, ni como entrada de recorte.")
@@ -271,6 +291,7 @@ priv fn picker_activity_text(state: ProjectPicker) -> freemix.ui.GuideText {
     let .Working { task, cancelling, .. } = state.launcher.phase else { return freemix.ui.guide_text("", "") }
     if state.quitting { return freemix.ui.guide_text("Closing once the disk operation has stopped…", "Se cerrará cuando se detenga la operación de disco…") }
     if cancelling { return freemix.ui.guide_text("Cancelling…", "Cancelando…") }
+    if state.saving_srt.is_some() { return freemix.ui.guide_text("Saving the SRT target…", "Guardando el destino SRT…") }
     match task {
         .Open { .. } => freemix.ui.guide_text("Checking the project…", "Comprobando el proyecto…"),
         .New { .. } | .NewFromTemplate { .. } => freemix.ui.guide_text("Creating the project…", "Creando el proyecto…"),

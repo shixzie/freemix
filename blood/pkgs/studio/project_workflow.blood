@@ -60,6 +60,9 @@ pub struct LauncherProject {
     pub revision: u64
     pub interrupted: bool = false
     pub missing: Vec<LauncherMedia> = []
+    pub project_id: u64 = 0
+    pub srt: Vec<freemix.types.SrtGrantTarget> = []
+    pub srt_edit: Option<freemix.types.SrtEditBasis> = .None
 }
 
 /// How much a copy did. `private_settings` counts the credentials, addresses

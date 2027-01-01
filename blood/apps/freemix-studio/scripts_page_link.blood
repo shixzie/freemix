@@ -644,7 +644,7 @@ priv fn scripts_work_result(mut s: ScriptsLink, result: freemix.protocol.Command
                 return scripts_work_reread(mut s, move work, now_ms)
             }
             let ceiling = !fields.is_empty() && fields[0].code == "capability_not_permitted"
-            let why = if ceiling { scripts_page_ceiling(fields[0].message) } else { scripts_page_issue(if fields.is_empty() { code } else { fields[0].code }) }
+            let why = if ceiling { scripts_page_ceiling(fields[0].message) } else { scripts_page_rejection(s.work, if fields.is_empty() { code } else { fields[0].code }) }
             scripts_link_settle(mut s, .Refused { why }, now_ms)
         }
     }

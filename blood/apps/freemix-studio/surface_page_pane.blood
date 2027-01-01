@@ -14,6 +14,7 @@ priv struct SurfaceDeskPane {
     picks: Picker<SurfacePick>
     pick_shown: Option<SurfacePick> = .None
     uses: Picker<SurfaceUse>
+    choices: Option<SurfaceChoices> = .None
     typed: Ref
     line: TextLine
     buttons: Vec<PluginDeskButton>
@@ -43,7 +44,11 @@ priv fn build_surface_desk_pane(root: Ref, picks: Ref) -> SurfaceDeskPane needs 
 }
 
 /// Follows the window's language. The next paint rewrites every text.
-priv fn surface_desk_language(mut p: SurfaceDeskPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+priv fn surface_desk_language(mut p: SurfaceDeskPane, lang: freemix.ui.GuideLanguage) {
+    p.lang = lang
+    p.choices = .None
+    for b in mut p.buttons { b.said = "" }
+}
 
 priv fn surface_desk_collect(p: SurfaceDeskPane, mut m: SurfaceMount) needs { OutputKit } {
     m.state.typed = exact_text(p.typed)
@@ -56,48 +61,92 @@ priv fn surface_desk_collect(p: SurfaceDeskPane, mut m: SurfaceMount) needs { Ou
     if selected(p.midis) is .Some(midi) && midi != p.midi_shown { surface_page_choose(mut m.state, m.data, midi) }
 }
 
-priv fn paint_surface_desk(mut p: SurfaceDeskPane, m: SurfaceMount, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
-    let s = m.state
-    let midis = surface_page_midis(m.data).map { name => (name.clone(), name.clone()) }
-    fill_picker(mut p.midis, midis)
-    pick_value(p.midis, s.midi.clone())
-    p.midi_shown = selected(p.midis) ?? ""
-    let profiles: Vec<(str, str)> = []
-    if m.data.status is .Some(status) { for name in status.profiles { profiles.push((name.clone(), surface_profile_word(name))) } }
-    fill_picker(mut p.profiles, profiles)
-    pick_value(p.profiles, s.profile.clone())
-    let firsts: Vec<(u64, str)> = []
-    for i in 0..names.len() { if i % 8 == 0 { firsts.push((i, "${freemix.ui.guide_text("From", "Desde").pick(p.lang)} ${names[i].1}")) } }
-    fill_picker(mut p.firsts, firsts)
-    pick_value(p.firsts, s.skip)
-    fill_picker(mut p.roles, SURFACE_PAGE_ROLES.to_vec().map { role => (role.clone(), surface_role_word(role).pick(p.lang)) })
-    pick_value(p.roles, s.role.clone())
-    let rows: Vec<(SurfacePick, str)> = []
-    for pick in surface_page_picks(s, m.data) { rows.push((pick.clone(), surface_pick_title(s, m.data, pick, names, p.lang))) }
-    fill_picker(mut p.picks, rows)
-    if s.pick is .Some(pick) { pick_value(p.picks, pick) }
-    p.pick_shown = selected(p.picks)
+// Hold one set of menu inputs per window. Meter and connection updates do
+// not reconstruct hundreds of translated controls or launch-pad captions.
+priv struct SurfaceChoices {
+    epoch: u64
+    version: str
+    midi: str
+    pick: Option<SurfacePick>
+    use: Option<SurfaceUse>
+    names: Vec<(u64, str)>
+}
+
+priv fn surface_choices_current(c: SurfaceChoices, s: SurfacePageState, names: Vec<(u64, str)>, version: str) -> bool {
+    c.epoch == s.epoch && c.version == version && c.midi == s.midi && c.pick == s.pick && c.use == s.use && c.names == names
+}
+
+// The learned prefix can change without a file edit. Ignore the sample
+// counter and strength of each movement, which do not change its label.
+priv fn surface_heard_current(rows: [SurfacePick], m: SurfaceMount) -> bool {
+    let count = 0u64
+    if m.data.status is .Some(status) && surface_page_learning(m.state, m.data) {
+        for heard in status.heard {
+            if count >= rows.len || !rows[count].heard || rows[count].control != heard.control || rows[count].kind != heard.kind { return false }
+            count += 1
+        }
+    }
+    count == rows.len || !rows[count].heard
+}
+
+priv fn surface_fill_uses(mut p: SurfaceDeskPane, s: SurfacePageState, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
     let uses: Vec<(SurfaceUse, str)> = []
     if s.pick is .Some(pick) {
         // Nothing is chosen for a control that was only moved.
-        if s.use.is_none() { uses.push((SurfaceUse { kind: "", target: "" }, freemix.ui.guide_text("Choose", "Elegir").pick(p.lang))) }
+        if s.use.is_none() { uses.push((SurfaceUse { kind: "", target: "" }, StudioWords.say(freemix.ui.guide_text("Choose", "Elegir").pick(p.lang)))) }
         let known = surface_page_uses(pick, names)
         if s.use is .Some(use) && !known.contains(use) { uses.push((use.clone(), surface_use_title(use, names, p.lang))) }
         for use in known { uses.push((use.clone(), surface_use_title(use, names, p.lang))) }
     }
-    fill_picker(mut p.uses, uses)
+    fill_picker(mut p.uses, uses, true)
     if s.use is .Some(use) { pick_value(p.uses, use) }
+}
+
+priv fn surface_fill_choices(mut p: SurfaceDeskPane, m: SurfaceMount, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
+    let s = m.state
+    let version = if m.data.status is .Some(status) { status.version.clone() } else { "" }
+    if p.choices is .Some(c) && surface_choices_current(c, s, names, version) && surface_heard_current(p.picks.values.view_of(), m) { return }
+    let firsts: Vec<(u64, str)> = []
+    let from = StudioWords.say(freemix.ui.guide_text("From", "Desde").pick(p.lang))
+    for i in 0..names.len() { if i % 8 == 0 { firsts.push((i, "${from} ${names[i].1}")) } }
+    fill_picker(mut p.firsts, firsts, true)
+    let rows: Vec<(SurfacePick, str)> = []
+    for pick in surface_page_picks(s, m.data) { rows.push((pick.clone(), surface_pick_title(s, m.data, pick, names, p.lang))) }
+    fill_picker(mut p.picks, rows, true)
+    if s.pick is .Some(pick) { pick_value(p.picks, pick) }
+    p.pick_shown = selected(p.picks)
+    surface_fill_uses(mut p, s, names)
+    p.choices = .Some(SurfaceChoices { epoch: s.epoch, version, midi: s.midi.clone(), pick: s.pick.clone(), use: s.use.clone(), names: names.clone() })
+}
+
+priv fn paint_surface_desk(mut p: SurfaceDeskPane, m: SurfaceMount, names: Vec<(u64, str)>) needs { OutputKit, StudioWords } {
+    let s = m.state
+    let midis = surface_page_midis(m.data).map { name => (name.clone(), name.clone()) }
+    fill_picker(mut p.midis, midis, true)
+    pick_value(p.midis, s.midi.clone())
+    p.midi_shown = selected(p.midis) ?? ""
+    let profiles: Vec<(str, str)> = []
+    if m.data.status is .Some(status) { for name in status.profiles { profiles.push((name.clone(), surface_profile_word(name, p.lang))) } }
+    fill_picker(mut p.profiles, profiles, true)
+    pick_value(p.profiles, s.profile.clone())
+    surface_fill_choices(mut p, m, names)
+    pick_value(p.firsts, s.skip)
+    let roles: Vec<(str, str)> = []
+    for role in SURFACE_PAGE_ROLES { roles.push((role.clone(), StudioWords.say(surface_role_word(role).pick(p.lang)))) }
+    fill_picker(mut p.roles, roles, true)
+    pick_value(p.roles, s.role.clone())
     put_field(p.typed, s.typed)
     tool_line(mut p.line, surface_page_line(s, m.data).pick(p.lang))
     for i in 0..p.buttons.len() {
         let tag = p.buttons[i].tag
         OutputKit.enable(p.buttons[i].view, surface_page_off(s, m.data, tag).en.is_empty())
         let (title, help) = surface_page_words(tag)
+        if s.review is .Some(r) && r.tag == tag { title = freemix.ui.guide_text("Press again", "Pulsa otra vez") }
         let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
         if p.buttons[i].said == said { continue }
         p.buttons[i].said = said.clone()
         OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
-        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        // The shared guide owns the tooltip, including key and disabled reason.
         OutputKit.speak(p.buttons[i].view, words(said))
     }
     tool_line(mut p.note, s.note.pick(p.lang))

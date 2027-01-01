@@ -256,12 +256,7 @@ priv fn guide_media_reason(n: NativeState, page: WindowPage, c: GuideControl) ->
         .VirtualSet => .Some(guide_set_reason(n.virtual, c.tag, c.entry.id)),
         .Plugins => .Some(guide_plugin_reason(n.plugins, c.tag, c.entry.id)),
         .Devices => .Some(guide_devices_reason(n.devices, c.tag)),
-        .Clocks => {
-            if c.tag == 0 && c.entry.id != "clock.amount" && clock_page_field_off(n.clocks.state, n.clocks.data) is .Some(why) {
-                return .Some(guide_joined(why))
-            }
-            .Some(guide_joined(clock_page_off(n.clocks.state, n.clocks.data, if c.tag == 0 { CK_SET } else { c.tag })))
-        },
+        .Clocks => .Some(guide_clock_reason(n.clocks.state, n.clocks.data, c)),
         .Mics => .Some(guide_joined(mic_board_off(n.mics.state, n.mics.data, c.tag, c.entry.id))),
         .Scoreboard => .Some(guide_score_reason(n.scoreboard.state, c.tag, c.entry.id)),
         .Browser => .Some(guide_browser_reason(n.browser, c.tag)),
@@ -392,11 +387,13 @@ priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, button
     p.lang = l
     p.titled.clear()
     guest_titles(mut p)
+    p.quad.lang = l
+    OutputKit.speak(p.quad.picture, words(freemix.ui.guide_text("Synchronized replay angles", "Ángulos sincronizados").pick(l)))
     for i in 0..p.quad.buttons.len() {
         let tag = p.quad.buttons[i].tag
         if tag >= QV_ANGLE { continue }
         // The page adds its mark or number to this, and paints it again.
-        p.quad.buttons[i].plain = guide_button_title(buttons, tag, l)
+        p.quad.buttons[i].plain = StudioWords.say(guide_button_title(buttons, tag, l))
         p.quad.buttons[i].title = ""
     }
     guide_relist(mut p.keys.presets, l)

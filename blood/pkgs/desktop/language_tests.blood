@@ -1,9 +1,54 @@
 namespace freemix.desktop
 
+priv layer MarkedCaptions: SwitcherWords {
+    // Mark even a potential shortcut or source name. Neither should pass
+    // through this service just because a catalog contains it.
+    fn say(text: str) -> str { "[${text}]" }
+}
+
+test "catalogs: switcher file labels cover controls, help and menus without remapping keys or names" {
+    let desk = color_desk()
+    let status = fixture(8)
+    let name = "Preview / Program"
+    status.inputs[3].name = name.clone()
+    desk.status = .Some(status)
+    inspect_inputs(mut desk)
+    assert next_command(mut desk, .Select(3)).is_none() && desk.look.inspect == .Input(44)
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let screen = layout(desk, area)
+    let tools = [ToolItem { tool: .Replay, title: "Highlights / Replay", flags: 0x180000, key: "r" }]
+    provide { MarkedCaptions } {
+        let card = screen_tile(bank_tile(desk, 3, area))
+        assert card.title.contains(name) && card.spoken.contains(name) && !card.spoken.contains("[")
+        assert card.hint == "[Inspect this input without changing Preview.]"
+        assert same(screen[2], screen_tile(screen[2]))
+        let before = favorite_tile(desk, 0, area)
+        let after = screen_tile(before)
+        assert after.action == before.action && before.rect == after.rect && after.hint == "[${before.hint}]"
+        assert after.spoken == "[${before.spoken}]" && after.title == "[${before.title}]"
+        let tool = control_tile(area, .Tool(.Page(2)), "Projection  ›", .Button)
+        tool.spoken = "Projection"
+        assert screen_tile(tool).title == "[Projection]  ›"
+        let seen = 0u64
+        for row in entries(false, tools) {
+            if row.action == .Tool(.Replay) {
+                assert screen_menu_title(row) == "Highlights / Replay" && row.key == "r" && row.flags == 0x180000
+                seen += 1
+            }
+            if row.action == .Cut {
+                assert screen_menu_title(row) == "[Cut]" && row.key == " " && row.flags == 0
+                seen += 1
+            }
+        }
+        assert seen == 2 && desk.pending.is_none()
+    }
+}
+
 test "catalogs: the switcher language changes menu text without remapping a shortcut or action" {
     let english = entries()
     let spanish = entries(true)
     assert spanish.len() == english.len()
+    assert same_menu_bindings(english.view_of(), spanish.view_of())
     for i in 0..english.len() {
         let en = english[i]
         let es = spanish[i]
@@ -14,6 +59,25 @@ test "catalogs: the switcher language changes menu text without remapping a shor
     assert spanish.any { row => row.menu == "Guías" && row.title == "Usar guías del proyecto" && row.action == .ProjectGuides }
     assert english.any { row => row.menu == "Guides" && row.title == "Use Project Guides" && row.action == .ProjectGuides }
     assert spanish.any { row => row.title == "Asignar transición actual al favorito 4" && row.action == .Favorite(.Menu { slot: 3, store: true }) }
+}
+
+test "catalogs: switcher relabel refuses a new companion target, key, modifier or menu group" {
+    let tool = ToolItem { tool: .Page(2), title: "Projection", key: "p", flags: 0x180000 }
+    let before = entries(false, [tool.clone()])
+    tool.title = "Proyección"
+    let after = entries(true, [tool.clone()])
+    assert same_menu_bindings(before.view_of(), after.view_of())
+    assert !same_menu_bindings(before.view_of(), entries(true).view_of())
+    tool.tool = .Replay
+    assert !same_menu_bindings(before.view_of(), entries(true, [tool.clone()]).view_of())
+    after[0].key = "k"
+    assert !same_menu_bindings(before.view_of(), after.view_of())
+    after[0].key = before[0].key.clone()
+    after[0].flags = 0
+    assert !same_menu_bindings(before.view_of(), after.view_of())
+    after[0].flags = before[0].flags
+    after[0].menu = "Other"
+    assert !same_menu_bindings(before.view_of(), after.view_of())
 }
 
 test "catalogs: switcher favorites and crop help use one language and the same hit areas" {

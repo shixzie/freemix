@@ -1,0 +1,102 @@
+namespace freemixd_main
+
+test "SRT stereo pairs: one sound layout per approved input and no implicit pair selection" {
+    let route = "--srt-input=3=listener:127.0.0.1:9000"
+    let defaulted = srt_args([route.clone()])?
+    assert !defaulted.inputs[0].split && defaulted.inputs[0].channels == 2
+    for value in ["0", "5", "04", "-1", "1.0", "secret", ""] {
+        assert (try take_srt_options([route.clone(), "--srt-input-pairs", "3=${value}"].to_vec())) is .Err(e) && !e.message.contains("secret")
+    }
+    for bad in [
+        ["--srt-input-pairs=3=2"].to_vec(),
+        [route.clone(), "--srt-input-pairs=4=2"].to_vec(),
+        [route.clone(), "--srt-input-pairs=3=2", "--srt-input-media=3=video"].to_vec(),
+        ["--srt-input-media=3=video", route.clone(), "--srt-input-pairs=3=2"].to_vec(),
+        ["--srt-input-pairs=3=2", route.clone(), "--srt-input-pairs=3=1"].to_vec(),
+        [route.clone(), "--srt-input-channels=3=4", "--srt-input-pairs=3=2"].to_vec(),
+        ["--srt-input-pairs=3=2", route.clone(), "--srt-input-channels=3=4"].to_vec(),
+    ] {
+        assert (try take_srt_options(bad)) is .Err(e) && !e.message.contains("127.0.0.1")
+    }
+}
+
+test "SRT stereo pairs: each track follows the stream clock and both channels retain their positions" {
+    let p = srt_project(.Listener)?
+    let id = p.inputs[2].id.value
+    let first = "[0:a:0]channelmap=map=0|1:channel_layout=stereo,${freemix.live_source.stream_sound()}[pair0];"
+    for (n, layout, map) in [(2u64, "quad", "0.0-FL|0.1-FR|1.0-BL|1.1-BR"),
+        (3, "5.1", "0.0-FL|0.1-FR|1.0-FC|1.1-LFE|2.0-BL|2.1-BR"),
+        (4, "7.1", "0.0-FL|0.1-FR|1.0-FC|1.1-LFE|2.0-BL|2.1-BR|3.0-SL|3.1-SR")] {
+        let l = srt_args(["--srt-input-pairs", "${id}=${n}", "--srt-input", "${id}=listener:10.0.0.4:9000"])?
+        l.avformat = 62
+        let plans = plan_srt_inputs(l, .Some(srt_native(p)), p)?
+        assert plans[0].grant.split && plans[0].grant.channels == n * 2 && srt_stride(plans[0]) == n * 8
+        let args = srt_decode_args(plans[0])
+        let .Some(at) = args.find_index({ a => a == "-filter_complex" }) else { return assert false }
+        let graph = args[at + 1]
+        assert graph.starts_with(first) && std.text.count(graph, freemix.live_source.stream_sound()) == n
+        assert graph.ends_with("join=inputs=${n}:channel_layout=${layout}:map=${map}[pairs]")
+        for i in 0..n { assert graph.contains("[0:a:${i}]channelmap=map=0|1:channel_layout=stereo,${freemix.live_source.stream_sound()}[pair${i}];") }
+        let outputs = srt_outputs(args)
+        assert outputs.len() == 3 && outputs[0][1] == "0:V:0" && outputs[2][1] == "0:V:0" && outputs[2].contains("copy")
+        assert outputs[1] == ["-map", "[pairs]", "-ar", "48000", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"].to_vec()
+        assert !args.contains("-ac") && !args.contains("-af") && !args.contains("0:a:0")
+        for word in args { assert !word.contains(SRT_PASS) && !word.contains("10.0.0.4") }
+    }
+}
+
+test "SRT stereo pairs: audio only never competes with a copy or reports raw PCM as compressed media" {
+    let p = srt_project(.Caller)?
+    let id = p.inputs[2].id.value
+    for n in [1u64, 4] {
+        let l = srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000", "--srt-input-pairs=${id}=${n}", "--srt-input-media", "${id}=audio"])?
+        for version in [0u64, 61, 63] {
+            l.avformat = version
+            let args = srt_decode_args(plan_srt_inputs(l, .Some(srt_native(p)), p)?[0])
+            assert args.contains("pipe:3") && args.contains("repeat+level+warning") && !args.contains("-ac")
+            if n == 1 {
+                assert args.contains("channelmap=map=0|1:channel_layout=stereo,${freemix.live_source.stream_sound()}")
+                assert args.contains("copy") && !args.contains("-filter_complex")
+            } else {
+                assert !args.contains("copy") && !args.contains("-progress") && !args.contains("pipe:2")
+                assert srt_outputs(args).len() == 1 && args.contains("[pairs]")
+            }
+        }
+    }
+}
+
+test "SRT stereo pairs: eight channels cross the in-memory feed as one aligned mixer sample" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Caller)?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        let l = srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000", "--srt-input-pairs=${id}=4", "--srt-input-media=${id}=audio"])?
+        let desk = prepare_srt(l, show, p, .Some(srt_native(p)), 0)?
+        for n in 0..100 { SrtFeeds.pump_once(n) }
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        for v in [0.25f32, -0.25, 0.5, -0.5] { SrtStage.give(1, [], srt_tone(1, v)) }
+        SrtFeeds.pump_once(100)
+        srt_receive_tick(mut desk, show, 1, 100, mut frames, mut blocks)
+        assert frames.is_empty() && blocks.len() == 1 && blocks[0].channels == 8
+        let samples = blocks[0].samples
+        assert samples.len() == 8 && samples[0] == 0.25 && samples[3] == -0.25 && samples[4] == 0.5 && samples[7] == -0.5
+        assert SrtFeeds.health(id, 100).samples == 1
+        SrtFeeds.revoke(id)
+    } }
+}
+
+test "SRT stereo pairs: missing explicit sound reports a fault instead of a silent video retry" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Caller)?
+        let id = p.inputs[2].id.value
+        let l = srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000", "--srt-input-pairs=${id}=1"])?
+        SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+        for n in 0..100 { SrtFeeds.pump_once(n) }
+        SrtStage.end(1, SRT_MUTE)
+        SrtFeeds.pump_once(100)
+        let h = SrtFeeds.health(id, 100)
+        assert h.fault == .Some("missing_stream") && !h.silent && h.retries == 1
+        SrtFeeds.revoke(id)
+    } }
+}

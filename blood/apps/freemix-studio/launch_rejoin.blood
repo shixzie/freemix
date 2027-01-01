@@ -203,9 +203,34 @@ priv fn joined_ending(last: Option<(str, str)>, instance: str) -> LaunchOutcome 
     .Unclean { exit: .Unknown }
 }
 
-/// Watches a joined daemon as `supervise_child` watches its own. If it dies,
-/// the project is free again and the ordinary supervision starts another with
-/// the same addresses and keys, so open windows reconnect.
+/// A disconnect can precede release of the project lock. A replacement needs
+/// both a free project and a command approved at attachment.
+priv fn replace_joined(plan: LaunchPlan, announced: bool, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
+    needs { LaunchHost, DaemonDoor, freemix.process.Processes } {
+    LaunchHost.end_probe()
+    LaunchHost.say("freemixd ended")
+    if !join_wait(plan.bundle) {
+        LaunchHost.say("the project is still held, so no other daemon was started")
+        if !announced { let _ = reports.try_send(.Failed(launch_joined_ended())) }
+        return .Stranded
+    }
+    // Closing the window while the old daemon finished saving withdrew the
+    // request to run a show. Do not briefly spawn a child just to stop it.
+    let interrupted = LaunchHost.interrupted()
+    if interrupted || stop.is_closed() {
+        if interrupted { let _ = reports.try_send(.Interrupted) }
+        else if !announced { let _ = reports.try_send(.Failed(launch_cancelled())) }
+        return .Down
+    }
+    if plan.spec.is_none() {
+        LaunchHost.say("automatic restart is disabled for this session. Reopen the project to start freemixd")
+        if !announced { let _ = reports.try_send(.Failed(joined_no_restart())) }
+        return .GaveUp
+    }
+    supervise_child(plan, stop, reports)
+}
+
+/// Watches a joined daemon as `supervise_child` watches its own.
 priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
     needs { LaunchHost, DaemonDoor, freemix.process.Processes } {
     let from = LaunchHost.now_ms()
@@ -221,16 +246,7 @@ priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel
             else if !announced { let _ = reports.try_send(.Failed(launch_cancelled())) }
             return outcome
         }
-        if !DaemonDoor.linked() {
-            LaunchHost.end_probe()
-            LaunchHost.say("freemixd ended")
-            if !join_wait(plan.bundle) {
-                LaunchHost.say("the project is still held, so no other daemon was started")
-                if !announced { let _ = reports.try_send(.Failed(launch_joined_ended())) }
-                return .Stranded
-            }
-            return supervise_child(plan, stop, reports)
-        }
+        if !DaemonDoor.linked() { return replace_joined(plan, announced, stop, reports) }
         if announced { continue }
         if LaunchHost.probe(LaunchHost.now_ms()) is .Some(_) {
             LaunchHost.end_probe()
@@ -391,7 +407,7 @@ priv enum RejoinAsker { Alert, Terminal, Nobody }
 priv fn rejoin_asker(opts: StudioCliOptions, terminal: bool) -> RejoinAsker {
     if opts.once.is_some() || opts.snapshot.is_some() || opts.outputs_snapshot.is_some() || opts.multiview_snapshot.is_some() ||
         opts.replay_snapshot.is_some() { return .Nobody }
-    if opts.window || opts.outputs || opts.multiview || opts.replay { return if std.os.target() is .MacOs { .Alert } else { .Nobody } }
+    if opts.window || opts.outputs || opts.multiview || opts.replay || opts.ptz_window { return if std.os.target() is .MacOs { .Alert } else { .Nobody } }
     if terminal { .Terminal } else { .Nobody }
 }
 

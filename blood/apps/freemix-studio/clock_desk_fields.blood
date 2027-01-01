@@ -198,6 +198,7 @@ priv fn clock_form_read(form: ClockForm, id: u64) -> Result<freemix.protocol.Clo
             let .Some(preset_ms) = clock_time_parse(form.preset) else { return .Err(clock_time_need()) }
             if preset_ms < 0 { return .Err(freemix.ui.guide_text("A timer cannot start below zero.", "Un temporizador no puede empezar por debajo de cero.")) }
             let limit_ms: Option<i64> = .None
+            if !freemix.protocol.no_control_bytes(form.limit) { return .Err(clock_time_need()) }
             if !form.limit.trim().is_empty() {
                 let .Some(limit) = clock_time_parse(form.limit) else { return .Err(clock_time_need()) }
                 if limit <= preset_ms { return .Err(freemix.ui.guide_text("The end must be later than the start.", "El final debe ser posterior al inicio.")) }

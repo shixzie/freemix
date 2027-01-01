@@ -1,0 +1,122 @@
+namespace freemix.automation
+
+priv const AXIS_FILE: str = r#"{"version":1,"devices":[{"id":"a","midi":"Desk","role":"graphics"}],"faders":[{"device":"a","control":"cc.1.6","target":"visual.1.2.wash.0"},{"device":"a","control":"cc14.1.7","target":"visual.1.2.wash.1"}],"encoders":[{"device":"a","control":"cc.1.8","target":"visual.1.2.wash.2","style":"sign-bit"}],"lamps":[{"device":"a","output":"cc.1.9","shows":"program.1"}]}"#
+
+priv fn axis_desk() -> SurfaceDesk fails { SurfacePlanError, CoalesceError, FeedbackError } {
+    let plan = parse_surface_plan(AXIS_FILE)?
+    let d = SurfaceDesk.new(plan.layout)?
+    d.connection(0, .Some(1), 0)
+    let _ = d.orders(sf_view(1), 0, false)
+    move d
+}
+
+priv fn axis_level(d: SurfaceDesk, order: SurfaceOrder, base: i64) -> Option<i64> {
+    let .VisualAxis(change) = order.command else { return .None }
+    let axis = d.layout.visual_axis(order.device, change.row) ?? return .None
+    change.value(axis, base)
+}
+
+test "visual faders: only explicit graphics bindings survive a round trip, never feedback or either half of a pair" {
+    let doc = SurfaceDocument.read(AXIS_FILE)?
+    let plan = SurfaceDocument.read(doc.text())?.plan()?
+    assert plan.encoders.is_empty() && plan.layout.faders.is_empty() && plan.layout.axes.len() == 3
+    assert plan.layout.axes[2].style == .Some(.SignBit) && plan.layout.axes[2].target.index == 2
+    assert plan.layout.visual_axis(1, 0).is_none() && plan.layout.visual_axis(0, 3).is_none()
+    for role in ["audio", "operator", "replay"] {
+        assert se_problem(std.text.replace(AXIS_FILE, "graphics", role)) == .Some(.File(.Fader { row: 1, problem: .Permission }))
+    }
+    for control in ["cc.1.6", "cc.1.7", "cc.1.39", "cc.1.8"] {
+        assert se_problem(std.text.replace(AXIS_FILE, "cc.1.9", control)) == .Some(.File(.Lamp { row: 1, problem: .Taken }))
+    }
+    for word in ["visual.1.2.wash.1.0", "visual.01.2.wash.0", "visual.1.2.wash.256", "strip.1"] {
+        assert se_problem(std.text.replace(AXIS_FILE, "visual.1.2.wash.0", word)).is_some()
+    }
+    assert se_problem(std.text.replace(AXIS_FILE, "cc.1.8", "cc.1.39")) == .Some(.Encoder { row: 1, problem: .Taken })
+    assert se_problem(std.text.replace(AXIS_FILE, "cc.1.6\"", "cc.1.6\",\"motor\":true")).is_some()
+    assert se_problem(std.text.replace(AXIS_FILE, "cc.1.6\"", "cc.1.6\",\"touch\":\"note.1.4\"")).is_some()
+    assert se_problem(std.text.replace(AXIS_FILE, "sign-bit", "absolute")) == .Some(.Style { row: 1 })
+    assert se_problem(std.text.replace(AXIS_FILE, "sign-bit\"", "sign-bit\",\"step_millidb\":750")).is_some()
+}
+
+test "visual faders: pickup follows the whole sweep once per frame, including a reversal and another desk's edit" {
+    let d = axis_desk()?
+    assert d.receive(0, 1, b"\xb0\x06\x01", 1)
+    let first = d.orders(sf_view(2), 2, false)
+    assert first.len() == 1 && axis_level(d, first[0], 500_000).is_none()
+    assert d.receive(0, 1, b"\xb0\x06\x70\x06\x10\x06\x00", 3)
+    let sweep = d.orders(sf_view(3), 4, false)
+    assert sweep.len() == 1 && axis_level(d, sweep[0], 500_000) == .Some(0)
+    assert axis_level(d, sweep[0], 0).is_none()
+    assert d.receive(0, 1, b"\xb0\x06\x20", 10)
+    let after = d.orders(sf_view(4), 11, false)
+    assert after.len() == 1 && axis_level(d, after[0], 0) == .Some(251_969)
+    assert axis_level(d, after[0], 700_000).is_none()
+    assert d.receive(0, 1, b"\xb0\x06\x7f", 20)
+    let end = d.orders(sf_view(5), 21, false)
+    assert axis_level(d, end[0], 700_000) == .Some(1_000_000)
+}
+
+test "visual faders: a high resolution pair reaches both endpoints and keeps the last low byte" {
+    let d = axis_desk()?
+    for raw in [0u16, 8_192, 8_193, 16_383, 0] {
+        assert d.receive(0, 1, sf_cc14(raw).view_of(), 10)
+        let batch = d.orders(sf_view(2), 11, false)
+        assert batch.len() == 1
+        let level = (raw.to_i64() * 1_000_000 + 8_191) / 16_383
+        let base: i64 = if raw == 0 { 1 } else { level - 1 }
+        assert axis_level(d, batch[0], base) == .Some(level)
+    }
+}
+
+test "visual faders: knobs add to the realized value, cancel opposite steps and stop at each end" {
+    let d = axis_desk()?
+    assert d.receive(0, 1, b"\xb0\x08\x01\x08\x41", 1)
+    assert !d.waiting() && d.orders(sf_view(2), 2, false).is_empty()
+    assert d.receive(0, 1, b"\xb0\x08\x04\x08\x41", 3)
+    let right = d.orders(sf_view(3), 4, false)
+    assert right.len() == 1 && axis_level(d, right[0], 75_000) == .Some(105_000)
+    assert axis_level(d, right[0], 990_000) == .Some(1_000_000) && axis_level(d, right[0], 1_000_000).is_none()
+    assert d.receive(0, 1, b"\xb0\x08\x7f\x08\x7f", 5)
+    let left = d.orders(sf_view(4), 6, false)
+    assert left.len() == 1 && axis_level(d, left[0], 1_000_000) == .Some(0)
+}
+
+test "visual faders: reconnect, refusal, show change and a stalled frame forget the previous position" {
+    let d = axis_desk()?
+    assert d.receive(0, 1, b"\xb0\x06\x01", 1) && d.waiting()
+    d.connection(0, .Some(2), 2)
+    assert !d.waiting() && !d.receive(0, 1, b"\xb0\x06\x40", 3)
+    assert d.receive(0, 2, b"\xb0\x06\x7f", 4)
+    let first = d.orders(sf_view(2), 5, false)
+    assert first.len() == 1 && axis_level(d, first[0], 500_000).is_none()
+    d.answered(first[0], false)
+    assert d.receive(0, 2, b"\xb0\x06\x00", 6)
+    let second = d.orders(sf_view(3), 7, false)
+    assert axis_level(d, second[0], 500_000).is_none()
+    assert d.receive(0, 2, b"\xb0\x06\x40\x08\x02", 8)
+    assert d.orders(sf_view(4), 1_010, false).is_empty() && d.stats().dropped == 2
+    assert d.receive(0, 2, b"\xb0\x06\x40", 1_020)
+    assert d.orders(sf_view(5), 1_024, true).is_empty() && !d.waiting()
+    assert d.receive(0, 2, b"\xb0\x08\x03", 1_025)
+    let other = sf_view(6)
+    other.show = "b"
+    assert d.orders(other, 1_026, false).is_empty() && !d.waiting()
+}
+
+test "visual faders: a full frame rotates between controls without losing the newest move" {
+    let d = axis_desk()?
+    for i in 10u8..16u8 {
+        d.layout.axes.push(SurfaceAxis { device: 0, control: .MidiCc { channel: MidiChannel { index: 0 }, controller: i },
+            target: freemix.types.VisualParameter { scene: 2, layer: 1, key: "film", index: i.to_u64(), millionths: 0 } })
+    }
+    let ready = SurfaceDesk.new(d.layout)?
+    ready.connection(0, .Some(1), 0)
+    assert ready.receive(0, 1, b"\xb0\x0a\x00\x0b\x00\x0c\x00\x0d\x00\x0e\x00\x0f\x00", 1)
+    let first = ready.orders(sf_view(2), 2, false)
+    assert first.len() == 4 && ready.waiting()
+    assert ready.receive(0, 1, b"\xb0\x0a\x7f\x0e\x7f", 3)
+    let second = ready.orders(sf_view(3), 4, false)
+    assert second.len() == 3 && second[0].command is .VisualAxis(a) && a.row == 7
+    assert axis_level(ready, second[0], 500_000) == .Some(1_000_000)
+    assert second[2].command is .VisualAxis(b) && b.row == 3 && !ready.waiting()
+}

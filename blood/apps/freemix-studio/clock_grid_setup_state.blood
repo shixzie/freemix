@@ -1,0 +1,63 @@
+namespace freemix_studio_main
+
+priv fn grid_setup_mode(s: ClockPageState) -> GridSetupMode {
+    if s.grid_setup is .Some(d) { d.place.mode } else { .Launch }
+}
+
+priv fn grid_setup_unsaved(s: ClockPageState) -> bool {
+    s.grid_setup is .Some(d) && d.accepted.is_none() && grid_setup_dirty(d)
+}
+
+priv fn grid_setup_role(mut s: ClockPageState) {
+    if s.grid_setup.is_none() || clock_page_edits(s.role) { return }
+    let lost = grid_setup_unsaved(s)
+    s.grid_setup = .None
+    if lost {
+        clock_page_say(mut s, "Your role changed. Unsaved clip settings were discarded.",
+            "Cambió tu rol. Se descartaron los ajustes de clips sin guardar.")
+    }
+}
+
+priv fn grid_setup_done(mut s: ClockPageState, revision: u64) {
+    if s.grid_setup.take() is .Some(d) {
+        d.accepted = .Some(revision)
+        s.grid_setup = .Some(move d)
+    }
+}
+
+priv fn grid_setup_receipt(mut s: ClockPageState, edit: freemix.types.ClipEdit, revision: u64) {
+    if edit is .Modulation { settings } { grid_motion_done(mut s, settings) }
+    else { grid_setup_done(mut s, revision) }
+}
+
+priv fn grid_setup_confirm(s: ClockPageState) -> freemix.ui.GuideText {
+    if s.grid_setup is .Some(d) {
+        if d.place.mode == .Pad && !d.fields.remove {
+            return freemix.ui.guide_text("Press again to replace this pad.", "Pulsa otra vez para sustituir este clip.")
+        }
+        if d.place.mode == .Output && d.fields.remove {
+            return freemix.ui.guide_text("Press again to clear the grid and its settings.", "Pulsa otra vez para vaciar la cuadrícula y sus ajustes.")
+        }
+    } else if s.grid_motion.is_some() {
+        return freemix.ui.guide_text("Press again to replace the fader routes.", "Pulsa otra vez para sustituir las rutas del fundido.")
+    }
+    freemix.ui.guide_text("Press again to change the grid output or remove pads.", "Pulsa otra vez para cambiar la salida de la cuadrícula o quitar clips.")
+}
+
+priv fn grid_setup_status(d: GridSetupDraft) -> freemix.ui.GuideText {
+    if d.accepted.is_some() { return freemix.ui.guide_text("Waiting for the saved grid.", "Esperando la cuadrícula guardada.") }
+    if grid_setup_dirty(d) { return freemix.ui.guide_text("Unsaved changes · choose Reload saved to discard", "Cambios sin guardar · elige Recargar para descartar") }
+    if d.place.mode == .Output && d.base.is_none() { return grid_setup_help(.Output) }
+    if d.place.mode == .Pad && d.saved.input.id == 0 { return grid_setup_help(.Input) }
+    freemix.ui.guide_text("Saved settings", "Ajustes guardados")
+}
+
+priv fn grid_setup_tip(d: GridSetupDraft, s: ClockPageState) -> freemix.ui.GuideText {
+    if grid_setup_plan(d, s) is .Err(why) && why != grid_setup_saved() { return why.clone() }
+    if d.place.mode == .Output { return grid_setup_help(if d.fields.remove { GridSetting.DropGrid } else { .Output }) }
+    if d.place.mode == .Pad {
+        if d.fields.remove { return grid_setup_help(.DropPad) }
+        return freemix.ui.guide_text("Zero frames uses the full clip. Zero beats follows speed.", "Con 0 fotogramas se usa el clip completo. Con 0 pulsos se sigue la velocidad.")
+    }
+    freemix.ui.guide_text("Opacity 0–255 · Colour −100 to 100 · Blur 0–16", "Opacidad 0–255 · Color de −100 a 100 · Desenfoque 0–16")
+}

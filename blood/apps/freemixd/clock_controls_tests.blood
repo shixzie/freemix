@@ -1,0 +1,111 @@
+namespace freemixd_main
+
+priv service ClockButtonProbe {
+    fn record(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    fn commands() -> Vec<(freemix.ingress.CallerContext, freemix.protocol.CommandMessage)>
+}
+
+priv layer ClockButtonRecords: ClockButtonProbe {
+    let heard: std.sync.Mutex<Vec<(freemix.ingress.CallerContext, freemix.protocol.CommandMessage)>> = std.sync.Mutex.new([])
+    fn record(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) { heard.with { mut rows => rows.push((caller, cmd.clone())) } }
+    fn commands() -> Vec<(freemix.ingress.CallerContext, freemix.protocol.CommandMessage)> { heard.with { rows => rows.clone() } }
+}
+
+priv layer ClockButtonAuthority: freemix.ingress.Authority needs { freemix.ingress.Authority, ClockButtonProbe } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        ClockButtonProbe.record(caller, cmd)
+        .Accepted { id: cmd.id.clone(), revision: 8, scheduled_frame: .None }
+    }
+    ..
+}
+
+priv layer ClockButtonHost: freemix.server.ProductionHost needs { freemix.server.ProductionHost } {
+    fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> {
+        if request.check_zones.is_some() || request.offset != freemix.protocol.MAX_CLOCK_DESK_CLOCKS { return .None }
+        let grid = freemix.types.ClipGrid { output: 7, layers: Vec.filled(4, freemix.types.ClipMix {}),
+            pads: [freemix.types.ClipPad { layer: 2, column: 4, input: 3, trigger: .Hold }] }
+        let picture = freemix.types.ClipStatus { grid, position: 0,
+            voices: [freemix.types.ClipVoice { layer: 2, column: 4, input: 3, press: 81, frame: 3 }] }
+        .Some(freemix.protocol.ClockDeskResponse { protocol: request.protocol, request_id: request.request_id.clone(),
+            current_revision: 7, frame: 0, offset: request.offset, total: 0, clocks: [], clip_grid: .Some(picture) })
+    }
+    ..
+}
+
+test "clock buttons: the default service refuses gestures and pads without a desk" {
+    provide { SurfaceClock.Off } {
+        assert clock_control_payload(.Tap, 7).is_none()
+        assert clock_control_payload(.Pad { column: 4, layer: .Some(2), quantum: .None }, 7).is_none()
+    }
+}
+
+test "clock buttons: OSC needs a separate grant, the token and one exact address" {
+    let listen = "--osc-listen=127.0.0.1:9200"
+    assert osc_args(["--osc-clock"]).is_err()
+    assert osc_args([listen.clone(), "--osc-clock", "--osc-clock"]).is_err()
+    assert osc_args(["--osc-clock", "serve", listen.clone()]) == .Ok((["serve"].to_vec(), .Some(9200), true))
+    assert osc_args(["serve", listen]) == .Ok((["serve"].to_vec(), .Some(9200), false))
+    let token = freemix.auth.TokenDigest.from_token(OSC_TOKEN)
+    let tap = "/freemix/beat/tap"
+    let words = osc_words([OSC_TOKEN, "tap", "7", "-"])
+    let packet = osc_bytes(tap, words.clone())?
+    assert (try osc_trigger(packet.view_of(), token)) is .Err(.Invalid)
+    assert osc_trigger(packet.view_of(), token, true)?.clock == .Some(.Tap)
+    let wrong = osc_bytes(tap, osc_words(["not-the-token", "tap", "7", "-"]))?
+    assert (try osc_trigger(wrong.view_of(), token, true)) is .Err(.Denied)
+    let selected = osc_bytes(tap, osc_words([OSC_TOKEN, "tap", "7", "1"]))?
+    assert (try osc_trigger(selected.view_of(), token, true)) is .Err(.Selection)
+    for bad in ["/freemix/pad/1/9", "/freemix/pad/*/3", "/freemix/column/01", "/freemix/beat", "/freemix/beat/tap/"] {
+        assert (try osc_destination(bad, true)) is .Err(.Invalid)
+    }
+    assert osc_destination("/freemix/user/beat", true)? == ("beat", .None)
+}
+
+test "clock buttons: authenticated OSC sends revisioned gestures, rejects duplicate sequences and reads the Hold press" {
+    provide { OscMemory, ClockButtonRecords, freemix.ingress.Authority.Unavailable, freemix.server.ProductionHost.Unavailable } {
+        let config = osc_config()
+        config.clock = true
+        provide { OscNetwork, ClockButtonAuthority, ClockButtonHost, SurfaceClock.Live, OscReceiver.Live(config) } {
+            let _ = OscReceiver.open()?
+            let args = osc_words([OSC_TOKEN, "tap", "7", "-"])
+            args.push(.Int(100))
+            let tap = osc_bytes("/freemix/beat/tap", args)?
+            assert osc_hear(tap.view_of(), 1) == .Some(.Accepted)
+            assert osc_hear(tap.view_of(), 2) == .Some(.Refused(.Duplicate))
+            let pad = "/freemix/pad/2/4"
+            assert osc_hear(osc_bytes(pad, osc_words([OSC_TOKEN, "old", "6", "-"]))?.view_of(), 3) == .Some(.Refused(.Rejected))
+            assert osc_hear(osc_bytes(pad, osc_words([OSC_TOKEN, "hold", "7", "-"]))?.view_of(), 4) == .Some(.Accepted)
+            let rows = ClockButtonProbe.commands()
+            assert rows.len() == 2
+            assert rows[0].0.role == .Operator && rows[0].0.via == .Some(.Osc)
+            assert rows[0].1.idempotency_key == "osc:tap" && rows[0].1.expected_revision == .Some(7)
+            assert rows[0].1.payload == .ProductionClock { operation: .Beat { action: .Tap } }
+            assert rows[1].1.payload == .ProductionClock { operation: .PlayGrid { action: .Release { press: 81 } } }
+            OscReceiver.close()
+        }
+    }
+}
+
+test "clock buttons: MIDI checks the original operator binding and the grid revision before submitting" {
+    let file = "{\"version\":1,\"devices\":[{\"id\":\"a\",\"midi\":\"Desk\",\"role\":\"operator\"}],\"buttons\":[{\"device\":\"a\",\"control\":\"note.1.60\",\"action\":\"pad.2.4\"}]}"
+    let layout = freemix.automation.parse_surface(file)?
+    let order = freemix.automation.SurfaceOrder { device: 0, operator: true, command: .Clock { button: 0 } }
+    provide { ClockButtonRecords, freemix.ingress.Authority.Unavailable, freemix.server.ProductionHost.Unavailable } {
+        provide { ClockButtonAuthority, ClockButtonHost, SurfaceClock.Live } {
+            assert surface_clock(layout, order, 0, "old", 6) is .Err(.Refused)
+            assert surface_clock(layout, order, 1, "missing", 7) is .Err(.Refused)
+            order.operator = false
+            assert surface_clock(layout, order, 0, "audio", 7) is .Err(.Refused)
+            order.operator = true
+            order.millionths = .Some(0)
+            assert surface_clock(layout, order, 0, "fader", 7) is .Err(.Refused)
+            order.millionths = .None
+            assert surface_clock(layout, order, 0, "now", 7) == .Ok(8)
+            let rows = ClockButtonProbe.commands()
+            assert rows.len() == 1 && rows[0].0.via == .Some(.Surface) && rows[0].0.role == .Operator
+            assert rows[0].1.expected_revision == .Some(7)
+            assert rows[0].1.payload == .ProductionClock { operation: .PlayGrid { action: .Release { press: 81 } } }
+        }
+    }
+}

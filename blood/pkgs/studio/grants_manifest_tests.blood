@@ -1,0 +1,51 @@
+namespace freemix.studio
+
+test "studio manifests: file imports are explicit, bounded and separate from approvals" {
+    let args: Vec<str> = []
+    for i in 0..freemix.protocol.MAX_BATCH_IMPORT_ITEMS {
+        args.push("--allow-import")
+        args.push("/media/take ${i}.mp4")
+    }
+    let g = t_grants(args)?
+    assert g.native_media && g.args == args
+    args.push("--allow-import")
+    args.push("/media/last.mov")
+    assert (try t_grants(args)).is_err()
+    for path in ["take.mov", "/a/../take.mov", "/a//take.mov", "/a/", "--window"] {
+        assert (try t_grants(["--allow-import", path.clone()].to_vec())).is_err()
+    }
+    for flag in ["--data-feeds", "--alerts", "--visual-plugins", "--allow-import"] {
+        assert (try t_grants(["--allow-import", "/a.mp4", flag.clone(), "/a.mp4"].to_vec())).is_err()
+    }
+}
+
+test "studio manifests: native grants are explicit, distinct and arrive unchanged" {
+    let args = ["--visual-plugins", "/private/show/fx.json", "--audio-plugins", "/private/show/sound.json",
+        "--lighting", "/private/show/lighting.json", "--data-feeds", "/private/show/feeds.json",
+        "--social", "/private/show/social.json", "--tempo-midi", "Clock 1", "--timecode-midi", "Clock 2"].to_vec()
+    let g = t_grants(args)?
+    assert g.native_media
+    let launch = studio_daemon_argv("show.freemix", 9000, 9001, g)
+    assert launch[7] == "--native-media" && launch[8..].to_vec() == args
+    let other = t_grants(["--alerts", "/private/show/alerts.json", "--input-triggers", "/private/show/hooks.json"].to_vec())?
+    assert !other.native_media
+    assert studio_daemon_argv("show.freemix", 9000, 9001, other)[7] == "--sim"
+}
+
+test "studio manifests: no project files, ambiguous devices, duplicate files or incompatible video" {
+    for option in ["--visual-plugins", "--audio-plugins", "--lighting", "--data-feeds", "--alerts", "--social", "--input-triggers"] {
+        for path in ["fx.json", "/private/show.FreeMix/fx.json", "/x/../fx.json", "/x//fx.json", "/x/", "/x/\n", "--native-media"] {
+            let g = StudioDaemonGrants {}
+            let result = try g.take([option.clone(), path.clone()].to_vec(), 0)
+            assert result.is_err() && g.is_empty()
+        }
+        assert (try t_grants([option.clone(), "/one", option.clone(), "/two"].to_vec())).is_err()
+    }
+    assert (try t_grants(["--visual-plugins", "/one", "--linear-video"].to_vec())).is_err()
+    assert (try t_grants(["--input-triggers", "/one", "--data-feeds", "/one"].to_vec())).is_err()
+    for device in ["\n", "Clock\t1", "  ", "--allow-capture", "123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"] {
+        for option in ["--tempo-midi", "--timecode-midi"] {
+            assert (try t_grants([option.clone(), device.clone()].to_vec())).is_err()
+        }
+    }
+}

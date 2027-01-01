@@ -11,6 +11,8 @@ priv const KEYMAP_WAITING: u64 = 16
 priv const KEYMAP_PATIENCE_MS: u64 = 1_500
 /// How long a level that was sent counts before the mixer confirms it.
 priv const KEYMAP_LEVEL_MS: u64 = 700
+/// Page and clock gestures expire instead of joining the queue.
+priv const KEYMAP_GESTURE_MS: u64 = 400
 
 /// What a key asks for, with what the window knows and the session does not.
 @derive(Eq, Show)
@@ -18,6 +20,12 @@ pub struct KeymapAsk {
     pub action: freemix.automation.KeymapAction
     pub selected: Option<u64> = .None
     pub pointed: Option<u64> = .None
+    /// Monotonic time on this console. Transport keys may not wait.
+    pub pressed_at_ms: Option<u64> = .None
+    /// A turn must address the same input the operator saw.
+    pub page_revision: Option<u64> = .None
+    /// Only a registered system key remains active when the window blurs.
+    pub system: bool = false
     /// Only a camera that moves needs to know more than that a key was pressed.
     pub hold: KeymapHold = .Once
 }
@@ -32,6 +40,10 @@ priv struct KeymapDesk {
     waiting: Vec<(KeymapAsk, u64)> = []
     levels: Vec<KeymapSent> = []
     cameras: KeymapCameras = KeymapCameras {}
+    players: KeyPlayers = KeyPlayers {}
+    clock: Option<KeyClockRead> = .None
+    /// Only while the session sends a checked gesture, never part of a public key order.
+    clock_press: Option<(freemix.automation.ClockButton, freemix.automation.ClockPress)> = .None
 }
 
 /// A take whose input is the same one whenever its turn comes.
@@ -60,9 +72,27 @@ priv fn keymap_last_take(k: KeymapDesk) -> Option<freemix.automation.KeymapActio
     match keymap_kept(k) { .Some(at) => .Some(k.waiting[at].0.action.clone()), .None => .None }
 }
 
-priv fn keymap_busy(k: KeymapDesk) -> bool { !k.waiting.is_empty() }
+priv fn keymap_busy(k: KeymapDesk) -> bool { k.clock.is_some() || !k.waiting.is_empty() }
 
-priv fn keymap_reset(mut s: OutputSession) { s.keys = KeymapDesk {} }
+/// A snapshot invalidates the identities read for a live transport key,
+/// including pending grid replies at the same revision and millisecond.
+priv fn keymap_refresh(mut s: OutputSession) {
+    if s.keys.clock.take() is .Some(read) { keymap_warn(mut s, .Clock(read.button), "the show is refreshing. Press the key again.") }
+    s.keys.players = KeyPlayers {}
+}
+
+priv fn keymap_reset(mut s: OutputSession) {
+    keymap_refresh(mut s)
+    s.keys = KeymapDesk {}
+}
+
+priv fn keymap_expire(mut s: OutputSession, now_ms: u64) {
+    if !s.keys.players.rows.is_empty() && !s.keymap_players_seen(now_ms) { s.keys.players.rows.clear() }
+    if s.keys.clock is .Some(read) && now_ms.saturating_sub(read.at) > KEYMAP_GESTURE_MS {
+        let request = read.id.clone()
+        let _ = clock_key_refused(mut s, request, "the clip grid did not answer in time")
+    }
+}
 
 priv fn keymap_levels(s: OutputSession, now_ms: u64) -> Option<Vec<freemix.automation.KeymapDeskLevel>> {
     if !s.editors.mixer.ready() { return .None }
@@ -89,6 +119,15 @@ pub fn keymap_desk_levels(desk: freemix.protocol.MixerDeskView) -> Vec<freemix.a
     out
 }
 
+// A page turn only needs these targets. For a numeric, relative or selected
+// target, even the input names can stay in the model.
+priv fn keymap_targets(s: OutputSession, selected: Option<u64>, pointed: Option<u64>, names: bool) -> freemix.automation.KeymapShow {
+    freemix.automation.KeymapShow {
+        inputs: s.model.inputs.map { row => (row.input.value, if names { row.name.clone() } else { "" }) },
+        program: s.model.program.value, preview: s.model.preview.value, selected, pointed,
+    }
+}
+
 /// The show as a key sees it.
 pub fn OutputSession.keymap_show(s: OutputSession, selected: Option<u64>, pointed: Option<u64>, now_ms: u64) -> freemix.automation.KeymapShow {
     let m = s.model
@@ -97,8 +136,8 @@ pub fn OutputSession.keymap_show(s: OutputSession, selected: Option<u64>, pointe
         if row.desired.active && row.desired.source is .Some(id) { overlays.push((row.desired.channel.number, id.value)) }
     }
     freemix.automation.KeymapShow {
-        inputs: m.inputs.map { row => (row.input.value, row.name.clone()) }, program: m.program.value, preview: m.preview.value, selected, pointed,
         overlays, black: m.desired_fade_to_black.target_active, levels: keymap_levels(s, now_ms),
+        ..keymap_targets(s, selected, pointed, true)
     }
 }
 
@@ -108,10 +147,30 @@ priv fn keymap_warn(mut s: OutputSession, action: freemix.automation.KeymapActio
     say(mut s, .Warn, text)
 }
 
+priv fn keymap_operator_gate(s: OutputSession) -> Option<str> {
+    if !s.settled() || s.queued.is_some() { return .Some("the show is busy. Press the key again.") }
+    let role = freemix.protocol.Role.from_token(s.role) ?? .Viewer
+    if !role.allows_transition() { return .Some("this key needs the operator role") }
+    editor_gate(s, .Transition)
+}
+
+priv fn keymap_gesture_gate(s: OutputSession, ask: KeymapAsk, now: u64) -> Option<str> {
+    let at = ask.pressed_at_ms ?? 0
+    if ask.system || ask.hold != .Once { return .Some("press the key again") }
+    if ask.pressed_at_ms.is_none() || at < s.synced_at || at > now.saturating_add(5) || now.saturating_sub(at) > KEYMAP_GESTURE_MS {
+        return .Some("the press arrived too late")
+    }
+    if keymap_busy(s.keys) { return .Some("another key is waiting. Press the key again.") }
+    keymap_operator_gate(s)
+}
+
 /// Takes a key. False: it cannot even wait, and the note says why.
 priv fn ask_keymap(mut s: OutputSession, ask: KeymapAsk, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
     if ask.action is .Camera { act, .. } { return ask_camera(mut s, ask, act, now_ms) }
+    if ask.action is .Page { .. } { return ask_page_key(mut s, ask, now_ms) }
     if ask.hold is .Still(_) | .Up(_) { return true }
+    if ask.action is .Deck { .. } { return ask_key_player(mut s, ask, now_ms) }
+    if ask.action is .Clock(button) { return ask_clock_key(mut s, ask, button, now_ms) }
     if s.phase != .Live {
         keymap_warn(mut s, ask.action, "the show is refreshing; try again")
         return false
@@ -156,6 +215,7 @@ priv fn drive_keymap(mut s: OutputSession, now_ms: u64) needs { freemix.client.C
         if keymap_last_take(s.keys) is .Some(action) { keymap_warn(mut s, action, "the show is refreshing; try again") }
         return keymap_reset(mut s)
     }
+    if s.keys.clock.is_some() { return }
     s.keys.levels.retain { row => now_ms < row.until }
     // Time spent behind an earlier take does not count for the one that the operator wants on air now. Dropped, it would
     // leave the earlier input there for good.
@@ -245,7 +305,10 @@ priv fn live_label(order: freemix.automation.KeymapOrder) -> str {
         .Overlay { channel, .. } => "Overlay ${channel}"
         .OverlayOff(channel) => "Overlay ${channel} off"
         .Media { does, input } => "${match does { .Play => "Play", .Pause => "Pause", .Restart => "Restart" }} input ${input}"
+        .Page { turn, input } => turn.label("input ${input}")
         .Replay(_) => "Replay"
+        .Deck { input, act } => act.label(input)
+        .Clock { button } => button.text()
         _ => "Key"
     }
 }
@@ -264,18 +327,17 @@ priv fn live_message(order: freemix.automation.KeymapOrder) -> Option<freemix.ui
 }
 
 /// The reducer has no message for these.
-priv fn live_command(s: OutputSession, order: freemix.automation.KeymapOrder) -> Result<freemix.protocol.CommandPayload, str> {
+priv fn live_command(s: OutputSession, order: freemix.automation.KeymapOrder, now_ms: u64) -> Result<freemix.protocol.CommandPayload, str> {
+    if order is .Replay(_) | .Deck { .. } { return keymap_replay_command(s, order, now_ms) }
     if (order is .Take(_) | .Fade { .. }) && editor_gate(s, .SelectPreview) is .Some(why) { return .Err(why) }
     if editor_gate(s, .Transition) is .Some(why) { return .Err(why) }
     match order {
+        .Clock { button } => clock_key_payload(s, button),
+        .Page { turn, input } => page_key_payload(turn, input),
         // One command names the source, so a press never stops half way.
         .Take(value) => .Ok(.TakeInput { input: freemix.protocol.WireInputId { value }, kind: .None, duration_frames: 0 })
         .Fade { frames, input } => .Ok(.TakeInput { input: freemix.protocol.WireInputId { value: input }, kind: .Some(.Fade), duration_frames: frames })
         .Media { does, input } => .Ok(.Media { input: freemix.protocol.WireInputId { value: input }, operation: match does { .Play => .Play, .Pause => .Pause, .Restart => .Restart } })
-        .Replay(.MarkIn) => .Ok(.Replay { operation: .MarkIn })
-        .Replay(.MarkOut) => .Ok(.Replay { operation: .MarkOut })
-        .Replay(.Create) => .Ok(.Replay { operation: .CaptureMarks { name: .None } })
-        .Replay(.Last(seconds)) => .Ok(.Replay { operation: .CaptureLast { seconds } })
         _ => .Err("it is unavailable")
     }
 }

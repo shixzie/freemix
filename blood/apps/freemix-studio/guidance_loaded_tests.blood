@@ -27,6 +27,24 @@ test "catalogs: a loaded language explains a control as a whole or not at all" {
     assert guide_loaded_lines(GuideFiles {}, loaded_entry(), freemix.ui.guide_locale(.Es), 2, "", "") == ["Grabador 2. Lo inicia."]
 }
 
+test "catalogs: disabled controls name their roles and the keyboard guide in one language" {
+    for role in GUIDE_ROLES { assert guide_role(role).en == freemix.protocol.Role.token(role) }
+    let rows = [("Recorder {n}", "المسجّل {n}"), ("Starts it.", "يبدأ التسجيل."), ("Key", "مفتاح"), ("Roles", "الأدوار"),
+        ("Off now", "معطّل الآن"), ("Waiting for the daemon.", "بانتظار الخادم."), ("replay", "الإعادة"), ("operator", "المشغّل")]
+    let files = loaded_files(rows)
+    let .Some(locale) = guide_file_locale(files, "ar") else { assert false; return }
+    let entry = loaded_entry()
+    entry.need = .Angles
+    let help = guide_explanation(files, entry, locale, 2, "Waiting for the daemon.", "⌘2")
+    let label = "المسجّل \u{2068}2\u{2069}"
+    assert help.title == label
+    assert help.lines[3] == "الأدوار: الإعادة, المشغّل"
+    assert guide_summary(help, true) == "${label}  ·  معطّل الآن: بانتظار الخادم.  ·  يبدأ التسجيل.  ·  مفتاح: \u{2068}⌘2\u{2069}  ·  الأدوار: الإعادة, المشغّل"
+    let partial = guide_explanation(loaded_files(rows[0..7]), entry, locale, 2, "Waiting for the daemon.", "⌘2")
+    assert partial.title.starts_with("Recorder ") && partial.lines[3] == "Roles: replay, operator"
+    assert guide_summary(partial, true).contains("Off now: Waiting for the daemon.")
+}
+
 test "catalogs: Studio takes a language of a file only with its folder" {
     let open = t_options(["--project", "a.freemix", "--outputs", "--lang", "de", "--locale-dir", "/l"].to_vec())?
     assert open.language.is_none() && open.language_tag == .Some("de") && open.locale_dir == .Some("/l")

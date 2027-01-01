@@ -1,0 +1,227 @@
+namespace freemixd_main
+
+test "srt codec: an explicit AES length never falls back to clear media" {
+    let p = srt_project(.Caller)?
+    let id = p.inputs[2].id.value
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
+        url: "srt://10.0.0.4:9000", mode: .Caller, reconnect_attempts: 2, stream_id: .Some(SRT_ID.clone()),
+    } }
+    let t = freemix.model.StreamTarget { id: 5, protocol: .Srt, endpoint: "srt://10.0.0.5:9001", key: .Some(SRT_ID.clone()) }
+    let spec = freemix.live_sink.SinkSpec { target: .Hls { dir: "/x", seconds: 2, window: 6 }, width: 16, height: 16, fps_num: 30, fps_den: 1 }
+    let routes = ["--srt-input", "${id}=caller:10.0.0.4:9000", "--srt-output", "5=caller:10.0.0.5:9001"].to_vec()
+    let plain = srt_args(routes)?
+    assert plan_srt_inputs(plain, .Some(srt_native(p)), p)?[0].link.passphrase.is_none()
+    let .Some(out) = srt_output_spec(plain, t, spec)? else { return assert false }
+    assert srt_stream_status(out) is .Some(link) && !link.encrypted
+    for bits in [128u64, 192, 256] {
+        let args = routes.clone()
+        args.append_cloned(["--srt-input-key", "${id}=${bits}", "--srt-output-key", "5=${bits}"])
+        let launch = srt_args(args)?
+        assert (try plan_srt_inputs(launch, .Some(srt_native(p)), p)) is .Err(e) && e.message.contains("passphrase") && !e.message.contains(SRT_ID)
+        assert (try srt_output_spec(launch, t, spec)) is .Err(e) && e.message.contains("passphrase") && !e.message.contains(SRT_ID)
+    }
+}
+
+test "srt codec: the daemon and Studio refuse repeated media, channels or rendezvous approval" {
+    let route = "--srt-input=3=listener:127.0.0.1:9000"
+    for bad in [
+        ["--srt-input-media", "3=video", route.clone(), "--srt-input-media=3=av"].to_vec(),
+        ["--srt-input-channels=3=8", route.clone(), "--srt-input-channels", "3=2"].to_vec(),
+        [route.clone(), "--srt-rendezvous-ffmpeg", "--srt-rendezvous-ffmpeg"].to_vec(),
+    ] {
+        assert (try take_srt_options(bad)) is .Err(e) && !e.message.contains("127.0.0.1")
+    }
+}
+
+test "srt codec: only an explicitly approved SRT output takes a video codec" {
+    let route = "--srt-output=5=caller:192.0.2.1:9000"
+    for bad in [
+        ["--srt-output-codec=5=hevc"].to_vec(),
+        ["--srt-input=5=caller:192.0.2.1:9000", "--srt-output-codec=5=hevc"].to_vec(),
+        [route.clone(), "--srt-output-codec=6=hevc"].to_vec(),
+        [route.clone(), "--srt-output-codec=5=h264", "--srt-output-codec=5=hevc"].to_vec(),
+        [route.clone(), "--srt-output-codec=5=hevc", "--srt-output-codec=5=hevc"].to_vec(),
+        [route.clone(), "--srt-output-codec=5=ffv1"].to_vec(),
+        [route.clone(), "--srt-output-codec=5=hevc:secret"].to_vec(),
+        [route.clone(), "--srt-output-codec=05=hevc"].to_vec(),
+    ] {
+        assert (try take_srt_options(bad)) is .Err(e) && !e.message.contains("secret") && !e.message.contains("192.0.2.")
+    }
+    assert opt_error(iso_args(["--native-media", route.clone(), "--srt-output-codec=5=hevc"])).contains("--allow-stream")
+    let launch = opt_serve(iso_args(["--native-media", "--allow-stream=5", "--srt-output-codec", "5=hevc", route]))?
+    assert launch.srt.outputs[0].video_codec == .Hevc
+    let t = og_target(5, .Srt, "srt://192.0.2.1:9001")
+    let .Some(config) = launch.native else { assert false; return }
+    let p = og_project([t.clone()])?
+    assert (try publishing_spec(p, config, t, launch.srt)).is_err()
+    t.endpoint = "srt://192.0.2.1:9000"
+    t.backup_endpoint = .Some("srt://192.0.2.2:9000")
+    assert (try publishing_spec(p, config, t, launch.srt)).is_err()
+    assert (try publishing_spec(p, config, og_target(5, .Hls, "hls:///h"), launch.srt)).is_err()
+}
+
+test "srt codec: each route keeps its own mode, AES width, video codec and status" {
+    let t = og_target(5, .Srt, "srt://192.0.2.1:9000")
+    t.srt_passphrase = .Some(SRT_PASS.clone())
+    let other = og_target(6, .Srt, "srt://192.0.2.2:9001")
+    let p = og_project([t.clone(), other.clone()])?
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    config.stream_targets = [5, 6]
+    for mode in ["caller", "listener", "rendezvous"] {
+        let launch = srt_args(["--srt-output-codec", "5=hevc", "--srt-output=6=caller:192.0.2.2:9001",
+            "--srt-output-key=5=192", "--srt-output", "5=${mode}:192.0.2.1:9000", "--srt-rendezvous-ffmpeg"])?
+        let spec = publishing_spec(p, config, t, launch)?
+        assert spec.encoder == .X265 && spec.srt_key_bytes == 24
+        let .Some(link) = srt_stream_status(spec) else { assert false; return }
+        assert link.role.token() == mode && link.video_codec == .Hevc && link.encrypted
+        assert !std.json.encode(link).contains("192.0.2.") && !std.json.encode(link).contains(SRT_PASS)
+        let plain = publishing_spec(p, config, other, launch)?
+        assert plain.encoder == .X264 && plain.srt_key_bytes == 32 && srt_stream_status(plain) is .Some(h) && h.video_codec == .H264
+    }
+    let approved = srt_args(["--srt-output=5=caller:192.0.2.1:9000", "--srt-output-codec=5=hevc"])?
+    config.video_toolbox = true
+    let mac = publishing_spec(p, config, t, approved)?
+    assert mac.encoder == .HevcVideoToolbox
+    deepen_stream(mut mac, 5, freemix.types.BT709_LIMITED)?
+    assert mac.deep == .Some(.Sdr)
+    config.video_toolbox = false
+    config.video_encoder = .Some(.Nvenc)
+    assert selected_encoder_name(publishing_spec(p, config, t, approved)?) == "hevc_nvenc"
+    assert selected_encoder_name(publishing_spec(p, config, t, SrtLaunch {})?) == "h264_nvenc"
+}
+
+test "srt codec: missing HEVC leaves its stream failed across retry while H.264 continues" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        let p = og_project([og_target(1, .Srt, "srt://192.0.2.1:9001"), og_target(2, .Srt, "srt://192.0.2.1:9002")])?
+        let launch = srt_args(["--srt-output=1=caller:192.0.2.1:9001", "--srt-output-codec=1=hevc",
+            "--srt-output=2=caller:192.0.2.1:9002", "--srt-output-codec=2=h264"])?
+        let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+        config.stream_targets = [1, 2]
+        let show = og_show(p)
+        let live = new_media()
+        live.native = true
+        prepare_destinations(mut live, mut show, p, config, "/", launch, RecorderFormats {})?
+        assert og_states(live) == "1s=failed 2s=off" && left_out(live)[0].contains("libx265")
+        assert og_send(mut show, .Start, [.Stream { target: 1 }, .Stream { target: 2 }])
+        for _ in 0..3 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_send(mut show, .Retry, [.Stream { target: 1 }])
+        for _ in 0..3 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1s=failed 2s=live" && OgStage.sinks() == opt_strings(["srt:9002"])
+        let missing = stream_sample(live.destinations[0].status)
+        assert missing.srt is .Some(a) && a.video_codec == .Hevc && !missing.connected
+        assert missing.failure is .Some(f) && f.code == .FfmpegUnavailable
+        let running = stream_sample(live.destinations[1].status)
+        assert running.srt is .Some(b) && b.video_codec == .H264 && running.connected
+    }
+}
+
+test "srt codec: HEVC at the encoder and in status survives a failure, retry and new take" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        OgStage.enable_hevc()
+        let p = og_project([og_target(1, .Srt, "srt://192.0.2.1:9001")])?
+        let launch = srt_args(["--srt-output=1=caller:192.0.2.1:9001", "--srt-output-codec=1=hevc"])?
+        let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+        config.stream_targets = [1]
+        let show = og_show(p)
+        let live = new_media()
+        live.native = true
+        prepare_destinations(mut live, mut show, p, config, "/", launch, RecorderFormats {})?
+        let stream: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }]
+        for action in [freemix.engine.OutputGroupAction.Start, .Retry, .Start] {
+            assert og_send(mut show, action, stream)
+            for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+            let sample = stream_sample(live.destinations[0].status)
+            assert sample.connected && sample.srt is .Some(link) && link.video_codec == .Hevc
+            if OgStage.sinks().len() == 1 {
+                OgStage.kill("srt:9001")
+                rtm_tick(mut live, mut show, p, 0.0)
+                assert og_states(live) == "1s=failed"
+            } else {
+                assert og_send(mut show, .Stop, stream)
+                for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+                assert og_states(live) == "1s=off"
+            }
+            assert stream_sample(live.destinations[0].status).srt is .Some(s) && s.video_codec == .Hevc
+        }
+        assert OgStage.codecs() == [freemix.live_sink.SinkCodec.Hevc, .Hevc, .Hevc].to_vec()
+    }
+}
+
+test "srt codec: a launch latency applies to one approved target and never edits the project" {
+    let route = "--srt-output=5=caller:192.0.2.1:9000"
+    let t = og_target(5, .Srt, "srt://192.0.2.1:9000")
+    t.srt_latency_ms = .Some(777)
+    let p = og_project([t.clone()])?
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    config.stream_targets = [5]
+    for ms in [20u32, 4_000, 60_000] {
+        let launch = srt_args(["--srt-output-latency", "5=${ms}", route.clone(), "--srt-output-codec=5=hevc"])?
+        let spec = publishing_spec(p, config, t, launch)?
+        assert spec.target is .Srt { latency_ms, .. } && latency_ms == ms.to_u64()
+        assert srt_stream_status(spec) is .Some(status) && status.latency_ms == ms && status.video_codec == .Hevc
+    }
+    assert t.srt_latency_ms == .Some(777)
+    let unchanged = publishing_spec(p, config, t, srt_args([route.clone()])?)?
+    assert srt_stream_status(unchanged) is .Some(link) && link.latency_ms == 777
+    for bad in ["5=0", "5=19", "5=60001", "5=020", "5=+100", "5=120ms", "5=secret", "6=120"] {
+        let .Err(e) = try srt_args([route.clone(), "--srt-output-latency", bad.clone()]) else { assert false; return }
+        assert !e.message.contains("secret")
+    }
+    assert (try srt_args(["--srt-output-latency=5=120"])).is_err()
+    assert (try srt_args([route, "--srt-output-latency=5=120", "--srt-output-latency=5=200"])).is_err()
+}
+
+test "srt codec: a qualified rendezvous can send its first media late and still has a bounded stall" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Rendezvous)?
+        let id = p.inputs[2].id.value
+        let launch = srt_args(["--srt-input", "${id}=rendezvous:10.0.0.4:9000", "--srt-rendezvous-ffmpeg"])?
+        SrtFeeds.start(plan_srt_inputs(launch, .Some(srt_native(p)), p)?, 0)?
+        for n in 0..100 { SrtFeeds.pump_once(n) }
+        SrtFeeds.pump_once(40_000)
+        assert !SrtStage.child(1).gone && SrtFeeds.health(id, 40_000).state == "connecting"
+        srt_opened(id, 1, 40_000)
+        for _ in 0..12 { let _ = SrtFeeds.take(id, 1_600) }
+        assert SrtFeeds.health(id, 40_000).state == "connected"
+        SrtFeeds.pump_once(50_000)
+        assert !SrtStage.child(1).gone
+        SrtFeeds.pump_once(50_001)
+        assert SrtStage.child(1).gone && SrtFeeds.health(id, 50_001).fault == .Some("stalled")
+    } }
+}
+
+test "srt codec: Studio's two-way SRT launch opens HEVC with four stereo pairs beside an eight-channel input" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        // The argv built by freemix-studio's output_group_tests.
+        let launch = opt_serve(["serve", "show.freemix", "--headless", "--port", "9", "--control-listen", "127.0.0.1:10",
+            "--native-media", "--allow-stream", "5", "--srt-output", "5=caller:192.0.2.1:9000",
+            "--srt-output-codec", "5=hevc", "--srt-input", "3=listener:10.0.0.4:9000", "--srt-input-channels", "3=8",
+            "--srt-input-key", "3=192", "--srt-input-media", "3=av", "--srt-output-latency", "5=120", "--srt-output-key", "5=256",
+            "--stream-track", "5:English=aux:A", "--stream-track", "5:Spanish=aux:B", "--stream-track", "5:French=aux:C",
+            "--stream-track-codec", "5=aac"].to_vec())?
+        let .Some(config) = launch.native else { assert false; return }
+        let t = og_target(5, .Srt, "srt://192.0.2.1:9000")
+        t.srt_passphrase = .Some(SRT_PASS.clone())
+        let p = og_project([t])?
+        p.inputs[2].kind = srt_project(.Listener)?.inputs[2].kind.clone()
+        let plans = plan_srt_inputs(launch.srt, .Some(config.clone()), p)?
+        assert plans.len() == 1 && plans[0].link.key_bytes == 24 && plans[0].link.route.mode == .Listener
+        assert plans[0].grant.audio && plans[0].grant.video && plans[0].grant.channels == 8
+        OgStage.enable_hevc()
+        // This muxer cannot carry a single 7.1 AAC track. Four stereo pairs
+        // still fit and keep all eight channels.
+        OgStage.narrow()
+        let show = og_show(p)
+        let live = new_media()
+        live.native = true
+        prepare_destinations(mut live, mut show, p, config, "/", launch.srt, launch.recorder_formats, launch.record_tracks)?
+        let spec = live.destinations[0].spec
+        assert spec.srt_key_bytes == 32 && spec.tracks is .Some(tracks) && tracks.codec == .Aac && tracks.channels() == 8
+        assert og_send(mut show, .Start, [.Stream { target: 5 }])
+        for _ in 0..3 { rtm_tick(mut live, mut show, p, 0.1) }
+        let sample = stream_sample(live.destinations[0].status)
+        let .Some(link) = sample.srt else { assert false; return }
+        assert sample.connected && link.encrypted && link.latency_ms == 120 && link.role == .Caller
+        assert link.video_codec == .Hevc && link.audio_tracks == 4 && OgStage.codecs() == [freemix.live_sink.SinkCodec.Hevc].to_vec()
+    }
+}

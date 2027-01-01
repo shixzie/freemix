@@ -1,0 +1,27 @@
+namespace freemixd_main
+
+// Pure command parsing only. No project is opened.
+test "Studio launch permissions: a supervised daemon keeps the exact project check without granting media" {
+    let base = ["serve", "show.freemix", "--sim", "--port", "8080", "--control-listen", "127.0.0.1:9100"].to_vec()
+    let .Serve { options: ordinary } = resolve_options_with_tokens(base, .Some(RJ_OPERATOR), .Some(RJ_VIEWER), .Some(RJ_ADMIN))? else { return assert false }
+    assert ordinary.studio_project.is_none()
+    let arg = "--studio-project-check=9007199254740993:11:0:33"
+    let guarded = base.clone()
+    guarded.append_cloned(["--rejoin", arg.clone()])
+    let .Serve { options } = resolve_options_with_tokens(guarded, .Some(RJ_OPERATOR), .Some(RJ_VIEWER), .Some(RJ_ADMIN))? else { return assert false }
+    let .Some(check) = options.studio_project else { return assert false }
+    for issue in [freemix.types.StudioStartIssue.Project, .Locked, .Files, .Srt, .Media, .Recovery] {
+        assert studio_start_status(ordinary, issue) == 1
+        assert freemix.types.studio_start_issue(studio_start_status(options, issue)) == .Some(issue)
+    }
+    assert check.matches(9007199254740993, .Some(std.sys.FileId { dev: 11, high: 0, low: 33 }))
+    assert options.native.is_none() && !describe_runtime_options(options).contains("9007199254740993")
+    assert rj_refusal(base, [arg.clone()], .Some(RJ_ADMIN)) == STUDIO_PROJECT_REFUSAL
+    assert rj_refusal(base, [arg.clone(), "--rejoin"], .Some(RJ_ADMIN)) == STUDIO_PROJECT_REFUSAL
+    assert rj_refusal(base, ["--rejoin", arg.clone(), arg.clone()], .Some(RJ_ADMIN)) == STUDIO_PROJECT_REFUSAL
+    assert rj_refusal(base, ["--rejoin", arg.clone(), "--once"], .Some(RJ_ADMIN)) == STUDIO_PROJECT_REFUSAL
+    for bad in ["--studio-project-check", "--studio-project-check=7:0:0:0", "--studio-project-check=0:1:0:2",
+        "--studio-project-check=7:0:0:18446744073709551616", "--studio-project-check-private=secret"] {
+        assert rj_refusal(base, ["--rejoin", bad.clone()], .Some(RJ_ADMIN)) == STUDIO_PROJECT_REFUSAL
+    }
+}

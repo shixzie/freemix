@@ -1,0 +1,112 @@
+namespace freemix.desktop
+
+// The test drives the real AppKit switcher with the same single-owner
+// handoff used by Studio. Only the companion and daemon replies are fake.
+priv layer CompanionFixture: ToolWindows needs { AppKit, SwitcherWords, GraphicsLink, std.sys.Clock } {
+    fn choices(spanish: bool) -> Vec<ToolItem> { [] }
+    fn open(tool: StudioTool, live: std.sync.Mutex<SwitcherWindow>, lanes: SwitcherLanes) -> bool {
+        if tool != .Page(2) { return false }
+        let first = live.with { mut s =>
+            s.face.actions.push(.Cut)
+            s.relabel(true, [])
+            s.step(lanes, tool)
+        }
+        if first.raise || first.page.is_some() { return false }
+        let .Ok(.Send(.Cut(73), _)) = lanes.command.try_recv() else { return false }
+        let done = Outcome { command: .Cut(73), accepted: true, revision: .Some(74) }
+        if lanes.replies.try_send(.Done(done)) is .Err(_) { return false }
+        let turn = live.with { mut s =>
+            s.face.actions.push(.Tool(.Page(9)))
+            // A later hit on the old layout cannot send a second command.
+            s.face.actions.push(.Mix)
+            s.step(lanes, tool)
+        }
+        turn.raise && turn.page == .Some(9) && lanes.command.try_recv() is .Err(_)
+    }
+}
+
+test "studio tools: an offscreen companion keeps switcher commands and receipts alive through a page change" {
+    if std.os.target() is .MacOs {
+        provide { AppKit, SwitcherWords.Plain, GraphicsLink.Off, CompanionFixture, std.sys.Host } {
+            let pool = AppKit.pool()
+            defer AppKit.drain(pool)
+            let app = AppKit.shared(AppKit.app_class())
+            let win = make_window(Size { w: 900.0, h: 600.0 })?
+            defer AppKit.release(win)
+            defer AppKit.close(win)
+            let lanes = new_switcher_lanes()
+            defer release_switcher_lanes(move lanes)
+            let desk = online(8)
+            let face = switcher_face(app, win, true, mut desk)
+            face.requested = .Some(.Page(2))
+            let (live, opened) = lend_switcher(SwitcherWindow { desk: move desk, face: move face }, .Page(2), lanes)
+            assert opened && live.face.requested.is_none() && live.face.actions.is_empty()
+            assert live.language_choice() == .Some(true) && live.desk.spanish
+            assert live.face.menu.entries.any { row => row.action == .Cut && row.title == "Corte" }
+            live.relabel(false, [])
+            assert live.language_choice() == .Some(false) && !live.desk.spanish
+            assert live.face.menu.entries.any { row => row.action == .Cut && row.title == "Cut" }
+            assert live.desk.receipt == .Some(74) && live.desk.tone == .Good && live.desk.follow.is_none()
+            assert !live.face.traffic.sending && !AppKit.visible(win)
+            let other = make_window(Size { w: 800.0, h: 560.0 })?
+            defer AppKit.release(other)
+            defer AppKit.close(other)
+            let key = ns(" ")
+            let .Some(press) = AppKit.press(AppKit.event_class(), 10, Point { x: 0.0, y: 0.0 }, 0, 0.0,
+                AppKit.number(other), .None, key, key, false, 49) else { return assert false }
+            assert !live.handle(press.raw) && live.face.actions.is_empty()
+        }
+    }
+}
+
+test "studio tools: losing focus cancels queued takes before the Preview receipt lands" {
+    if std.os.target() is .MacOs {
+        provide { AppKit, SwitcherWords.Plain, GraphicsLink.Off, ToolWindows.Off, std.sys.Host } {
+            let pool = AppKit.pool()
+            defer AppKit.drain(pool)
+            let app = AppKit.shared(AppKit.app_class())
+            let win = make_window(Size { w: 900.0, h: 600.0 })?
+            defer AppKit.release(win)
+            defer AppKit.close(win)
+            let lanes = new_switcher_lanes()
+            defer release_switcher_lanes(move lanes)
+            let desk = online(8)
+            let face = switcher_face(app, win, true, mut desk)
+            assert next_command(mut desk, .Select(3)) == .Some(.Preview(44))
+            assert next_command(mut desk, .Cut).is_none() && desk.follow == .Some(.Cut)
+            face.traffic.sending = true
+            face.actions.push(.Mix)
+            face.lost_focus = true
+            let done = Outcome { command: .Preview(44), accepted: true, revision: .Some(74) }
+            let status = fixture(8)
+            status.revision = 74
+            assert lanes.replies.try_send(.Done(done)) is .Ok(_)
+            assert lanes.replies.try_send(.Status(Probe { status: .Some(move status) })) is .Ok(_)
+            assert !switcher_turn(mut desk, mut face, lanes, true)
+            assert desk.receipt == .Some(74) && desk.pending.is_none() && !face.traffic.sending
+            assert desk.follow.is_none() && desk.follow_input.is_none() && face.actions.is_empty()
+            assert lanes.command.try_recv() is .Err(_)
+            assert !switcher_turn(mut desk, mut face, lanes, true)
+            assert lanes.command.try_recv() is .Err(_)
+            // A new explicit take still works at the current revision.
+            face.actions.push(.Cut)
+            assert !switcher_turn(mut desk, mut face, lanes, true)
+            assert lanes.command.try_recv() is .Ok(.Send(.Cut(74), _))
+        }
+    }
+}
+
+test "studio tools: a full switcher queue reports an unsent command and cannot leave a delayed take" {
+    let lanes = new_switcher_lanes()
+    defer release_switcher_lanes(move lanes)
+    let desk = online(8)
+    let traffic = Traffic { preview: Feed {}, program: Feed {} }
+    assert lanes.command.try_send(.Status(false)) is .Ok(_)
+    let request = next_command(mut desk, .Select(0))
+    assert request.is_some()
+    desk.follow = .Some(.Mix)
+    dispatch(mut desk, mut traffic, lanes, request)
+    assert desk.pending.is_none() && desk.follow.is_none() && desk.receipt.is_none()
+    assert !traffic.sending && desk.tone == .Bad && desk.note.contains("not sent")
+    assert lanes.command.try_recv() is .Ok(.Status(false)) && lanes.command.try_recv() is .Err(_)
+}

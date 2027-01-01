@@ -5,6 +5,13 @@ namespace freemixd_main
 // a second one talks to the webhook and builds support bundles. Neither ever
 // holds the lock while it reads, sends or searches.
 
+/// Only a show that follows an external beat clock reports these counts.
+@derive(Copy, Eq, Show)
+pub struct MidiClockFacts {
+    pub lost: bool
+    pub missed_pulses: u64
+}
+
 /// What the show thread knows, once a second.
 pub struct ShowFacts {
     pub encoders: Vec<freemix.daemon_statistics.EncoderCounters> = []
@@ -29,6 +36,7 @@ pub struct ShowFacts {
     pub pages: Vec<(u64, u64, Option<str>)> = []
     /// With a timecode source: whole seconds without it, and jumps since it was chosen.
     pub timecode: Option<(u64, u64)> = .None
+    pub midi_clock: Option<MidiClockFacts> = .None
     /// What each part of the show costs to draw.
     pub costs: Vec<freemix.daemon_statistics.PictureCost> = []
     /// Each granted sound output: its name, underruns, and gaps if its player tells them.
@@ -412,6 +420,7 @@ priv fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.d
         out.push(stat_row("timecode.running_free", "seconds", .Value(free)))
         out.push(stat_row("timecode.jumps", "count", .Value(jumps)))
     }
+    midi_clock_rows(facts.midi_clock, mut out)
     if facts.surface is .Some((presses, pulls)) {
         out.push(stat_row("surface.dropped_presses", "count", .Value(presses)))
         out.push(stat_row("surface.dropped_pulls", "count", .Value(pulls)))
@@ -451,6 +460,12 @@ priv fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.d
         out.push(stat_row("network.sent", "bits_per_second", i.sent_bits, plain_subject(i.name)))
     }
     out
+}
+
+priv fn midi_clock_rows(clock: Option<MidiClockFacts>, mut out: Vec<freemix.protocol.StatisticsRow>) {
+    let .Some(beat) = clock else { return }
+    out.push(stat_row("tempo.input_lost", "count", .Value(if beat.lost { 1 } else { 0 })))
+    out.push(stat_row("tempo.missed_pulses", "count", .Value(beat.missed_pulses)))
 }
 
 /// Both are holes in what a sound device plays: the show came late, or the device's player had nothing.

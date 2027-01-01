@@ -1,0 +1,92 @@
+namespace freemix.gateway
+
+// A stream target is an identity in the project. It is independent of the
+// number of outputs, unlike a recorder or overlay slot.
+@derive(Copy, Eq, Show)
+priv struct StreamPress { op: StreamButton, target: u64, revision: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum StreamButton { Start, Stop, Retry }
+
+priv fn stream_button(op: str, room: bool) -> Option<StreamButton> {
+    match op {
+        "stream" => .Some(.Start),
+        "stop-stream" if !room => .Some(.Stop),
+        "stream-stop" if room => .Some(.Stop),
+        "stream-retry" if room => .Some(.Retry),
+        _ => .None,
+    }
+}
+
+priv fn exact_decimal(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    let n = try { std.num.parse_u64(text)? } catch { _ => return .None }
+    if text == "${n}" { .Some(n) } else { .None }
+}
+
+// No ambiguity between the operation used for authorization, confirmation
+// and dispatch. The page emits only literal field names.
+priv fn single_operation(form: str) -> bool {
+    let found = false
+    for pair in form.split("&") {
+        let at = std.text.find(pair, "=") ?? 0
+        if at == 0 { return false }
+        let key = pair[0..at]
+        if key.contains("%") || key.contains("+") { return false }
+        if key == "op" {
+            if found { return false }
+            found = true
+        }
+    }
+    found
+}
+
+priv fn stream_press(form: str, room: bool) -> Option<StreamPress> {
+    if form.len() > 1_024 || !freemix.api.form_readable(form) { return .None }
+    let keys: Vec<str> = []
+    let op: Option<StreamButton> = .None
+    let target = 0u64
+    let revision: Option<u64> = .None
+    for pair in form.split("&") {
+        let at = std.text.find(pair, "=") ?? 0
+        if at == 0 || at + 1 == pair.len() { return .None }
+        let key = pair[0..at].clone()
+        let value = pair[at + 1..]
+        if keys.contains(key) { return .None }
+        match key {
+            "op" => op = stream_button(value, room),
+            "slot" => target = exact_decimal(value)?,
+            "revision" => revision = exact_decimal(value),
+            "csrf" => (),
+            "once" if room => (),
+            "aux" if room => { let _ = exact_decimal(value)? },
+            "held" | "music" if room && (value == "0" || value == "1") => (),
+            "page" if !room => (),
+            "live" if !room && (value == "0" || value == "1") => (),
+            "confirm" if !room && value == "yes" => (),
+            _ => return .None,
+        }
+        keys.push(move key)
+    }
+    if target == 0 { return .None }
+    .Some(StreamPress { op: op?, target, revision: revision? })
+}
+
+priv fn dashboard_stream(form: str) -> freemix.protocol.CommandPayload fails { freemix.api.ApiError } {
+    let .Some(press) = stream_press(form, false) else { fail bad_form() }
+    let target = freemix.api.require_stream_target(press.target)?
+    match press.op {
+        .Start => .StreamStart { target },
+        .Stop => .StreamStop { target },
+        .Retry => fail bad_form(),
+    }
+}
+
+/// Sent commands always collect their original receipt. A press waiting
+/// to be submitted is still bound to the first action, target and revision.
+priv fn hold_stream_press(mut own: RoomPressed, op: str, form: str, first: bool) -> bool {
+    if stream_button(op, true).is_none() { return own.stream.is_none() }
+    let .Some(press) = stream_press(form, true) else { return false }
+    if first { own.stream = .Some(press) }
+    own.stream == .Some(press)
+}

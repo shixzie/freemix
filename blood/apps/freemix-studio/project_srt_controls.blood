@@ -1,0 +1,121 @@
+namespace freemix_studio_main
+
+priv fn srt_permission_count(s: PickerSrt) -> freemix.ui.GuideText {
+    let inputs = 0u64
+    for a in s.allowed { if a.target.input_mode.is_some() { inputs += 1 } }
+    let outputs = s.allowed.len() - inputs
+    freemix.ui.guide_text("SRT permissions · Inputs ${inputs} · Outputs ${outputs}", "Permisos SRT · Entradas ${inputs} · Salidas ${outputs}")
+}
+
+priv fn srt_item(target: freemix.types.SrtGrantTarget, allowed: bool, lang: freemix.ui.GuideLanguage) -> str needs { StudioWords } {
+    let what = if target.input_mode.is_some() { freemix.ui.guide_text("Input", "Entrada") } else { freemix.ui.guide_text("Output", "Salida") }
+    let status = if allowed { freemix.ui.guide_text("Allowed", "Permitida") }
+        else if target.issue.is_some() { freemix.ui.guide_text("Unavailable", "No disponible") }
+        else { freemix.ui.guide_text("Off", "Desactivada") }
+    "${StudioWords.say(what.pick(lang))} ${target.id} · ${StudioWords.say(status.pick(lang))}  ${target.address}"
+}
+
+priv fn srt_describe(labels: Vec<(Ref, Ref, freemix.ui.GuideText, freemix.ui.GuideText)>, buttons: Vec<(ProjectPickerPress, Ref)>,
+    lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    for (label, view, name, tip) in labels {
+        OutputKit.set_text(label, words(name.pick(lang)))
+        picker_describe(view, name, tip, lang)
+    }
+    for (press, view) in buttons {
+        let (name, tip) = picker_press_words(press)
+        OutputKit.title(view, words(name.pick(lang)))
+        picker_describe(view, name, tip, lang)
+    }
+}
+
+priv fn srt_labels(mut w: PickerSrtWindow, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    srt_describe(w.labels, w.buttons, lang)
+    srt_describe(w.secret_labels, [], lang)
+    w.new_track = StudioWords.say(freemix.ui.guide_text("New track…", "Nueva pista…").pick(lang))
+    fill_picker(mut w.mode, [
+        ("", freemix.ui.guide_text("Choose mode…", "Elige modo…").pick(lang)),
+        ("caller", freemix.ui.guide_text("Caller", "Llamada").pick(lang)),
+        ("listener", freemix.ui.guide_text("Listener", "Escucha").pick(lang)),
+        fixed_choice("rendezvous", "Rendezvous"),
+    ].to_vec())
+    fill_picker(mut w.aes, [("", freemix.ui.guide_text("None", "Ninguno").pick(lang)), ("128", "128"), ("192", "192"), ("256", "256")].to_vec())
+    fill_picker(mut w.media, [
+        ("av", freemix.ui.guide_text("Video and audio", "Vídeo y audio").pick(lang)),
+        ("video", freemix.ui.guide_text("Video only", "Solo vídeo").pick(lang)),
+        ("audio", freemix.ui.guide_text("Audio only", "Solo audio").pick(lang)),
+    ].to_vec())
+    let channels: Vec<(str, str)> = []
+    for n in 1..=freemix.types.SRT_INPUT_CHANNELS { channels.push(("${n}", "${n}")) }
+    for n in 1..=(freemix.types.SRT_INPUT_CHANNELS / 2) {
+        let key = "pairs:${n}"
+        channels.push((key, "${n} × 2"))
+    }
+    fill_picker(mut w.channels, channels)
+    fill_picker(mut w.video, [("h264", "H.264"), ("hevc", "HEVC")].to_vec())
+    fill_picker(mut w.audio, [("aac", "AAC"), ("ac3", "AC-3")].to_vec())
+    let buses: Vec<(str, str)> = [
+        ("", freemix.ui.guide_text("Choose…", "Elegir…").pick(lang)),
+        ("master", freemix.ui.guide_text("Master", "Máster").pick(lang)),
+        ("program", freemix.ui.guide_text("Program", "Programa").pick(lang)),
+    ]
+    for letter in ["A", "B", "C", "D", "E", "F", "G"] { buses.push(("aux:${letter}", "Aux ${letter}")) }
+    fill_picker(mut w.presets, buses)
+    tool_line(mut w.policy, freemix.ui.guide_text("Only allowed routes apply. A running daemon keeps its own settings.",
+        "Solo se aplican las rutas permitidas. Un servidor activo conserva sus ajustes.").pick(lang))
+    tool_line(mut w.warning, freemix.ui.guide_text("The project may start an allowed stream automatically.",
+        "El proyecto puede iniciar una emisión permitida automáticamente.").pick(lang))
+    w.named = .Some(lang)
+}
+
+priv fn srt_candidates(mut w: PickerSrtWindow, project: freemix.studio.LauncherProject, s: PickerSrt, lang: freemix.ui.GuideLanguage)
+    needs { OutputKit, StudioWords } {
+    let changed = w.named != .Some(lang)
+    if changed { srt_labels(mut w, lang) }
+    if !changed && w.shown == project.srt && w.approved.len() == s.allowed.len()
+        && s.allowed.all({ a => w.approved.contains(a.target) }) { return }
+    w.shown = project.srt.clone()
+    w.approved.clear()
+    for a in s.allowed { w.approved.push(a.target.clone()) }
+    let first = if project.srt.is_empty() { freemix.ui.guide_text("No SRT routes in this project", "Este proyecto no tiene rutas SRT") }
+        else { freemix.ui.guide_text("Choose an input or output…", "Elige una entrada o salida…") }
+    let rows: Vec<(u64, str)> = [(0u64, StudioWords.say(first.pick(lang)))]
+    for i in 0..project.srt.len() {
+        let target = project.srt[i]
+        rows.push((i + 1, srt_item(target, srt_allowed(s, target), lang)))
+    }
+    fill_picker(mut w.target, rows, true)
+}
+
+priv fn srt_form_read(w: PickerSrtWindow, mut state: ProjectPicker) needs { OutputKit } {
+    let .Some(project) = state.launcher.chosen else { return }
+    let at = selected(w.target) ?? 0
+    if at != state.srt.selected {
+        // Old text never follows a menu choice to another route.
+        srt_choose(mut state.srt, project, at)
+        state.note = .None
+        return
+    }
+    let .Some(target) = srt_pick(project, at) else { return }
+    if target.issue.is_some() { return }
+    state.srt.confirmation = srt_field_text(w.confirm)
+    if target.encrypted { state.srt.draft.key = selected(w.aes) ?? "" }
+    if target.input_mode.is_some() {
+        state.srt.draft.media = selected(w.media) ?? ""
+        state.srt.draft.channels = selected(w.channels) ?? ""
+    } else {
+        state.srt.draft.mode = selected(w.mode) ?? ""
+        state.srt.draft.latency = srt_field_text(w.latency)
+        state.srt.draft.video = selected(w.video) ?? ""
+        state.srt.draft.audio = selected(w.audio) ?? ""
+        let i = selected(w.tracks) ?? 0
+        if i != state.srt.track {
+            srt_choose_track(mut state.srt, i)
+            state.note = .None
+        } else {
+            state.srt.sound.name = srt_field_text(w.name)
+            let preset = selected(w.presets) ?? ""
+            state.srt.sound.buses = if preset.is_empty() { srt_field_text(w.buses) } else { preset }
+        }
+    }
+    if state.srt.draft.mode != "rendezvous" { state.srt.draft.qualified = false }
+}

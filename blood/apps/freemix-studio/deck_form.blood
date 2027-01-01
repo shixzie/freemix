@@ -1,0 +1,32 @@
+namespace freemix_studio_main
+
+// Keep one reply per kind of form. A playlist button cannot hide the
+// outcome of a recorded capture when both replies arrive between paints.
+@derive(Copy, Eq, Show)
+priv enum DeckFormTicket { Capture(u64), Playlist(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum DeckFormResult { Accepted, Refused, Unknown }
+
+@derive(Copy, Eq, Show)
+priv struct DeckFormReply { ticket: u64, result: DeckFormResult }
+
+priv fn deck_form_ticket(job: DeckJob) -> Option<DeckFormTicket> {
+    match job.action {
+        .Replay(.CaptureRecorded { .. }) => .Some(.Capture(job.at_ms)),
+        .Replay(.PlaylistSet { .. }) | .Replay(.PlaylistFromList { .. }) => .Some(.Playlist(job.at_ms)),
+        _ => .None,
+    }
+}
+
+priv fn deck_form_resolve(mut view: DeckView, pending: Option<DeckFormTicket>, result: DeckFormResult) {
+    match pending {
+        .Some(.Capture(ticket)) => view.recorded_reply = .Some(DeckFormReply { ticket, result }),
+        .Some(.Playlist(ticket)) => view.playlist_reply = .Some(DeckFormReply { ticket, result }),
+        .None => (),
+    }
+}
+
+priv fn deck_form_result(pending: Option<u64>, last: Option<DeckFormReply>) -> Option<DeckFormResult> {
+    if last is .Some(reply) && pending == .Some(reply.ticket) { .Some(reply.result) } else { .None }
+}

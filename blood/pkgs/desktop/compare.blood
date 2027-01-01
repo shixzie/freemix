@@ -149,6 +149,7 @@ priv fn check_text(desk: Desk) -> str {
 /// Shared tooltip and menu help in English and Spanish.
 priv fn action_hint(action: Action) -> str {
     match action {
+        .Tool(_) => "Open beside the live monitors. Program stays on air. / Abrir junto a los monitores en vivo. Programa sigue al aire.",
         .Favorite(op) => favorite_hint(op),
         .Inspect => "Inspect an input on the Color tab. Choose 1–8 without changing Preview. Press N to return. / Examina una entrada en Color. Usa 1–8 sin cambiar el previo. Pulsa N para volver.",
         .Style => "T cycles through timed styles and ready Stingers. Select Cut in the Switcher menu. / T recorre los estilos con duración y los Stingers listos. Elige Corte en el menú Switcher.",
@@ -185,6 +186,7 @@ priv fn check_tiles(mut tiles: Vec<Tile>, desk: Desk, right: f64, y: f64) {
     grab.spoken = if spanish { "Capturar ${bus} como referencia" } else { "Grab ${bus} as reference" }
     if !desk.held.is_empty() { grab.spoken.push(if spanish { ", actual ${desk.held}" } else { ", now ${desk.held}" }) }
     grab.hint = switcher_text(action_hint(.GrabChecked), spanish)
+    grab.words = if desk.held.is_empty() { .Control } else { .Hint }
     tiles.push(move grab)
     let title = switcher_text(if look.compare { "Compare ✓ / Comparar ✓" } else { "Compare ${short} / Comparar ${short}" }, spanish)
     let compare = tile(box_at(right - 188.0, y, 92.0, 26.0), .Compare, title,
@@ -192,12 +194,14 @@ priv fn check_tiles(mut tiles: Vec<Tile>, desk: Desk, right: f64, y: f64) {
     let state = switcher_text(if look.compare { "on / activado" } else { "off / desactivado" }, spanish)
     compare.spoken = if spanish { "Comparar la referencia con ${bus} en directo, ${state}" } else { "Compare reference with live ${bus}, ${state}" }
     compare.hint = switcher_text(action_hint(.Compare), spanish)
+    compare.words = .Control
     tiles.push(move compare)
     let mode = switcher_text(CHECK_NAMES[look.check], spanish)
     let check = tile(box_at(right - 92.0, y, 92.0, 26.0), .CheckNext, if look.check > 0 { mode.clone() } else { switcher_text("Check ${short} / Ver ${short}", spanish) },
         "", BUTTON, if look.check > 0 { GOLD } else { WHITE }, 11.0)
     check.spoken = if spanish { "Comprobación de imagen de ${bus}, ${mode}" } else { "${bus} picture check, ${mode}" }
     check.hint = switcher_text(action_hint(.CheckNext), spanish)
+    check.words = .Control
     tiles.push(move check)
 }
 

@@ -51,7 +51,7 @@ priv fn wall_replace(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
     wall_layout(mut wall, desk, area)
     let locked = desk.work.wall_locked
     let title = if locked { "Locked  ·  Unlock" } else { "Lock controls" }
-    let control = studio_tile(box_at(8.0, area.h - TAB_HEIGHT + 7.0, 134.0, 28.0), .Wall(.Lock), title,
+    let control = control_tile(box_at(8.0, area.h - TAB_HEIGHT + 7.0, 134.0, 28.0), .Wall(.Lock), title,
         if locked { .Selected } else { .Button })
     control.hint = if locked { "Allow live commands from this workspace." }
         else { "Block new live commands from this workspace. Layout, paging and metering stay available." }

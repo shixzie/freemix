@@ -202,7 +202,22 @@ pub fn cue_board_words(issue: str) -> (str, str) {
         "invalid_cue_command" => ("Check the cue command.", "Revisa la orden del cue."),
         "permission_denied" => ("Your role does not allow this.", "Tu rol no lo permite."),
         "project_locked" => ("The show is locked.", "El proyecto está bloqueado."),
-        _ => ("The daemon refused this.", "El servidor lo rechazó."),
+        _ => cue_execution_words(issue) ?? ("The daemon refused this.", "El servidor lo rechazó."),
+    }
+}
+
+/// Problems that can appear on GO or partway through a cue. The editor,
+/// live desk and the off-air preview all refer to the same steps.
+pub fn cue_execution_words(issue: str) -> Option<(str, str)> {
+    match issue {
+        "cue_changed" => .Some(("This step changed. Check the saved cue before GO.", "Este paso cambió. Revisa el cue guardado antes de pulsar GO.")),
+        "cue_refused" => .Some(("The list cannot run this cue now. Check standby and the timers.", "La lista no puede ejecutar este cue ahora. Revisa el cue en espera y los temporizadores.")),
+        "not_a_media_list" => .Some(("To change items, choose a media list for this step.", "Para cambiar de elemento, elige una lista de medios para este paso.")),
+        "nothing_due" => .Some(("No step is due yet. Check the timer before GO.", "Aún no toca ningún paso. Revisa el temporizador antes de pulsar GO.")),
+        "seek_out_of_range" => .Some(("Choose a position within the playable part of the clip.", "Elige una posición dentro de la parte reproducible del clip.")),
+        "unknown_media" => .Some(("This input has no media. Choose an input with a clip.", "Esta entrada no tiene medios. Elige una entrada con un clip.")),
+        "visual_changed" => .Some(("The effect or control changed. Check the layer and update this step.", "El efecto o el control cambió. Revisa la capa y actualiza este paso.")),
+        _ => .None,
     }
 }
 

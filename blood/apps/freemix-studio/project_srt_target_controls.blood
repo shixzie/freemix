@@ -1,0 +1,83 @@
+namespace freemix_studio_main
+
+priv fn close_srt_editor(mut w: SrtTargetWindow) needs { OutputKit } {
+    if w.editing.is_some() {
+        for view in [w.name, w.address, w.confirm] { OutputKit.set_text(view, given("")) }
+        OutputKit.set_state(w.plain, 0)
+        OutputKit.set_state(w.remove, 0)
+        OutputKit.set_state(w.replace, 0)
+        w.editing = .None
+    }
+    OutputKit.hide(w.root, true)
+}
+
+priv fn show_srt_editor(mut w: SrtTargetWindow, state: ProjectPicker, index: u64) needs { OutputKit, StudioWords } {
+    let lang = state.form.lang
+    if w.editing != .Some(index) {
+        close_srt_editor(mut w)
+        let .Some(project) = state.launcher.chosen else { return }
+        let .Some(book) = project.srt_edit else { return }
+        let .Some(row) = srt_target_at(project, index) else { return }
+        srt_describe(w.labels, w.buttons, lang)
+        for face in w.faces {
+            OutputKit.set_text(face.view, words(face.text.pick(lang)))
+            OutputKit.tip(face.view, words(face.text.pick(lang)))
+        }
+        let title = if index == 0 { freemix.ui.guide_text("New SRT destination ${row.id}", "Nuevo destino SRT ${row.id}") }
+            else if row.encrypted { freemix.ui.guide_text("Edit encrypted SRT destination ${row.id}", "Editar destino SRT cifrado ${row.id}") }
+            else { freemix.ui.guide_text("Edit unencrypted SRT destination ${row.id}", "Editar destino SRT sin cifrar ${row.id}") }
+        tool_line(mut w.title, title.pick(lang))
+        let rows: Vec<(u64, str)> = [(0u64, freemix.ui.guide_text("Choose output…", "Elige una salida…").pick(lang))]
+        for id in book.outputs { rows.push((id, freemix.ui.guide_text("Output ${id}", "Salida ${id}").pick(lang))) }
+        fill_picker(mut w.output, rows)
+        pick_value(w.output, row.output)
+        put_field(w.address, row.address)
+        put_field(w.latency, "${row.latency_ms}")
+        put_field(w.bitrate, "${row.bitrate_kbps}")
+        let plain = freemix.ui.guide_text("Allow unencrypted SRT for this destination", "Permitir SRT sin cifrar para este destino")
+        let hint = freemix.ui.guide_text("A listener outside this computer requires encryption.",
+            "Una escucha fuera de este equipo requiere cifrado.")
+        OutputKit.title(w.plain, words(plain.pick(lang)))
+        picker_describe(w.plain, plain, hint, lang)
+        OutputKit.set_state(w.plain, if index != 0 && !row.encrypted { 1 } else { 0 })
+        tool_line(mut w.hint, hint.pick(lang))
+        let remove = freemix.ui.guide_text("Remove stored credentials and ask again at each launch", "Quitar credenciales guardadas y pedirlas en cada inicio")
+        OutputKit.title(w.remove, words(remove.pick(lang)))
+        picker_describe(w.remove, remove, srt_problem(.Remove), lang)
+        OutputKit.hide(w.remove, index == 0 || row.session.is_some())
+        let replace = freemix.ui.guide_text("Replace destination ${row.id} and apply the encryption settings above",
+            "Sustituir el destino ${row.id} y aplicar los ajustes de cifrado indicados")
+        OutputKit.title(w.replace, words(replace.pick(lang)))
+        picker_describe(w.replace, replace, srt_problem(.Confirm), lang)
+        OutputKit.hide(w.replace, index == 0)
+        w.editing = .Some(index)
+        OutputKit.hide(w.root, false)
+    }
+    tool_line(mut w.message, if state.note is .Some(note) { note.pick(lang) } else { "" })
+}
+
+// The shared reader rejects a shortened address or secret, including
+// one shortened to "". Preserve the refusal sentinel without trimming it.
+priv fn srt_field_text(view: Ref) -> str needs { OutputKit } {
+    exact_text(view)
+}
+
+priv fn srt_target_number(text: str) -> u32 {
+    let n = std.num.parse_u64(text) ?? 0
+    if n > std.u32.MAX.to_u64() || text != "${n}" { 0 } else { n.to_u32() }
+}
+
+priv fn submit_srt_editor(w: SrtTargetWindow, mut d: ProjectPickerDrive) needs { OutputKit } {
+    let .Some(index) = w.editing else { return }
+    if d.state.srt.editor != .Some(index) || picker_refusal(d.state, .Srt(.SaveTarget)).is_some() { return }
+    let .Some(project) = d.state.launcher.chosen else { return }
+    let .Some(row) = srt_target_at(project, index) else { return }
+    let edit = freemix.persistence.SrtTargetEdit {
+        id: row.id, create: index == 0, output: selected(w.output) ?? 0, name: srt_field_text(w.name),
+        address: srt_field_text(w.address), confirm_address: srt_field_text(w.confirm),
+        latency_ms: srt_target_number(srt_field_text(w.latency)), bitrate_kbps: srt_target_number(srt_field_text(w.bitrate)),
+        policy: if OutputKit.state(w.plain) == 1 { .Plain } else { .Encrypted },
+        replace: OutputKit.state(w.replace) == 1, retire_saved: OutputKit.state(w.remove) == 1,
+    }
+    picker_submit_target(mut d, move edit)
+}

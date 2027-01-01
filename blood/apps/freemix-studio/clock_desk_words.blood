@@ -6,6 +6,7 @@ namespace freemix_studio_main
 
 /// For a refusal code or a field's issue code.
 priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
+    if freemix.ui.live_clock_reason(issue) is .Some(words) { return words }
     match issue {
         "permission_denied" | "forbidden" => freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite."),
         "project_locked" => freemix.ui.guide_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
@@ -17,6 +18,9 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "invalid_zone" => freemix.ui.guide_text("The server cannot use its data for this time zone.", "El servidor no puede usar sus datos de esta zona horaria."),
         "zones_unavailable" => freemix.ui.guide_text("The server has no time zones. Use UTC or an offset such as UTC+05:30.", "El servidor no tiene zonas horarias. Usa UTC o un desfase como UTC+05:30."),
         "unknown_input" => freemix.ui.guide_text("The chosen input is no longer there.", "La entrada elegida ya no está."),
+        "unknown_bus" => freemix.ui.guide_text("Choose an existing audio bus for fader motion.", "Elige un bus de audio existente para el movimiento del fundido."),
+        "too_many_modulations" => freemix.ui.guide_text("Scenes and the fader share 64 routes and four audio analyses. Remove a route or reuse an audio source.",
+            "Las escenas y el fundido comparten 64 rutas y cuatro análisis de audio. Quita una ruta o reutiliza una fuente de audio."),
         "clock_expired" => freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes."),
         "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora."),
         // The clip grid and the live tempo: the words of engine/clip_grid.blood, grid_play.blood and tempo.blood.
@@ -26,35 +30,14 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "grid_source" => freemix.ui.guide_text("A pad cannot play this kind of input, such as a scene, a replay, a media list or a growing file. Choose another.", "Esta entrada no sirve aquí, como una escena, una repetición, una lista o un archivo que aún crece. Elige otra."),
         "playing_pad" => freemix.ui.guide_text("This is playing. Stop its layer first, for example with stop 1.", "Esto se está reproduciendo. Detén antes su capa, por ejemplo con stop 1."),
         "invalid_grid" => freemix.ui.guide_text("Choose the output first. A pad cannot play that output, and only a pad with a clip can be unbound.", "Elige antes la salida. Un clip no puede usar esa salida, y solo se puede quitar un clip que exista."),
-        "clip_not_ready" => freemix.ui.guide_text("This clip is not ready, or it is a still or live input, which has no place to jump to.", "Este clip no está listo, o es una imagen fija o una entrada en directo, sin posición a la que saltar."),
-        "clip_frame" => freemix.ui.guide_text("This frame is outside the clip on this pad. Choose another.", "Este fotograma queda fuera del clip. Elige otro."),
         "tempo_off" => freemix.ui.guide_text("The show has no tempo. Set one on the Tempo sheet first.", "El proyecto no tiene tempo. Ajusta antes uno en la hoja Tempo."),
         "stale_press" => freemix.ui.guide_text("Use this layer’s current press ID.", "Usa el identificador de pulsación actual de esta capa."),
-        "invalid_beat" => freemix.ui.guide_text("The beat clock must run for this, and the tempo must stay from 20 to 300 BPM.", "Para esto el reloj del tempo debe estar en marcha, y el tempo debe quedar entre 20 y 300 BPM."),
-        "empty_voice" => freemix.ui.guide_text("Nothing plays on this layer. Start a clip on it first.", "No se reproduce nada en esta capa. Inicia antes un clip en ella."),
-        "tempo_external" => freemix.ui.guide_text("External MIDI controls the tempo.", "El MIDI externo controla el tempo."),
         "grid_off" => freemix.ui.guide_text("The clip grid has no output. Choose a colour input for it on the Clips sheet first.", "La cuadrícula de clips no tiene salida. Elige antes una entrada de color en la hoja Clips."),
-        "grid_closed" => freemix.ui.guide_text("The input that shows the clip grid is closed or paused. Open or resume it first.", "La entrada que muestra la cuadrícula de clips está cerrada o en pausa. Ábrela o reanúdala antes."),
-        "clip_length" => freemix.ui.guide_text("A clip here is set longer than its movie. Shorten it on the Clips sheet.", "Un clip dura aquí más que su vídeo. Acórtalo en la hoja Clips."),
         "empty_pad" => freemix.ui.guide_text("There is no clip on this pad or in this column. Choose another, or put one there on the Clips sheet.", "No hay ningún clip en este lugar o columna. Elige otro o pon uno en la hoja Clips."),
-        // Why no launch was armed or cancelled: the words of control/beat_launch.blood. The Clips sheet arms too, with a pad.
-        // The daemon does not tell a closed input from a paused one, or from one that is no media file.
-        "beat_clip" => freemix.ui.guide_text("This input is not a media file, or it is closed or paused. Open or resume it, or choose another.", "Esta entrada no es un archivo de medios, o está cerrada o en pausa. Ábrela, reanúdala o elige otra."),
-        "beat_cue" => freemix.ui.guide_text("Choose an idle cue that does not follow on, with only takes, cuts, fades or restarts of open, unpaused media.", "Elige un cue en reposo que no continúe, solo con cortes, fundidos o reinicios de medios abiertos y sin pausa."),
-        "beat_movies" => freemix.ui.guide_text("This would restart more than one movie. Choose something that restarts only one.", "Esto reiniciaría más de un vídeo. Elige algo que reinicie solo uno."),
-        "beat_target" => freemix.ui.guide_text("This cannot be launched on a beat now. Check it, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revísalo o elige otra cosa."),
-        "beat_stopped" => freemix.ui.guide_text("Start the beat clock first.", "Inicia primero el reloj del tempo."),
-        "beat_revoked" => freemix.ui.guide_text("Your rights changed before this was armed. If your role allows it again, arm it again.", "Tus permisos cambiaron antes de prepararlo. Si tu rol lo permite de nuevo, prepáralo otra vez."),
-        // Also while an overlay or a title is still coming in or going out.
-        "mix_busy" => freemix.ui.guide_text("A transition, overlay or title is still moving. Finish it or wait, then press Arm again.", "Una transición, superposición o título sigue en movimiento. Termínalo o espera y pulsa Preparar otra vez."),
-        "beat_missed" => freemix.ui.guide_text("The beat passed or the tempo changed before this was armed. Arm it again.", "El pulso pasó o el tempo cambió antes de prepararlo. Prepáralo otra vez."),
-        "already_armed" => freemix.ui.guide_text("Cancel the pending launch first.", "Cancela antes el lanzamiento pendiente."),
         "not_armed" => freemix.ui.guide_text("No launch is pending any more. The line “Last” says how it ended.", "Ya no hay ningún lanzamiento pendiente. La línea «Último» dice cómo terminó."),
         // A launch of a cue is asked these before any of the above: control/cue_desk.blood.
         "unknown_cue_list" => freemix.ui.guide_text("There is no such cue list. Check its number.", "No existe esa lista de cues. Revisa su número."),
         "unknown_cue" => freemix.ui.guide_text("There is no such cue. Check the list and the cue number.", "No existe ese cue. Revisa el número de la lista y el del cue."),
-        "cue_disabled" => freemix.ui.guide_text("This cue is turned off. Choose another.", "Este cue está desactivado. Elige otro."),
-        "unbound" => freemix.ui.guide_text("This cue acts on the selected input, and a launch has none. Choose another cue.", "Este cue usa la entrada elegida, y un lanzamiento no tiene ninguna. Elige otro cue."),
         // This page has a Reset too, but it is the timer's.
         "invalid_cursor" => freemix.ui.guide_text("Its place was lost. Reset it on the Cues page.", "Se perdió su posición. Reiníciala en la página Cues."),
         "invalid_list" | "unsaved_list" | "missing_input" | "missing_stream" | "missing_cue" | "cue_loop" | "script_unsupported" | "not_a_slideshow" | "invalid_delay" | "nested_selection" => {
@@ -70,11 +53,8 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
 /// `target` is why the show refused what was to be launched, or "". A word that is not here leaves the general sentence.
 priv fn clock_page_refusal(issue: str, target: str) -> freemix.ui.GuideText {
     if issue != "beat_target" { return clock_page_reason(issue) }
+    if freemix.ui.launch_target_reason(target) is .Some(words) { return words }
     match target {
-        "input_closed" => freemix.ui.guide_text("An input that this needs is closed. Open it, then press Arm again.", "Una entrada que esto necesita está cerrada. Ábrela y pulsa Preparar otra vez."),
-        "input_paused" => freemix.ui.guide_text("The input to restart is paused. Resume it, then press Arm again.", "La entrada que se reinicia está en pausa. Reanúdala y pulsa Preparar otra vez."),
-        "playlist_paused" => freemix.ui.guide_text("The movie belongs to the playlist, which is paused. Resume the playlist first.", "El vídeo es de la lista de reproducción, que está en pausa. Reanuda antes la lista."),
-        "conflicting_takes" => freemix.ui.guide_text("This cue changes Program more than once at the same moment. Leave one change, or choose another cue.", "Este cue cambia Programa más de una vez a la vez. Deja un solo cambio o elige otro."),
         "grid_off" | "grid_closed" | "clip_length" | "empty_pad" => clock_page_reason(target),
         "clip_not_ready" => freemix.ui.guide_text("An input of this pad or column is not ready. The Clips sheet says which one, and why.", "Una entrada de este clip o columna no está lista. La hoja Clips dice cuál y por qué."),
         _ => clock_page_reason(issue),
@@ -231,7 +211,7 @@ priv fn clock_page_draft_hint(s: ClockPageState, data: ClockPageData) -> freemix
 priv fn clock_page_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
     if !s.leave.en.is_empty() { return s.leave.clone() }
     match s.again {
-        CK_GRID_APPLY => return freemix.ui.guide_text("Press again to change the grid output or remove pads.", "Pulsa otra vez para cambiar la salida de la cuadrícula o quitar clips."),
+        CK_GRID_APPLY => return grid_setup_confirm(s),
         0 => {}
         CK_NO_TEMPO => return freemix.ui.guide_text("Press again to turn off tempo.", "Pulsa otra vez para apagar el tempo."),
         CK_REMOVE => return freemix.ui.guide_text("Press again to remove this clock.", "Pulsa otra vez para quitar este reloj."),

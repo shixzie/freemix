@@ -239,8 +239,10 @@ test "agent compose: a caller's keys set off trigger rules only with automation"
 priv fn acr_calls(grants: Vec<str>, more: str) -> str { ags_guard(grants, "sip.keys", "{\"project\":\"1\",\"log\":\"log-1\",\"retryKey\":\"c.1\",${more}}") }
 
 test "agent compose: a key of the console needs the grant of its action, and none covers vMix functions" {
-    let rows: [(str, str); 14] = [
+    let rows: [(str, str); 17] = [
         ("cut", "switch"), ("take 3", "switch"), ("fade 30 preview", "switch"), ("preview 2", "switch"), ("overlay 1 selected", "switch"), ("level -1 master", "audio"), ("mute input 2", "audio"),
+        ("replay step.-1 id:5", "replay"),
+        ("page next id:5", "media"), ("page 16384 preview", "media"),
         ("shortcut 5", "automation"), ("camera left 300 2", "media"), ("camera store 2", "edit"), ("camera home 2", "media"), ("play 2", "media"), ("replay mark-in", "replay"), ("black 10", "switch"),
     ]
     for (does, grant) in rows {

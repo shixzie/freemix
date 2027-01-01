@@ -1,0 +1,51 @@
+namespace freemix_studio_main
+
+// An edit can change a Program button or replace an entire profile. The
+// second press has to describe the same edit of the same station version.
+priv struct SurfaceReview {
+    tag: i64
+    midi: str
+    epoch: u64
+    version: str
+    action: freemix.protocol.SurfaceDeskAction
+    until_ms: u64
+}
+
+priv fn surface_review_note(action: freemix.protocol.SurfaceDeskAction, existing: bool) -> Option<freemix.ui.GuideText> {
+    if action is .Remove { .. } || (existing && action is .Profile { .. }) {
+        return .Some(freemix.ui.guide_text("Press again to lose every binding of this controller.", "Pulsa otra vez para perder todas las asignaciones de este controlador."))
+    }
+    let .Bind { row, .. } = action else { return .None }
+    if row.kind != "button" { return .None }
+    let .Some(.Replay(button)) = freemix.automation.surface_action(row.target) else { return .None }
+    match button {
+        .Program => .Some(freemix.ui.guide_text("Press Bind again to let this button put replay on Program.", "Pulsa Asignar otra vez para permitir que este botón lleve la repetición a Programa.")),
+        .Exit => .Some(freemix.ui.guide_text("Press Bind again to let this button return Program from replay.", "Pulsa Asignar otra vez para permitir que este botón devuelva Programa al directo.")),
+        _ => .None,
+    }
+}
+
+priv fn surface_review_clear(mut s: SurfacePageState) {
+    if s.review.is_some() { s.note = surface_page_none() }
+    s.review = .None
+}
+
+priv fn surface_review_matches(r: SurfaceReview, s: SurfacePageState, data: SurfacePageData, now_ms: u64) -> bool {
+    if now_ms >= r.until_ms || data.epoch != r.epoch || r.midi != s.midi { return false }
+    let .Some(status) = data.status else { return false }
+    if status.version != r.version { return false }
+    surface_page_plan(s, data, r.tag) is .Ok(plan) && r.action == plan
+}
+
+priv fn surface_review_sync(mut s: SurfacePageState, data: SurfacePageData, now_ms: u64) {
+    if s.review is .Some(review) && !surface_review_matches(review, s, data, now_ms) { surface_review_clear(mut s) }
+}
+
+priv fn surface_review_ready(mut s: SurfacePageState, data: SurfacePageData, tag: i64, action: freemix.protocol.SurfaceDeskAction, version: str, now_ms: u64) -> bool {
+    let old = s.review.take()
+    let .Some(note) = surface_review_note(action, tag == SP_PROFILE && surface_page_device(s, data).is_some()) else { return true }
+    if old is .Some(r) && tag == r.tag && now_ms < r.until_ms && r.epoch == data.epoch && r.midi == s.midi && r.version == version && r.action == action { return true }
+    s.note = note
+    s.review = .Some(SurfaceReview { tag, midi: s.midi.clone(), epoch: data.epoch, version: version.clone(), action: action.clone(), until_ms: now_ms.saturating_add(SURFACE_PAGE_AGAIN_MS) })
+    false
+}

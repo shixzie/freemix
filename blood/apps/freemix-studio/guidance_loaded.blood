@@ -29,11 +29,27 @@ priv fn guide_file_locale(f: GuideFiles, wanted: str) -> Option<freemix.ui.Guide
 
 priv fn guide_file_text(c: freemix.catalog.Catalog, text: freemix.ui.GuideText) -> Option<str> { c.find("studio", text.en, text.es) }
 
-priv fn guide_file_lines(c: freemix.catalog.Catalog, e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64, reason: str, key: str) -> Option<Vec<str>> {
+priv fn guide_file_name(c: freemix.catalog.Catalog, e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64) -> Option<str> {
     let number = [("n", locale.whole(place))]
     let plain = freemix.ui.guide_locale(.En)
     let name = freemix.ui.guide_text(plain.fill(e.name.en, number), plain.fill(e.name.es, number))
-    let .Some(title) = guide_file_text(c, name) else { return .None }
+    guide_file_text(c, name)
+}
+
+priv fn guide_file_roles(c: freemix.catalog.Catalog, need: GuideNeed) -> Option<str> {
+    let names: Vec<str> = []
+    for role in GUIDE_ROLES {
+        if !guide_allows(need, role) { continue }
+        let .Some(name) = guide_file_text(c, guide_role(role)) else { return .None }
+        names.push(name)
+    }
+    .Some(std.text.join(names, ", "))
+}
+
+priv struct GuideExplanation { title: str, lines: Vec<str> }
+
+priv fn guide_file_explanation(c: freemix.catalog.Catalog, e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64, reason: str, key: str) -> Option<GuideExplanation> {
+    let .Some(title) = guide_file_name(c, e, locale, place) else { return .None }
     let .Some(what) = guide_file_text(c, e.what) else { return .None }
     let out = ["${title}. ${what}"].to_vec()
     if !reason.is_empty() {
@@ -45,17 +61,34 @@ priv fn guide_file_lines(c: freemix.catalog.Catalog, e: GuideEntry, locale: free
         let .Some(word) = guide_file_text(c, freemix.ui.guide_text("Key", "Tecla")) else { return .None }
         out.push("${word}: ${locale.isolate(key)}")
     }
-    if !guide_roles(e.need, .En).is_empty() {
+    let .Some(roles) = guide_file_roles(c, e.need) else { return .None }
+    if !roles.is_empty() {
         let .Some(word) = guide_file_text(c, freemix.ui.guide_text("Roles", "Roles")) else { return .None }
-        out.push("${word}: ${locale.isolate(guide_roles(e.need, .En))}")
+        out.push("${word}: ${roles}")
     }
-    .Some(out)
+    .Some(GuideExplanation { title, lines: move out })
+}
+
+priv fn guide_explanation(f: GuideFiles, e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64, reason: str, key: str) -> GuideExplanation {
+    if f.at is .Some(at) && guide_file_explanation(f.files[at], e, locale, place, reason, key) is .Some(found) { return found }
+    GuideExplanation { title: guide_name(e, locale, place), lines: guide_lines(e, locale, place, reason, key) }
+}
+
+// The short keyboard guide gives the disabled reason first, without
+// discarding the shortcut or the allowed roles later in the explanation.
+priv fn guide_summary(help: GuideExplanation, disabled: bool) -> str {
+    if !disabled || help.lines.len() < 2 { return std.text.join(help.lines, "  ·  ") }
+    let out = "${help.title}  ·  ${help.lines[1]}"
+    let heading = "${help.title}. "
+    let first = help.lines[0]
+    if first.starts_with(heading) { out.push("  ·  ${first[heading.len()..first.len()]}") }
+    for i in 2..help.lines.len() { out.push("  ·  ${help.lines[i]}") }
+    out
 }
 
 /// `guide_lines` from the file in use, or the built-in ones.
 priv fn guide_loaded_lines(f: GuideFiles, e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64, reason: str, key: str) -> Vec<str> {
-    if f.at is .Some(at) && guide_file_lines(f.files[at], e, locale, place, reason, key) is .Some(lines) { return lines }
-    guide_lines(e, locale, place, reason, key)
+    guide_explanation(f, e, locale, place, reason, key).lines
 }
 
 /// Reads the files at start. A file with mistakes is reported and what is

@@ -1,0 +1,45 @@
+namespace freemix_studio_main
+
+test "visual faders: Studio requires admin and a graphics device and preserves the learned turn style" {
+    let target = "visual.1.3.wash.0"
+    for role in [freemix.protocol.Role.Operator, .Admin] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let r = spt_open(role)?
+            r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "g", midi: "X-Touch", role: "audio", connected: true }]
+            r.status.rows = [freemix.protocol.SurfaceDeskRow { device: "g", kind: "encoder", control: "cc.1.16", target: "master", style: "sign-bit" }]
+            r.status.version = "v2"
+            let _ = spt_serve(mut r)?
+            r.page.state.typed = target.clone()
+            assert !spt_press(mut r, SP_BIND)
+            r.status.devices[0].role = "graphics"
+            r.status.rows[0].target = "visual.1.3.wash.1"
+            r.status.version = "v3"
+            let _ = spt_serve(mut r)?
+            r.page.state.typed = target.clone()
+            if role == .Operator {
+                assert !spt_press(mut r, SP_BIND)
+                assert r.page.state.note.en.contains("administrator")
+                continue
+            }
+            assert spt_press(mut r, SP_BIND)
+            let sent = spt_serve(mut r)?
+            assert sent.len() == 1
+            assert sent[0].action == .Bind { version: "v3", row: freemix.protocol.SurfaceDeskRow {
+                device: "g", kind: "encoder", control: "cc.1.16", target: target.clone(), style: "sign-bit" } }
+        }
+    }
+}
+
+test "visual faders: Studio explains why a motorized fader cannot control a visual" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Admin)?
+        r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: "audio", connected: true }]
+        r.status.rows = [freemix.protocol.SurfaceDeskRow { device: "desk", kind: "fader", control: "bend.2", target: "master", touch: "note.1.105", motor: true }]
+        r.status.version = "v2"
+        let _ = spt_serve(mut r)?
+        r.page.state.typed = "visual.1.3.wash.0"
+        assert !spt_press(mut r, SP_BIND)
+        assert r.page.state.note.en.contains("motor") && r.page.state.note.es.contains("motor")
+        assert spt_serve(mut r)?.is_empty()
+    }
+}

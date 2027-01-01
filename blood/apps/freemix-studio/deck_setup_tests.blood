@@ -1,0 +1,84 @@
+namespace freemix_studio_main
+
+// A fixture and a scripted session only. The recording root is never
+// opened, configured, displayed or transmitted.
+priv fn ds_view() -> DeckView {
+    let status = check_status(td_server())
+    status.settings.storage_root = .Some("/private/replay")
+    let inputs = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].to_vec().map { id => freemix.studio_admin.OutputChoice { id, name: "Camera ${id}" } }
+    DeckView { online: true, status: .Some(status), inputs }
+}
+
+test "replay setup: eight distinct sources, no player feedback or missing input, clear only by confirming" {
+    let view = ds_view()
+    let .Ok(draft) = deck_setup_open(view) else { assert false; return }
+    assert draft.base.storage_root.is_none()
+    for bad in [0u64, 1, 2, 5, 6, 12] { assert !deck_setup_pick(mut draft, view, bad, true) }
+    for id in [3u64, 4, 7, 8, 9, 10] { assert deck_setup_pick(mut draft, view, id, true) }
+    assert draft.sources.len() == 8 && !deck_setup_pick(mut draft, view, 11, true)
+    let fields = deck_setup_text(draft.base)
+    assert deck_setup_apply(mut draft, view, fields, 1) is .Armed
+    for id in [1u64, 2, 3, 4, 7, 8, 9, 10] { assert deck_setup_pick(mut draft, view, id, false) }
+    assert draft.confirm.is_none() && draft.sources.is_empty()
+    assert deck_setup_apply(mut draft, view, fields, 2) is .Armed
+    assert deck_setup_apply(mut draft, view, fields, 3) is .Act(.Settings { settings, .. }) && settings.sources.is_empty() && settings.storage_root.is_none()
+}
+
+test "replay setup: bounds, blank return and cuts are distinct, and changed fields need new confirmation" {
+    let view = ds_view()
+    let .Ok(draft) = deck_setup_open(view) else { assert false; return }
+    let fields = DeckSetupText { retention: "3600", back: "300", fade: "600" }
+    assert deck_setup_apply(mut draft, view, fields, 0) is .Armed
+    assert deck_setup_apply(mut draft, view, fields, CONFIRM_NS) is .Armed
+    fields = DeckSetupText { retention: "10", back: "0", fade: "0" }
+    assert deck_setup_apply(mut draft, view, fields, CONFIRM_NS + 1) is .Armed
+    assert deck_setup_plan(draft, view, fields) is .Ok(s) && s.auto_return == .Some(0) && s.transition == freemix.protocol.ReplayTransition.cut()
+    fields.back = ""
+    assert deck_setup_plan(draft, view, fields) is .Ok(s) && s.auto_return.is_none()
+    for row in [("0", "", "0"), ("3601", "", "0"), ("10", "-1", "0"), ("10", "301", "0"), ("10", "", "601"), ("x", "", ""), ("10", "1.5", "4")] {
+        fields = DeckSetupText { retention: row.0.clone(), back: row.1.clone(), fade: row.2.clone() }
+        assert deck_setup_apply(mut draft, view, fields, CONFIRM_NS + 2) is .Not(_) && draft.confirm.is_none() && draft.pending.is_none()
+    }
+}
+
+test "replay setup: a stale or locked project cannot take a recording edit and an outage keeps the draft" {
+    let view = ds_view()
+    let .Ok(draft) = deck_setup_open(view) else { assert false; return }
+    let fields = DeckSetupText { retention: "45", back: "12", fade: "24" }
+    assert deck_setup_apply(mut draft, view, fields, 1) is .Armed
+    view.online = false
+    assert deck_setup_state(draft, view) == .Waiting && deck_setup_apply(mut draft, view, fields, 2) is .Not(_)
+    view.online = true
+    view.project_locked = true
+    assert deck_setup_open(view).is_err() && deck_setup_state(draft, view) == .Lost && deck_setup_apply(mut draft, view, fields, 3) is .Not(_)
+    view.project_locked = false
+    let .Some(report) = view.status.take() else { assert false; return }
+    report.settings.auto_return = .Some(50)
+    view.status = .Some(report.clone())
+    assert deck_setup_state(draft, view) == .Changed && deck_setup_apply(mut draft, view, fields, 4) is .Not(_)
+    report.server.state_epoch += 1
+    view.status = .Some(report)
+    assert deck_setup_state(draft, view) == .Lost && draft.pending.is_none()
+}
+
+test "replay setup: guarded settings send once without a local path and wait for the applied report" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Graphics)?
+        let view = s.view()
+        let .Ok(draft) = deck_setup_open(view) else { assert false; return }
+        let fields = DeckSetupText { retention: "120", back: "25", fade: "12" }
+        assert deck_setup_apply(mut draft, view, fields, 1) is .Armed
+        let .Act(change) = deck_setup_apply(mut draft, view, fields, 2) else { assert false; return }
+        assert s.act(change, 4)
+        let sent = td_command()?
+        let .Replay { operation: .Configure { settings } } = sent.payload else { assert false; return }
+        assert sent.expected_revision == .Some(5) && settings.storage_root.is_none() && settings.retention_seconds == 120
+        assert settings.auto_return == .Some(25) && settings.transition == freemix.protocol.ReplayTransition { kind: .Fade, duration_frames: 12 }
+        assert deck_setup_state(draft, view) == .Sending && deck_setup_apply(mut draft, view, fields, 3) is .Not(_)
+        let .Some(report) = view.status.take() else { assert false; return }
+        report.settings = settings.clone()
+        report.settings.storage_root = .Some("/private/daemon")
+        view.status = .Some(report)
+        assert deck_setup_state(draft, view) == .Applied && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}

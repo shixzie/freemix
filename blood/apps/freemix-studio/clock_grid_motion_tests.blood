@@ -1,0 +1,78 @@
+namespace freemix_studio_main
+
+priv fn cgm_saved(revision: u64, name: str) -> ClockPageData {
+    let data = ckt_grid(.Graphics)
+    let .Some(page) = data.picture.take() else { assert false; return data }
+    let .Some(status) = page.clip_grid.take() else { assert false; return data }
+    let .Some(.Modulation { settings }) = grid_motion_parse(name) else { assert false; return data }
+    page.revision = revision
+    status.grid.modulation = settings.clone()
+    page.clip_grid = .Some(move status)
+    data.picture = .Some(move page)
+    move data
+}
+
+test "grid motion: Studio stages editable presets, prevents accidental apply and keeps the operator on the live fader" {
+    let data = ckt_grid(.Graphics)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_GRID).is_none()
+    assert grid_motion_choices(.En).len() == 7 && grid_motion_choices(.Es).len() == 7
+    for choice in [GridMotionChoice.Sweep, .Pulse, .Sound, .Steps] {
+        grid_motion_pick(mut s, choice)
+        assert s.flight.is_none() && s.grid_text.starts_with("motion ")
+        assert grid_tip(s).en.contains("manual fader")
+        assert grid_apply(s) is .Ok(.Grid { edit: .Modulation { settings: .Some(p) } }) && p.valid_for_grid()
+    }
+    grid_typed(mut s, "motion triangle beats=0")
+    assert !clock_page_enabled(s, data, CK_GRID_APPLY) && grid_tip(s).en.contains("Try motion")
+    grid_typed(mut s, "motion triangle beats=2 + level tap=program")
+    assert !clock_page_enabled(s, data, CK_GRID_APPLY)
+    grid_typed(mut s, "motion triangle beats=2 + level amount=0.25")
+    let .Some(job) = ckt_press(mut s, data, CK_GRID_APPLY) else { assert false; return }
+    assert job.command is .Grid { edit: .Modulation { settings: .Some(p) } } && p.routes.len() == 2
+    assert clock_page_answer(mut s, job.token, .Accepted { revision: 6 })
+    let after = cgm_saved(6, "motion triangle beats=2 + level amount=0.25")
+    clock_page_sync(mut s, after, 1_200)
+    assert grid_readout(s).en.contains("Routes 2/2") && !clock_page_enabled(s, after, CK_GRID_APPLY)
+    let op = ckt_grid(.Operator)
+    let live = ckt_state(op)
+    assert ckt_press(mut live, op, CK_GRID).is_none()
+    grid_motion_pick(mut live, .Sweep)
+    assert live.grid_text.is_empty()
+    grid_typed(mut live, "motion triangle beats=2")
+    assert !clock_page_enabled(live, op, CK_GRID_APPLY) && clock_page_enabled(live, op, CK_GRID_FADER)
+}
+
+test "grid motion: Studio rejects a concurrent replacement, reloads the exact command and confirms removal" {
+    let first = cgm_saved(5, "motion onset tap=strip:7 fall=300")
+    let s = ckt_state(first)
+    assert ckt_press(mut s, first, CK_GRID).is_none()
+    grid_motion_pick(mut s, .Saved)
+    assert s.grid_text == "motion onset tap=strip:7 fall=300"
+    grid_typed(mut s, "motion onset tap=strip:7 fall=350")
+    assert ckt_press(mut s, first, CK_GRID_APPLY).is_none() && s.again == CK_GRID_APPLY
+    let changed = cgm_saved(6, "motion level amount=-0.125 enabled=off")
+    clock_page_sync(mut s, changed, 1_100)
+    assert !clock_page_enabled(s, changed, CK_GRID_APPLY) && grid_tip(s).en.contains("changed")
+    assert grid_readout(s).es.contains("Rutas 0/1")
+    grid_motion_pick(mut s, .Saved)
+    assert s.grid_text == "motion level amount=-0.125 enabled=off"
+    grid_motion_pick(mut s, .Remove)
+    assert ckt_press(mut s, changed, CK_GRID_APPLY).is_none() && s.again == CK_GRID_APPLY
+    assert ckt_press(mut s, changed, CK_GRID_APPLY) is .Some(job) && job.command == .Grid { edit: .Modulation { settings: .None } }
+}
+
+test "grid motion: Studio sends a revisioned editor command through the clock session" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Graphics)?
+        r.page.data.picture = ckt_grid(.Graphics).picture
+        clock_page_sync(mut r.page.state, r.page.data, r.now)
+        ckl_press(mut r, CK_GRID)
+        grid_motion_pick(mut r.page.state, .Sound)
+        ckl_press(mut r, CK_GRID_APPLY)
+        let command = ckl_command(ckl_serve(mut r, 5)?)?
+        assert command.expected_revision == .Some(5)
+        assert command.payload is .ProductionClock { operation: .Grid { edit: .Modulation { settings: .Some(p) } } } &&
+            p.routes[0].source == .Level && p.routes[0].rise_ms == 30
+    }
+}

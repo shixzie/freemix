@@ -1,0 +1,50 @@
+namespace freemix_studio_main
+
+test "clock buttons: Studio scopes a pad to Clocks, previews its operator requirement and stamps one fresh press" {
+    assert keys_scope(.Clocks) == .Some("clocks")
+    assert keys_scope_word("clocks").es == "Página Relojes"
+    let s = kp_page([kp_bind("F9", "pad 2 5 bar", "clocks")?])
+    s.draft = keys_draft(s.map.bindings[0])
+    let d = kp_data()
+    d.view.role = "viewer"
+    assert keys_try(s, d) is .Err(why) && why.en.contains("operator")
+    d.view.role = "operator"
+    assert keys_try(s, d) == .Ok("pad 2 5 bar")
+    assert kp_type(mut s, 101, "", 0, 30, "mixer") == .Pass
+    assert kp_type(mut s, 101, "", 0, 40, "clocks", .Typing) == .Pass
+    let .Ask(ask) = kp_type(mut s, 101, "", 0, 50, "clocks") else { assert false; return }
+    assert ask.pressed_at_ms == .Some(50)
+    assert ask.action == .Clock(.Pad { layer: .Some(2), column: 5, quantum: .Some(.Bar) })
+    assert kp_type(mut s, 101, "", 0, 60, "clocks", .Free, true) == .Used
+}
+
+test "clock buttons: Studio offers all MIDI pads and refuses malformed or non-operator bindings before sending" {
+    let choices = surface_page_uses(SurfacePick { heard: true, kind: "button", control: "note.1.60" }, [])
+    let count = 0u64
+    for use in choices {
+        if use.kind != "button" || !(freemix.automation.surface_action(use.target) is .Some(.Clock(_))) { continue }
+        let text = surface_target_word(use.kind, use.target, [])
+        assert text.en != use.target && text.es != text.en
+        count += 1
+    }
+    assert count == 9 + freemix.types.GRID_COLUMNS * (freemix.types.GRID_LAYERS + 1)
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = spt_open(.Operator)?
+        r.status.devices = [freemix.protocol.SurfaceDeskDevice { id: "desk", midi: "X-Touch", role: "audio", connected: true }]
+        r.status.rows = [freemix.protocol.SurfaceDeskRow { device: "desk", kind: "button", control: "note.1.60", target: "mute.master" }]
+        r.status.version = "v2"
+        let _ = spt_serve(mut r)?
+        r.page.state.typed = "beat.tap"
+        assert !spt_press(mut r, SP_BIND) && r.page.state.note.en.contains("Set access")
+        r.status.devices[0].role = "operator"
+        r.status.version = "v3"
+        let _ = spt_serve(mut r)?
+        r.page.state.typed = "pad.5.4"
+        assert !spt_press(mut r, SP_BIND) && r.page.state.note.en.contains("not valid")
+        r.page.state.typed = "column.4.bar"
+        assert spt_press(mut r, SP_BIND)
+        let sent = spt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].action == .Bind { version: "v3", row: freemix.protocol.SurfaceDeskRow {
+            device: "desk", kind: "button", control: "note.1.60", target: "column.4.bar" } }
+    }
+}

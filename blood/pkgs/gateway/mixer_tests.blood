@@ -40,6 +40,8 @@ priv service MixerProbe {
     fn all_web() -> bool
     fn show() -> freemix.engine.ShowState
     fn revision() -> u64
+    fn beat_launches() -> Option<freemix.types.BeatLaunches>
+    fn sample_frame(frame: u64, now_ms: u64)
     fn bars() -> Vec<RoomHand>
     fn rivals(count: u64)
     fn new_project()
@@ -123,6 +125,10 @@ priv layer MixerFixture(config: freemix.control.ControlConfig, mode: str): freem
     fn all_web() -> bool { stage.with { s => s.web } }
     fn show() -> freemix.engine.ShowState { core.with { c => c.show() } }
     fn revision() -> u64 { core.with { c => c.revision() } }
+    fn beat_launches() -> Option<freemix.types.BeatLaunches> { core.with { c => c.beat_launches() } }
+    fn sample_frame(frame: u64, now_ms: u64) {
+        core.with { mut c => let _ = freemix.control.tick_control_in_place(mut c, frame, now_ms) }
+    }
     fn bars() -> Vec<RoomHand> {
         core.with { c => c.bar_hands().map { hand =>
             RoomHand { mix: hand.mix.to_u64(), by: if hand.web { "page" } else { "person" }, began: hand.began, moved: hand.moved, at: hand.at.to_u64() }

@@ -1,0 +1,41 @@
+namespace freemix_studio_main
+
+priv fn srt_problem(why: freemix.persistence.SrtEditProblem) -> freemix.ui.GuideText {
+    match why {
+        .Changed => freemix.ui.guide_text("The project changed. Reopen it before editing.", "El proyecto cambió. Vuelve a abrirlo antes de editarlo."),
+        .Locked => freemix.ui.guide_text("Unlock the project before editing.", "Desbloquea el proyecto antes de editarlo."),
+        .Target => freemix.ui.guide_text("Choose a single SRT destination or add one. Five streams fit in a project.",
+            "Elige un destino SRT sin respaldo o añade uno. Se admiten cinco emisiones por proyecto."),
+        .Running => freemix.ui.guide_text("Stop the stream before editing it.", "Detén la emisión antes de editarla."),
+        .Output => freemix.ui.guide_text("Choose an output from this project.", "Elige una salida de este proyecto."),
+        .Name => freemix.ui.guide_text("Choose a short, unique name without leading or trailing spaces.",
+            "Elige un nombre corto y único sin espacios al principio ni al final."),
+        .Address => freemix.ui.guide_text("Enter a numeric IP and port, e.g. 192.0.2.1:9000 or [2001:db8::1]:9000.",
+            "Escribe una IP numérica y el puerto, p. ej. 192.0.2.1:9000 o [2001:db8::1]:9000."),
+        .Confirm => freemix.ui.guide_text("Repeat the exact address and confirm any replacement.",
+            "Repite la dirección exacta y confirma la sustitución si procede."),
+        .Latency => freemix.ui.guide_text("Enter a latency from 20 to 60000 ms.", "Indica una latencia entre 20 y 60000 ms."),
+        .Bitrate => freemix.ui.guide_text("Enter a video rate from 1000 to 100000 kbps.", "Indica una tasa de vídeo entre 1000 y 100000 kbps."),
+        .StreamId => freemix.ui.guide_text("Enter a stream ID with 1 to 512 printable ASCII characters.",
+            "Escribe un ID de emisión de 1 a 512 caracteres ASCII imprimibles."),
+        .Passphrase => freemix.ui.guide_text("Use 10 to 79 visible ASCII characters without spaces.",
+            "Usa de 10 a 79 caracteres ASCII visibles sin espacios."),
+        .Remove => freemix.ui.guide_text("Confirm removal of stored credentials to use per-launch credentials.",
+            "Confirma que se quiten las credenciales guardadas para pedirlas en cada inicio."),
+        .Private => freemix.ui.guide_text("Use a private project (0700) with unshared project and journal files (0600).",
+            "Usa un proyecto privado (0700) con archivos de proyecto y diario sin compartir (0600)."),
+        .Invalid => freemix.ui.guide_text("The project cannot use these SRT settings.", "El proyecto no admite estos ajustes de SRT."),
+    }
+}
+
+// Worker failures travel through the existing project picker notice. Translate
+// only exact local messages, never any part of a credential or a user value.
+priv fn srt_save_message(message: str) -> Option<freemix.ui.GuideText> {
+    let problems: [freemix.persistence.SrtEditProblem; 15] = [.Changed, .Locked, .Target, .Running, .Output, .Name, .Address,
+        .Confirm, .Latency, .Bitrate, .StreamId, .Passphrase, .Remove, .Private, .Invalid]
+    for why in problems {
+        let words = srt_problem(why)
+        if words.en == message { return .Some(words) }
+    }
+    .None
+}

@@ -152,23 +152,57 @@ priv fn link_from(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { R
     reset_output(mut w, other)
 }
 
-priv fn set_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem>) -> ReplayDone
-    fails { LiveReplayError } {
-    if items.len() > REPLAY_MAX_PLAYLIST { refuse("limit_reached", "a playlist holds at most ${REPLAY_MAX_PLAYLIST} entries")? }
-    for x in items { if !is_replay_speed(x.permille) { refuse("invalid_value", "playlist speed must be 25, 50, 75 or 100 percent")? } }
-    let p = deck_player(w, deck)
+// A playlist may outlive one of its events. Playback can skip such a row,
+// but a new edit must never silently substitute a different picture.
+priv fn check_playlist_item(db: freemix.replay.EventDatabase, item: ReplayPlaylistItem) fails { LiveReplayError } {
+    if !is_replay_speed(item.permille) { refuse("invalid_value", "playlist speed must be 25, 50, 75 or 100 percent")? }
+    let .Some(i) = freemix.replay.find_event_index(db, item.event) else {
+        fail LiveReplayError.Refused { code: "unknown_event", detail: "there is no event ${item.event.value}" }
+    }
+    if item.angle is .Some(a) && !db.events[i].has_angle(a) {
+        refuse("unknown_angle", "event ${item.event.value} has no angle ${a.value}")?
+    }
+    if item.marks is .Some(m) && db.events[i].timeline.intersection(m) != .Some(m) {
+        refuse("invalid_value", "playlist marks must be inside event ${item.event.value}")?
+    }
+}
+
+priv fn check_playlist_length(count: u64) fails { LiveReplayError } {
+    if count > REPLAY_MAX_PLAYLIST { refuse("limit_reached", "a playlist holds at most ${REPLAY_MAX_PLAYLIST} entries")? }
+}
+
+// Validate every entry before detaching a bin or moving the player's cursor.
+priv fn install_playlist(db: freemix.replay.EventDatabase, mut p: ReplayPlayer, items: Vec<ReplayPlaylistItem>,
+    shown: Option<freemix.replay.EventId>) fails { LiveReplayError } {
+    check_playlist_length(items.len())?
+    for item in items { check_playlist_item(db, item)? }
     p.playlist = items.clone()
     p.playlist_bin = .None
     p.playlist_index = .None
-    if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .Some((event, _)) { p.playlist_index = index_of(items, event) }
-    set_player(mut w, deck, move p)
+    if shown is .Some(event) { p.playlist_index = index_of(items, event) }
+}
+
+priv fn set_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem>) -> ReplayDone
+    fails { LiveReplayError } {
+    let shown: Option<freemix.replay.EventId> = .None
+    if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .Some((event, _)) { shown = .Some(event) }
+    if deck == .A { install_playlist(w.store.state.events, mut w.player_a, items, shown)? }
+    else { install_playlist(w.store.state.events, mut w.player_b, items, shown)? }
     .Done
 }
 
-priv fn playlist_from_list(mut w: Worker, deck: freemix.replay.ReplayChannelId, list: freemix.replay.ListId) -> ReplayDone
+priv fn saved_playlist_rows(db: freemix.replay.EventDatabase, list: freemix.replay.ListId) -> Vec<ReplayPlaylistItem>
     fails { LiveReplayError } {
-    let entries = match (try freemix.replay.EventDatabase.list_playback(w.store.state.events, list)) {
+    // A saved list can hold thousands of events. Reject it before cloning
+    // the list or resolving any of its per-event overrides.
+    for row in db.lists {
+        if row.id != list { continue }
+        check_playlist_length(row.events.len())?
+        break
+    }
+    let entries = match (try freemix.replay.EventDatabase.list_playback(db, list)) {
         .Ok(x) => x,
+        .Err(.UnknownEvent(id)) => fail LiveReplayError.Refused { code: "unknown_event", detail: "there is no event ${id.value}" },
         .Err(_) => fail LiveReplayError.Refused { code: "unknown_list", detail: "there is no event list ${list.value}" },
     }
     let items: Vec<ReplayPlaylistItem> = []
@@ -180,6 +214,12 @@ priv fn playlist_from_list(mut w: Worker, deck: freemix.replay.ReplayChannelId, 
             event: e.event, angle: .Some(e.angle), permille, marks: if e.timeline_overridden { .Some(e.timeline) } else { .None }
         })
     }
+    move items
+}
+
+priv fn playlist_from_list(mut w: Worker, deck: freemix.replay.ReplayChannelId, list: freemix.replay.ListId) -> ReplayDone
+    fails { LiveReplayError } {
+    let items = saved_playlist_rows(w.store.state.events, list)?
     set_playlist(mut w, deck, items)?
 }
 

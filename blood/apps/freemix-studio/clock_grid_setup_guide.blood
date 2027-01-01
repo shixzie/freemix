@@ -1,0 +1,68 @@
+namespace freemix_studio_main
+
+priv const GRID_GUIDE_FIELDS: [str; 4] = ["clock.grid.mode", "clock.grid.quantum", "clock.grid.motion", "clock.grid.command"]
+
+priv fn grid_setup_id(key: GridSetting) -> str {
+    let field = match key {
+        .Layer => "layer", .Column => "column", .Input => "input", .Output => "output", .DropPad => "unbind",
+        .DropGrid => "clear", .Trigger => "trigger", .Cycle => "cycle", .Speed => "speed", .Frames => "frames",
+        .Beats => "beats", .Group => "group", .Blend => "blend", .Solo => "solo", .Bypass => "bypass",
+        .Opacity => "opacity", .Brightness => "brightness", .Contrast => "contrast", .Saturation => "saturation", .Blur => "blur",
+    }
+    "clock.grid.${field}"
+}
+
+priv fn grid_setup_guides(mut out: Vec<GuideEntry>) {
+    guide_field(mut out, GRID_GUIDE_FIELDS[0], .Edit, "Clip grid view", "Vista de la cuadrícula de clips",
+        "Launch clips or edit the output, a pad or a layer. Reload saved discards the draft.",
+        "Lanza clips o edita la salida, un clip o una capa. Recargar descarta el borrador.")
+    guide_field(mut out, GRID_GUIDE_FIELDS[1], .Run, "Launch timing", "Momento del lanzamiento",
+        "Start now or on the next beat, bar or phrase.", "Empieza ahora o en el siguiente pulso, compás o frase.")
+    guide_field(mut out, GRID_GUIDE_FIELDS[2], .Edit, "Fader motion", "Movimiento A/B",
+        "Load saved fader motion or a preset. Edit the command before applying it.",
+        "Carga el movimiento guardado o un ajuste. Edita el comando antes de aplicarlo.")
+    guide_field(mut out, GRID_GUIDE_FIELDS[3], .Open, "Grid command", "Comando de la cuadrícula",
+        "Enter a clip command and check it before applying.", "Escribe un comando de clips y revísalo antes de aplicarlo.")
+    for mode in [GridSetupMode.Output, .Pad, .Layer] {
+        for slot in grid_setup_slots(mode) {
+            // The layer selector has the same meaning on both forms.
+            if mode == .Layer && slot.key == .Layer { continue }
+            let name = grid_setup_title(slot.key)
+            let help = grid_setup_help(slot.key)
+            guide_field(mut out, grid_setup_id(slot.key), .Edit, name.en, name.es, help.en, help.es)
+        }
+    }
+}
+
+priv fn guide_bind_grid(mut g: GuideDesk, lists: GuideLists, p: GridPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Clocks)
+    for row in p.buttons { guide_bind(mut g, lists, page, [row.view]) }
+    for row in p.apply { guide_bind(mut g, lists, page, [row.view]) }
+    guide_bind(mut g, lists, page, [p.fader])
+    let fields = [p.setup.mode.view, p.quantum.view, p.motion.view, p.entry]
+    for i in 0..fields.len() { guide_put(mut g, page, fields[i], guide_entry(lists.fields, GRID_GUIDE_FIELDS[i]), 0, false) }
+    for item in p.setup.controls { guide_put(mut g, page, item.view, guide_entry(lists.fields, grid_setup_id(item.key))) }
+}
+
+priv fn grid_setup_reason(s: ClockPageState, data: ClockPageData, id: str) -> str {
+    let blocked = clock_page_blocked(s, data)
+    if !blocked.en.is_empty() { return guide_joined(blocked) }
+    if id == "clock.grid.quantum" && s.grid_setup.is_some() {
+        return guide_joined(freemix.ui.guide_text("Choose Launch to play clips.", "Elige Lanzar para reproducir clips."))
+    }
+    if !clock_page_edits(s.role) { return guide_joined(clock_page_reason("permission_denied")) }
+    if s.grid_setup is .Some(d) {
+        if grid_setup_dirty(d) && (id == "clock.grid.layer" || id == "clock.grid.column") { return guide_joined(grid_setup_help(.Layer)) }
+        if d.fields.remove { return guide_joined(grid_setup_help(if d.place.mode == .Pad { GridSetting.DropPad } else { .DropGrid })) }
+        if id == "clock.grid.unbind" { return guide_joined(clock_page_reason("empty_pad")) }
+        return guide_joined(grid_setup_tip(d, s))
+    }
+    guide_joined(clock_page_reason("grid_off"))
+}
+
+priv fn guide_clock_reason(s: ClockPageState, data: ClockPageData, control: GuideControl) -> str {
+    if control.tag != 0 { return guide_joined(clock_page_off(s, data, control.tag)) }
+    if control.entry.id.starts_with("clock.grid.") { return grid_setup_reason(s, data, control.entry.id) }
+    if control.entry.id != "clock.amount" && clock_page_field_off(s, data) is .Some(why) { return guide_joined(why) }
+    guide_joined(clock_page_off(s, data, CK_SET))
+}

@@ -1,0 +1,35 @@
+namespace freemix_studio_main
+
+// Show every immediate control. Enter a beat, bar or phrase suffix in
+// Another target to quantise a launch without tripling the size of the menu.
+priv fn surface_clock_choices(mut out: Vec<SurfaceUse>) {
+    for verb in ["tap", "slower", "faster", "halve", "double", "resync", "start", "stop", "continue"] {
+        out.push(SurfaceUse { kind: "button", target: "beat.${verb}" })
+    }
+    for n in 0..freemix.types.GRID_COLUMNS {
+        out.push(SurfaceUse { kind: "button", target: "column.${n + 1}" })
+    }
+    for l in 0..freemix.types.GRID_LAYERS {
+        for n in 0..freemix.types.GRID_COLUMNS {
+            out.push(SurfaceUse { kind: "button", target: "pad.${l + 1}.${n + 1}" })
+        }
+    }
+}
+
+priv fn surface_clock_label(button: freemix.automation.ClockButton) -> freemix.ui.GuideText {
+    let tag = match button {
+        .Tap => CK_TAP, .Slower => CK_SLOWER, .Faster => CK_FASTER,
+        .Halve => CK_HALVE, .Double => CK_DOUBLE, .Resync => CK_RESYNC,
+        .Start => CK_PLAY, .Stop => CK_HOLD, .Continue => CK_RESUME,
+        .Pad { layer: .Some(row), column, quantum: .None } =>
+            return freemix.ui.guide_text("Layer ${row}, pad ${column}", "Capa ${row}, pad ${column}"),
+        .Pad { layer: .None, column, quantum: .None } =>
+            return freemix.ui.guide_text("Clip column ${column}", "Columna de clips ${column}"),
+        .Pad { .. } => {
+            let action = button.text()
+            return freemix.ui.guide_text("Clip grid · ${action}", "Cuadrícula de clips · ${action}")
+        }
+    }
+    let verb = clock_beat_title(ClockPageState {}, tag)
+    freemix.ui.guide_text("Tempo · ${verb.en}", "Tempo · ${verb.es}")
+}

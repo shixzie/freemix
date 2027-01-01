@@ -166,7 +166,8 @@ pub enum ReplayAction {
 @derive(Copy, Eq, Show, std.Json)
 pub struct ReplayPlaylistItem {
     pub event: freemix.replay.EventId
-    /// Nothing, or an angle the event does not have, plays the preferred one.
+    /// An explicit angle must exist when installed. The event's preferred
+    /// angle plays if none was selected or the chosen angle later goes away.
     pub angle: Option<freemix.replay.CameraId> = .None
     /// 250, 500, 750 or 1000.
     pub permille: i64 = 1000

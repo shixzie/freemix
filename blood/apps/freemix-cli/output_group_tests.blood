@@ -110,3 +110,13 @@ test "srt send limit: the CLI shows the count and says what to check" {
     sample.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 200, encrypted: false, send_stalls: 3 })
     assert ogx_status(sample).contains(" send_stalls=3\n  ${freemix.ui.send_stall_words("3", "200").en}\n")
 }
+
+test "srt codec: CLI status names the SRT codec alongside link health" {
+    let sample = ogx_sample(4, .Live)
+    assert !ogx_status(sample).contains(" video_codec=")
+    sample.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 120, encrypted: false })
+    assert ogx_status(sample).contains(" video_codec=h264")
+    sample.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 120, encrypted: true, video_codec: .Hevc, send_stalls: 3 })
+    assert ogx_status(sample).contains(" srt_role=caller latency_ms=120 encrypted=true queued_ms=0 audio_tracks=1")
+    assert ogx_status(sample).contains(" video_codec=hevc send_stalls=3")
+}

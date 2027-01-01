@@ -41,6 +41,74 @@ def alike(page, bus, tile):
     return matches(page.run(COLOURS % json.dumps([[bus, tile]])))
 
 
+def music(page, viewer, show):
+    """Prepare bindings as the editor, then operate them only with real browser presses."""
+    def clocks():
+        return json.loads(show.cli("remote", "127.0.0.1:%d" % show.control, "clock", "list", "--json"))
+
+    def midi_counters():
+        # The statistics worker publishes its page separately from live alerts.
+        rows = show.agent("stats.get", {})["rows"]
+        return {r["metric"]: r.get("value") for r in rows if r["metric"] in ("tempo.input_lost", "tempo.missed_pulses")}
+
+    def press(selector, op, twice=False):
+        web_room_note.idle(page)
+        web_room_note.arm(page)
+        page.press(selector)
+        if twice:
+            check("a single press does not stop all layers", page.run("!!document.querySelector('#music .armed')"))
+            page.press(selector)
+        receipt, _ = wait("the room acknowledges " + op, web_room_note.PATIENCE,
+                          lambda: page.run("document.getElementById('room').dataset.receipt||''"))
+        check("the intended control acted", json.loads(receipt)["op"] == op, receipt)
+
+    show.agent("clocks.setTempo", {"milli_bpm": 120000}, "edit")
+    for edit in ("output 4", "bind 1 1 2 trigger=hold", "bind 2 1 3 trigger=toggle"):
+        show.agent("clocks.editGrid", {"edit": edit}, "edit")
+    for p in (page, viewer):
+        p.press("#music > summary")
+        wait("the open panel shows the clock", 5, lambda: "120 BPM" in p.run("document.getElementById('beat-now').textContent"))
+    check("viewer sees the live grid without authority to play it",
+          viewer.run("document.getElementById('pad-1-1').matches(':disabled')&&document.getElementById('beat-now').textContent!==''"))
+    wide = viewer.run("[document.documentElement.scrollWidth,innerWidth]")
+    check("the expanded grid scrolls inside a phone page", wide[0] <= wide[1], wide)
+    wait("both assigned pads are prepared", 6, lambda: page.run("!document.getElementById('pad-col-1').matches(':disabled')"))
+    press("#pad-col-1", "grid-column")
+    voices = clocks()["clip_grid"]["voices"]
+    check("both layers take the same press", [v["layer"] for v in voices] == [1, 2] and voices[0]["press"] == voices[1]["press"], voices)
+    press("#pad-live-1 [data-op=grid-release]", "grid-release")
+    remaining = clocks()["clip_grid"]["voices"]
+    check("release leaves the Toggle voice playing", len(remaining) == 1 and remaining[0]["layer"] == 2 and
+          remaining[0]["press"] == voices[1]["press"], remaining)
+    press("[data-op=beat-halve]", "beat-halve")
+    check("the browser halved the live clock", clocks()["tempo"]["now"]["milli_bpm"] == 60000)
+    press("[data-op=beat-start]", "beat-start")
+    page.run("(()=>{const f=document.getElementById('grid-when');f.value='phrase';f.dispatchEvent(new Event('change',{bubbles:true}));return 1})()")
+    press("#pad-1-1", "grid-pad")
+    check("the pad waits for the next phrase and interlocks the grid",
+          clocks()["launches"]["armed"]["quantum"] == "Phrase" and page.run("document.getElementById('pad-col-1').matches(':disabled')"))
+    press("[data-op=beat-cancel]", "beat-cancel")
+    check("the scheduled launch is cancelled", clocks()["launches"]["last"]["state"] == "Cancelled")
+    press("[data-op=grid-all]", "grid-all", twice=True)
+    check("both layers are stopped", clocks()["clip_grid"]["voices"] == [])
+    show.agent("clocks.setTempo", {"milli_bpm": 120000, "midi": "in"}, "edit")
+    wait("a missing external beat clock raises an alert", 5, lambda: "MIDI lost" in page.run("document.getElementById('beat-alert').textContent"))
+    check("the page locks local tempo controls during MIDI loss", page.run("document.querySelector('[data-op=beat-start]').matches(':disabled')"))
+    strip = """(async()=>{const r=await fetch('/operator?lang=en',{cache:'no-store'});
+      const doc=new DOMParser().parseFromString(await r.text(),'text/html');
+      if(!r.ok||!doc.querySelector('a[href*="/room"]'))return null;
+      return (doc.getElementById('alerts')?.textContent||'').includes('MIDI clock lost')})()"""
+    wait("the daemon alerts on the main operator page", 6, lambda: page.run(strip) is True, step=.25)
+    counts, _ = wait("the station reports both MIDI counters", 6, midi_counters, step=.5)
+    check("only the input is missing on the isolated station", counts == {"tempo.input_lost": 1, "tempo.missed_pulses": 0}, counts)
+    show.agent("clocks.clearTempo", {}, "edit")
+    wait("disabling the external clock clears its alert", 5, lambda: page.run("!document.getElementById('beat-alert').textContent"))
+    wait("the main operator page resolves the same alert", 6, lambda: page.run(strip) is False, step=.25)
+    wait("opting out retires the MIDI counters", 6, lambda: not midi_counters(), step=.5)
+    for p in (page, viewer):
+        p.press("#music > summary")
+
+
 def run(browser, held):
     probe = server()
     held.append(probe.stop)
@@ -153,6 +221,8 @@ def run(browser, held):
     check("a viewer is told why", "role" in said and probe.ask("state")["program"] == was["program"], said)
     wide = other.run("[document.documentElement.scrollWidth,innerWidth]")
     check("the page fits a phone", wide[0] <= wide[1], wide)
+    print("tempo and clips")
+    music(page, other, probe)
     other.clean("viewer")
 
     page.picture(os.path.join(WORK, "room.jpg"))

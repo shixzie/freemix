@@ -441,8 +441,9 @@ priv fn vss_send(mut s: VsSession, now_ms: u64) needs { freemix.client.ClientTra
 
 /// What a refusal means to the operator. The server's own words, in English,
 /// are kept for what this page does not know.
-priv fn vss_reason(code: str, issue: str, message: str) -> str {
-    match issue {
+priv fn vss_reason(code: str, issue: str) -> str {
+    let which = if issue.is_empty() || code == "revision_conflict" { code.clone() } else { issue.clone() }
+    match which {
         "revision_conflict" => return "The show changed first. Nothing was done; try again. / El proyecto cambió antes. No se hizo nada; repite.",
         "permission_denied" => return "Your role does not allow this. / Tu rol no lo permite.",
         "virtual_set_exists" => return "The scene already has a set. / La escena ya tiene un set.",
@@ -452,14 +453,18 @@ priv fn vss_reason(code: str, issue: str, message: str) -> str {
         "unknown_camera_preset" => return "This preset is gone. / Este encuadre ya no existe.",
         "camera_at_preset" => return "The camera is at that preset. Recall another first. / La cámara está en ese encuadre. Usa otro antes.",
         "duplicate_preset_name" => return "Two presets have the same name. / Dos encuadres tienen el mismo nombre.",
+        "duplicate_virtual_set_entry" => return "Use each layer, preset number and preset name only once. / Usa cada capa, número y nombre de encuadre una sola vez.",
+        "invalid_virtual_desk_command" => return "Check the selected scene and preset, then repeat the edit. / Revisa la escena y el encuadre elegidos y repite la edición.",
+        "invalid_virtual_set" => return "Check the camera position, zoom and layer corners before saving. / Revisa la posición de la cámara, el zoom y las esquinas de las capas antes de guardar.",
+        "scene_mismatch" => return "This set belongs to another scene. Select its scene again. / Este set pertenece a otra escena. Vuelve a seleccionar su escena.",
+        "unreadable_virtual_set" => return "The set could not be read. Select the scene again before editing. / No se pudo leer el set. Vuelve a elegir la escena antes de editar.",
         "invalid_corners" => return "The corners of a layer cross or make a sliver. / Las esquinas de una capa se cruzan o casi se tocan.",
         "virtual_set_limit" => return "The show or this set is full. / El proyecto o este set están llenos.",
         "project_locked" => return "The project padlock is engaged. / El candado del proyecto está puesto.",
         "input_locked" => return "An input that shows this scene is padlocked. / Una entrada que muestra esta escena tiene el candado puesto.",
         _ => {},
     }
-    if code == "revision_conflict" { return "The show changed first. Nothing was done; try again. / El proyecto cambió antes. No se hizo nada; repite." }
-    message.clone()
+    "The virtual set change was refused. Check the current scene. / Se rechazó el cambio del set virtual. Revisa la escena actual."
 }
 
 priv fn vss_result(mut s: VsSession, result: freemix.protocol.CommandResult, now_ms: u64) needs { freemix.client.ClientTransport } {
@@ -474,22 +479,25 @@ priv fn vss_result(mut s: VsSession, result: freemix.protocol.CommandResult, now
             }
             .Rejected { code, message, fields, .. } => {
                 // The daemon says so when its store may or may not have acted.
-                if message.contains("outcome unknown") {
+                if code == "outcome_unknown" || message.contains("outcome unknown") {
                     return vss_offline(mut s, "The server could not confirm the command. / El servidor no pudo confirmar la orden.", now_ms)
                 }
                 let issue: str = if fields.is_empty() { "" } else { fields[0].code.clone() }
-                vss_refuse(mut s, sent.token, vss_reason(code, issue, message))
+                vss_refuse(mut s, sent.token, vss_reason(code, issue))
             }
         }
         return
     }
     // A read can be refused this way too.
-    if result is .Rejected { message, retryable, .. } { vss_read_refused(mut s, id, message, retryable) }
+    if result is .Rejected { code, fields, retryable, .. } {
+        let issue = if fields.is_empty() { "" } else { fields[0].code.clone() }
+        vss_read_refused(mut s, id, code, retryable, issue)
+    }
 }
 
 // Without an answer a question is asked again by itself, so one that may
 // succeed later needs nothing here.
-priv fn vss_read_refused(mut s: VsSession, id: str, message: str, retryable: bool) {
+priv fn vss_read_refused(mut s: VsSession, id: str, code: str, retryable: bool, issue: str = "") {
     if s.phase != .Live || id.is_empty() { return }
     if id == s.scenes.id {
         if !retryable { ks_list_finish(mut s.scenes) }
@@ -499,11 +507,13 @@ priv fn vss_read_refused(mut s: VsSession, id: str, message: str, retryable: boo
     let mine = s.looking is .Some(reader) && reader.ask is .Some(ask) && ask.request_id == id
     for part in s.parts { if part.ask is .Some(ask) && ask.request_id == id { mine = true } }
     if !mine || retryable { return }
-    s.refusal = message.clone()
+    s.refusal = if code == "permission_denied" { VSS_ROLE.clone() } else if issue is "unknown_scene" | "no_virtual_set" {
+        vss_reason(code, issue)
+    } else { vss_reason(code, "unreadable_virtual_set") }
     s.changed = true
 }
 
-priv fn vss_error(mut s: VsSession, id: str, code: str, message: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+priv fn vss_error(mut s: VsSession, id: str, code: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     let limited = code == "resource_exhausted"
     let ours = s.sent is .Some(sent) && sent.id == id
     if ours {
@@ -512,7 +522,7 @@ priv fn vss_error(mut s: VsSession, id: str, code: str, message: str, now_ms: u6
         let .Some(sent) = s.sent.take() else { return }
         return vss_refuse(mut s, sent.token, "Too many commands. Nothing was done; try again. / Demasiadas órdenes. No se hizo nada; repite.")
     }
-    vss_read_refused(mut s, id, message, limited)
+    vss_read_refused(mut s, id, code, limited)
 }
 
 // ---- Messages -------------------------------------------------------------
@@ -581,7 +591,7 @@ priv fn vss_accept(mut s: VsSession, line: str, now_ms: u64) needs { freemix.cli
                 if s.phase == .Greeting {
                     return vss_offline(mut s, "The server refused the virtual set session. / El servidor rechazó la sesión.", now_ms, true)
                 }
-                if error.request_id is .Some(id) { vss_error(mut s, id, error.error.code, error.error.message, now_ms) }
+                if error.request_id is .Some(id) { vss_error(mut s, id, error.error.code, now_ms) }
             }
             _ => (),
         },

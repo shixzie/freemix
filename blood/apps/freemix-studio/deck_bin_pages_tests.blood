@@ -1,0 +1,112 @@
+namespace freemix_studio_main
+
+priv fn db_page(id: str, bins: Vec<u32>, next: Option<u32> = .None) -> freemix.protocol.ReplayStatusMessage {
+    let report = check_status(td_server())
+    report.request_id = .Some(id.clone())
+    report.events = []
+    report.players = []
+    report.bins = bins.map { bin => freemix.protocol.ReplayBin { id: bin, name: "Bin ${bin}", events: .Some(100) } }
+    report.library = .Some(freemix.protocol.ReplayLibraryPart { events: 100, bins: 37, reels: 4, next_bin: next })
+    report
+}
+
+priv fn db_request(after: u32) -> str needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.studio_admin.AdminError } {
+    let sent = td_sent()?
+    if sent.len() == 1 && sent[0] is .ReplayStatusRequest(ask)
+        && ask.page == .Some(freemix.protocol.ReplayPage { after: std.u32.MAX, limit: 1, bins_after: after }) {
+        return ask.request_id.clone()
+    }
+    fail freemix.studio_admin.AdminError { message: "expected one page of bins" }
+}
+
+test "replay bin pages: the thirty-seventh bin loads on either deck without replacing any event or player" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Replay)?
+        let latest = check_status(td_server())
+        latest.bins = [freemix.protocol.ReplayBin { id: 10, name: "Mixed" }]
+        latest.library = .Some(freemix.protocol.ReplayLibraryPart { events: 100, bins: 37, reels: 4 })
+        td_inject(.ReplayStatus(latest.clone()))?
+        s.step(td_target()?, 4)
+        assert deck_bin_prompt(s.view, latest) == "More in Bins menu"
+        let .Act(first) = deck_bin_turn(s.view, BIN_PAGE_FIRST) else { assert false; return }
+        assert s.act(first, 5) && !s.act(first, 5) && !s.settled()
+        assert deck_chosen_bin(s.view, 10).is_none()
+        let ids: Vec<u32> = []
+        for n in 1..=freemix.protocol.MAX_REPLAY_BINS { ids.push((n * 10).to_u32()) }
+        td_inject(.ReplayStatus(db_page(db_request(0)?, ids, .Some(320))))?
+        s.step(td_target()?, 6)
+        assert s.settled() && deck_bin_prompt(s.view, latest) == "Bins 32/37"
+        assert !s.act(.Bins { after: .Some(44) }, 7)
+        let .Act(next) = deck_bin_turn(s.view, BIN_PAGE_NEXT) else { assert false; return }
+        assert s.act(next, 7)
+        td_inject(.ReplayStatus(db_page(db_request(320)?, [330, 340, 350, 360, std.u32.MAX])))?
+        s.step(td_target()?, 8)
+        assert s.view.status == .Some(latest.clone()) && deck_bin_prompt(s.view, latest) == "Bins 5/37"
+        assert deck_chosen_bin(s.view, 10).is_none() && deck_bin_turn(s.view, BIN_PAGE_NEXT) is .Not(_)
+        let .Act(a) = bin_press(s.view, BIN_A, std.u32.MAX, 0, .Full, "") else { assert false; return }
+        let .Act(b) = bin_press(s.view, BIN_B, std.u32.MAX, 0, .Full, "") else { assert false; return }
+        assert a == .Replay(.PlaylistFromBin { input: deck_wire(5), bin: std.u32.MAX })
+        assert b == .Replay(.PlaylistFromBin { input: deck_wire(6), bin: std.u32.MAX })
+        let pending = deck_job(s.view, b, 8)
+        assert deck_job_current(s.view, pending, 9) && s.act(b, 9)
+        assert td_command()?.payload == .Replay { operation: .PlaylistFromBin { input: deck_wire(6), bin: std.u32.MAX } }
+        let .Act(recent) = deck_bin_turn(s.view, BIN_PAGE_RECENT) else { assert false; return }
+        assert s.act(recent, 10) && deck_chosen_bin(s.view, 10).is_some() && !deck_job_current(s.view, pending, 10)
+        assert td_sent()?.is_empty()
+    }
+}
+
+test "replay bin pages: late and malformed replies cannot replace a good page or change the selected event" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Viewer)?
+        assert s.act(.Bins { after: .Some(0) }, 4)
+        td_inject(.ReplayStatus(db_page(db_request(0)?, [2, 7], .Some(7))))?
+        s.step(td_target()?, 5)
+        let old = s.view.status.clone()
+        let report = check_status(td_server())
+        td_inject(.ReplayStatus(report))?
+        td_inject(.ReelStatus(dr_recent()))?
+        s.step(td_target()?, 2_505)
+        let refresh = db_request(0)?
+        assert s.act(.Bins { after: .Some(7) }, 2_506)
+        let moved = db_request(7)?
+        td_inject(.ReplayStatus(db_page(refresh, [11])))?
+        td_inject(.ReplayStatus(db_page(moved, [15, 15])))?
+        s.step(td_target()?, 2_507)
+        assert s.settled() && s.view.tone == .Warn && deck_chosen_bin(s.view, 7).is_some()
+        let .Act(next) = deck_bin_turn(s.view, BIN_PAGE_NEXT) else { assert false; return }
+        assert s.act(next, 2_508)
+        td_inject(.ReplayStatus(db_page(db_request(7)?, [13, 28])))?
+        s.step(td_target()?, 2_509)
+        assert deck_chosen_bin(s.view, 28).is_some()
+        let .Act(remove) = deck_bin_plan(s.view, LIB_DELETE, 28, 0, "") else { assert false; return }
+        assert !s.act(remove, 2_510) && td_sent()?.is_empty()
+        let .Act(back) = deck_bin_turn(s.view, BIN_PAGE_BACK) else { assert false; return }
+        assert s.act(back, 2_511)
+        td_inject(.ReplayStatus(db_page(db_request(0)?, [2, 7], .Some(7))))?
+        s.step(td_target()?, 2_512)
+        assert s.view.status is .Some(now) && old is .Some(before) && now.events == before.events && now.players == before.players
+        assert deck_chosen_bin(s.view, 7).is_some() && deck_chosen_bin(s.view, 28).is_none()
+    }
+}
+
+test "replay bin pages: cursors are bounded, monotonic and expire independently of regular reports" {
+    let pages = DeckPageState {}
+    let book = LibraryBrowser {}
+    for n in 1..=LIBRARY_PAGE_HISTORY + 4 {
+        let id = n.to_u32()
+        assert deck_read_bins(mut book, db_page("a", [id], .Some(id)))
+        assert library_turn(mut book, n) && book.window.after == n
+    }
+    assert book.trail.len() == LIBRARY_PAGE_HISTORY
+    assert library_turn(mut book, 0) && book.trail.is_empty()
+    for bad in [db_page("b", [0]), db_page("b", [8, 7]), db_page("b", [11], .Some(10)), db_page("b", [], .Some(7))] {
+        assert !deck_read_bins(mut book, bad) && book.window == LibraryWindow {}
+    }
+    assert deck_page_work(pages, true, false, DECK_STALE_MS) is .Idle
+    deck_page_asked(mut pages, 0, "test", 10)
+    assert deck_page_work(pages, true, false, 10 + DECK_ANSWER_MS) is .Timeout
+    assert deck_page_work(pages, false, false, 12) is .Stale
+    assert deck_page_work(pages, true, true, DECK_STALE_MS) is .Stale
+}

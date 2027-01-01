@@ -1,0 +1,76 @@
+namespace freemix_studio_main
+
+priv fn warp_fixture() -> freemix.protocol.DisplayInventory {
+    let mode = freemix.protocol.DisplayMode { width: 640, height: 360, refresh_millihertz: 60_000 }
+    freemix.protocol.DisplayInventory { presenter: true, error: .None, displays: [
+        freemix.protocol.DisplayInventoryEntry { id: "a", name: "Panel", x: 0, y: 0, current_mode: mode, modes: [mode], hdr_capability: .Sdr },
+    ], settings: .Some(freemix.protocol.DisplaySettings {
+        revision: 10, overridden: false, saved: [freemix.protocol.DisplayBinding { slot: .Primary, config: freemix.protocol.DisplayOutputConfig {
+            display: .IdOrName { id: "a", name: "Panel" }, source: .Program, mode: .Current, scaling: .Fit, hdr: .Auto,
+        } }],
+    }) }
+}
+
+priv fn warp_test_view() -> freemix.studio_admin.OutputView {
+    freemix.studio_admin.OutputView { online: true, can_inspect: true, role: "admin", revision: 10, show: "Studio" }
+}
+
+// This window has no control session. It drives AppKit and inspects the
+// command that would have been offered to the worker, without sending it.
+priv fn warp_check_mouse(mut b: Board, kind: u64, x: f64, y: f64) -> bool needs { OutputKit } {
+    let point = Spot { x: WARP_X + x, y: OUT_H - WARP_Y - y }
+    let .Some(event) = OutputKit.mouse(OutputKit.event_class(), kind, point, 0, 0.0, OutputKit.number(b.win), .None, 1, 1, 1.0) else { return false }
+    warp_event(mut b.warp, b.win, event)
+}
+
+priv fn warp_check_press(mut b: Board, frame: BoardFrame, tag: i64, at: u64) -> Option<freemix.studio_admin.OutputAction>
+    needs { OutputKit, StudioWords } fails { OutputsError } {
+    let buttons = b.warp.buttons.clone()
+    if !check_page_click(mut b, buttons, tag) { fail OutputsError.CheckFailed }
+    warp_button_press(mut b.warp, frame, tag, at)
+}
+
+priv fn check_projection(mut b: Board) -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
+    let targets = b.warp.fields.clone()
+    for v in [b.warp.slot, b.warp.turns, b.warp.flip, b.warp.invert, b.warp.grid, b.warp.canvas] { targets.push(v) }
+    for button in b.warp.buttons { targets.push(button.view) }
+    if !targets_fit(OutputKit.bounds(b.natives[page_index(.Projection) - NATIVE_FIRST]), targets.view_of()) { return false }
+    let frame = BoardFrame { view: warp_test_view(), inventory: .Some(warp_fixture()) }
+    warp_turn(mut b.warp, frame, true, 1)
+    if !b.warp.ready || warp_typed(b.warp).size != "640 360" || OutputKit.visible(b.win) { return false }
+    OutputKit.set_text(b.warp.fields[1], given("3 3"))
+    OutputKit.choose(b.warp.grid, 1)
+    warp_turn(mut b.warp, frame, true, 2)
+    if !warp_dirty(b.warp) || warp_check_press(mut b, frame, WARP_UPDATE, 3)?.is_some() { return false }
+    warp_turn(mut b.warp, frame, true, 4)
+    let x = WARP_W / 2.0
+    let y = WARP_H / 2.0
+    if !warp_check_mouse(mut b, 1, x, y) || !warp_check_mouse(mut b, 6, x - 10.0, y) ||
+        !warp_check_mouse(mut b, 2, x - 10.0, y) { return false }
+    if !(b.warp.desk is .Some(d) && d.edit.point == 4 && d.edit.map.slices[0].points[4].x < 320 && d.undo.len() == 2) { return false }
+    warp_turn(mut b.warp, frame, true, 5)
+    if warp_check_press(mut b, frame, WARP_SAVE, 6)?.is_some() || b.warp.armed != WARP_SAVE { return false }
+    // A display disappearing during the confirmation cancels it.
+    let unplugged = warp_fixture()
+    unplugged.displays.clear()
+    frame.inventory = .Some(unplugged)
+    warp_turn(mut b.warp, frame, true, 7)
+    if b.warp.armed != 0 || !warp_dirty(b.warp) { return false }
+    frame.inventory = .Some(warp_fixture())
+    warp_turn(mut b.warp, frame, true, 8)
+    if warp_check_press(mut b, frame, WARP_SAVE, 9)?.is_some() { return false }
+    warp_turn(mut b.warp, frame, true, 10)
+    let .Some(.Display { slot: .Primary, config: .Some(c), revision: 10 }) = warp_check_press(mut b, frame, WARP_SAVE, 11)? else { return false }
+    if c.display != .Id("a") || !(c.projection is .Some(map) && map.test_grid && map.slices[0].points.len() == 9) { return false }
+    warp_turn(mut b.warp, frame, true, 12)
+    if warp_button_press(mut b.warp, frame, WARP_SAVE, 13).is_some() { return false }
+    let inv = warp_fixture()
+    let .Some(s) = inv.settings.clone() else { return false }
+    s.saved[0].config = c
+    s.revision += 1
+    inv.settings = .Some(s)
+    frame.view.revision += 1
+    frame.inventory = .Some(inv)
+    warp_turn(mut b.warp, frame, true, 14)
+    !warp_dirty(b.warp) && b.warp.desk is .Some(d) && d.sent.is_none() && !d.undo.is_empty()
+}

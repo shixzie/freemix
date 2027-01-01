@@ -1,0 +1,155 @@
+namespace freemix_studio_main
+
+priv struct GridSetupControl {
+    mode: GridSetupMode
+    key: GridSetting
+    view: Ref
+    caption: Option<Ref> = .None
+    menu: Option<Picker<GridChoice>> = .None
+}
+
+@derive(Copy, Eq)
+priv struct GridSourceStamp {
+    catalogue: u64
+    current: bool
+    output: u64
+    held: freemix.studio_admin.InputIdentity
+}
+
+priv struct GridSetupPane {
+    mode: Picker<GridSetupMode>
+    controls: Vec<GridSetupControl> = []
+    status: TextLine
+    output_help: TextLine
+    output_clear: TextLine
+    lang: Option<freemix.ui.GuideLanguage> = .None
+    shown: Option<GridSetupMode> = .None
+    place: Option<GridSetupPlace> = .None
+    request: Option<GridSetupPlace> = .None
+    sources: Option<GridSourceStamp> = .None
+}
+
+priv fn grid_setup_tick(key: GridSetting) -> bool { key is .DropPad | .DropGrid | .Solo | .Bypass }
+
+priv fn grid_setup_control(root: Ref, picks: Ref, mode: GridSetupMode, slot: GridSetupSlot)
+    -> GridSetupControl needs { OutputKit, StudioWords } {
+    let key = slot.key
+    let (x, top, width) = (slot.x.to_f64(), slot.top.to_f64(), slot.width.to_f64())
+    if grid_setup_tick(key) {
+        let view = check_box(root, picks, "", spot(x, top + 18.0, width, 22.0))
+        return GridSetupControl { mode, key, view }
+    }
+    let caption = text_line(root, x, top, width).view
+    OutputKit.spoken(caption, false)
+    if key is .Layer | .Column | .Trigger | .Cycle | .Input | .Output | .Group | .Blend {
+        let menu = picker<GridChoice>(root, "", "", x, top + 16.0, width)
+        return GridSetupControl { mode, key, view: menu.view, menu: .Some(move menu), caption: .Some(caption) }
+    }
+    let view = input_field(root, "", "", x, top + 18.0, width)
+    GridSetupControl { mode, key, view, caption: .Some(caption) }
+}
+
+priv fn build_grid_setup(root: Ref, picks: Ref) -> GridSetupPane needs { OutputKit, StudioWords } {
+    let mode = picker<GridSetupMode>(root, "", "", 16.0, 267.0, 138.0)
+    let p = GridSetupPane { mode, status: text_line(root, 166.0, 272.0, 388.0),
+        output_help: text_line(root, 20.0, 184.0, 640.0), output_clear: text_line(root, 20.0, 213.0, 640.0) }
+    for kind in [GridSetupMode.Output, .Pad, .Layer] {
+        for slot in grid_setup_slots(kind) {
+            let row = grid_setup_control(root, picks, kind, slot)
+            OutputKit.hide(row.view, true)
+            if row.caption is .Some(label) { OutputKit.hide(label, true) }
+            p.controls.push(move row)
+        }
+    }
+    for view in [p.mode.view, p.status.view, p.output_help.view, p.output_clear.view] { OutputKit.hide(view, true) }
+    p
+}
+
+priv fn grid_setup_show(mut p: GridSetupPane, showing: Option<GridSetupMode>) needs { OutputKit } {
+    if p.shown == showing { return }
+    p.shown = showing
+    p.sources = .None
+    OutputKit.hide(p.mode.view, showing.is_none())
+    OutputKit.hide(p.status.view, showing.is_none() || showing == .Some(.Launch))
+    for view in [p.output_help.view, p.output_clear.view] { OutputKit.hide(view, showing != .Some(.Output)) }
+    for item in p.controls {
+        let hidden = showing != .Some(item.mode)
+        OutputKit.hide(item.view, hidden)
+        if item.caption is .Some(label) { OutputKit.hide(label, hidden) }
+    }
+}
+
+priv fn grid_setup_language(mut p: GridSetupPane, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    if p.lang == .Some(lang) { return }
+    p.lang = .Some(lang)
+    p.sources = .None
+    fill_picker(mut p.mode, grid_setup_modes(lang))
+    let help = freemix.ui.guide_text("Launch clips or edit the output, a pad or a layer. Reload saved discards the draft.",
+        "Lanza clips o edita la salida, un clip o una capa. Recargar descarta el borrador.")
+    OutputKit.tip(p.mode.view, words(help.pick(lang)))
+    OutputKit.speak(p.mode.view, words(freemix.ui.guide_text("Clip grid view", "Vista de la cuadrícula de clips").pick(lang)))
+    put(mut p.output_help, grid_setup_help(.Output).pick(lang))
+    put(mut p.output_clear, freemix.ui.guide_text("Stop all layers before moving or clearing the output.",
+        "Detén todas las capas antes de cambiar o quitar la salida.").pick(lang))
+    for item in mut p.controls {
+        let title = grid_setup_title(item.key).pick(lang)
+        OutputKit.speak(item.view, words(title))
+        OutputKit.tip(item.view, words(grid_setup_help(item.key).pick(lang)))
+        if item.caption is .Some(label) { OutputKit.set_text(label, words(title)) }
+        else { OutputKit.title(item.view, words(title)) }
+        if !(item.key is .Input | .Output) && item.menu.take() is .Some(menu) {
+            fill_picker(mut menu, grid_setup_choices(item.key, lang))
+            item.menu = .Some(move menu)
+        }
+    }
+}
+
+// A source name belongs to the show. Only the first, fixed prompt goes
+// through StudioWords. Never infer an input from the position of an item.
+priv fn grid_setup_fill_sources(mut menu: Picker<GridChoice>, d: GridSetupDraft, view: freemix.studio_admin.OutputView,
+    lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    let rows: Vec<(GridChoice, str)> = []
+    for (source, name) in grid_setup_inputs(d, view, lang) {
+        rows.push((.Source(source), if source.id == 0 { StudioWords.say(name) } else { name.clone() }))
+    }
+    fill_picker(mut menu, rows, true)
+}
+
+priv fn grid_setup_flag(key: GridSetting, f: GridSetupFields) -> bool {
+    match key { .Solo => f.solo, .Bypass => f.bypass, _ => f.remove }
+}
+
+priv fn paint_grid_setup_control(mut item: GridSetupControl, d: GridSetupDraft, view: freemix.studio_admin.OutputView,
+    refresh: bool, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    if item.menu.take() is .Some(menu) {
+        if refresh && item.key is .Input | .Output { grid_setup_fill_sources(mut menu, d, view, lang) }
+        if grid_setup_choice(item.key, d) is .Some(value) && selected(menu) != .Some(value) { pick_value(menu, value) }
+        item.menu = .Some(move menu)
+    } else if grid_setup_tick(item.key) {
+        OutputKit.set_state(item.view, if grid_setup_flag(item.key, d.fields) { 1 } else { 0 })
+    } else { put_field(item.view, grid_setup_show_text(item.key, d.fields)) }
+}
+
+priv fn paint_grid_setup(mut p: GridSetupPane, s: ClockPageState, view: freemix.studio_admin.OutputView,
+    lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    let mode = grid_setup_mode(s)
+    grid_setup_show(mut p, .Some(mode))
+    grid_setup_language(mut p, lang)
+    if selected(p.mode) != .Some(mode) { pick_value(p.mode, mode) }
+    let open = s.online && clock_page_edits(s.role) && s.flight.is_none() && s.doubt.is_none()
+    OutputKit.enable(p.mode.view, open)
+    p.place = .None
+    let .Some(d) = s.grid_setup else { return }
+    p.place = .Some(d.place)
+    put(mut p.status, grid_setup_status(d).pick(lang))
+    let output = if d.base is .Some(g) { g.output } else { 0u64 }
+    let stamp = GridSourceStamp { catalogue: view.catalogue_revision, output, current: grid_setup_catalogue(view, d.server), held: d.fields.input }
+    let refresh = p.sources != .Some(stamp)
+    let edit = open && d.accepted.is_none() && stamp.current && d.epoch == s.epoch
+    for item in mut p.controls {
+        if item.mode != mode { continue }
+        paint_grid_setup_control(mut item, d, view, refresh, lang)
+        OutputKit.enable(item.view, edit && grid_setup_enabled(d, item.key))
+    }
+    p.sources = .Some(stamp)
+}

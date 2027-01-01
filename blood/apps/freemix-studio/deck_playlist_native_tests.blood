@@ -1,0 +1,78 @@
+namespace freemix_studio_main
+
+test "Studio AppKit: Replay playlists edit by slot, wait for confirmation and protect unsaved entries on close" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_deck()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let view = DeckView { online: true, connection: 1, status: .Some(dpl_status()) }
+            paint_deck(mut b, view, 1)
+            assert !OutputKit.visible(b.win) && deck_layout(b)
+            let second = TAG_PLAYER + 100
+            assert press_deck(mut b, view, second + OP_EDIT_LIST, 2) is .Armed
+            paint_deck(mut b, view, 3)
+            assert deck_layout(b) && menu_id(b.playlist.rows) == 1 && b.playlist.names.titles[1].contains("Preview / Program")
+            assert !OutputKit.enabled(b.setup.open) && !OutputKit.enabled(b.recorded.open)
+            for tag in [TAG_DECK_MUSIC, TAG_RECORDED, TAG_SETUP, BIN_B, TAG_PLAYER + OP_EDIT_LIST, second + OP_REEL] {
+                assert press_deck(mut b, view, tag, 4) is .Not(_)
+            }
+            menu_pick(b.players[1].angle, 2)
+            OutputKit.choose(b.players[1].speed, 3)
+            assert press_deck(mut b, view, DPL_APPEND, 5) is .Armed
+            paint_deck(mut b, view, 6)
+            assert menu_id(b.playlist.rows) == 2 && !OutputKit.enabled(b.playlist.names.view)
+            assert press_deck(mut b, view, DPL_EARLIER, 7) is .Armed
+            paint_deck(mut b, view, 8)
+            assert menu_id(b.playlist.rows) == 1 && deck_keep_open(mut b, view, 9, true)
+            assert press_deck(mut b, view, DPL_APPLY, 10_000_000) is .Armed
+            assert press_deck(mut b, view, DPL_APPLY, 11_000_000) is .Armed
+            paint_deck(mut b, view, 12_000_000)
+            let press = press_deck(mut b, view, DPL_APPLY, 13_000_000)
+            let .Act(.Replay(.PlaylistSet { input, entries })) = press else { return assert false }
+            assert input == deck_wire(6) && entries.len() == 2 && entries[0].angle == .Some(deck_wire(2)) && entries[0].speed == .Quarter
+            assert entries[1].angle.is_none() && entries[1].speed == .Half
+            assert press_deck(mut b, view, DPL_APPLY, 14_000_000) is .Not(_)
+            deck_form_resolve(mut view, .Some(.Playlist(13)), .Unknown)
+            paint_deck(mut b, view, 15_000_000)
+            assert b.playlist.note.text.contains("unconfirmed") && !OutputKit.enabled(b.playlist.rows.view)
+            for i in 0..2u64 {
+                assert press_deck(mut b, view, DPL_CLOSE, 16_000_000 + i) is .Armed
+                assert b.playlist.draft.is_some() == (i == 0)
+            }
+            paint_deck(mut b, view, 17_000_000)
+            assert deck_layout(b) && OutputKit.covered(b.playlist.rows.view) && OutputKit.enabled(b.setup.open)
+        }
+    }
+}
+
+test "Studio AppKit: Replay playlists send the saved list ID and reopen on a refused load" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_deck()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let view = DeckView { online: true, connection: 1, status: .Some(dpl_status()) }
+            paint_deck(mut b, view, 1)
+            assert press_deck(mut b, view, TAG_PLAYER + OP_EDIT_LIST, 2) is .Armed
+            paint_deck(mut b, view, 3)
+            menu_pick(b.playlist.names, 27)
+            paint_deck(mut b, view, 4)
+            for ticket in [5u64, 8] {
+                for (tag, button) in b.playlist.buttons { if tag == DPL_LOAD { OutputKit.click(button, .None) } }
+                let input = take_deck(mut b, view, ticket * 1_000_000)
+                assert input.actions == [DeckAction.Replay(.PlaylistFromList { input: deck_wire(5), list: 27 })]
+                let result: DeckFormResult = if ticket == 5 { .Refused } else { .Accepted }
+                deck_form_resolve(mut view, .Some(.Playlist(ticket)), result)
+                paint_deck(mut b, view, (ticket + 1) * 1_000_000)
+                assert b.playlist.draft.is_some() == (ticket == 5) && deck_layout(b)
+            }
+        }
+    }
+}

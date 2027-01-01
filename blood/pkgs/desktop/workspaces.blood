@@ -3,7 +3,7 @@ namespace freemix.desktop
 // Presets belong to this console. Never capture a show, a queued take, a
 // reference image, or a device grant in a monitor preset.
 @derive(Copy, Eq, Show)
-priv enum Station { Switcher, Editor, Vj, Mapping, Color, Wall }
+pub enum Station { Switcher, Editor, Vj, Mapping, Color, Wall }
 
 priv const STATIONS: [Station; 6] = [.Switcher, .Editor, .Wall, .Vj, .Mapping, .Color]
 priv const TAB_HEIGHT: f64 = 42.0
@@ -30,6 +30,8 @@ priv struct Workspaces {
     adjusting: bool = false
     picked: Option<u64> = .None
     tempo: TapTempo = TapTempo {}
+    // From this session's Tools menu only. Never part of a saved preset.
+    links: [Option<StudioTool>; 6] = [.None, .None, .None, .None, .None, .None]
     drafts: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
     saved: [Option<ViewPreset>; 6] = [.None, .None, .None, .None, .None, .None]
 }
@@ -249,7 +251,7 @@ priv fn work_view_button(work: Workspaces, i: u64, rect: Rect) -> Tile {
         8 => ("Recall", if saved { Action.RecallView } else { Action.Idle }, "Restore this tab’s saved preset."),
         _ => ("Default", Action.DefaultView, "Reset this view without erasing its saved preset."),
     }
-    let button = studio_tile(rect, action, name, .Tab)
+    let button = control_tile(rect, action, name, .Tab)
     if action == .Idle { button.ink = 0x838a90 }
     if i == 6 && work.arranging { button.ink = GOLD }
     button.hint = help
@@ -303,7 +305,7 @@ priv fn station_tool(desk: Desk, i: u64, rect: Rect) -> Tile {
     }
     let selected = if station == .Vj { action == .TransitionStyle(desk.style) ||
         (i == 7 && STYLES[desk.style] != .Cut && desk.speed == desk.work.tempo.beat_ms) } else { checked(look, action) }
-    let tool = studio_tile(rect, action, switcher_text(title, desk.spanish), if selected { .Selected } else { .Button })
+    let tool = control_tile(rect, action, switcher_text(title, desk.spanish), if selected { .Selected } else { .Button })
     if action == .UseBeat { tool.hint = "Set the next transition to ${desk.work.tempo.beat_ms} ms without taking it." }
     if action == .TapTempo { tool.hint = "Measure 30–240 BPM using the last four intervals. Pause over two seconds to restart." }
     tool

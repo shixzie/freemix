@@ -1,0 +1,193 @@
+namespace freemix_studio_main
+
+// These tags have a single owner throughout the Outputs window.
+priv const WARP_FIRST: i64 = 4201
+priv const WARP_RELOAD: i64 = 4201
+priv const WARP_UNDO: i64 = 4202
+priv const WARP_REDO: i64 = 4203
+priv const WARP_SAVE: i64 = 4204
+priv const WARP_PREV: i64 = 4205
+priv const WARP_NEXT: i64 = 4206
+priv const WARP_ADD: i64 = 4207
+priv const WARP_DROP: i64 = 4208
+priv const WARP_LOWER: i64 = 4209
+priv const WARP_RAISE: i64 = 4210
+priv const WARP_BACK: i64 = 4211
+priv const WARP_FORWARD: i64 = 4212
+priv const WARP_UPDATE: i64 = 4213
+priv const WARP_RESET: i64 = 4214
+priv const WARP_LAST: i64 = 4249
+priv const WARP_HISTORY: u64 = 32
+
+// Private selectors stay in the session. No Show, persistence or clipboard.
+priv struct WarpDesk {
+    slot: freemix.protocol.DisplayOutputSlot
+    base: freemix.protocol.DisplayOutputConfig
+    initial: freemix.types.DisplayProjection
+    edit: WarpEdit
+    undo: Vec<WarpEdit> = []
+    redo: Vec<WarpEdit> = []
+    sent: Option<u64> = .None
+    changed: bool = false
+}
+
+priv fn warp_connected(id: str, inventory: freemix.protocol.DisplayInventory) -> Option<freemix.protocol.DisplayMode> {
+    let found: Option<freemix.protocol.DisplayMode> = .None
+    for panel in inventory.displays {
+        if panel.id != id { continue }
+        if found.is_some() { return .None }
+        found = .Some(panel.current_mode)
+    }
+    found
+}
+
+priv fn warp_slot(settings: freemix.protocol.DisplaySettings, slot: freemix.protocol.DisplayOutputSlot)
+    -> Option<freemix.protocol.DisplayOutputConfig> {
+    for row in settings.saved { if row.slot == slot { return .Some(row.config.clone()) } }
+    .None
+}
+
+priv fn warp_load(slot: freemix.protocol.DisplayOutputSlot, inv: freemix.protocol.DisplayInventory) -> WarpDesk fails { WarpFault } {
+    let .Some(settings) = inv.settings else { fail WarpFault.Offline }
+    let base = warp_slot(settings, slot) ?? fail WarpFault.NoDisplay
+    let id = projection_id(base.display) ?? fail WarpFault.NoDisplay
+    let initial = if base.projection is .Some(map) { map.clone() } else {
+        let current = warp_connected(id, inv) ?? fail WarpFault.NoDisplay
+        let mode = match base.mode { .Exact(m) => m, .Current => current }
+        freemix.types.DisplayProjection.full(mode.width, mode.height)
+    }
+    if !initial.is_valid() || !base.is_valid() { fail WarpFault.Size }
+    WarpDesk { slot, base, edit: WarpEdit { map: initial.clone() }, initial }
+}
+
+priv fn warp_config(d: WarpDesk) -> freemix.protocol.DisplayOutputConfig fails { WarpFault } {
+    let id = projection_id(d.base.display) ?? fail WarpFault.NoDisplay
+    let config = d.base.clone()
+    config.display = .Id(id)
+    config.projection = .Some(d.edit.map.clone())
+    if !config.is_valid() { fail WarpFault.Fold }
+    move config
+}
+
+// Check the same ID and the complete assignment again at press time. The
+// worker rechecks the revision before sending and the daemon checks it too.
+priv fn warp_save(d: WarpDesk, view: freemix.studio_admin.OutputView, inv: freemix.protocol.DisplayInventory)
+    -> freemix.studio_admin.OutputAction fails { WarpFault } {
+    if !view.online || !view.can_inspect || view.edit_refusal.is_some() { fail WarpFault.Refused }
+    if view.busy || d.sent.is_some() { fail WarpFault.Pending }
+    let .Some(settings) = inv.settings else { fail WarpFault.Offline }
+    if view.revision != settings.revision { fail WarpFault.Stale }
+    let next = warp_config(d)?
+    let id = projection_id(next.display) ?? fail WarpFault.NoDisplay
+    if warp_connected(id, inv).is_none() || inv.error.is_some() { fail WarpFault.Offline }
+    let found = false
+    for row in settings.saved {
+        if row.slot == d.slot {
+            if found || row.config != d.base { fail WarpFault.Stale }
+            found = true
+        } else if next.display.conflicts(row.config.display) { fail WarpFault.Stale }
+    }
+    if !found { fail WarpFault.Stale }
+    if next == d.base { fail WarpFault.Local }
+    .Display { slot: d.slot, config: .Some(move next), revision: settings.revision }
+}
+
+// Neither an unrelated success nor a new revision is proof of our save.
+// A lost reply never sends the action again. A matching readback also
+// leaves local Undo available, as a new, as yet unsaved change.
+priv fn warp_readback(mut d: WarpDesk, settings: freemix.protocol.DisplaySettings) -> bool {
+    let .Some(expected) = d.sent else { return false }
+    if settings.revision <= expected { return false }
+    let .Ok(next) = (try warp_config(d)) else { return false }
+    for row in settings.saved {
+        if row.slot == d.slot && row.config == next {
+            d.base = next
+            d.initial = d.edit.map.clone()
+            d.sent = .None
+            d.changed = false
+            return true
+        }
+    }
+    false
+}
+
+priv fn warp_commit(mut d: WarpDesk, move next: WarpEdit) fails { WarpFault } {
+    if d.sent.is_some() { fail WarpFault.Pending }
+    if next.layer >= next.map.slices.len() || next.point >= next.map.slices[next.layer].points.len() || !next.map.is_valid() { fail WarpFault.Fold }
+    if next.map != d.edit.map {
+        if d.undo.len() == WARP_HISTORY { let _ = try d.undo.remove(0) }
+        d.undo.push(std.mem.replace(mut d.edit, move next))
+        d.redo.clear()
+        d.changed = d.edit.map != d.initial
+    } else { d.edit = move next }
+}
+
+priv fn warp_travel(mut d: WarpDesk, undo: bool) {
+    if d.sent.is_some() { return }
+    if undo && !d.undo.is_empty() {
+        let at = d.undo.len() - 1
+        if (try d.undo.remove(at)) is .Ok(last) { d.redo.push(std.mem.replace(mut d.edit, move last)) }
+    } else if !undo && !d.redo.is_empty() {
+        let at = d.redo.len() - 1
+        if (try d.redo.remove(at)) is .Ok(last) { d.undo.push(std.mem.replace(mut d.edit, move last)) }
+    }
+    d.changed = d.edit.map != d.initial
+}
+
+priv fn warp_available(d: WarpDesk, tag: i64) -> bool {
+    if tag == WARP_RELOAD { return true }
+    if d.sent.is_some() { return false }
+    let count = d.edit.map.slices.len()
+    match tag {
+        WARP_UNDO => !d.undo.is_empty(),
+        WARP_REDO => !d.redo.is_empty(),
+        WARP_LOWER | WARP_PREV => d.edit.layer > 0,
+        WARP_RAISE | WARP_NEXT => d.edit.layer + 1 < count,
+        WARP_ADD => count < freemix.types.PROJECTION_SLICES,
+        WARP_DROP => count > 1,
+        WARP_SAVE => d.changed || d.base.projection.is_none(),
+        WARP_BACK | WARP_FORWARD | WARP_UPDATE | WARP_RESET => true,
+        _ => false,
+    }
+}
+
+priv fn warp_press(mut d: WarpDesk, tag: i64, form: WarpForm) fails { WarpFault } {
+    if !warp_available(d, tag) { fail WarpFault.Refused }
+    if tag == WARP_UPDATE { return warp_commit(mut d, warp_apply(d.edit, form)?)? }
+    if form != warp_form(d.edit) { fail WarpFault.Local }
+    if tag == WARP_UNDO || tag == WARP_REDO { warp_travel(mut d, tag == WARP_UNDO); return }
+    let at = d.edit.layer
+    if tag == WARP_PREV || tag == WARP_NEXT {
+        d.edit.layer = if tag == WARP_PREV { at - 1 } else { at + 1 }
+        d.edit.point = 0
+        return
+    }
+    if tag == WARP_BACK || tag == WARP_FORWARD {
+        let count = d.edit.map.slices[at].points.len()
+        d.edit.point = (d.edit.point + (if tag == WARP_FORWARD { 1 } else { count - 1 })) % count
+        return
+    }
+    let next = d.edit.clone()
+    match tag {
+        WARP_ADD => {
+            next.layer = next.map.slices.len()
+            next.map.slices.push(d.edit.map.slices[at].clone())
+        }
+        WARP_DROP => {
+            let _ = next.map.slices.remove(at) catch { _ => fail WarpFault.Refused }
+            next.layer = std.num.min(at, next.map.slices.len() - 1)
+            next.point = 0
+        }
+        WARP_RESET => {
+            let full = freemix.types.DisplayProjection.full(next.map.width, next.map.height)
+            next.map.slices[at] = full.slices[0].clone()
+            next.point = 0
+        }
+        WARP_LOWER | WARP_RAISE => {
+            next.layer = if tag == WARP_LOWER { at - 1 } else { at + 1 }
+            next.map.slices.swap(at, next.layer)
+        }
+        _ => fail WarpFault.Refused,
+    }
+    warp_commit(mut d, move next)?
+}

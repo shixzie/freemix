@@ -6,6 +6,10 @@ namespace freemix_studio_main
 
 priv struct ProjectPickerWindow {
     win: Ref
+    root: Ref
+    permissions: Option<PermissionWindow> = .None
+    srt: Option<PickerSrtWindow> = .None
+    editor: Option<SrtTargetWindow> = .None
     picks: Ref
     faces: Vec<Face>
     language: Picker<freemix.ui.GuideLanguage>
@@ -14,6 +18,7 @@ priv struct ProjectPickerWindow {
     recent: Picker<str>
     missing: Picker<str>
     surface: Picker<ProjectPickerSurface>
+    page: Picker<OutputPage>
     project: TextLine
     place: TextLine
     detail: TextLine
@@ -49,7 +54,7 @@ priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit, StudioW
     OutputKit.release_on_close(win, false)
     studio_board_appearance(win)
     OutputKit.title(win, words("FreeMix Studio"))
-    let root = OutputKit.content(win)
+    let root = board_page(OutputKit.content(win))
     let picks = OutputKit.array(OutputKit.array_class())
     let faces: Vec<Face> = []
     let buttons: Vec<(ProjectPickerPress, Ref)> = []
@@ -88,16 +93,19 @@ priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit, StudioW
     picker_check(root, picks, mut buttons, .Accept, 224.0, 413.0, 436.0)
     picker_face(root, mut faces, 20.0, 456.0, 400.0, true, "Start", "Inicio")
     picker_face(root, mut faces, 20.0, 482.0, 110.0, false, "Window", "Ventana")
-    let surface = picker<ProjectPickerSurface>(root, "Window", "", 129.0, 478.0, 320.0)
-    picker_check(root, picks, mut buttons, .Native, 130.0, 510.0, 530.0)
-    let hint = text_line(root, 132.0, 534.0, 528.0)
+    let surface = picker<ProjectPickerSurface>(root, "Window", "", 129.0, 478.0, 225.0)
+    let page = picker<OutputPage>(root, "Control page", "", 360.0, 478.0, 303.0)
+    picker_check(root, picks, mut buttons, .Native, 20.0, 510.0, 244.0)
+    picker_button(root, picks, mut buttons, .Permissions(.Open), 264.0, 505.0, 196.0)
+    picker_button(root, picks, mut buttons, .Srt(.Open), 460.0, 505.0, 206.0)
+    let hint = text_line(root, 20.0, 534.0, 640.0)
     picker_button(root, picks, mut buttons, .Launch, 14.0, 564.0, 190.0)
     picker_button(root, picks, mut buttons, .Cancel, 204.0, 564.0, 190.0)
     picker_button(root, picks, mut buttons, .Quit, 444.0, 564.0, 222.0)
     let activity = text_line(root, 20.0, 612.0, 640.0, true)
     let note = text_line(root, 20.0, 638.0, 640.0)
-    ProjectPickerWindow { win, picks, faces: move faces, language: move language, name, video, recent: move recent, missing: move missing,
-        surface: move surface, project, place, detail, hint, activity, note, buttons: move buttons }
+    ProjectPickerWindow { win, root, picks, faces: move faces, language: move language, name, video, recent: move recent, missing: move missing,
+        surface: move surface, page: move page, project, place, detail, hint, activity, note, buttons: move buttons }
 }
 
 /// Menu rows: the title of the menu, then its presses with their keys.
@@ -166,19 +174,67 @@ priv fn picker_name_controls(mut w: ProjectPickerWindow, app: Ref, lang: freemix
     picker_describe(w.missing.view, freemix.ui.guide_text("Missing media", "Archivos ausentes"),
         freemix.ui.guide_text("Media that the project uses and does not have.", "Archivos que el proyecto usa y no tiene."), lang)
     picker_describe(w.surface.view, freemix.ui.guide_text("Window to open", "Ventana que se abre"),
-        freemix.ui.guide_text("Studio opens one window on the project.", "Studio abre una ventana con el proyecto."), lang)
+        freemix.ui.guide_text("Choose the first window. The Switcher can also open control pages beside the monitors.",
+            "Elige la primera ventana. El mezclador también permite abrir páginas de control junto a los monitores."), lang)
+    picker_describe(w.page.view, freemix.ui.guide_text("Control page", "Página de control"),
+        freemix.ui.guide_text("Open this page first. Change pages from the Outputs menu.",
+            "Abre primero esta página. Puedes cambiar de página en el menú Salidas."), lang)
+    let surfaces: Vec<(ProjectPickerSurface, str)> = []
+    for surface in picker_surfaces() { surfaces.push((surface, picker_surface_words(surface).pick(lang))) }
+    fill_picker(mut w.surface, surfaces)
+    fill_picker(mut w.page, picker_pages(lang))
     OutputKit.main_menu(app, picker_menus(lang, w.picks))
 }
 
 priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: ProjectPicker) needs { OutputKit, StudioWords } {
     let lang = state.form.lang
     picker_name_controls(mut w, app, lang)
+    OutputKit.hide(w.root, state.srt.open || state.permissions.open)
+    if !state.permissions.open && w.permissions.take() is .Some(pane) {
+        if pane.shown != 0 {
+            put_field(pane.device, "")
+            given_line(mut pane.file, "")
+            pane.reviewed = ""
+            pane.shown = 0
+        }
+        OutputKit.hide(pane.root, true)
+        w.permissions = .Some(move pane)
+    }
+    if (!state.srt.open || state.srt.editor.is_some() || state.quitting) && w.srt.take() is .Some(pane) {
+        if pane.owner.is_some() { srt_clear_fields(pane); pane.owner = .None }
+        w.srt = .Some(move pane)
+    }
+    if state.srt.open && !state.quitting && state.srt.editor is .Some(index) {
+        if w.srt is .Some(pane) { OutputKit.hide(pane.root, true) }
+        let editor = w.editor.take() ?? build_srt_editor(OutputKit.content(w.win), w.picks)
+        show_srt_editor(mut editor, state, index)
+        w.editor = .Some(move editor)
+        return
+    }
+    if w.editor.take() is .Some(editor) {
+        if editor.editing.is_some() { close_srt_editor(mut editor) }
+        w.editor = .Some(move editor)
+    }
+    if state.srt.open {
+        // Ordinary project starts never construct this pane.
+        let pane = w.srt.take() ?? srt_picker_build(OutputKit.content(w.win), w.picks)
+        OutputKit.hide(pane.root, false)
+        srt_paint(mut pane, state)
+        w.srt = .Some(move pane)
+        return
+    }
+    if w.srt is .Some(pane) { OutputKit.hide(pane.root, true) }
+    if state.permissions.open {
+        let pane = w.permissions.take() ?? permission_window(OutputKit.content(w.win), w.picks)
+        OutputKit.hide(pane.root, false)
+        permission_paint(mut pane, state)
+        w.permissions = .Some(move pane)
+        return
+    }
     pick_value(w.language, lang)
-    fill_picker(mut w.recent, picker_recent_rows(state))
-    fill_picker(mut w.missing, picker_missing_rows(state))
-    let surfaces: Vec<(ProjectPickerSurface, str)> = []
-    for surface in picker_surfaces() { surfaces.push((surface, picker_surface_words(surface).pick(lang))) }
-    fill_picker(mut w.surface, surfaces)
+    fill_picker(mut w.recent, picker_recent_rows(state), true)
+    fill_picker(mut w.missing, picker_missing_rows(state), true)
+    OutputKit.hide(w.page.view, state.form.surface != .Outputs)
     let free = !picker_working(state) && !state.quitting
     OutputKit.enable(w.name, free)
     OutputKit.enable(w.video, free)
@@ -197,10 +253,12 @@ priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: Projec
         if row.0 == .Native { OutputKit.set_state(row.1, if state.native_media { 1 } else { 0 }) }
     }
     let (project, place) = picker_project_text(state)
-    tool_line(mut w.project, project.pick(lang))
-    tool_line(mut w.place, place)
+    given_line(mut w.project, project)
+    given_line(mut w.place, place)
     tool_line(mut w.detail, picker_missing_text(state).pick(lang))
-    let hint = if state.native_media { freemix.ui.guide_text("Native media is on. No camera, display, recording or stream is allowed.", "Medios nativos activados. No se permite cámara, pantalla, grabación ni emisión.") }
+    let hint = if !state.permissions.allowed.is_empty() { permission_summary(state.permissions.allowed.len(), state.srt.allowed.len()) }
+        else if !state.srt.allowed.is_empty() { srt_permission_count(state.srt) }
+        else if state.native_media { freemix.ui.guide_text("Native media is on. No camera, display, recording or stream is allowed.", "Medios nativos activados. No se permite cámara, pantalla, grabación ni emisión.") }
         else { freemix.ui.guide_text("The daemon simulates the show, without native media.", "El servidor simula el programa, sin medios nativos.") }
     tool_line(mut w.hint, hint.pick(lang))
     put(mut w.activity, picker_activity_text(state).pick(lang))
@@ -210,7 +268,7 @@ priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: Projec
 priv fn read_project_picker(w: ProjectPickerWindow, before: ProjectPickerForm) -> ProjectPickerForm needs { OutputKit } {
     ProjectPickerForm {
         name: exact_text(w.name), video: exact_text(w.video), recent: selected(w.recent) ?? "", missing: selected(w.missing) ?? "",
-        surface: selected(w.surface) ?? before.surface, lang: selected(w.language) ?? before.lang,
+        surface: selected(w.surface) ?? before.surface, page: selected(w.page) ?? before.page, lang: selected(w.language) ?? before.lang,
     }
 }
 
@@ -243,9 +301,28 @@ priv fn drive_project_picker(mut d: ProjectPickerDrive, mut w: ProjectPickerWind
         defer OutputKit.drain(pool)
         picker_pump(app, 0.05)
         // Before the first paint the window has nothing to read.
-        if w.named.is_some() { picker_collect(mut d.state, read_project_picker(w, d.state.form)) }
+        if d.state.permissions.open {
+            if w.permissions is .Some(pane) { permission_read(pane, mut d.state) }
+        } else if d.state.srt.open {
+            if d.state.srt.editor.is_none() && w.srt is .Some(pane) { srt_form_read(pane, mut d.state) }
+        } else if w.named.is_some() { picker_collect(mut d.state, read_project_picker(w, d.state.form)) }
         for press in picker_presses(w) {
             if d.end.is_some() { break }
+            if press is .Permissions(.Allow) | .Permissions(.Revoke) {
+                if !(w.permissions is .Some(pane) && permission_reviewed(pane.shown, pane.reviewed, d.state.permissions)) {
+                    d.state.note = .Some(freemix.ui.guide_text("Review the selection, then press again.", "Revisa la selección y vuelve a pulsar."))
+                    continue
+                }
+            }
+            if press == .Srt(.Allow) && w.srt is .Some(pane) && submit_srt_permission(pane, mut d) { continue }
+            if press == .Srt(.SaveTarget) {
+                if w.editor is .Some(editor) { submit_srt_editor(editor, mut d) }
+                continue
+            }
+            if press == .Srt(.CancelTarget) && w.editor.take() is .Some(editor) {
+                close_srt_editor(mut editor)
+                w.editor = .Some(move editor)
+            }
             if press == .Minimize { OutputKit.minimize(w.win, .None) } else { picker_apply(mut d, .Press { press }) }
         }
         let closed = !OutputKit.visible(w.win) && !OutputKit.minimized(w.win) && !OutputKit.hidden(app)
@@ -267,7 +344,14 @@ priv fn drive_project_picker(mut d: ProjectPickerDrive, mut w: ProjectPickerWind
             d.stop = false
             return
         }
-        if d.order.clone() is .Some(order) && orders.try_send(order) is .Ok(_) { d.order = .None }
+        if d.order.take() is .Some(order) {
+            match orders.try_send(move order) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => d.order = .Some(move item),
+                .Err(.Closed { item }) => picker_apply(mut d, .Answer { ticket: item.ticket,
+                    result: .Err(freemix.studio.LauncherFault { kind: .Cancelled, message: "" }) }),
+            }
+        }
     }
 }
 
@@ -283,7 +367,8 @@ priv fn launch_studio_app() -> Ref needs { OutputKit } {
 /// when the operator quit. `recent` is the file of the recent list; without one
 /// nothing is remembered. When this returns, no project is locked, no file work
 /// runs and the window is closed. Main thread only.
-priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
+priv fn run_project_picker(recent: Option<str>, mut sessions: Vec<freemix.types.SrtSession>,
+    mut guard: Option<freemix.types.StudioProjectCheck>) -> Option<Vec<str>>
     needs { freemix.vetting.FileTrial, OutputKit, StudioWords, ProjectPanelKit, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
@@ -305,7 +390,7 @@ priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
                 let stop = std.sync.Channel.new<bool>(1)
                 scope {
                     let work = fork {
-                        provide { ProjectDisk(recent.clone(), PICK_MAX_BYTES, stop) } { picker_worker(orders, answers) }
+                        provide { ProjectDisk(recent.clone(), PICK_MAX_BYTES, stop), SrtLocalWriter(stop) } { picker_worker(orders, answers) }
                     }
                     drive_project_picker(mut d, mut w, app, orders, answers, stop)
                     // The worker is idle here, so this does not wait for a disk.
@@ -323,7 +408,11 @@ priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
         OutputKit.main_menu(app, OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), given(""))))
         // Lets the closed window leave the screen while the daemon starts.
         picker_pump(app, 0.0)
-        if d.end is .Some(end) { end.launch.clone() } else { .None }
+        if d.end is .Some(end) && end.launch.is_some() {
+            sessions = srt_sessions(d.state.srt)
+            guard = end.check.clone()
+            end.launch.clone()
+        } else { .None }
     } else {
         fail OutputsError.Unsupported
     }

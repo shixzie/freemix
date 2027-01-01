@@ -1,0 +1,59 @@
+namespace freemixd_main
+
+// Only the supervised launch flag can read stdin. A missing sender, an open
+// terminal, a partial packet and a pipe that never closes all fail closed.
+priv fn receive_srt_sessions() -> Option<Vec<freemix.types.SrtSession>> needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if std.sys.Stdio.is_tty(0) { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(freemix.types.SRT_SESSION_BYTES)
+    let start = std.sys.Clock.now() / 1_000_000
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        if now < start || now - start >= 1500 { return .None }
+        let batch = std.os.poll_batch(0, std.os.POLLIN)
+        let remaining = (1500 - (now - start)).to_i32()
+        if (try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), remaining)).is_err() || batch.items[0].revents == 0 { return .None }
+        let room = freemix.types.SRT_SESSION_BYTES + 1 - bytes.len()
+        let n = std.sys.Stdio.read_in_max(mut bytes, room) catch { _ => return .None }
+        if bytes.len() > freemix.types.SRT_SESSION_BYTES { return .None }
+        if n == 0 { break }
+    }
+    let text = bytes.to_str() catch { _ => return .None }
+    freemix.types.read_srt_sessions(text)
+}
+
+priv fn srt_session_fits(s: freemix.types.SrtSession, project: u64, t: freemix.model.StreamTarget, g: SrtOutputGrant) -> bool {
+    let mode = match g.route.mode { .Caller => "caller", .Listener => "listener", .Rendezvous => "rendezvous" }
+    s.issue().is_none() && s.project == project && s.target == t.id && t.id == g.target && s.output == t.output.value
+        && t.protocol == .Srt && t.srt_session == .Some(s.policy) && s.mode == mode && s.address == g.route.address.text()
+        && t.endpoint == "srt://${s.address}" && t.key.is_none() && t.srt_passphrase.is_none() && t.backup_endpoint.is_none()
+        && t.startup == .Stopped && (s.policy == .Encrypted || g.key_bytes.is_none())
+}
+
+// A matching target number alone grants nothing. Check the recovered project,
+// the bundle directory, the separate allowlist and every socket grant.
+priv fn srt_sessions_fit(l: SrtLaunch, project: freemix.model.Project, directory: std.sys.FileId, allowed: Vec<u64>) -> bool {
+    if !l.session_stdin || freemix.types.srt_session_packet(l.sessions).is_none() { return false }
+    for s in l.sessions {
+        if s.directory != directory || !allowed.contains(s.target) { return false }
+        let .Some(i) = project.stream_targets.find_index({ t => t.id == s.target }) else { return false }
+        let .Some(j) = l.outputs.find_index({ g => g.target == s.target }) else { return false }
+        if !srt_session_fits(s, project.id.value, project.stream_targets[i], l.outputs[j]) { return false }
+    }
+    for t in project.stream_targets {
+        if t.srt_session.is_some() && allowed.contains(t.id) && !l.sessions.any({ s => s.target == t.id }) { return false }
+    }
+    true
+}
+
+priv fn bind_srt_sessions(mut l: SrtLaunch, project: freemix.model.Project, directory: std.sys.FileId, allowed: Vec<u64>) -> bool {
+    l.session_directory = .None
+    if !srt_sessions_fit(l, project, directory, allowed) { return false }
+    l.session_directory = .Some(directory)
+    true
+}
+
+priv fn check_srt_sessions(mut l: SrtLaunch, project: freemix.model.Project, root: str, allowed: Vec<u64>) needs { std.sys.Fs } fails { MediaError } {
+    if !l.session_stdin && l.sessions.is_empty() { return }
+    if (try std.sys.Fs.lstat(root)) is .Ok(st) && st.kind == .Dir && st.file_id() is .Some(id) && bind_srt_sessions(mut l, project, id, allowed) { return }
+    fail destination_error(0, "SRT launch credentials do not match this project and its approved routes")
+}

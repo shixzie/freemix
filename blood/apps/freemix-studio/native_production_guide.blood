@@ -6,6 +6,7 @@ priv const GUIDE_SCORE_CELLS: [str; 7] = ["scoreboard.home", "scoreboard.home.sh
     "scoreboard.away", "scoreboard.away.short", "scoreboard.away.points", "scoreboard.period"]
 
 priv fn guide_production_fields(mut o: Vec<GuideEntry>) {
+    grid_setup_guides(mut o)
     for field in CK_FIELDS {
         let (name, help) = clock_page_field_text(field)
         let need: GuideNeed = if field == .Amount { .Run } else { .Edit }
@@ -41,6 +42,7 @@ priv fn guide_score_reason(s: ScorePageState, tag: i64, id: str) -> str {
 priv fn guide_bind_production(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs { OutputKit } {
     let page: Option<WindowPage> = .Some(.Clocks)
     let k = p.clocks
+    guide_bind_grid(mut g, l, k.grid)
     for row in k.lines { guide_bind(mut g, l, page, [row.pick, row.run]) }
     for button in k.buttons { guide_bind(mut g, l, page, [button.view]) }
     guide_bind(mut g, l, page, [k.overrun])

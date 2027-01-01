@@ -66,6 +66,7 @@ pub fn keymap_binding(keys: str, does: str, page: str, on: str, name: str) -> Re
     let .Some(chord) = keymap_chord(keys) else { return .Err(.Keys) }
     let .Some(action) = keymap_action(does) else { return .Err(.Action) }
     let .Some(scope) = keymap_scope(page) else { return .Err(.Page) }
+    if scope == .System && keymap_needs_press_time(action) { return .Err(.Page) }
     let spot: KeymapRegion = match on { "" => .Anywhere, "tile" => .Tile, _ => return .Err(.Region) }
     if !name.is_empty() && !surface_name(name, KEYMAP_MAX_NAME_BYTES) { return .Err(.Name) }
     .Ok(KeymapBinding { chord, scope, spot, action, name: name.clone() })

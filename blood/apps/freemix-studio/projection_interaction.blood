@@ -1,0 +1,157 @@
+namespace freemix_studio_main
+
+// A click without a drag only selects. Each drag becomes one history row
+// at mouse-up. A missing release, leaving the page or losing focus cancels
+// the drag and keeps the last valid geometry.
+priv fn warp_end_drag(mut p: WarpPane) {
+    if p.drag.is_some() { p.redraw = true }
+    p.drag = .None
+    p.moving = false
+}
+
+priv fn warp_cancel(mut p: WarpPane) {
+    warp_end_drag(mut p)
+    p.armed = 0
+}
+
+priv fn warp_drag(mut p: WarpPane, mut d: WarpDesk, kind: u64, x: f64, y: f64) -> bool needs { OutputKit } {
+    if kind == 1 {
+        warp_cancel(mut p)
+        if x < 0.0 || x > WARP_W || y < 0.0 || y > WARP_H { return false }
+        if p.shown != warp_typed(p) { p.problem = .Some(.Local); return true }
+        let .Some(index) = warp_pick(d.edit, x, y) else { return true }
+        d.edit.point = index
+        p.drag = .Some(d.edit.map.slices[d.edit.layer].points[index])
+        warp_put(mut p, warp_form(d.edit))
+        return true
+    }
+    if p.drag.is_none() { return false }
+    p.redraw = true
+    if kind == 6 {
+        p.moving = true
+        p.drag = .Some(warp_place(d.edit.map, x, y))
+    } else {
+        if p.moving {
+            let next = d.edit.clone()
+            next.map.slices[next.layer].points[next.point] = warp_place(d.edit.map, x, y)
+            match (try warp_commit(mut d, move next)) {
+                .Ok(()) => warp_put(mut p, warp_form(d.edit)),
+                .Err(fault) => p.problem = .Some(fault),
+            }
+        }
+        warp_cancel(mut p)
+    }
+    true
+}
+
+priv fn warp_event(mut p: WarpPane, win: Ref, event: Ref) -> bool needs { OutputKit } {
+    let kind = OutputKit.kind(event)
+    if kind != 1 && kind != 2 && kind != 6 { return false }
+    if !p.ready || p.conflict || !(OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw) { return false }
+    let .Some(d) = std.mem.replace(mut p.desk, .None) else { return false }
+    let at = OutputKit.point(event)
+    let used = d.sent.is_none() && warp_drag(mut p, mut d, kind, at.x - WARP_X, OUT_H - at.y - WARP_Y)
+    p.desk = .Some(move d)
+    used
+}
+
+priv fn warp_confirm(mut p: WarpPane, tag: i64, revision: u64, now: u64) -> bool {
+    if p.armed == tag && p.revision == revision && now < p.until { p.armed = 0; return true }
+    p.armed = tag
+    p.revision = revision
+    p.until = now.saturating_add(CONFIRM_NS)
+    false
+}
+
+priv fn warp_current(frame: BoardFrame) -> bool {
+    frame.view.online && frame.view.can_inspect && frame.inventory is .Some(inv) && inv.settings is .Some(settings)
+        && settings.revision == frame.view.revision
+}
+
+priv fn warp_button_press(mut p: WarpPane, frame: BoardFrame, tag: i64, now: u64) -> Option<freemix.studio_admin.OutputAction>
+    needs { OutputKit, StudioWords } {
+    if !warp_current(frame) || p.epoch != frame.native.epoch || p.drag.is_some() { return .None }
+    if tag == WARP_RELOAD {
+        if p.desk is .Some(loaded) && loaded.sent.is_some() && now.saturating_sub(p.sent_at) < 6_000_000_000 { return .None }
+        if !warp_dirty(p) || warp_confirm(mut p, tag, frame.view.revision, now) { warp_clear(mut p) }
+        return .None
+    }
+    if !p.ready || p.conflict || frame.view.edit_refusal.is_some() { return .None }
+    let .Some(inv) = frame.inventory else { return .None }
+    let form = warp_typed(p)
+    let .Some(d) = std.mem.replace(mut p.desk, .None) else { return .None }
+    let action: Option<freemix.studio_admin.OutputAction> = .None
+    if d.slot != warp_slot_chosen(p) {
+        p.armed = 0
+    } else if tag == WARP_SAVE && form == p.shown {
+        match (try warp_save(d, frame.view, inv)) {
+            .Ok(request) => {
+                p.problem = .None
+                if warp_confirm(mut p, tag, frame.view.revision, now) {
+                    p.sent_at = now
+                    d.sent = .Some(frame.view.revision)
+                    action = .Some(move request)
+                }
+            }
+            .Err(why) => { p.armed = 0; p.problem = .Some(why) },
+        }
+    } else {
+        p.armed = 0
+        if tag == WARP_SAVE { p.problem = .Some(.Local) }
+        else {
+            match (try warp_press(mut d, tag, form)) {
+                .Ok(()) => warp_put(mut p, warp_form(d.edit)),
+                .Err(why) => p.problem = .Some(why),
+            }
+        }
+    }
+    p.desk = .Some(move d)
+    move action
+}
+
+// A full queue is a definite refusal. Never leave one of these edits
+// waiting for a receipt that cannot arrive.
+priv fn warp_unsent(mut p: WarpPane) {
+    if std.mem.replace(mut p.desk, .None) is .Some(d) {
+        d.sent = .None
+        p.problem = .Some(.Queue)
+        p.desk = .Some(move d)
+    }
+}
+
+priv fn warp_sync(mut p: WarpPane, frame: BoardFrame) needs { OutputKit, StudioWords } {
+    p.ready = false
+    if !warp_current(frame) { warp_cancel(mut p); return }
+    let .Some(inv) = frame.inventory else { return }
+    let .Some(settings) = inv.settings else { return }
+    let slot = warp_slot_chosen(p)
+    if p.desk is .Some(old) && old.slot != slot {
+        if warp_dirty(p) {
+            OutputKit.choose(p.slot, if old.slot == .Primary { 0 } else { 1 })
+            p.armed = 0
+            return
+        }
+        warp_clear(mut p)
+    }
+    if p.desk.is_none() {
+        match (try warp_load(slot, inv)) {
+            .Ok(d) => {
+                warp_put(mut p, warp_form(d.edit))
+                p.desk = .Some(move d)
+            }
+            .Err(why) => { p.problem = .Some(why); return },
+        }
+    }
+    if std.mem.replace(mut p.desk, .None) is .Some(d) {
+        if warp_readback(mut d, settings) { p.problem = .None }
+        p.conflict = !settings.saved.any { row => row.slot == d.slot && row.config == d.base }
+        p.ready = frame.view.edit_refusal.is_none()
+        // A changed assignment must cancel Save, but the operator still
+        // needs to confirm Reload in order to discard the conflicting draft.
+        if !p.ready || p.conflict {
+            warp_end_drag(mut p)
+            if p.armed != WARP_RELOAD { p.armed = 0 }
+        }
+        p.desk = .Some(move d)
+    }
+}

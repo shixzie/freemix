@@ -1,0 +1,104 @@
+namespace freemix_studio_main
+
+priv const WARP_FIELDS: [str; 13] = ["warp.size", "warp.mesh", "warp.position", "warp.crop", "warp.edges", "warp.levels", "warp.mask",
+    "warp.slot", "warp.turns", "warp.flip", "warp.invert", "warp.grid", "warp.canvas"]
+
+priv fn warp_fault(f: WarpFault) -> freemix.ui.GuideText {
+    match f {
+        .Size => freemix.ui.guide_text("Check the canvas size and total pixel count.", "Comprueba el tamaño y el total de píxeles del lienzo."),
+        .Mesh => freemix.ui.guide_text("Use 2 to 9 columns and rows.", "Usa entre 2 y 9 columnas y filas."),
+        .Position => freemix.ui.guide_text("Enter X Y within the canvas.", "Escribe X Y dentro del lienzo."),
+        .Crop => freemix.ui.guide_text("Use X Y width height for a nonempty source crop.", "Usa X Y ancho alto para un recorte de origen no vacío."),
+        .Edges => freemix.ui.guide_text("Enter four blend widths within the canvas.", "Indica cuatro anchos de mezcla dentro del lienzo."),
+        .Levels => freemix.ui.guide_text("Check curve, gamma and black in thousandths.", "Comprueba la curva, la gamma y el negro en milésimas."),
+        .Mask => freemix.ui.guide_text("Use 3–8 pairs from 0 to 1000, or keep inside with no mask.", "Usa 3–8 pares entre 0 y 1000 o conserva el interior sin máscara."),
+        .Fold => freemix.ui.guide_text("Check for folded cells, an empty mask or too many mapped pixels.", "Comprueba si hay celdas plegadas, máscara vacía o demasiados píxeles."),
+        .NoDisplay => freemix.ui.guide_text("Save this physical display in Routing & Displays first.", "Guarda esta pantalla física primero en Rutas y pantallas."),
+        .Offline => freemix.ui.guide_text("Waiting for the assigned display and a current inventory.", "Esperando la pantalla asignada y un inventario actual."),
+        .Stale => freemix.ui.guide_text("Display assignment changed. Reload before saving.", "La salida ha cambiado. Vuelve a cargar antes de guardar."),
+        .Pending => freemix.ui.guide_text("Waiting for the saved map. The request will not repeat.", "Esperando el mapa guardado. La solicitud no se repetirá."),
+        .Unconfirmed => freemix.ui.guide_text("Save unconfirmed. Reload to check the display before trying again.", "Guardado sin confirmar. Recarga para comprobar la pantalla antes de reintentar."),
+        .Queue => freemix.ui.guide_text("Queue full. Your draft is here. Press Save map to try again.", "Cola llena. Conservas el borrador. Pulsa Guardar mapa para reintentar."),
+        .Local => freemix.ui.guide_text("Update the draft to use these fields, or reload to discard them.", "Aplica al borrador para usar los campos o recarga para descartarlos."),
+        .Refused => freemix.ui.guide_text("Display editing is unavailable for this session.", "Esta sesión no permite editar la pantalla."),
+    }
+}
+
+priv fn warp_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        WARP_RELOAD => (freemix.ui.guide_text("Reload", "Recargar"),
+            freemix.ui.guide_text("Load this display again. Press twice to discard unsaved edits.", "Vuelve a cargar esta pantalla. Pulsa dos veces para descartar cambios sin guardar.")),
+        WARP_UNDO => (freemix.ui.guide_text("Undo map", "Deshacer"),
+            freemix.ui.guide_text("Undo one local map edit. The live screen stays as it is.", "Deshace un cambio local del mapa. La pantalla en vivo sigue igual.")),
+        WARP_REDO => (freemix.ui.guide_text("Redo map", "Rehacer"),
+            freemix.ui.guide_text("Restore the last local map edit you undid.", "Recupera el último cambio local que deshiciste.")),
+        WARP_SAVE => (freemix.ui.guide_text("Save map", "Guardar mapa"),
+            freemix.ui.guide_text("Press twice to apply only to the same connected display. A grid replaces its picture.", "Pulsa dos veces para aplicar solo a la misma pantalla conectada. La cuadrícula sustituye su imagen.")),
+        WARP_PREV => (freemix.ui.guide_text("Previous slice", "Capa anterior"),
+            freemix.ui.guide_text("Edit the previous slice in drawing order.", "Edita la capa anterior en el orden de dibujo.")),
+        WARP_NEXT => (freemix.ui.guide_text("Next slice", "Capa siguiente"),
+            freemix.ui.guide_text("Edit the next slice in drawing order.", "Edita la capa siguiente en el orden de dibujo.")),
+        WARP_ADD => (freemix.ui.guide_text("Duplicate", "Duplicar"),
+            freemix.ui.guide_text("Copy this slice above the others. A map holds up to eight slices.", "Copia esta capa encima de las demás. Un mapa admite hasta ocho capas.")),
+        WARP_DROP => (freemix.ui.guide_text("Remove slice", "Quitar capa"),
+            freemix.ui.guide_text("Remove this slice from the draft. Undo map can restore it.", "Quita esta capa del borrador. Deshacer puede recuperarla.")),
+        WARP_LOWER => (freemix.ui.guide_text("Move back", "Hacia atrás"),
+            freemix.ui.guide_text("Draw this slice one place earlier, behind the next slice.", "Dibuja esta capa una posición antes, detrás de la siguiente.")),
+        WARP_RAISE => (freemix.ui.guide_text("Move forward", "Hacia delante"),
+            freemix.ui.guide_text("Draw this slice one place later, above its neighbour.", "Dibuja esta capa una posición después, encima de la contigua.")),
+        WARP_BACK => (freemix.ui.guide_text("Previous point", "Punto anterior"),
+            freemix.ui.guide_text("Select the preceding point in row order. The first wraps to the last.", "Elige el punto anterior por filas. Del primero se pasa al último.")),
+        WARP_FORWARD => (freemix.ui.guide_text("Next point", "Punto siguiente"),
+            freemix.ui.guide_text("Select the next point in row order. The last wraps to the first.", "Elige el siguiente punto por filas. Del último se pasa al primero.")),
+        WARP_UPDATE => (freemix.ui.guide_text("Update draft", "Aplicar al borrador"),
+            freemix.ui.guide_text("Check all the fields together and update the local preview. Save map applies the result.", "Comprueba los campos juntos y actualiza la vista previa local. Guardar mapa aplica el resultado.")),
+        WARP_RESET => (freemix.ui.guide_text("Reset slice", "Restablecer capa"),
+            freemix.ui.guide_text("Return just this slice to full size in the draft, without its crop, mask or edge blend.", "Restaura solo esta capa al tamaño completo en el borrador, sin recorte, máscara ni mezcla de bordes.")),
+        _ => (freemix.ui.guide_text("", ""), freemix.ui.guide_text("", "")),
+    }
+}
+
+priv fn warp_guides(mut out: Vec<GuideEntry>) {
+    let ids = ["warp.reload", "warp.undo", "warp.redo", "warp.save", "warp.prev", "warp.next", "warp.add",
+        "warp.drop", "warp.lower", "warp.raise", "warp.back", "warp.forward", "warp.update", "warp.reset"]
+    for i in 0..ids.len() {
+        let tag = WARP_FIRST + i.to_i64()
+        let (title, help) = warp_button(tag)
+        guide_add(mut out, ids[i], tag, 1, if tag == WARP_RELOAD { .Open } else { .Edit }, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn warp_menu() -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+    for tag in WARP_FIRST..=WARP_RESET { rows.push(menu_row(warp_button(tag).0.en, tag)) }
+    rows
+}
+
+priv fn warp_fields(mut out: Vec<GuideEntry>) {
+    guide_field(mut out, "warp.size", .Edit, "Canvas W H", "Lienzo ancho alto",
+        "Output width and height in pixels, up to 8192 per side. The points scale with the canvas.", "Ancho y alto de salida en píxeles, hasta 8192 por lado. Los puntos se ajustan al lienzo.")
+    guide_field(mut out, "warp.mesh", .Edit, "Mesh columns rows", "Malla columnas filas",
+        "Use 2 to 9 points per side. Two by two gives four corners. A new mesh follows the old one.", "Usa de 2 a 9 puntos por lado. Dos por dos da cuatro esquinas. La malla nueva sigue a la anterior.")
+    guide_field(mut out, "warp.position", .Edit, "Point X Y", "Punto X Y",
+        "Enter the selected point in output pixels from the top left. Points may reach the canvas edge.", "Indica el punto en píxeles desde arriba a la izquierda. Puede llegar al borde del lienzo.")
+    guide_field(mut out, "warp.crop", .Edit, "Source X Y W H", "Origen X Y ancho alto",
+        "Source rectangle in pixels. Leave blank for the whole source. Keep the rectangle inside the source picture.", "Rectángulo de origen en píxeles. Déjalo vacío para usar todo. Mantenlo dentro de la imagen de origen.")
+    guide_field(mut out, "warp.edges", .Edit, "Feather L T R B", "Bordes I S D I",
+        "Blend widths in output pixels, in left, top, right and bottom order. A zero gives a hard edge.", "Ancho de mezcla en píxeles de salida para izquierda, arriba, derecha y abajo. Cero da un borde duro.")
+    guide_field(mut out, "warp.levels", .Edit, "Curve gamma black", "Curva gamma negro",
+        "Thousandths. Curve 100–8000, gamma 100–5000, black 0–1000. Leave both blend fields blank for no blend.", "En milésimas. Curva 100–8000, gamma 100–5000, negro 0–1000. Deja vacíos los dos campos de mezcla para desactivarla.")
+    guide_field(mut out, "warp.mask", .Edit, "Source polygon", "Polígono de origen",
+        "Enter three to eight X Y pairs in thousandths of the full source, such as 0 0, 1000 0, 0 1000. Leave blank for no mask.", "Escribe de tres a ocho pares X Y en milésimas del origen completo, como 0 0, 1000 0, 0 1000. Vacío quita la máscara.")
+    guide_field(mut out, "warp.slot", .Open, "Display slot", "Salida de pantalla",
+        "Choose an assignment saved in Routing and Displays. Resolve unsaved edits before changing slots.", "Elige una salida guardada en Rutas y pantallas. Resuelve los cambios pendientes antes de cambiar de salida.")
+    guide_field(mut out, "warp.turns", .Edit, "Rotation", "Giro",
+        "Rotate clockwise after the crop and reflections.", "Gira a la derecha después de recortar y reflejar.")
+    guide_field(mut out, "warp.flip", .Edit, "Reflection", "Reflejo",
+        "Reflect the cropped source along either axis before rotation.", "Refleja el recorte en uno o ambos ejes antes del giro.")
+    guide_field(mut out, "warp.invert", .Edit, "Mask side", "Lado de la máscara",
+        "Keep either the inside or the outside of the source polygon.", "Conserva el interior o el exterior del polígono de origen.")
+    guide_field(mut out, "warp.grid", .Edit, "Alignment grid", "Cuadrícula de ajuste",
+        "When saved, the grid replaces the image only on this physical display. Save Picture again to leave the grid.", "Al guardar, la cuadrícula sustituye la imagen solo en esta pantalla física. Guarda Imagen para volver.")
+    guide_field(mut out, "warp.canvas", .Edit, "Projection mesh", "Malla de proyección",
+        "Drag an orange or white point to reshape the blue slice. Use the point buttons and coordinates for exact edits.", "Arrastra un punto naranja o blanco para ajustar la capa azul. Usa los botones de punto y las coordenadas para mayor precisión.")
+}

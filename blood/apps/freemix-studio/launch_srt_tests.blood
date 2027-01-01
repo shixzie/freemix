@@ -1,0 +1,104 @@
+namespace freemix_studio_main
+
+priv service SrtTestPipe { fn closed() -> bool }
+
+// No descriptors or subprocesses. The fake retains neither packet nor spec.
+priv layer SrtTestWriter(want: str, failure: u64): freemix.process.Processes, SrtTestPipe {
+    let ended: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn closed() -> bool { ended.with { done => done } }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        if id != 23 || port != .Stdin || bytes != std.bytes.of_str(want).view_of() { fail freemix.process.ProcError.WrongPort }
+        if failure == 1 { return .Blocked }
+        if failure == 2 { return .Moved { bytes: bytes.len() - 1 } }
+        if failure == 3 { fail freemix.process.ProcError.Unsupported }
+        .Moved { bytes: bytes.len() }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) fails { freemix.process.ProcError } {
+        if id != 23 || port != .Stdin { fail freemix.process.ProcError.WrongPort }
+        ended.with { mut done => done = true }
+        if failure == 4 { fail freemix.process.ProcError.Unsupported }
+    }
+    fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn read(_id: u64, _port: freemix.process.ProcPort, mut _into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn poll_once(_id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn release(_id: u64) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn abort(_id: u64) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+}
+
+priv fn scripted_srt_project() -> freemix.studio.LauncherProject {
+    let p = srt_editor_show(true)
+    p.srt.push(freemix.types.SrtGrantTarget { id: 5, output: 1, address: "192.0.2.5:9001", encrypted: true, session: .Some(.Encrypted), latency_ms: 120 })
+    p
+}
+
+test "SRT target editor: no rejoin, stop requests or custom daemons for a private launch" {
+    for place in [DoorState.Free, .Open, .Ending, .Locked, .Foreign] {
+        let stop = std.sync.Channel.new<bool>(1)
+        let (ready, seen) = provide { RjsWorld(RjsScript { finds: [place.clone()] }, stop) } {
+            let refused = !srt_may_start("a.freemix", .Some("/another/freemixd"))
+            (refused && srt_may_start("a.freemix", .None), RjsLook.seen())
+        }
+        std.sync.Channel.release(move stop)
+        assert ready == (place == .Free) && seen.looks == 1 && seen.asks.is_empty()
+    }
+}
+
+test "SRT target editor: private approval is separate from arguments and bound to the selected project and mode" {
+    let p = scripted_srt_project()
+    let d = srt_editor_drive(true)
+    d.state.launcher.chosen = .Some(p.clone())
+    srt_choose(mut d.state.srt, p, 1)
+    d.state.srt.confirmation = p.srt[0].address.clone()
+    d.state.srt.draft.mode = "caller"
+    assert srt_allow(mut d.state.srt, p, true).is_some()
+    assert srt_allow(mut d.state.srt, p, true, "cam 1") == .Some(srt_problem(.Passphrase))
+    assert d.state.srt.allowed.is_empty()
+    assert srt_allow(mut d.state.srt, p, true, "cam 1", "test-private").is_none()
+    assert !"${d.state}".contains("test-private") && !"${d.state}".contains("cam 1")
+    let permits = d.state.srt.allowed.clone()
+    let stale = p.clone()
+    stale.project_id += 1
+    assert srt_authority(stale, permits, true).is_err()
+    permits[0].route.mode = "listener"
+    assert srt_authority(p, permits, true).is_err()
+    let _ = pick_press(mut d, .Srt(.Back))
+    let _ = pick_press(mut d, .Launch)
+    let .Some(end) = d.end else { return assert false }
+    let .Some(args) = end.launch else { return assert false }
+    let .Run(opts) = parse_args(args)? else { return assert false }
+    let spec = freemix.process.ProcSpec { program: "/app/freemixd", args: freemix.studio.studio_daemon_argv(p.path, 5001, 5002, opts.grants),
+        env: .Some(["DYLD_INSERT_LIBRARIES=fake", "LD_PRELOAD=fake", "LANG=C"].to_vec()) }
+    let .Some(child) = srt_child_spec(spec) else { return assert false }
+    assert child.stdin && child.args.contains("--srt-session-stdin") && child.env == .Some(["LANG=C"].to_vec())
+    assert srt_child_spec(child).is_none()
+    for arg in child.args { assert !arg.contains("test-private") && !arg.contains("cam 1") }
+    let rows = srt_sessions(d.state.srt)
+    assert rows.len() == 1
+    let expected = "80\t11\t22\t33\t5\t1\tcaller\t192.0.2.5:9001\tencrypted\tcam 1\ttest-private\t.\n!\n"
+    for failure in 0..5 {
+        provide { SrtTestWriter(expected, failure) } {
+            assert send_srt_sessions(23, rows) == (failure == 0)
+            assert SrtTestPipe.closed()
+        }
+    }
+}
+
+test "SRT target editor: withdrawing a permission discards its credential without sharing it" {
+    let p = scripted_srt_project()
+    let d = srt_editor_drive(true)
+    d.state.launcher.chosen = .Some(p.clone())
+    srt_choose(mut d.state.srt, p, 1)
+    d.state.srt.draft.mode = "listener"
+    d.state.srt.confirmation = p.srt[0].address.clone()
+    assert srt_allow(mut d.state.srt, p, true, "unexpected", "test-private") == .Some(srt_problem(.StreamId))
+    assert srt_allow(mut d.state.srt, p, true, "", "test-private").is_none()
+    let plan = LaunchPlan { http_port: 1, control_port: 2, keys: freemix.studio.StudioDaemonKeys { admin: "a", operator: "o", viewer: "v" },
+        sessions: srt_sessions(d.state.srt) }
+    assert plan.sessions.len() == 1 && launch_words(plan, sst_tail("truncated test-private", 0)).is_empty()
+    let _ = pick_press(mut d, .Srt(.Remove))
+    assert srt_sessions(d.state.srt).is_empty() && d.state.srt.confirmation.is_empty()
+}

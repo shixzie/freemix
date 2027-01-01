@@ -18,6 +18,7 @@ priv fn link_desk(desk: freemix.studio_admin.EditorDesk) -> NativeDesk {
 priv fn link_show(mut s: freemix.studio_admin.OutputSession, want: NativeWant) {
     s.open_scene(want.scene)
     s.show_scenes(want.scenes)
+    s.wish_visual(want.visual)
     s.wish_key(want.key)
     s.open_title(want.title)
     s.show_titles(want.titles)
@@ -100,6 +101,7 @@ priv fn link_feed(l: NativeLink, s: freemix.studio_admin.OutputSession) -> Nativ
     let feed = NativeFeed { epoch: l.epoch, answers: l.answers.clone(), edit_denied: s.editor_refusal(.Scenes),
         audio_denied: s.editor_refusal(.Mixer), patch_denied: s.patch_refusal(), problem: link_problem(s, l.want.page, l.want.patch) }
     link_preview(l, mut feed, s)
+    feed.visual = s.editors.scenes.visual_snapshot(l.visual_version)
     let .Some(server) = s.server_identity() else { return feed }
     feed.project = server.project_id.clone()
     if l.want.patch != 0 {

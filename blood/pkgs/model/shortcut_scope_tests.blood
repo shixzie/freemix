@@ -1,0 +1,15 @@
+namespace freemix.model
+
+test "show shortcuts: project JSON admits the five panel scopes and keeps the original mixer spelling" {
+    for scope in ["replay", "transitions", "inputs", "stingers", "overlays", "audio"] {
+        let key = ShortcutKey { key: "F8", scope: .Some(scope.clone()) }
+        let json = "{\"key\":\"F8\",\"command\":false,\"shift\":false,\"alt\":false,\"scope\":\"${scope}\"}"
+        assert std.json.encode(key) == json
+        let restored = std.json.decode<ShortcutKey>(json)?
+        assert restored == key && shortcut_key_is_valid(restored)
+    }
+    for scope in ["replay-window", "replay ", "Replay", "mixer", "invented"] {
+        let key = ShortcutKey { key: "F8", scope: .Some(scope.clone()) }
+        assert !shortcut_key_is_valid(key)
+    }
+}

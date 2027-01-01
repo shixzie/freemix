@@ -1,0 +1,174 @@
+namespace freemix_studio_main
+
+// Native project picker only. A file selection or a MIDI name is a draft,
+// never a grant. No free-form arguments, remembered choices or credentials.
+@derive(Copy, Eq, Show)
+priv enum LaunchPermission { Tempo, Timecode, Visual, Audio, Lighting, Feeds, Triggers, Alerts, Social }
+
+priv const LAUNCH_PERMISSIONS: [LaunchPermission; 9] = [.Tempo, .Timecode, .Visual, .Audio, .Lighting, .Feeds, .Triggers, .Alerts, .Social]
+
+@derive(Copy, Eq, Show)
+priv enum PermissionPress { Open, Browse, Allow, Revoke, Clear, Back }
+
+priv fn permission_flag(kind: LaunchPermission) -> str {
+    match kind {
+        .Tempo => "--tempo-midi", .Timecode => "--timecode-midi", .Visual => "--visual-plugins", .Audio => "--audio-plugins",
+        .Lighting => "--lighting", .Feeds => "--data-feeds", .Triggers => "--input-triggers", .Alerts => "--alerts", .Social => "--social",
+    }
+}
+
+priv fn permission_device(kind: LaunchPermission) -> bool { kind is .Tempo | .Timecode }
+
+priv fn permission_native(kind: LaunchPermission) -> bool { !(kind is .Triggers | .Alerts) }
+
+@derive(Eq)
+priv struct PermissionOwner {
+    check: freemix.types.StudioProjectCheck
+    path: str
+    revision: u64
+}
+
+@derive(Eq)
+priv struct PermissionGrant { kind: LaunchPermission, value: str }
+
+@derive(Eq)
+priv struct PickerPermissions {
+    open: bool = false
+    owner: Option<PermissionOwner> = .None
+    selected: u64 = 0
+    draft: str = ""
+    allowed: Vec<PermissionGrant> = []
+}
+
+impl std.Show for PickerPermissions {
+    fn show(_s: Self, mut out: str) { out.push("[private launch permissions]") }
+}
+
+priv fn permission_owner(project: freemix.studio.LauncherProject) -> Option<PermissionOwner> {
+    let basis = project.srt_edit?
+    if basis.project_id != project.project_id || basis.revision != project.revision || project.path.is_empty() { return .None }
+    let check = freemix.types.StudioProjectCheck { project: project.project_id, directory: basis.directory? }
+    if !check.valid() { return .None }
+    .Some(PermissionOwner { check: move check, path: project.path.clone(), revision: project.revision })
+}
+
+// This runs while the permission pane paints. Compare the borrowed project
+// directly, without building a new owner or serializing its identity.
+priv fn permission_matches(s: PickerPermissions, project: freemix.studio.LauncherProject) -> bool {
+    let .Some(owner) = s.owner else { return false }
+    let .Some(basis) = project.srt_edit else { return false }
+    owner.path == project.path && owner.revision == project.revision && basis.revision == project.revision
+        && basis.project_id == project.project_id && owner.check.matches(project.project_id, basis.directory)
+}
+
+priv fn permission_kind(selected: u64) -> Option<LaunchPermission> {
+    if selected == 0 || selected > LAUNCH_PERMISSIONS.len() { return .None }
+    .Some(LAUNCH_PERMISSIONS[selected - 1])
+}
+
+priv fn permission_select(mut s: PickerPermissions, at: u64) {
+    s.selected = 0
+    s.draft = ""
+    let .Some(kind) = permission_kind(at) else { return }
+    s.selected = at
+    for row in s.allowed {
+        if row.kind == kind { s.draft = row.value.clone(); return }
+    }
+}
+
+priv fn permission_changed() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Reopen the project and grant access again. Its identity could not be verified.",
+        "Vuelve a abrir el proyecto y concede los permisos de nuevo. No se pudo verificar su identidad.")
+}
+
+priv fn permission_needs_native() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Allow native media on the project page first.", "Permite primero los medios nativos en la página del proyecto.")
+}
+
+priv fn permission_invalid(device: bool) -> freemix.ui.GuideText {
+    if device {
+        return freemix.ui.guide_text("Enter one exact MIDI device name, up to 128 bytes.", "Indica el nombre exacto del dispositivo MIDI, de hasta 128 bytes.")
+    }
+    freemix.ui.guide_text("Choose a separate configuration file outside all project bundles.",
+        "Elige un archivo de configuración distinto fuera de los proyectos.")
+}
+
+priv fn permission_readable(value: str) -> bool {
+    if value.is_empty() || value.trim() != value || value.starts_with("-") { return false }
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+// Replay each typed row through the supervised CLI parser. Never put a parser
+// diagnostic or a supplied path into the project picker's notes.
+priv fn permission_args(rows: Vec<PermissionGrant>, native: bool) -> Result<Vec<str>, freemix.ui.GuideText> {
+    let grants = freemix.studio.StudioDaemonGrants {}
+    for row in rows {
+        if !native && permission_native(row.kind) { return .Err(permission_needs_native()) }
+        let args = [permission_flag(row.kind), row.value.clone()].to_vec()
+        if !permission_readable(row.value) || (try grants.take(args, 0)) != .Ok(.Some(2)) {
+            return .Err(permission_invalid(permission_device(row.kind)))
+        }
+    }
+    if grants.native_media && !native { return .Err(permission_needs_native()) }
+    if (try grants.validate()).is_err() { return .Err(permission_invalid(false)) }
+    .Ok(grants.args)
+}
+
+priv fn permission_authority(s: PickerPermissions, project: freemix.studio.LauncherProject, native: bool)
+    -> Result<Vec<str>, freemix.ui.GuideText> {
+    if s.allowed.is_empty() { return .Ok([]) }
+    if !permission_matches(s, project) { return .Err(permission_changed()) }
+    permission_args(s.allowed, native)
+}
+
+priv fn permission_refusal(s: PickerPermissions, project: freemix.studio.LauncherProject, native: bool, press: PermissionPress)
+    -> Option<freemix.ui.GuideText> {
+    if press == .Open && !s.open { return .None }
+    if !s.open || press == .Open { return .Some(permission_changed()) }
+    if press == .Back || press == .Clear { return .None }
+    if !permission_matches(s, project) { return .Some(permission_changed()) }
+    let .Some(kind) = permission_kind(s.selected) else {
+        return .Some(freemix.ui.guide_text("Choose a permission first.", "Elige primero un permiso."))
+    }
+    if press == .Revoke {
+        if !s.allowed.any({ row => row.kind == kind }) {
+            return .Some(freemix.ui.guide_text("This permission is off.", "Este permiso está desactivado."))
+        }
+        return .None
+    }
+    if permission_native(kind) && !native { return .Some(permission_needs_native()) }
+    if press == .Browse && permission_device(kind) { return .Some(permission_invalid(true)) }
+    .None
+}
+
+priv fn permission_action(mut s: PickerPermissions, project: freemix.studio.LauncherProject, native: bool, press: PermissionPress)
+    -> Option<freemix.ui.GuideText> {
+    if permission_refusal(s, project, native, press) is .Some(why) { return .Some(why) }
+    match press {
+        .Open => {
+            let .Some(owner) = permission_owner(project) else { return .Some(permission_changed()) }
+            if s.owner != .Some(owner.clone()) { s = PickerPermissions { owner: .Some(move owner) } }
+            s.open = true
+            permission_select(mut s, 0)
+        },
+        .Back => { s.open = false; permission_select(mut s, 0) },
+        .Clear => { s.allowed.clear(); permission_select(mut s, 0) },
+        .Browse => return .Some(permission_invalid(false)),
+        .Allow | .Revoke => {
+            let .Some(kind) = permission_kind(s.selected) else { return .Some(permission_changed()) }
+            let rows = s.allowed.clone()
+            rows.retain { row => row.kind != kind }
+            if press == .Allow {
+                rows.push(PermissionGrant { kind, value: s.draft.clone() })
+                if permission_args(rows, native) is .Err(why) { return .Some(why.clone()) }
+            }
+            s.allowed = move rows
+            let at = s.selected
+            permission_select(mut s, at)
+        },
+    }
+    .None
+}

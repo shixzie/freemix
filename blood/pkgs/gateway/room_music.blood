@@ -1,0 +1,314 @@
+namespace freemix.gateway
+
+// Live transport only. The browser never supplies a clock definition, a
+// binding, a clip path or an arbitrary protocol message. Keep identities as
+// decimal strings across JavaScript, including above Number.MAX_SAFE_INTEGER.
+priv const ROOM_MUSIC_REQUEST: str = "web-room-music"
+
+@derive(Eq, Show, std.Json)
+priv struct RoomPad {
+    layer: u64, column: u64, input: str, trigger: freemix.types.ClipTrigger
+    length: u64
+    issue: Option<freemix.types.ClipReason> = .None
+    press: str = ""
+    frame: u64 = 0
+    held: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RoomGrid {
+    output: str
+    position: u8
+    pads: Vec<RoomPad>
+    layers: Vec<freemix.types.ClipMix>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RoomLaunch {
+    target: str
+    state: freemix.types.BeatResult
+    quantum: freemix.types.BeatQuantum
+    frame: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RoomMusic {
+    revision: str
+    runs: bool
+    tempo: Option<freemix.types.TempoStatus> = .None
+    armed: Option<RoomLaunch> = .None
+    last: Option<RoomLaunch> = .None
+    grid: Option<RoomGrid> = .None
+}
+
+priv fn room_grid(status: freemix.types.ClipStatus) -> RoomGrid {
+    let pads: Vec<RoomPad> = []
+    for p in status.grid.pads {
+        let pad = RoomPad { layer: p.layer, column: p.column, input: "${p.input}", trigger: p.trigger, length: p.length }
+        for issue in status.issues { if issue.input == p.input { pad.issue = .Some(issue.reason) } }
+        for v in status.voices {
+            if v.layer != p.layer || v.column != p.column { continue }
+            pad.press = "${v.press}"
+            pad.frame = v.frame
+            pad.held = v.held
+        }
+        pads.push(move pad)
+    }
+    RoomGrid { output: "${status.grid.output}", position: status.position, pads: move pads, layers: status.grid.layers.clone() }
+}
+
+priv fn room_launch(row: freemix.types.BeatNotice) -> RoomLaunch {
+    let target = match row.target {
+        .Cut => "Cut|Corte",
+        .Fade { duration_frames } => "Fade ${duration_frames} frames|Fundido de ${duration_frames} cuadros",
+        .Clip { input } => "Clip #${input}|Clip #${input}",
+        .Cue { list, cue } => "List ${list}, cue ${cue}|Lista ${list}, señal ${cue}",
+        .Pad { column, layer: .Some(n) } => "Layer ${n}, pad ${column}|Capa ${n}, botón ${column}",
+        .Pad { column, layer: .None } => "Column ${column}|Columna ${column}",
+    }
+    let frame = if row.state == .Armed { row.scheduled_frame } else { row.frame }
+    RoomLaunch { target, state: row.state, quantum: row.quantum, frame: "${frame}" }
+}
+
+/// Asking beyond the last possible timer returns just the live sections. No
+/// timer rows are formatted or hashed and no time zone files are refreshed.
+priv fn room_music_read(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<freemix.protocol.ClockDeskResponse>
+    needs { freemix.ingress.Editors } {
+    let request = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        request_id: ROOM_MUSIC_REQUEST, offset: freemix.protocol.MAX_CLOCK_DESK_CLOCKS }
+    let .Page(.ClockDesk(page)) = freemix.ingress.Editors.web_desk(caller, .ClockDeskRequest(request), now_ms) else { return .None }
+    if page.request_id != ROOM_MUSIC_REQUEST || page.offset != freemix.protocol.MAX_CLOCK_DESK_CLOCKS || (try page.validate()).is_err() { return .None }
+    .Some(move page)
+}
+
+priv fn room_music(caller: freemix.ingress.CallerContext, revision: u64, now_ms: u64) -> Option<RoomMusic>
+    needs { freemix.ingress.Editors } {
+    let page = room_music_read(caller, now_ms)?
+    if page.current_revision != revision { return .None }
+    let result = RoomMusic { revision: "${revision}", runs: caller.role.allows_transition(), tempo: page.tempo.clone() }
+    if page.launches is .Some(log) {
+        if log.armed is .Some(row) { result.armed = .Some(room_launch(row)) }
+        if log.last is .Some(row) { result.last = .Some(room_launch(row)) }
+    }
+    if page.clip_grid is .Some(status) { result.grid = .Some(room_grid(status)) }
+    .Some(move result)
+}
+
+priv fn room_music_op(op: str) -> bool { op.starts_with("beat-") || op.starts_with("grid-") }
+
+priv fn music_changed() -> RoomReply {
+    room_no("The clock or pads have changed. Check them before pressing again.", "El reloj o los botones cambiaron. Revísalos antes de volver a pulsar.")
+}
+
+priv fn music_pending() -> RoomReply {
+    room_no("Cancel the pending launch first.", "Cancela antes el lanzamiento pendiente.")
+}
+
+priv fn music_no_tempo() -> RoomReply {
+    room_no("Set a tempo in Studio first.", "Configura primero el tempo en Studio.")
+}
+
+/// Translate known issue codes only. A daemon's free-form message may name
+/// local devices or files and never belongs on the web page.
+priv fn music_refused(code: str, fields: Vec<freemix.protocol.FieldIssue>) -> Option<RoomReply> {
+    if code == "revision_conflict" { return .Some(music_changed()) }
+    if !(code is "conflict" | "unavailable" | "invalid_command") || fields.is_empty() { return .None }
+    let issue = fields[0].code.clone()
+    if issue == "beat_target" && fields.len() == 2 && fields[1].field == "target" {
+        let target = fields[1].code
+        if freemix.ui.launch_target_reason(target) is .Some(why) { return .Some(room_no(why.en, why.es)) }
+        if target is "grid_off" | "grid_closed" | "clip_length" | "clip_not_ready" | "empty_pad" { issue = target.clone() }
+    }
+    if issue == "tempo_off" { return .Some(music_no_tempo()) }
+    if issue is "stale_press" | "not_armed" | "grid_off" | "empty_pad" | "unknown_cue" | "unknown_cue_list" { return .Some(music_changed()) }
+    let words = freemix.ui.live_clock_reason(issue)?
+    .Some(room_no(words.en, words.es))
+}
+
+/// Keep the browser's literal field names. An encoded alias or an unreadable
+/// address must never turn a single pad into a column or a stop into Stop all.
+priv fn music_field(op: str, key: str) -> bool {
+    if key is "op" | "revision" | "csrf" | "once" | "aux" | "music" | "held" { return true }
+    match op {
+        "grid-pad" => key is "layer" | "column" | "moment",
+        "grid-column" => key is "column" | "moment",
+        "grid-release" | "grid-stop" => key is "layer" | "column" | "press",
+        "grid-hold" | "grid-seek" => key is "layer" | "column" | "press" | "frame",
+        "beat-position" | "grid-crossfade" => key == "position",
+        "beat-clip" => key is "input" | "moment",
+        "beat-fade" => key is "frames" | "moment",
+        "beat-cut" => key == "moment",
+        "beat-cue" => key is "list" | "cue" | "moment",
+        _ => false,
+    }
+}
+
+priv fn music_fields(form: str) -> bool {
+    if form.len() > 1_024 || !freemix.api.form_readable(form) { return false }
+    let op = field(form, "op")
+    let seen: Vec<str> = []
+    for pair in form.split("&") {
+        let at = std.text.find(pair, "=") ?? 0
+        if at == 0 || at + 1 == pair.len() { return false }
+        let key = pair[0..at].clone()
+        if !music_field(op, key) || seen.contains(key) { return false }
+        if key is "held" | "music" {
+            if !(field(form, key) is "0" | "1") { return false }
+        }
+        seen.push(key)
+    }
+    true
+}
+
+/// No missing field can mean zero, a whole column or all layers.
+priv fn music_number(form: str, name: str) -> Option<u64> {
+    let text = field(form, name)
+    let n = try { std.num.parse_u64(text)? } catch { _ => return .None }
+    if text != "${n}" { return .None }
+    .Some(n)
+}
+
+priv fn music_arm(tempo: Option<freemix.types.TempoStatus>, moment: str, target: freemix.types.BeatTarget)
+    -> Result<freemix.protocol.ClockDeskCommand, RoomReply> {
+    if !(tempo is .Some(t) && t.running && (!t.setup.follow_midi || t.locked)) {
+        return .Err(room_no("Start the beat clock or wait for MIDI lock.", "Inicia el reloj del tempo o espera la sincronización MIDI."))
+    }
+    let quantum: freemix.types.BeatQuantum = match moment {
+        "beat" => .Beat, "bar" => .Bar, "phrase" => .Phrase, _ => return .Err(clocks_stale()),
+    }
+    if !target.is_valid() { return .Err(clocks_stale()) }
+    .Ok(.Beat { action: .Arm { quantum, target } })
+}
+
+priv fn music_target(form: str) -> Option<freemix.types.BeatTarget> {
+    match field(form, "op") {
+        "beat-cut" => .Some(.Cut),
+        "beat-fade" => {
+            let n = music_number(form, "frames")?
+            if n < 1 || n > 3_600 { return .None }
+            .Some(.Fade { duration_frames: n.to_u32() })
+        },
+        "beat-clip" => .Some(.Clip { input: music_number(form, "input")? }),
+        "beat-cue" => .Some(.Cue { list: music_number(form, "list")?, cue: music_number(form, "cue")? }),
+        _ => .None,
+    }
+}
+
+priv fn music_beat(tempo: Option<freemix.types.TempoStatus>, pending: bool, form: str)
+    -> Result<freemix.protocol.ClockDeskCommand, RoomReply> {
+    let op = field(form, "op")
+    if op == "beat-cancel" {
+        if !pending { return .Err(music_changed()) }
+        return .Ok(.Beat { action: .Cancel })
+    }
+    let .Some(t) = tempo else { return .Err(music_no_tempo()) }
+    if music_target(form) is .Some(target) {
+        if pending { return .Err(music_pending()) }
+        return music_arm(tempo, field(form, "moment"), target)
+    }
+    if t.setup.follow_midi { return .Err(room_no("External MIDI controls the tempo.", "El MIDI externo controla el tempo.")) }
+    let action: freemix.types.BeatAction = match op {
+        "beat-tap" => .Tap, "beat-start" => .Start, "beat-stop" => .Stop, "beat-continue" => .Continue,
+        "beat-slower" => .Nudge { milli_bpm: -100 }, "beat-faster" => .Nudge { milli_bpm: 100 },
+        "beat-halve" => .Halve, "beat-double" => .Double, "beat-resync" => .Resync,
+        "beat-position" => {
+            let .Some(n) = music_number(form, "position") else { return .Err(clocks_stale()) }
+            if n > 16_383 { return .Err(clocks_stale()) }
+            .Position { sixteenths: n.to_u32() }
+        },
+        _ => return .Err(clocks_stale()),
+    }
+    .Ok(.Beat { action })
+}
+
+/// Empty layers in a column are left alone. A missing input in any populated
+/// layer prevents the entire column from replacing what is already on air.
+priv fn music_check_pads(grid: freemix.types.ClipStatus, column: u64, layer: Option<u64>) -> Result<(), RoomReply> {
+    if !freemix.types.valid_grid_target(column, layer) { return .Err(clocks_stale()) }
+    let found = false
+    for p in grid.grid.pads {
+        if p.column != column || (layer.is_some() && layer != .Some(p.layer)) { continue }
+        found = true
+        if grid.issues.any({ row => row.input == p.input }) {
+            return .Err(room_no("Input #${p.input} is not ready. The current clips keep playing.", "La entrada #${p.input} no está lista. Los clips actuales siguen en marcha."))
+        }
+        if layer.is_some() && p.trigger == .Hold && grid.voices.any({ v => v.layer == p.layer && v.column == column }) {
+            return .Err(room_no("Release this pad first.", "Suelta primero este botón."))
+        }
+    }
+    if !found { return .Err(room_no("This pad or column is empty.", "Este botón o columna está vacío.")) }
+    .Ok(())
+}
+
+/// A press may have started several Hold pads in a column. The deck releases
+/// just those voices of that exact press, never a later press in the same place.
+priv fn music_voice(grid: freemix.types.ClipStatus, form: str) -> Option<freemix.types.ClipAction> {
+    let layer = music_number(form, "layer")?
+    let column = music_number(form, "column")?
+    let press = music_number(form, "press")?
+    if !grid.voices.any({ v => v.layer == layer && v.column == column && v.press == press }) { return .None }
+    let op = field(form, "op")
+    match op {
+        "grid-release" => {
+            let i = grid.grid.pad_index(layer, column)?
+            if grid.grid.pads[i].trigger != .Hold { return .None }
+            .Some(.Release { press })
+        },
+        "grid-stop" => .Some(.Stop { layer: .Some(layer) }),
+        "grid-hold" | "grid-seek" => {
+            let frame = music_number(form, "frame")?
+            let i = grid.grid.pad_index(layer, column)?
+            let length = grid.grid.pads[i].length
+            if frame >= 3_600 || (length > 0 && frame >= length) { return .None }
+            .Some(.Seek { layer, press, frame, hold: op == "grid-hold" })
+        },
+        _ => .None,
+    }
+}
+
+priv fn music_grid(page: freemix.protocol.ClockDeskResponse, form: str) -> Result<freemix.protocol.ClockDeskCommand, RoomReply> {
+    let .Some(grid) = page.clip_grid else { return .Err(music_changed()) }
+    let op = field(form, "op")
+    if op == "grid-pad" || op == "grid-column" {
+        let .Some(column) = music_number(form, "column") else { return .Err(clocks_stale()) }
+        let layer = music_number(form, "layer")
+        if op == "grid-pad" && layer.is_none() { return .Err(clocks_stale()) }
+        music_check_pads(grid, column, layer)?
+        let moment = field(form, "moment")
+        if moment == "now" { return .Ok(.PlayGrid { action: .Press { column, layer } }) }
+        return music_arm(page.tempo, moment, .Pad { column, layer })
+    }
+    if op == "grid-all" {
+        if grid.voices.is_empty() { return .Err(music_changed()) }
+        return .Ok(.PlayGrid { action: .Stop {} })
+    }
+    if op == "grid-crossfade" {
+        let .Some(n) = music_number(form, "position") else { return .Err(clocks_stale()) }
+        if n > 255 { return .Err(clocks_stale()) }
+        return .Ok(.PlayGrid { action: .Crossfade { position: n.to_u8() } })
+    }
+    let .Some(action) = music_voice(grid, form) else { return .Err(music_changed()) }
+    .Ok(.PlayGrid { action })
+}
+
+priv fn music_control(page: freemix.protocol.ClockDeskResponse, form: str) -> Result<freemix.protocol.ClockDeskCommand, RoomReply> {
+    if !music_fields(form) { return .Err(clocks_stale()) }
+    if field(form, "revision") != "${page.current_revision}" { return .Err(music_changed()) }
+    let pending = page.launches is .Some(log) && log.armed.is_some()
+    if field(form, "op").starts_with("grid-") {
+        if pending { return .Err(music_pending()) }
+        return music_grid(page, form)
+    }
+    music_beat(page.tempo, pending, form)
+}
+
+/// Always read the desk again at the press. The authority also compares this
+/// revision at commit in case the show changes after this check.
+priv fn room_music_press(caller: freemix.ingress.CallerContext, form: str, now_ms: u64)
+    -> Result<(freemix.protocol.CommandPayload, u64), RoomReply> needs { freemix.ingress.Editors } {
+    if !caller.role.allows_transition() { return .Err(clocks_denied()) }
+    let .Some(page) = room_music_read(caller, now_ms) else { return .Err(clocks_unread()) }
+    let operation = music_control(page, form)?
+    if (try operation.validate()).is_err() { return .Err(clocks_stale()) }
+    .Ok((freemix.protocol.CommandPayload.ProductionClock { operation }, page.current_revision))
+}

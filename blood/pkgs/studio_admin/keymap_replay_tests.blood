@@ -1,0 +1,86 @@
+namespace freemix.studio_admin
+
+// A real OutputSession over scripted memory lines. No connection, files
+// or camera, and the only clock is the numbers in the tests.
+
+priv fn kr_decks(sequence: u64 = 1) -> freemix.protocol.ReplayStatusMessage {
+    let a = freemix.protocol.ReplayPlayerStatus {
+        input: freemix.protocol.WireInputId { value: 3 }, event: .Some(21), angle: .Some(freemix.protocol.WireInputId { value: 2 }),
+        speed: .Full, rate_milli: 0, shuttling: false, playing: false, frame: .Some(10), playlist: [], playlist_index: .None, linked: .None, live: false
+    }
+    let b = freemix.protocol.ReplayPlayerStatus { input: freemix.protocol.WireInputId { value: 4 }, ..a.clone() }
+    freemix.protocol.ReplayStatusMessage {
+        server: identity(), sequence, request_id: .None, feed: .Recorded, settings: freemix.protocol.ReplaySettings.default(), root: "replay",
+        live_frame: .Some(100), mark_in: .None, mark_out: .None, recorded: [], events: [], lists: [], players: [a, b], storage: .None
+    }
+}
+
+priv fn kr_press(act: freemix.automation.KeymapTransport, at: u64, input: u64 = 3) -> OutputAction {
+    .Keymap(KeymapAsk { action: .Deck { input, act }, pressed_at_ms: .Some(at) })
+}
+
+test "replay keys: a fresh off-air deck sends one operation guarded by the current show revision" {
+    let input = freemix.protocol.WireInputId { value: 3 }
+    let rows: Vec<(freemix.automation.KeymapTransport, freemix.protocol.ReplayOperation)> = [
+        (.Play(50), .Play { input, speed: .Half }), (.Pause, .Pause { input }), (.Step(-10), .Step { input, frames: -10 })
+    ]
+    for (act, operation) in rows {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(.Replay)?
+            inject(.ReplayStatus(kr_decks()))?
+            s.step(target()?, 10)
+            assert s.view().replay_keys[0] == 3
+            assert s.act(kr_press(act, 11), 12)
+            let sent = last_command()?
+            assert sent.expected_revision == .Some(5) && sent.payload == .Replay { operation: operation.clone() } && ks_none()
+            // A key behind that command must not be queued or replayed.
+            assert s.view().replay_keys[0] == 0 && !s.act(kr_press(.Step(1), 13), 13) && !keymap_busy(s.keys) && ks_none()
+            answer(.Accepted { id: sent.id, revision: 5, scheduled_frame: .None })?
+            s.step(target()?, 14)
+            assert s.settled() && ks_none()
+        }
+    }
+}
+
+test "replay keys: stale, missing, live and linked on-air decks cannot be moved" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Operator)?
+        assert !s.act(kr_press(.Play(100), 3), 3)
+        inject(.ReplayStatus(kr_decks(2)))?
+        s.step(target()?, 4)
+        assert !s.act(kr_press(.Play(100), 5, 2), 5)
+        assert !s.act(kr_press(.Play(100), 5), 500)
+        assert !s.act(kr_press(.Play(100), 3_000), 3_001)
+        let linked = kr_decks(3)
+        linked.players[1].input = freemix.protocol.WireInputId { value: 1 }
+        linked.players[0].linked = .Some(linked.players[1].input)
+        linked.players[1].linked = .Some(linked.players[0].input)
+        inject(.ReplayStatus(linked))?
+        // A delayed status cannot disguise the link to Program.
+        inject(.ReplayStatus(kr_decks(2)))?
+        s.step(target()?, 3_002)
+        assert !s.act(kr_press(.Step(1), 3_003), 3_003) && s.view().note.contains("linked deck")
+        assert !s.act(kr_press(.Pause, 3_004, 1), 3_004)
+        let live = kr_decks(4)
+        live.players[0].live = true
+        inject(.ReplayStatus(live))?
+        s.step(target()?, 3_005)
+        assert !s.act(kr_press(.Play(25), 3_006), 3_006) && ks_none()
+    }
+}
+
+test "replay keys: only replay roles can drive decks, including marks for the replay role" {
+    for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(role)?
+            inject(.ReplayStatus(kr_decks()))?
+            s.step(target()?, 6)
+            assert !s.act(kr_press(.Step(1), 7), 7) && ks_none()
+        }
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Replay)?
+        assert s.act(ks_ask("replay mark-in")?, 7)
+        assert last_command()?.payload == .Replay { operation: .MarkIn } && ks_none()
+    }
+}

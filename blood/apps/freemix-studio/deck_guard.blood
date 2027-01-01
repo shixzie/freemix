@@ -1,0 +1,276 @@
+namespace freemix_studio_main
+
+// Replay and Highlights are independent sessions. A cue replaces a picture
+// immediately, including the linked player's. Both windows follow Program,
+// the eight overlay channels and the occupancy of Main.
+@derive(Copy, Eq, Show)
+priv struct DeckTally {
+    program: u64 = 0
+    moving: bool = false
+    held: bool = false
+    overlays: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+priv fn deck_overlay(mut t: DeckTally, channel: u8, source: Option<freemix.protocol.WireInputId>, active: bool) {
+    if channel == 0 || channel.to_u64() > t.overlays.len() { return }
+    t.overlays[channel.to_u64() - 1] = if active && source is .Some(id) { id.value } else { 0 }
+}
+
+priv fn deck_overlays(mut t: DeckTally, rows: Vec<freemix.protocol.OverlayStatus>) {
+    t.overlays = [0, 0, 0, 0, 0, 0, 0, 0]
+    for row in rows { deck_overlay(mut t, row.channel.number, row.source, row.active) }
+}
+
+priv fn deck_tally(snapshot: freemix.protocol.SnapshotMessage) -> DeckTally {
+    let t = DeckTally {
+        program: snapshot.desired_program.value, moving: snapshot.main_mix_busy() || snapshot.realized_program != snapshot.desired_program,
+        held: snapshot.desired_manual_transition != .Inactive
+    }
+    deck_overlays(mut t, snapshot.overlays)
+    t
+}
+
+priv fn deck_tally_update(mut t: DeckTally, event: freemix.protocol.EventPayload) {
+    match event {
+        .DesiredSwitcher { program, manual_transition, overlays, .. } => {
+            t.program = program.value
+            t.held = manual_transition != .Inactive
+            deck_overlays(mut t, overlays)
+        }
+        .PlaylistChanged { program, .. } => t.program = program.value,
+        .OverlayChanged { channel, source, active } => deck_overlay(mut t, channel.number, source, active),
+        _ => (),
+    }
+}
+
+priv fn deck_tally_mix(mut t: DeckTally, mut frame: u64, m: freemix.protocol.MixStatusMessage, revision: u64) -> bool {
+    if m.revision != revision || m.frame < frame { return false }
+    let changed = t.moving != m.main_busy
+    frame = m.frame
+    t.moving = m.main_busy
+    changed
+}
+
+priv fn deck_in_picture(t: DeckTally, id: u64) -> bool {
+    if id == 0 { return false }
+    if t.moving || t.held || id == t.program { return true }
+    for value in t.overlays { if value == id { return true } }
+    false
+}
+
+/// The position within an event changes all the time and is deliberately
+/// left out. An event, angle or link change needs another look.
+@derive(Copy, Eq, Show)
+priv struct DeckSeen {
+    input: u64 = 0
+    event: Option<u32> = .None
+    angle: u64 = 0
+    linked: u64 = 0
+    live: bool = false
+    air: bool = false
+    playing: bool = false
+    // Repeated events can have identical pictures at different list positions.
+    bin: Option<u32> = .None
+    cursor: Option<u32> = .None
+}
+
+priv fn deck_seen(t: DeckTally, p: freemix.protocol.ReplayPlayerStatus) -> DeckSeen {
+    let input = p.input.value
+    let linked = if p.linked is .Some(other) { other.value } else { 0 }
+    let angle = if p.angle is .Some(id) { id.value } else { 0 }
+    DeckSeen { input, linked, angle, event: p.event, live: p.live, air: deck_in_picture(t, input) || deck_in_picture(t, linked),
+        playing: p.playing, bin: p.playlist_bin, cursor: p.playlist_index }
+}
+
+priv fn deck_view_seen(view: DeckView, p: freemix.protocol.ReplayPlayerStatus) -> DeckSeen {
+    deck_seen(DeckTally { program: view.program, ..view.tally }, p)
+}
+
+// The second click must still refer to the picture that raised the alert.
+// A linked cue moves both decks, even when only the other deck is on air.
+@derive(Copy, Eq)
+priv struct DeckCue {
+    connection: u64
+    revision: u64
+    player: DeckSeen
+    peer: Option<DeckSeen> = .None
+    event: u64
+    angle: u64
+}
+
+priv fn deck_cue_key(view: DeckView, p: freemix.protocol.ReplayPlayerStatus, event: u64, angle: u64) -> DeckCue {
+    let player = deck_view_seen(view, p)
+    let key = DeckCue { connection: view.connection, revision: view.revision, player, event, angle }
+    if player.linked != 0 && view.status is .Some(status) {
+        key.peer = deck_peer(DeckTally { program: view.program, ..view.tally }, status.players, player.input)
+    }
+    key
+}
+
+/// The worker can be a command behind the window. Preserve just what
+/// mattered for this press, never a copy of the complete status.
+priv struct DeckJob {
+    action: DeckAction
+    connection: u64
+    revision: u64
+    at_ms: u64
+    player: Option<DeckSeen> = .None
+    peer: Option<DeckSeen> = .None
+    list: Option<Vec<freemix.protocol.ReplayPlaylistEntry>> = .None
+    named: Option<freemix.protocol.ReplayListStatus> = .None
+    event: Option<freemix.protocol.ReplayEventStatus> = .None
+    bin: Option<freemix.protocol.ReplayBin> = .None
+    reel: Option<freemix.protocol.ReelStatus> = .None
+}
+
+priv fn deck_operation_event(op: freemix.protocol.ReplayOperation) -> Option<u32> {
+    match op {
+        .Cue { event, .. } | .DeleteEvent { event } | .RenameEvent { event, .. } => .Some(event),
+        .Library { change } => match change {
+            .MainAngle { event, .. } | .Angles { event, .. } | .AngleText { event, .. } | .Retime { event, .. }
+            | .Copy { event, .. } | .PlaylistSpeed { event, .. } => .Some(event),
+            .Mark { events, .. } | .Tag { events, .. } | .Place { events, .. } | .Take { events, .. } => events.get_cloned(0),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn deck_operation_bin(action: DeckAction) -> Option<u32> {
+    match action {
+        .Replay(.PlaylistFromBin { bin, .. }) => .Some(bin),
+        .Replay(.Library { change }) => match change {
+            .RenameBin { bin, .. } | .DeleteBin { bin } | .Place { bin, .. } | .Take { bin, .. } => .Some(bin),
+            _ => .None,
+        },
+        .Reel(.Build { build }) => build.filter.bin,
+        _ => .None,
+    }
+}
+
+/// These operations name a whole reel without an edit base on the wire.
+/// Keep its one displayed row, including its bin membership and clip IDs.
+priv fn deck_operation_reel(action: DeckAction) -> Option<u64> {
+    match action {
+        .DeleteShown { reel, .. } => .Some(reel),
+        .Replay(.Library { change }) => match change {
+            .Place { reels, .. } | .Take { reels, .. } => reels.get_cloned(0),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn deck_operation_player(op: freemix.protocol.ReplayOperation) -> Option<u64> {
+    match op {
+        .Cue { input, .. } | .Angle { input, .. } | .Play { input, .. } | .Pause { input } | .Step { input, .. }
+        | .Link { input, .. } | .Live { input, .. } | .PlaylistSet { input, .. } | .PlaylistFromList { input, .. }
+        | .PlaylistNext { input } | .PlaylistPrev { input } | .PlaylistFromBin { input, .. } | .Return { input, .. } => .Some(input.value),
+        _ => .None,
+    }
+}
+
+priv fn deck_job(view: DeckView, action: DeckAction, at_ms: u64) -> DeckJob {
+    let job = DeckJob { action: action.clone(), connection: view.connection, revision: view.revision, at_ms }
+    if deck_operation_bin(action) is .Some(bin) && deck_chosen_bin(view, bin) is .Some(row) { job.bin = .Some(row.to_owned()) }
+    if deck_operation_reel(action) is .Some(id) && deck_shown_reel(view, id) is .Some(row) { job.reel = .Some(row.to_owned()) }
+    let .Replay(op) = action else { return job }
+    if op is .PlaylistFromList { list, .. } && deck_named_list(view, list.to_u64()) is .Some(row) &&
+        row.entries.len() <= freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { job.named = .Some(row.to_owned()) }
+    if deck_operation_event(op) is .Some(event) && deck_event(view, event.to_u64()) is .Some(row) { job.event = .Some(row.to_owned()) }
+    let .Some(input) = deck_operation_player(op) else { return job }
+    if view.status is .Some(report) {
+        job.peer = deck_peer(DeckTally { program: view.program, ..view.tally }, report.players, input)
+        for p in report.players {
+            if p.input.value != input { continue }
+            job.player = .Some(deck_view_seen(view, p))
+            if op is .PlaylistSet { .. } | .PlaylistNext { .. } | .PlaylistPrev { .. } | .PlaylistFromList { .. } | .PlaylistFromBin { .. } {
+                job.list = .Some(p.playlist.clone())
+            }
+        }
+    }
+    job
+}
+
+// Compare the borrowed rows in place. Only enqueuing a job needs an owned
+// snapshot of the selected bin, reel or event.
+priv fn deck_library_current(view: DeckView, job: DeckJob) -> bool {
+    if deck_operation_bin(job.action) is .Some(bin) {
+        let .Some(was) = job.bin else { return false }
+        let .Some(current) = deck_chosen_bin(view, bin) else { return false }
+        if was != current { return false }
+    }
+    if deck_operation_reel(job.action) is .Some(id) {
+        let .Some(was) = job.reel else { return false }
+        let .Some(current) = deck_shown_reel(view, id) else { return false }
+        if was != current { return false }
+    }
+    let .Replay(op) = job.action else { return true }
+    if op is .PlaylistFromList { list, .. } {
+        let .Some(saved) = job.named else { return false }
+        return deck_named_list(view, list.to_u64()) is .Some(current) && current == saved
+    }
+    if deck_operation_event(op) is .Some(event) {
+        let .Some(was) = job.event else { return false }
+        let .Some(current) = deck_event(view, event.to_u64()) else { return false }
+        if was != current { return false }
+    }
+    true
+}
+
+priv fn deck_job_current(view: DeckView, job: DeckJob, now_ms: u64) -> bool {
+    if !view.online || job.connection != view.connection { return false }
+    if job.action is .Replay(.CaptureRecorded { .. }) {
+        return job.revision == view.revision && view.status.is_some() && view.replay_refusal.is_none() &&
+            now_ms.saturating_sub(job.at_ms) <= 250
+    }
+    if job.revision != view.revision {
+        if job.action is .DeleteShown { .. } | .Settings { .. } { return false }
+        if job.action is .Replay(operation) && deck_guard_revision(operation) { return false }
+    }
+    if !deck_library_current(view, job) { return false }
+    let .Replay(op) = job.action else { return true }
+    if op is .Library { change: .Retime { range, .. } } {
+        let .Some(report) = view.status else { return false }
+        let .Some(e) = job.event else { return false }
+        return now_ms.saturating_sub(job.at_ms) <= 250 && deck_trim_range(report, e, range.in_frame != e.in_frame) == .Some(range)
+    }
+    let .Some(input) = deck_operation_player(op) else {
+        if op is .MarkIn | .MarkOut | .CaptureLast { .. } | .CaptureMarks { .. } { return now_ms.saturating_sub(job.at_ms) <= 250 }
+        return true
+    }
+    if now_ms.saturating_sub(job.at_ms) > 250 { return false }
+    let .Some(shown) = job.player else { return false }
+    let .Some(report) = view.status else { return false }
+    for p in report.players {
+        if p.input.value != input { continue }
+        if op is .Return { .. } && view.program != input { return false }
+        if job.list is .Some(list) && p.playlist != list { return false }
+        let current = deck_view_seen(view, p)
+        let peer = deck_peer(DeckTally { program: view.program, ..view.tally }, report.players, input)
+        if !deck_peer_current(op, current, job.peer, peer) { return false }
+        if op is .Pause { .. } { return current.linked == shown.linked }
+        return current == shown
+    }
+    false
+}
+
+// Presses made before a loss are dropped. Preserve an unconfirmed command
+// on screen, and tell a waiting form its click was not sent.
+priv fn deck_run_job(mut s: DeckSession, job: DeckJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let ticket = deck_form_ticket(job)
+    if !deck_job_current(s.view, job, now_ms) {
+        deck_form_resolve(mut s.view, ticket, .Refused)
+        if s.view.tone != .Bad { deck_say(mut s, .Warn, "The replay controls changed or the press arrived late. Review before pressing again.") }
+        return
+    }
+    if !s.act(job.action, now_ms) {
+        let result: DeckFormResult = if s.phase == .Idle { .Unknown } else { .Refused }
+        deck_form_resolve(mut s.view, ticket, result)
+        return
+    }
+    if ticket.is_some() && s.sent.take() is .Some(sent) {
+        sent.form = ticket
+        s.sent = .Some(move sent)
+    }
+}

@@ -1,0 +1,65 @@
+namespace freemix.studio_admin
+
+priv fn page_test_press(turn: freemix.automation.KeymapPageTurn = .Next) -> KeymapAsk {
+    KeymapAsk { action: .Page { input: .Selected, turn }, selected: .Some(3), page_revision: .Some(5), pressed_at_ms: .Some(10) }
+}
+
+test "page keys: the operator's fresh press becomes one revision-guarded command" {
+    assert freemix.automation.KEYMAP_MAX_PAGE == freemix.protocol.MAX_PAGED_PAGES
+    let turns: Vec<(freemix.automation.KeymapPageTurn, freemix.protocol.PagedNavigation)> = [
+        (.Next, .Next), (.Previous, .Previous), (.First, .First), (.Last, .Last), (.Goto(0), .Goto(0)), (.Goto(16_383), .Goto(16_383)),
+    ]
+    for (turn, navigation) in turns {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(.Operator)?
+            assert s.act(.Keymap(page_test_press(turn)), 11)
+            let cmd = last_command()?
+            assert cmd.expected_revision == .Some(5)
+            assert cmd.payload == .PageNavigate { input: freemix.protocol.WireInputId { value: 3 }, navigation }
+            assert !s.act(.Keymap(page_test_press()), 12) && !keymap_busy(s.keys) && s.queued.is_none() && ks_none()
+            ks_done(mut s, cmd.id, 6, 1, 3, 16)?
+            assert !s.act(.Keymap(page_test_press()), 17) && ks_none()
+        }
+    }
+}
+
+test "page keys: unchecked orders, stale bindings and lost roles never move a slide" {
+    for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = ks_start(role)?
+            assert !s.act(.Keymap(page_test_press()), 10) && ks_none()
+        }
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Admin)?
+        assert !s.act(.Live { order: .Page { input: 3, turn: .Next } }, 10) && ks_none()
+        let malformed: Vec<KeymapAsk> = [
+            KeymapAsk { page_revision: .None, ..page_test_press() },
+            KeymapAsk { page_revision: .Some(4), ..page_test_press() },
+            KeymapAsk { pressed_at_ms: .None, ..page_test_press() },
+            KeymapAsk { pressed_at_ms: .Some(1), ..page_test_press() },
+            KeymapAsk { pressed_at_ms: .Some(111), ..page_test_press() },
+            KeymapAsk { selected: .Some(25), ..page_test_press() },
+            KeymapAsk { hold: .Down(5), ..page_test_press() },
+            KeymapAsk { hold: .Still(5), ..page_test_press() },
+            KeymapAsk { system: true, ..page_test_press() },
+            page_test_press(.Goto(freemix.protocol.MAX_PAGED_PAGES)),
+        ]
+        for ask in malformed { assert !s.act(.Keymap(ask.clone()), 11) && ks_none() }
+        assert !s.act(.Keymap(page_test_press()), 411) && s.queued.is_none() && ks_none()
+    }
+}
+
+test "page keys: a closed or offline source cannot be turned even at the displayed revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = ks_start(.Admin)?
+        s.model.inputs[2].lifecycle.closed = true
+        assert !s.act(.Keymap(page_test_press()), 12) && ks_none()
+        s.model.inputs[2].lifecycle.closed = false
+        s.model.inputs[2].lifecycle.offline = .Some("private")
+        assert !s.act(.Keymap(page_test_press()), 13) && !s.view().note.contains("private") && ks_none()
+        s.model.inputs[2].lifecycle.offline = .None
+        assert s.act(.Keymap(page_test_press()), 14)
+        assert last_command()?.payload is .PageNavigate { navigation: .Next, .. } && ks_none()
+    }
+}

@@ -13,6 +13,7 @@ priv struct KeymapPage {
     enabled: Ref
     key: Ref
     scope: Picker<str>
+    scope_source: Option<str> = .None
     osc: Ref
     clash: TextLine
     mode: Picker<ActionMode>
@@ -71,11 +72,11 @@ priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> Keyma
     fill_picker(mut kind, [(StepKind.Cut, "Cut to Preview"), (.Take, "Take input"), (.Fade, "Fade to input"), (.Preview, "Select on Preview"),
         (.Overlay, "Overlay on"), (.OverlayCut, "Overlay on, cut"), (.OverlayOff, "Overlay off"), (.OverlayOffCut, "Overlay off, cut"), (.ToBlack, "Fade to black"), (.FromBlack, "Fade from black"),
         (.Title, "Title text"), (.Play, "Play media"), (.Pause, "Pause media"), (.Restart, "Restart media"), (.Seek, "Seek media"),
-        (.Script, "Run script")].to_vec())
+        (.Page, "Go to page"), (.Visual, "Visual control"), (.Script, "Run script")].to_vec())
     let target = picker<str>(root, "Step input", "Input this step acts on. / Entrada del paso.", 168.0, 420.0, 200.0)
-    let number = input_field(root, "Step number", "Frames, channel, field, frame or script. / Número del paso.", 374.0, 422.0, 80.0)
+    let number = input_field(root, "Step number", "Page from 1, visual value from 0 to 1, or the number shown beside the field. / Página desde 1, valor visual de 0 a 1 o número indicado al lado.", 374.0, 422.0, 80.0)
     let number_help = text_line(root, 460.0, 424.0, 200.0)
-    let text = input_field(root, "Title text", "Text this step writes. It is not shown again after saving. / Texto del título.", 20.0, 452.0, 348.0)
+    let text = input_field(root, "Title text or visual control", "Title text or scene/layer/key/index, for example 1/3/tint/0. / Texto del título o escena/capa/clave/índice, por ejemplo 1/3/tint/0.", 20.0, 452.0, 348.0)
     made.push((KM_ADD, push_button(root, picks, "Add Step", KM_ADD, spot(371.0, 449.0, 110.0, 28.0)), "Add Step"))
     made.push((KM_DROP, push_button(root, picks, "Remove Last Step", KM_DROP, spot(481.0, 449.0, 150.0, 28.0)), "Remove Last Step"))
     let steps = text_line(root, 20.0, 482.0, 640.0)
@@ -118,10 +119,9 @@ priv fn read_keymap(mut p: KeymapPage) needs { OutputKit } {
     p.form.draft = d
     let a = p.form.action.clone()
     a.mode = selected(p.mode) ?? a.mode
-    a.kind = selected(p.kind) ?? a.kind
+    let kind = selected(p.kind) ?? a.kind
+    read_step_fields(mut a, kind, exact_text(p.number), exact_text(p.text))
     a.target = selected(p.target) ?? a.target
-    a.number = exact_text(p.number)
-    a.text = exact_text(p.text)
     a.list = exact_text(p.list)
     a.cue_kind = selected(p.cue_kind) ?? a.cue_kind
     a.cue = exact_text(p.cue)
@@ -136,11 +136,11 @@ priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit, Stud
     OutputKit.set_state(p.enabled, if d.enabled { 1 } else { 0 })
     put_field(p.key, d.key)
     put_field(p.osc, d.osc)
-    let scopes: Vec<(str, str)> = []
-    for token in ["", "transitions", "outputs", "inputs", "stingers", "playlist", "preview", "program", "mixer", "overlays", "titles",
-        "media", "cues", "replay", "color", "animation", "designer", "scopes"] { scopes.push((token.clone(), scope_title(token))) }
-    if !(scopes.any { row => row.0 == d.scope }) { scopes.push((d.scope.clone(), scope_title(d.scope))) }
-    fill_picker(mut p.scope, scopes)
+    if !(p.scope_source is .Some(saved) && saved == p.form.base.scope) {
+        let scopes = show_scope_rows(p.form.base.scope, p.lang)
+        fill_picker(mut p.scope, scopes)
+        p.scope_source = .Some(p.form.base.scope.clone())
+    }
     pick_value(p.scope, d.scope)
     let a = p.form.action.clone()
     let modes: Vec<(ActionMode, str)> = []
@@ -151,16 +151,16 @@ priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit, Stud
     modes.push((.Script, "${verb} a script"))
     fill_picker(mut p.mode, modes)
     pick_value(p.mode, a.mode)
-    let targets: Vec<(str, str)> = [fixed_choice("preview", "Preview"), fixed_choice("program", "Program"),
-        fixed_choice("selected", "Selected input")]
+    let targets: Vec<(str, str)> = [fixed_choice("preview", StudioWords.say(guide_label("Preview", p.lang))),
+        fixed_choice("program", StudioWords.say(guide_label("Program", p.lang))), fixed_choice("selected", StudioWords.say(guide_label("Selected input", p.lang)))]
     for row in s.inputs { targets.push(("${row.id}", "${row.name}  (${row.id})")) }
     if !(targets.any { row => row.0 == a.target }) { targets.push((a.target.clone(), "Removed input  (${a.target})")) }
-    fill_picker(mut p.target, targets)
+    fill_picker(mut p.target, targets, true)
     pick_value(p.target, a.target)
     pick_value(p.kind, a.kind)
     pick_value(p.cue_kind, a.cue_kind)
     put_field(p.number, a.number)
-    put_field(p.text, a.text)
+    put_field(p.text, step_text_field(a))
     put_field(p.list, a.list)
     put_field(p.cue, a.cue)
     put_field(p.script, a.script)
@@ -227,8 +227,8 @@ priv fn paint_keymap(mut p: KeymapPage, s: KeymapSource, now: u64) needs { Outpu
     OutputKit.enable(p.target.view, stepping && step_needs_target(kind))
     let help = step_number_help(kind)
     OutputKit.enable(p.number, stepping && !help.is_empty())
-    tool_line(mut p.number_help, if stepping { help } else { "" })
-    OutputKit.enable(p.text, stepping && kind == .Title)
+    tool_line(mut p.number_help, if stepping { guide_label(help, p.lang) } else { "" })
+    OutputKit.enable(p.text, stepping && (kind is .Title | .Visual))
     let cueing = edit && mode == .Cue
     OutputKit.enable(p.list, cueing)
     OutputKit.enable(p.cue_kind.view, cueing)

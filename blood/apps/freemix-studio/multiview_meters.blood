@@ -171,8 +171,11 @@ priv fn wall_issue(d: freemix.protocol.WireMultiviewDefinition) -> Option<freemi
     if d.sources.len() != cells {
         return .Some(freemix.ui.guide_text("This grid needs ${cells} cells, not ${d.sources.len()}", "Esta cuadrícula necesita ${cells} celdas, no ${d.sources.len()}"))
     }
+    if d.name == "\n" || d.name.len() > freemix.protocol.MAX_WIRE_MULTIVIEW_NAME_BYTES {
+        return .Some(freemix.ui.guide_text("Use up to 128 bytes for the name and omit control characters.",
+            "Usa hasta 128 bytes para el nombre y omite los caracteres de control."))
+    }
     if d.name.trim().is_empty() { return .Some(freemix.ui.guide_text("Enter a name", "Escribe un nombre")) }
-    if d.name.len() > 128 { return .Some(freemix.ui.guide_text("The name is too long", "El nombre es demasiado largo")) }
     for i in 0..d.sources.len() {
         for k in 0..i {
             if d.sources[k] == d.sources[i] {

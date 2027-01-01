@@ -1,0 +1,13 @@
+namespace freemix_cli_main
+
+test "page keys: CLI and agent use the same action, target and media grant" {
+    let call = parse_keymap_press(["keymap", "local", "press", "--control", "127.0.0.1:9", "F9", "selected=5"])?
+    let .Ok(binding) = freemix.automation.keymap_binding("F9", "page 4 selected", "", "", "") else { assert false; return }
+    let asked = keymap_pressed(freemix.automation.Keymap { bindings: [binding] }, call)
+    assert asked.len() == 1 && asked[0].1 == .Some(.Page { input: .Selected, turn: .Goto(3) }) && call.selected == .Some(5)
+    acm_needs("automation", "keys.set", r#""version":"v","keys":"F9","does":"page 4 selected""#, "media")
+    for bad in ["selected=3", "pointed=2\n", "pointed=0", "pointed=01", "pointed=4\u{0}3", "page=system"] {
+        let args = ["keymap", "local", "press", "--control", "127.0.0.1:9", "F9", "selected=5", bad.clone()].to_vec()
+        assert (try parse_keymap_press(args.view_of())).is_err()
+    }
+}

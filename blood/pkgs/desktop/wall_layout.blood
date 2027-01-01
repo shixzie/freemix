@@ -114,21 +114,21 @@ priv fn wall_cell(area: Rect, start: f64, width: f64) -> Rect {
 priv fn wall_footer(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
     let p = desk.work.wall
     let last = last_page(desk)
-    let prev = studio_tile(wall_cell(area, 0.0, 0.65), .Previous, "←", .Button)
-    let next = studio_tile(wall_cell(area, 1.65, 0.65), .Next, "→", .Button)
+    let prev = control_tile(wall_cell(area, 0.0, 0.65), .Previous, "←", .Button)
+    let next = control_tile(wall_cell(area, 1.65, 0.65), .Next, "→", .Button)
     prev.spoken = "Previous source page"
     next.spoken = "Next source page"
     if desk.page == 0 { prev.ink = DIM }
     if desk.page >= last { next.ink = DIM }
     tiles.push(move prev)
     tiles.push(move next)
-    tiles.push(studio_tile(wall_cell(area, 12.7, 1.3), .Refresh, if desk.online { "Refresh" } else { "Retry" }, .Button))
-    tiles.push(studio_tile(wall_cell(area, 0.65, 1.0), .Idle, "${desk.page + 1} / ${last + 1}", .Label))
+    tiles.push(control_tile(wall_cell(area, 12.7, 1.3), .Refresh, if desk.online { "Refresh" } else { "Retry" }, .Button))
+    tiles.push(control_tile(wall_cell(area, 0.65, 1.0), .Idle, "${desk.page + 1} / ${last + 1}", .Label))
     tiles.push(studio_segment(wall_cell(area, 2.3, 1.25), .Wall(.Choose(.Director)), "Director", p.mode == .Director))
     tiles.push(studio_segment(wall_cell(area, 3.55, 0.9), .Wall(.Choose(.Grid)), "Grid", p.mode == .Grid))
     tiles.push(studio_segment(wall_cell(area, 4.45, 1.0), .Wall(.Choose(.Quad)), "Quad", p.mode == .Quad))
     tiles.push(studio_segment(wall_cell(area, 5.45, 1.35), .Wall(.Choose(.Program)), "Program", p.mode == .Program))
-    let half = studio_tile(wall_cell(area, 6.8, 0.9), .Wall(.Half), if p.last { "5–8" } else { "1–4" }, .Button)
+    let half = control_tile(wall_cell(area, 6.8, 0.9), .Wall(.Half), if p.last { "5–8" } else { "1–4" }, .Button)
     half.hint = "Show four sources or switch to the other four positions"
     tiles.push(move half)
     tiles.push(studio_segment(wall_cell(area, 7.7, 1.1), .Wall(.Labels), "Labels", p.labels))
@@ -137,7 +137,7 @@ priv fn wall_footer(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
     if area.w < 980.0 { clock.size = 10.0 }
     clock.hint = if p.clock { "Hide clock" } else { "Show clock" }
     tiles.push(move clock)
-    let full = studio_tile(wall_cell(area, 11.7, 1.0), .Wall(.Full), "Full", .Button)
+    let full = control_tile(wall_cell(area, 11.7, 1.0), .Wall(.Full), "Full", .Button)
     full.spoken = "Toggle full screen"
     tiles.push(move full)
 }

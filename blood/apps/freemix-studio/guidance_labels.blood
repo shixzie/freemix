@@ -95,6 +95,7 @@ priv fn guide_short(english: str) -> str {
         "Zoom in, then out" => "Acercar y alejar", "Pan" => "Barrido",
         "Cut to Preview" => "Corte al Previo", "Take input" => "Sacar entrada", "Fade to input" => "Fundir a entrada", "Overlay on" => "Superponer", "Overlay off" => "Quitar superposición", "Overlay on, cut" => "Superponer al corte", "Overlay off, cut" => "Quitar al corte", "Select on Preview" => "Elegir en Previo",
         "Fade to black" => "Fundir a negro", "Fade from black" => "Volver del negro", "Title text" => "Texto de título",
+        "Go to page" => "Ir a la página", "Visual control" => "Control visual", "Page, 1 to 16384" => "Página, 1 a 16384", "Value, 0 to 1" => "Valor, 0 a 1",
         "Play media" => "Reproducir", "Pause media" => "Pausar clip", "Restart media" => "Reiniciar clip", "Seek media" => "Buscar en clip", "Run script" => "Ejecutar guion",
         "Position" => "Posición", "Appearance" => "Aspecto", "Crop and Mask" => "Recorte y máscara", "Garbage Matte" => "Máscara manual", "Effects" => "Efectos",
         "Add Layer" => "Añadir capa", "Snapping" => "Ajuste a guías",

@@ -548,3 +548,15 @@ test "list board: the shown transition can be the chosen item's own, and be take
     let _ = lbt_press(mut other, now, LB_ROW)
     assert lbt_sent(lbt_press(mut other, now, LB_ITEM_PLAIN)) == .Some(.Transition { item, transition: .None })
 }
+
+test "Studio refusals: Previous explains a missing active item without changing the selection" {
+    let data = lbt_data(.Admin, lbt_sheet(lbt_rows([2, 1])))
+    let s = lbt_state(data)
+    let selected = s.item
+    let .Some(order) = lbt_press(mut s, data, LB_PREVIOUS_ITEM) else { return assert false }
+    assert order.act == .Playback { input: 5, from: 1, operation: .Previous }
+    assert lb_answer(mut s, order.token, .Refused { issue: "no_active_item" })
+    let note = lb_hint(s, data)
+    assert note.en.contains("No item is active") && note.es.contains("ningún elemento activo")
+    assert s.item == selected && s.flight.is_none() && s.doubt.is_none()
+}

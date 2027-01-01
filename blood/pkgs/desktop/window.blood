@@ -171,13 +171,13 @@ priv fn paint_cell(canvas: Surface, i: u64, item: Tile, before: Vec<Tile>) needs
     let spoken = speak(item)
     AppKit.ax_element(cell.back, spoken.len > 0)
     AppKit.ax_label(cell.back, ns(spoken))
-    if i >= before.len() || before[i].hint != item.hint {
+    if i >= before.len() || before[i].hint != item.hint || before[i].words != item.words || source_slot(before[i].action) != source_slot(item.action) {
         // The labels cover the background, so each carries the tooltip.
         let tip: Option<Obj> = if item.hint.len > 0 { .Some(ns(item.hint)) } else { .None }
         AppKit.tip(cell.back, tip)
         AppKit.tip(cell.title, tip)
         AppKit.tip(cell.sub, tip)
-        if item.action is .Select(slot) && slot < 8 { AppKit.tip(canvas.thumbs[slot].picture, tip) }
+        if source_slot(item.action) is .Some(slot) && slot < 8 { AppKit.tip(canvas.thumbs[slot].picture, tip) }
         AppKit.ax_help(cell.back, ns(item.hint))
     }
     AppKit.ax_role(cell.back, ns(if item.action == .Idle { "AXStaticText" } else { "AXButton" }))
@@ -185,17 +185,20 @@ priv fn paint_cell(canvas: Surface, i: u64, item: Tile, before: Vec<Tile>) needs
 }
 
 // Only touch views whose contents changed. `before` is empty on the first paint.
-priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>, look: Look, was: Look = Look {}, spanish: bool = false) needs { AppKit } {
+priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>, look: Look, was: Look = Look {}, spanish: bool = false) needs { AppKit, SwitcherWords } {
     for i in 0..tiles.len() {
         if i < before.len() && same(before[i], tiles[i]) { continue }
-        paint_cell(canvas, i, tiles[i], before)
+        // Translation follows the diff. Meter updates and live pictures do
+        // not retranslate every label or duplicate incoming source names.
+        if tiles[i].words == .Literal { paint_cell(canvas, i, tiles[i], before) }
+        else { paint_cell(canvas, i, screen_tile(tiles[i]), before) }
     }
     if before.len() > 0 && look == was && before[0].rect == tiles[0].rect && before[3].rect == tiles[3].rect { return }
     AppKit.frame(canvas.backdrop, AppKit.bounds(root))
     AppKit.frame(canvas.preview, monitor_box(look, tiles[0].rect, false))
     AppKit.frame(canvas.program, monitor_box(look, tiles[3].rect, true))
-    AppKit.ax_label(canvas.preview, ns(monitor_label(look, false, spanish)))
-    AppKit.ax_label(canvas.program, ns(monitor_label(look, true, spanish)))
+    AppKit.ax_label(canvas.preview, ns(screen_text(monitor_label(look, false, spanish))))
+    AppKit.ax_label(canvas.program, ns(screen_text(monitor_label(look, true, spanish))))
     let strip = scope_box(look, tiles[0].rect, tiles[3].rect)
     AppKit.frame(canvas.scope, strip)
     // Waveforms fill the strip; a vectorscope must stay square.
@@ -203,7 +206,7 @@ priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>, l
     AppKit.ax_element(canvas.scope, look.scope > 0)
     let bus = monitor_name(look, look.scope_program, false, spanish)
     let scope_name = switcher_text(SCOPE_NAMES[look.scope], spanish)
-    AppKit.ax_label(canvas.scope, ns(if spanish { "Medidor de ${bus}, ${scope_name}" } else { "${bus} ${scope_name} scope" }))
+    AppKit.ax_label(canvas.scope, ns(screen_text(if spanish { "Medidor de ${bus}, ${scope_name}" } else { "${bus} ${scope_name} scope" })))
 }
 
 priv fn paint_bars(canvas: Surface, bars: Vec<Bar>) needs { AppKit } {
@@ -229,13 +232,13 @@ priv fn install(view: Obj, bytes: [u8]) -> bool needs { AppKit } {
 /// Construct the same views as the live operator without ordering the window on screen.
 pub fn diagnose() needs { AppKit } fails { DesktopError } {
     if std.os.target() is .MacOs {
-        offscreen_setup()?
+        provide { SwitcherWords.Plain } { offscreen_setup()? }
     } else {
         fail DesktopError.Unsupported
     }
 }
 
-priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
+priv fn offscreen_setup() needs { AppKit, SwitcherWords } fails { DesktopError } {
     if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
     let pool = AppKit.pool()
     defer AppKit.drain(pool)

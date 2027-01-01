@@ -1,0 +1,110 @@
+namespace freemix_studio_main
+
+// These lines combine Studio captions with literal names or files. Resolve
+// the captions first. Never pass the assembled line back to the catalog.
+priv fn deck_put(mut line: TextLine, text: str) needs { OutputKit } {
+    given_line(mut line, text, false)
+}
+
+priv fn deck_native_input(view: DeckView, id: u64, player: u64 = 0) -> str needs { StudioWords } {
+    let prefix = if player == 0 { "${id}" } else { StudioWords.say("Player ${player}, input ${id}") }
+    for row in view.inputs { if row.id == id { return "${prefix}: ${row.name}" } }
+    "${prefix}: ${StudioWords.say("Missing input")}"
+}
+
+priv fn deck_native_storage(status: freemix.protocol.ReplayStatusMessage) -> str needs { StudioWords } {
+    let text = ""
+    if status.feed == .Synthetic { text.push("${StudioWords.say("SYNTHETIC FEED")}. ") }
+    text.push(deck_source_headline(status))
+    let .Some(disk) = status.storage else { return "${text} · ${StudioWords.say("Storage unknown")}" }
+    let level = StudioWords.say(std.text.upper(disk.level.token()))
+    let free = StudioWords.say("${bytes_text(disk.free_bytes)} free")
+    text.push(" · ${StudioWords.say("Storage")}: ${level}, ${free}")
+    if disk.remaining_seconds is .Some(left) { text.push(", ${StudioWords.say("about ${time_text(left)} left")}") }
+    if disk.smart is .Some(smart) && smart.health is .Warning | .Failed {
+        text.push(", ${StudioWords.say("DRIVE HEALTH ${std.text.upper(smart.health.token())}")}")
+    }
+    text
+}
+
+priv fn deck_native_player(view: DeckView, p: freemix.protocol.ReplayPlayerStatus) -> str needs { StudioWords } {
+    let state = StudioWords.say(deck_player_mode(p))
+    if view.program == p.input.value { state = "${StudioWords.say("ON PROGRAM")}, ${state}" }
+    if p.event is .Some(id) {
+        state.push(", ${StudioWords.say("Event ${id}")}")
+        if deck_event(view, id.to_u64()) is .Some(event) {
+            state.push(" ${event.name}")
+            if p.frame is .Some(at) && !p.live {
+                let elapsed = deck_span(view.rate, at.saturating_sub(event.in_frame))
+                let total = deck_span(view.rate, event.out_frame.saturating_sub(event.in_frame))
+                state.push(" ${elapsed} / ${total}")
+            }
+        }
+    }
+    if p.angle is .Some(angle) { state.push(", ${StudioWords.say("Angle")} ${deck_native_input(view, angle.value)}") }
+    if p.linked is .Some(other) { state.push(", ${StudioWords.say("Linked to ${other.value}")}") }
+    state
+}
+
+// The one-line monitor follows a running playlist. Limit work to the
+// current entry and its neighbours, even near the end of a long playlist.
+priv fn deck_native_playlist(p: freemix.protocol.ReplayPlayerStatus) -> str needs { StudioWords } {
+    let text = StudioWords.say(if p.playlist_bin is .Some(bin) { "Bin ${bin}" } else { "Playlist" })
+    let count = p.playlist.len()
+    if count == 0 { return "${text} · ${StudioWords.say("Empty")}" }
+    let first: u64 = 0
+    if p.playlist_index is .Some(at) && at.to_u64() < count {
+        first = at.to_u64().saturating_sub(1)
+        text.push(" ${at.to_u64() + 1}/${count}")
+    }
+    if first > 0 { text.push(" …") }
+    let end = std.num.min(first + 3, count)
+    for i in first..end { text.push(" ${deck_playlist_item(p, i)}") }
+    if end < count { text.push(" …") }
+    text
+}
+
+priv fn deck_native_settings(view: DeckView, settings: freemix.protocol.ReplaySettings) -> str needs { StudioWords } {
+    let names: Vec<str> = []
+    for id in settings.sources { names.push(deck_native_input(view, id.value)) }
+    let sources = if names.is_empty() { StudioWords.say("No sources selected") }
+        else { "${StudioWords.say("Recording sources")}: ${std.text.join(names, ", ")}" }
+    let back = match settings.auto_return { .Some(0) => "Cut", .Some(frames) => "${frames}-frame mix", .None => "Off" }
+    let take = if settings.transition.kind == .Cut { "Cut" } else { "${settings.transition.duration_frames}-frame fade" }
+    let keep = StudioWords.say("Retention ${settings.retention_seconds} s")
+    let auto = StudioWords.say("Auto-return")
+    let program = StudioWords.say("To Program")
+    "${sources}  ·  ${keep}  ·  ${auto}: ${StudioWords.say(back)}  ·  ${program}: ${StudioWords.say(take)}"
+}
+
+priv fn deck_native_bin(view: DeckView, status: freemix.protocol.ReplayStatusMessage, id: u32) -> str needs { StudioWords } {
+    if view.bin_page is .Some(page) {
+        for row in page.rows { if row.id == id { return row.name.clone() } }
+    }
+    for row in status.bins { if row.id == id { return row.name.clone() } }
+    StudioWords.say("Bin ${id}")
+}
+
+priv fn deck_native_event(view: DeckView, status: freemix.protocol.ReplayStatusMessage, e: freemix.protocol.ReplayEventStatus) -> str needs { StudioWords } {
+    let angles = deck_angle_order(e).map { id => "${id.value}" }
+    let text = StudioWords.say("Plays ${std.text.join(angles, " → ")}")
+    if !e.complete { text.push(", ${StudioWords.say("INCOMPLETE")}") }
+    if !e.tags.is_empty() { text.push(", ${StudioWords.say("Tags")}: ${std.text.join(e.tags, " / ")}") }
+    if e.rating is .Some(n) { text.push(", ${StudioWords.say("Rating ${n} of 5")}") }
+    if e.colour is .Some(c) { text.push(", ${StudioWords.say(deck_colour_name(c))}") }
+    if e.keeper == .Some(true) { text.push(", ${StudioWords.say("KEEPER")}") }
+    for id in e.bins { text.push(", ${deck_native_bin(view, status, id)}") }
+    for x in e.loose { text.push(", ${StudioWords.say("Angle ${x.angle.value} APPROXIMATE within ${x.frames} frames")}") }
+    for note in e.angle_texts { text.push("   ·   ${note.angle.value} ${note.text}") }
+    text
+}
+
+priv fn deck_native_export(x: freemix.protocol.ReelExportStatus) -> str needs { StudioWords } {
+    let job = StudioWords.say("Export ${x.job}")
+    let status = StudioWords.say(std.text.upper(x.state.token()))
+    let reel = StudioWords.say("Reel ${x.reel}")
+    let text = "${job}: ${status}${deck_export_percent(x)}, ${reel}, ${x.destination}"
+    if x.bytes is .Some(bytes) { text.push(", ${bytes_text(bytes)}") }
+    if x.failure is .Some(reason) { text.push(", ${reason}") }
+    text
+}

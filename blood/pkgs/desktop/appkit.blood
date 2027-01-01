@@ -77,6 +77,8 @@ pub extern service AppKit {
     priv fn show(win: Obj, sender: Option<Obj>);
     @objc("isVisible")
     priv fn visible(win: Obj) -> bool;
+    @objc("isKeyWindow")
+    priv fn is_key(win: Obj) -> bool;
     @objc("isMiniaturized")
     priv fn minimized(win: Obj) -> bool;
     @objc("close")

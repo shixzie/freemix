@@ -1,0 +1,246 @@
+namespace freemix_studio_main
+
+// No project or device is opened. The synthetic check is what the launcher's
+// existing project worker would return.
+priv fn srt_local_show() -> freemix.studio.LauncherProject {
+    let rows: Vec<freemix.types.SrtGrantTarget> = [
+        freemix.types.SrtGrantTarget { id: 5, input_mode: .Some("listener"), address: "127.0.0.1:9010", encrypted: true, latency_ms: 120 },
+        freemix.types.SrtGrantTarget { id: 5, address: "192.0.2.10:9011", encrypted: true, latency_ms: 200 },
+        freemix.types.SrtGrantTarget { id: 9, address: "192.0.2.12:9012", encrypted: false, latency_ms: 240 },
+    ]
+    let basis = freemix.types.SrtEditBasis { project_id: 80, revision: 5, targets: "synthetic",
+        directory: .Some(std.sys.FileId { dev: 11, high: 22, low: 33 }), outputs: [1u64, 2u64].to_vec(), next_id: .Some(1) }
+    project_view(freemix.persistence.ProjectCheck { root: "/s/show.freemix", name: "Show", project_id: 80,
+        inputs: 5, revision: 5, interrupted: false, srt: rows, srt_edit: .Some(move basis) })
+}
+
+priv fn srt_pick_drive() -> ProjectPickerDrive {
+    let d = pick_drive()
+    d.state.launcher.chosen = .Some(srt_local_show())
+    let _ = pick_press(mut d, .Native)
+    let _ = pick_press(mut d, .Srt(.Open))
+    d
+}
+
+priv fn srt_edit_track(mut d: ProjectPickerDrive, title: str, buses: str) -> bool {
+    d.state.srt.sound = PickerTrack { name: title.clone(), buses: buses.clone() }
+    let _ = pick_press(mut d, .Srt(.SaveTrack))
+    d.state.note.is_none()
+}
+
+test "SRT picker: two approved directions with the same ID reach Studio and the supervised daemon with their exact settings" {
+    let d = srt_pick_drive()
+    let project = srt_local_show()
+    assert d.state.srt.open && d.state.srt.selected == 0 && d.state.srt.allowed.is_empty()
+    let _ = pick_press(mut d, .Launch)
+    assert d.end.is_none()
+    srt_choose(mut d.state.srt, project, 1)
+    d.state.srt.draft.key = "128"
+    d.state.srt.draft.media = "audio"
+    d.state.srt.draft.channels = "6"
+    d.state.srt.confirmation = "127.0.0.1:9010"
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.note.is_none() && d.state.srt.confirmation.is_empty()
+    srt_choose(mut d.state.srt, project, 2)
+    assert d.state.srt.draft.mode.is_empty() && d.state.srt.draft.key == "256"
+    d.state.srt.draft.mode = "caller"
+    d.state.srt.draft.video = "hevc"
+    d.state.srt.draft.audio = "ac3"
+    d.state.srt.draft.latency = "500"
+    assert srt_edit_track(mut d, "Floor", "aux:A") && srt_edit_track(mut d, "English", "aux:B.l+aux:C.r")
+    d.state.srt.confirmation = "192.0.2.10:9011"
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.note.is_none() && d.state.srt.allowed.len() == 2
+    let _ = pick_press(mut d, .Srt(.Back))
+    d.state.form.surface = .Outputs
+    d.state.form.page = .Inputs
+    d.state.form.lang = .Es
+    let _ = pick_press(mut d, .Launch)
+    let .Some(done) = d.end else { return assert false }
+    let .Some(args) = done.launch else { return assert false }
+    let .Run(opts) = parse_args(args)? else { return assert false }
+    assert opts.outputs && opts.page == .Inputs && opts.language is .Some(choice) && choice.language == .Es && opts.grants.native_media
+    let approved = [
+        "--srt-input", "5=listener:127.0.0.1:9010", "--srt-input-key", "5=128", "--srt-input-media", "5=audio", "--srt-input-channels", "5=6",
+        "--allow-stream", "5", "--srt-output", "5=caller:192.0.2.10:9011", "--srt-output-key", "5=256", "--srt-output-codec", "5=hevc",
+        "--srt-output-latency", "5=500", "--stream-track", "5:Floor=aux:A", "--stream-track", "5:English=aux:B.l+aux:C.r", "--stream-track-codec", "5=ac3",
+    ].to_vec()
+    assert opts.grants.args == approved
+    let child = freemix.studio.studio_daemon_argv(project.path, 9000, 9001, opts.grants)
+    assert child[7] == "--native-media" && child[8..].to_vec() == approved
+    assert !child.contains("--allow-network-input") && !child.contains("--srt-rendezvous-ffmpeg")
+}
+
+test "SRT picker: native media alone cannot grant routes, and edits and mistyped addresses never silently replace consent" {
+    let d = pick_drive()
+    let project = srt_local_show()
+    d.state.launcher.chosen = .Some(project.clone())
+    let _ = pick_press(mut d, .Srt(.Open))
+    assert !d.state.srt.open
+    let _ = pick_press(mut d, .Native)
+    let _ = pick_press(mut d, .Srt(.Open))
+    srt_choose(mut d.state.srt, project, 2)
+    d.state.srt.draft.mode = "caller"
+    for wrong in ["", "192.0.2.10:9012", "192.0.2.10:9011?secret", "--allow-capture"] {
+        d.state.srt.confirmation = wrong.clone()
+        let _ = pick_press(mut d, .Srt(.Allow))
+        assert d.state.note.is_some() && d.state.srt.allowed.is_empty()
+    }
+    d.state.srt.confirmation = project.srt[1].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    d.state.srt.draft.video = "hevc"
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.note.is_some() && d.state.srt.allowed[0].route.video == "h264"
+    assert !"${d.state.srt}".contains("192.0.2.10")
+    srt_choose(mut d.state.srt, project, 1)
+    assert d.state.srt.draft.mode == "listener" && d.state.srt.confirmation.is_empty()
+    d.state.srt.draft.mode = "caller"
+    d.state.srt.confirmation = project.srt[0].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.note.is_some() && d.state.srt.allowed.len() == 1
+    srt_choose(mut d.state.srt, project, 2)
+    assert d.state.srt.draft.video == "h264"
+    let _ = pick_press(mut d, .Srt(.Remove))
+    assert d.state.srt.allowed.is_empty()
+    let _ = pick_press(mut d, .Srt(.Back))
+    let _ = pick_press(mut d, .Launch)
+    let .Some(done) = d.end else { return assert false }
+    let .Some(args) = done.launch else { return assert false }
+    let .Run(opts) = parse_args(args)? else { return assert false }
+    assert opts.grants.args.is_empty() && opts.grants.native_media
+}
+
+test "SRT picker: local listener policy, rendezvous qualification and revocation apply independently" {
+    let project = srt_local_show()
+    let s = PickerSrt { open: true }
+    srt_choose(mut s, project, 3)
+    s.draft.mode = "listener"
+    s.confirmation = project.srt[2].address.clone()
+    assert srt_allow(mut s, project, true).is_some()
+    project.srt[2].address = "[::1]:9010"
+    srt_choose(mut s, project, 3)
+    s.draft.mode = "listener"
+    s.confirmation = project.srt[2].address.clone()
+    assert srt_allow(mut s, project, true).is_none()
+    srt_choose(mut s, project, 1)
+    s.confirmation = project.srt[0].address.clone()
+    assert srt_allow(mut s, project, true).is_some() && s.allowed.len() == 1
+    srt_choose(mut s, project, 2)
+    s.draft.mode = "rendezvous"
+    s.confirmation = project.srt[1].address.clone()
+    assert srt_allow(mut s, project, true).is_some()
+    assert srt_action(mut s, project, true, .Qualify).is_none()
+    assert srt_allow(mut s, project, true).is_none()
+    let args = srt_authority(project, s.allowed, true)?
+    assert args.contains("--srt-rendezvous-ffmpeg") && args.contains("5=rendezvous:192.0.2.10:9011")
+    assert srt_action(mut s, project, true, .Remove).is_none()
+    assert !srt_authority(project, s.allowed, true)?.contains("--srt-rendezvous-ffmpeg")
+    assert srt_action(mut s, project, true, .Clear).is_none() && s.allowed.is_empty()
+}
+
+test "SRT picker: a rejected track leaves its neighbours and the approved route alone" {
+    let d = srt_pick_drive()
+    let project = srt_local_show()
+    srt_choose(mut d.state.srt, project, 2)
+    d.state.srt.draft.mode = "caller"
+    assert srt_edit_track(mut d, "Left", "aux:A.l") && srt_edit_track(mut d, "Right", "aux:A.r")
+    for pair in [("PrOgRam", "master"), ("left", "aux:B"), ("Dry", "input:2"), ("Dup", "aux:A+aux:A"),
+        ("False=master", "aux:B"), ("--", "--allow-stream"), ("Broken", "aux:A.l+aux:B+aux:C+aux:D")] {
+        assert !srt_edit_track(mut d, pair.0, pair.1)
+        assert d.state.srt.draft.tracks.len() == 2
+    }
+    d.state.srt.draft.audio = "ac3"
+    assert !srt_edit_track(mut d, "Surround", "aux:A+aux:B+aux:C+aux:D")
+    d.state.srt.draft.audio = "aac"
+    assert srt_edit_track(mut d, "Surround", "aux:A+aux:B+aux:C+aux:D")
+    d.state.srt.confirmation = project.srt[1].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.srt.allowed[0].route.tracks.len() == 3
+    srt_choose_track(mut d.state.srt, 2)
+    assert d.state.srt.sound.name == "Right" && srt_edit_track(mut d, "Second", "aux:E")
+    srt_choose_track(mut d.state.srt, 1)
+    let _ = pick_press(mut d, .Srt(.DropTrack))
+    assert d.state.srt.draft.tracks[0].name == "Second" && d.state.srt.draft.tracks[1].name == "Surround"
+    d.state.srt.confirmation = project.srt[1].address.clone()
+    d.state.srt.sound.name = "Pending"
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.note.is_some() && d.state.srt.allowed[0].route.tracks[0].name == "Left"
+    let _ = pick_press(mut d, .Srt(.Back))
+    assert d.state.srt.allowed[0].route.tracks[1].name == "Right"
+}
+
+test "SRT picker: disabling native media, changing revision or replacing a project never carries a grant" {
+    for choice in 0..4 {
+        let d = srt_pick_drive()
+        let project = srt_local_show()
+        srt_choose(mut d.state.srt, project, 2)
+        d.state.srt.draft.mode = "caller"
+        d.state.srt.confirmation = project.srt[1].address.clone()
+        let _ = pick_press(mut d, .Srt(.Allow))
+        let _ = pick_press(mut d, .Srt(.Back))
+        assert d.state.srt.allowed.len() == 1
+        if choice == 0 {
+            let _ = pick_press(mut d, .Native)
+            let _ = pick_press(mut d, .Native)
+        } else {
+            if choice == 1 { project.revision += 1 }
+            if choice == 2 { project.project_id += 1 }
+            if choice == 3 { project.srt[1].address = "127.0.0.1:9030" }
+            let _ = pick_press(mut d, .Recheck)
+            pick_answer(mut d, .Ok(.Checked { project: project.clone() }))
+        }
+        assert d.state.srt.allowed.is_empty() && d.state.native_media == (choice != 2)
+        let _ = pick_press(mut d, .Launch)
+        let .Some(done) = d.end else { return assert false }
+        let .Some(args) = done.launch else { return assert false }
+        let .Run(opts) = parse_args(args)? else { return assert false }
+        assert opts.grants.args.is_empty()
+    }
+}
+
+test "SRT stereo pairs: the picker restores an allowed layout and launches with the exact approved audio tracks" {
+    let d = srt_pick_drive()
+    let project = srt_local_show()
+    srt_choose(mut d.state.srt, project, 1)
+    assert d.state.srt.draft.channels == "2"
+    d.state.srt.draft.channels = "pairs:5"
+    d.state.srt.confirmation = project.srt[0].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.note.is_some() && d.state.srt.allowed.is_empty()
+    d.state.srt.draft.channels = "pairs:4"
+    d.state.srt.confirmation = project.srt[0].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    assert d.state.note.is_none() && d.state.srt.allowed.len() == 1
+    srt_choose(mut d.state.srt, project, 2)
+    srt_choose(mut d.state.srt, project, 1)
+    assert d.state.srt.draft.channels == "pairs:4"
+    let _ = pick_press(mut d, .Srt(.Back))
+    let _ = pick_press(mut d, .Launch)
+    let .Some(done) = d.end else { return assert false }
+    let .Some(args) = done.launch else { return assert false }
+    let .Run(opts) = parse_args(args)? else { return assert false }
+    assert opts.grants.args == ["--srt-input", "5=listener:127.0.0.1:9010", "--srt-input-key", "5=256",
+        "--srt-input-media", "5=av", "--srt-input-pairs", "5=4"].to_vec()
+}
+
+test "SRT picker: failed final validation leaves the project editable, and video alone grants no audio channels" {
+    let d = srt_pick_drive()
+    let project = srt_local_show()
+    srt_choose(mut d.state.srt, project, 1)
+    d.state.srt.draft.media = "video"
+    d.state.srt.draft.channels = "pairs:4"
+    d.state.srt.confirmation = project.srt[0].address.clone()
+    let _ = pick_press(mut d, .Srt(.Allow))
+    let _ = pick_press(mut d, .Srt(.Back))
+    let args = srt_authority(project, d.state.srt.allowed, true)?
+    assert args.contains("5=video") && !args.contains("--srt-input-channels") && !args.contains("--srt-input-pairs")
+    project.srt[0].address = "127.0.0.1:9999"
+    d.state.launcher.chosen = .Some(move project)
+    let _ = pick_press(mut d, .Launch)
+    assert d.end.is_none() && d.state.note.is_some() && !(d.state.launcher.phase is .Live { .. })
+    let _ = pick_press(mut d, .Srt(.Open))
+    let _ = pick_press(mut d, .Srt(.Clear))
+    let _ = pick_press(mut d, .Srt(.Back))
+    let _ = pick_press(mut d, .Launch)
+    assert d.end.is_some()
+}

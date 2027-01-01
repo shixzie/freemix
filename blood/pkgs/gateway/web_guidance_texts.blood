@@ -66,7 +66,7 @@ priv fn guide_switch_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     web_guide(mut o, "op.media-stop", "Stops this clip and goes back to its start.", "Detiene este clip y vuelve al principio.")
     web_guide(mut o, "field.ms", "From 1 to 10000 milliseconds. 1000 is one second.", "De 1 a 10000 milisegundos. 1000 es un segundo.")
     web_guide(mut o, "out.recorder", "The recorder that the two buttons act on.", "El grabador sobre el que actúan los dos botones.")
-    web_guide(mut o, "out.target", "The number of the stream that the two buttons act on, from 1 to 255.", "El número de la transmisión sobre la que actúan los dos botones, de 1 a 255.")
+    web_guide(mut o, "out.target", "Enter the stream target ID shown in Studio. Use digits without leading zeros.", "Escribe el ID de destino que muestra Studio. Usa cifras sin ceros iniciales.")
     web_guide(mut o, "overlay.channel", "The overlay channel, from 1 to 8. Choosing it changes nothing.", "El canal de superposición, del 1 al 8. Elegirlo no cambia nada.")
     web_guide(mut o, "overlay.source", "The input that Show puts on the channel. Hide does not use it.", "La entrada que Mostrar pone en el canal. Ocultar no la usa.")
     web_guide(mut o, "more.keys", "Shows or hides the keys of these buttons.", "Muestra u oculta las teclas de estos botones.")

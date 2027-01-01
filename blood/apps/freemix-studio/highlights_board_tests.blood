@@ -176,25 +176,27 @@ test "highlights board: a reel changed elsewhere is never overwritten without a 
     assert sent.act is .Save { base, spec } && base == theirs && spec.name == "Renamed" && spec.clips[0].reverse
 }
 
-test "highlights board: a reel with a backing track is shown but never edited" {
+test "highlights board: a clip edit keeps the backing track and never sends its path" {
     let data = hbt_data(.Admin, hbt_scored())
     let s = hbt_state(data)
-    assert hb_header(s, data).en.contains("view only") && hb_header(s, data).es.contains("solo lectura")
-    for tag in HB_TAGS {
-        if (tag >= HB_SAVE && tag <= HB_REDO) || (tag >= HB_KEEP && tag <= HB_MIX_MORE) { assert !hb_enabled(s, data, tag) && hbt_press(mut s, data, tag).is_none() }
-    }
+    assert hb_header(s, data).en.contains("Backing track") && hb_header(s, data).es.contains("Pista de fondo")
     hb_typed(mut s, HB_START, "9")
-    assert !highlights_unsaved(s) && hbt_clips(s) == hbt_spec().clips && s.flight.is_none()
-    assert highlights_off(HighlightsMount { state: s.clone(), data: data.clone() }, HB_SLOWER).en.contains("backing track")
-    // The decks still show its clips.
-    assert hb_enabled(s, data, HB_CUE)
-    // A track that comes while there is a draft leaves only discarding.
+    assert highlights_unsaved(s) && hb_enabled(s, data, HB_SAVE)
+    let .Some(sent) = hbt_press(mut s, data, HB_SAVE) else { assert false; return }
+    let .Save { base, spec } = sent.act else { assert false; return }
+    assert base == hbt_scored() && spec.music == base.music && spec.clips[0].trim_in_frames == 9
+    let op = hb_reel_edit(base, spec)
+    assert op is .Edit { edit } && edit.base == .Read { fingerprint: base.fingerprint() }
+    assert !std.json.encode(op).contains("private")
+    // A track that comes while there is a draft causes a conflict. Keep
+    // accepts that new track as part of the base without sending it back.
     let plain = hbt_data(.Admin, hbt_spec())
     let late = hbt_state(plain)
     let _ = hbt_press(mut late, plain, HB_REVERSE)
     hb_sync(mut late, data, 1_100)
-    assert highlights_unsaved(late) && !hb_enabled(late, data, HB_KEEP) && !hb_enabled(late, data, HB_SAVE) && hb_enabled(late, data, HB_DISCARD)
-    assert hb_hint(late, data).en.contains("backing track")
+    assert highlights_unsaved(late) && hb_enabled(late, data, HB_KEEP) && !hb_enabled(late, data, HB_SAVE) && hb_enabled(late, data, HB_DISCARD)
+    let _ = hbt_press(mut late, data, HB_KEEP)
+    assert late.draft is .Some(draft) && draft.base.music == .Some(hbt_music()) && draft.clips[0].reverse && !draft.conflict
 }
 
 test "highlights board: an unsaved reel is not left by the menu, a role or another picture" {
@@ -260,10 +262,35 @@ test "highlights board: deck buttons are typed commands for the deck on screen" 
 test "highlights board: nothing shows a file or the server's own words" {
     let data = hbt_data(.Admin, hbt_scored())
     let s = hbt_state(data)
-    for text in [hb_header(s, data), hb_hint(s, data), hb_detail(s), hb_deck_text(s, []), hb_clip_text(s, hbt_clip(11), [])] {
+    for text in [hb_header(s, data), hb_hint(s, data), hb_detail(s)] {
         assert !text.en.contains("private") && !text.es.contains("private")
     }
+    provide { StudioWords.BuiltIn } {
+        for lang in [freemix.ui.GuideLanguage.En, .Es] {
+            assert !hb_deck_text(s, [], lang).contains("private")
+            assert !hb_clip_text(hb_clip_label(s, 0, hbt_clip(11), []), lang).contains("private")
+        }
+    }
     assert hb_reason("conflict", true).en.contains("nothing was saved") && !hb_reason("odd", true).en.contains("odd")
+}
+
+test "catalogs: Studio names in Highlights keep punctuation, slots and changed identities" {
+    let data = hbt_data(.Operator, hbt_spec())
+    let picture = hbt_picture(hbt_spec())
+    picture.events[0].name = "Preview / Program {angle}"
+    data.picture = .Some(move picture)
+    let s = hbt_state(data)
+    let names = [(1u64, "Live {event}")].to_vec()
+    let label = hb_clip_label(s, 0, hbt_clip(11), names)
+    assert label != hb_clip_label(s, 1, hbt_clip(11), names)
+    assert label != hb_clip_label(s, 0, hbt_clip(11, 5), names)
+    assert label != hb_clip_label(s, 0, hbt_clip(11), [(1u64, "New")].to_vec())
+    let files = loaded_files([("Preview", "معاينة"), ("Live", "مباشر"), ("paused", "متوقف")])
+    provide { StudioWords.Loaded(studio_speech(files)) } {
+        for text in [hb_clip_text(label, .En), hb_deck_text(s, names, .En)] {
+            assert text.contains("Preview / Program {angle}") && text.contains("Live {event}")
+        }
+    }
 }
 
 // ---- The session ---------------------------------------------------------
@@ -341,6 +368,7 @@ test "highlights board: a save is read back first, sent once with its guards, an
         let first = td_sent()?
         assert first.len() == 1
         let .ReelStatusRequest(ask) = first[0] else { assert false; return }
+        assert ask.page is .Some(page) && page.only == .Some(3)
         td_inject(.ReelStatus(freemix.protocol.ReelStatusMessage { server: td_server(), sequence: 2, request_id: .Some(ask.request_id.clone()), reels: [hbt_row(r.spec)], exports: [] }))?
         let command = hbt_one(hbt_serve(mut r)?)?
         assert command.idempotency_key == "run1-highlights-1" && command.id == command.idempotency_key && command.expected_revision == .Some(5)
@@ -440,9 +468,9 @@ test "highlights board: a change that only the daemon sees refuses the save and 
 test "highlights board: a deck command goes out once without a revision and is never repeated" {
     provide { freemix.client.ClientTransport.Memory } {
         let r = hbt_open(.Replay)?
-        hbt_push(mut r, HB_CUE)
+        hbt_push(mut r, HB_PAUSE)
         let command = hbt_one(hbt_serve(mut r)?)?
-        assert command.expected_revision.is_none() && command.payload == .Replay { operation: .Cue { input: input_wire(5), event: 11, angle: .Some(input_wire(1)) } }
+        assert command.expected_revision.is_none() && command.payload == .Replay { operation: .Pause { input: input_wire(5) } }
         hbt_refuse(command.id, "conflict", "local-secret detail")?
         assert hbt_serve(mut r)?.is_empty()
         assert r.page.state.doubt.is_none() && r.page.state.warn && !hb_hint(r.page.state, r.page.data).en.contains("secret")

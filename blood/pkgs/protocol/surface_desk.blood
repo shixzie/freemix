@@ -124,7 +124,7 @@ priv fn surface_word(text: str, field: str, most: u64, empty_ok: bool = false) f
     if (text.is_empty() && !empty_ok) || !printable(text, most) { fail bad_surfaces(field) }
 }
 
-/// Assigning even a single fixed project edit takes the station's
+/// Assigning even a single project edit takes the station's
 /// administrator. Learning, listing and existing live roles are unchanged.
 pub fn SurfaceDeskAction.needs_admin(action: SurfaceDeskAction) -> bool {
     match action {
@@ -139,9 +139,14 @@ pub fn SurfaceDeskRow.validate(r: SurfaceDeskRow) fails { WireError } {
     surface_word(r.kind, "kind", 16)?
     surface_word(r.control, "control", 64)?
     surface_word(r.target, "target", MAX_SURFACE_DESK_TEXT)?
-    if r.target.starts_with("visual.") &&
-        (r.kind != "button" || freemix.types.visual_shortcut(r.target.split(".").view_of()).is_none()) {
-        fail bad_surfaces("target")
+    if r.target.starts_with("visual.") {
+        let valid = match r.kind {
+            "button" => freemix.types.visual_shortcut(r.target.split(".").view_of()).is_some(),
+            "fader" => r.style.is_empty() && freemix.types.visual_axis(r.target).is_some(),
+            "encoder" => (r.style is "offset" | "sign-bit" | "twos-complement") && freemix.types.visual_axis(r.target).is_some(),
+            _ => false,
+        }
+        if !valid || r.motor || !r.touch.is_empty() { fail bad_surfaces("target") }
     }
     surface_word(r.touch, "touch", 32, true)?
     surface_word(r.style, "style", 32, true)?

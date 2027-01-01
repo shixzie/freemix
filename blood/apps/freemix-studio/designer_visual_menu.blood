@@ -1,0 +1,63 @@
+namespace freemix_studio_main
+
+// Keep helper names out of the saved settings and the fixed slot order.
+// In particular, selecting the first control must be an explicit choice.
+priv struct VisualMenu {
+    menu: Picker<u64>
+    shown: u64 = std.u64.MAX
+    stamp: Option<(u64, freemix.ui.GuideLanguage)> = .None
+}
+
+priv fn visual_options(labels: DesignerVisuals, current: bool, lang: freemix.ui.GuideLanguage) -> Vec<(u64, str)> {
+    let prompt = if !current {
+        freemix.ui.guide_text("Enter an index manually", "Introduce un índice manualmente")
+    } else if labels.count == 0 {
+        freemix.ui.guide_text("No editable controls", "No hay controles editables")
+    } else {
+        freemix.ui.guide_text("Choose an approved control", "Elige un control aprobado")
+    }
+    let out: Vec<(u64, str)> = [(std.u64.MAX, prompt.pick(lang))]
+    if current {
+        for i in 0..labels.names.len() {
+            if !labels.names[i].is_empty() { out.push((i, "fx.${i} · ${labels.names[i]}")) }
+        }
+    }
+    out
+}
+
+priv fn visual_menu_version(s: DesignerState) -> u64 {
+    if visual_current(s) { s.visuals.version } else { 0 }
+}
+
+priv fn paint_visual_menu(mut p: VisualMenu, s: DesignerState, values: [str], enabled: bool,
+    lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    let version = visual_menu_version(s)
+    let current = version != 0 && values[1] == s.visuals.key
+    let stamp = (if current { version } else { 0u64 }, lang)
+    if p.stamp != .Some(stamp) {
+        let items = visual_options(s.visuals, current, lang)
+        let prompt = StudioWords.say(items[0].1)
+        items[0] = (std.u64.MAX, move prompt)
+        fill_picker(mut p.menu, items, true)
+        OutputKit.speak(p.menu.view, words(freemix.ui.guide_text("Approved controls", "Controles aprobados").pick(lang)))
+        let hint = freemix.ui.guide_text("Choose a control, enter Base %, then save.", "Elige un control, indica Base % y guarda.")
+        OutputKit.tip(p.menu.view, words(hint.pick(lang)))
+        p.stamp = .Some(stamp)
+    }
+    let index = visual_index(.Visual, values) ?? std.u64.MAX
+    let shown = if current && index < s.visuals.names.len() && !s.visuals.names[index].is_empty() { index } else { std.u64.MAX }
+    if selected(p.menu) != .Some(shown) { pick_value(p.menu, shown) }
+    p.shown = shown
+    let saved = designer_draft_at(s, .Visual, designer_chosen(s)).is_none()
+    OutputKit.enable(p.menu.view, enabled && saved && current && s.visuals.count > 0)
+}
+
+priv fn collect_visual_menu(p: VisualMenu, mut s: DesignerState, layer: u32) needs { OutputKit } {
+    let .Some(index) = selected(p.menu) else { return }
+    if index == p.shown || index == std.u64.MAX || layer == 0 || layer != designer_chosen(s) { return }
+    if !(p.stamp is .Some(stamp) && stamp.0 != 0 && stamp.0 == visual_menu_version(s)) {
+        designer_say(mut s, VISUAL_CHANGED)
+        return
+    }
+    let _ = visual_pick(mut s, index)
+}

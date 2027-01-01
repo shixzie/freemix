@@ -242,7 +242,7 @@ test "script page: a refused module, a wrong file and somebody else's edit chang
         r.revision = 8
         srt_reject(first[0], "revision_conflict", "")?
         assert srt_serve(mut r)?.is_empty() && r.page.state.note.en == "Somebody changed the script first. Check it and press again."
-        assert scripts_page_issue("script_module_missing").es.contains(".wasm") && scripts_page_issue("odd").es == "El servidor lo rechazó (odd)."
+        assert scripts_page_issue("script_module_missing").es.contains(".wasm") && !scripts_page_issue("odd").es.contains("odd")
     }
 }
 

@@ -22,7 +22,7 @@ priv struct DeckBins {
 }
 
 priv fn speed_picker(root: Ref, label: str, x: f64, y: f64, width: f64) -> Ref needs { OutputKit, StudioWords } {
-    let speed = pop_up(root, label, spot(x, y, width, 26.0, DECK_H))
+    let speed = deck_popup(root, label, spot(x, y, width, 26.0, DECK_H))
     for title in ["Speed 100%", "Speed 75%", "Speed 50%", "Speed 25%"] { OutputKit.add_choice(speed, words(title)) }
     speed
 }
@@ -35,7 +35,7 @@ priv fn build_deck_bins(root: Ref, picks: Ref) -> DeckBins needs { OutputKit, St
     let y = 652.0
     DeckBins {
         names: id_menu(root, "Named replay bin", 17.0, y, 204.0)
-        create: deck_button(root, picks, "New Bin", "Create a bin using the Name field", BIN_NEW, 221.0, y, 94.0)
+        create: deck_button(root, picks, "New", "Create a bin using the Name field", BIN_NEW, 221.0, y, 94.0)
         add: deck_button(root, picks, "Add Event", "Add selected event to bin", BIN_ADD, 311.0, y, 108.0)
         remove: deck_button(root, picks, "Remove", "Remove selected event from bin", BIN_REMOVE, 415.0, y, 100.0)
         first: deck_button(root, picks, "Load A", "Load bin as playlist on player A", BIN_A, 511.0, y, 96.0)
@@ -47,18 +47,22 @@ priv fn build_deck_bins(root: Ref, picks: Ref) -> DeckBins needs { OutputKit, St
 
 priv fn paint_deck_bins(mut b: DeckBins, view: DeckView, event: u64, run: bool) needs { OutputKit, StudioWords } {
     let ids: Vec<u64> = [0]
-    let names: Vec<str> = ["Choose a bin"]
+    let names: Vec<str> = []
     let count: u64 = 0
     if view.status is .Some(status) {
         count = status.players.len()
-        for bin in status.bins {
+        names.push(deck_bin_prompt(view, status))
+        for bin in deck_visible_bins(view, status) {
             ids.push(bin.id.to_u64())
-            names.push("${bin.id}: ${bin.name}")
+            let suffix = if bin.events is .Some(n) { " (${n})" } else { "" }
+            names.push("${bin.id}: ${bin.name}${suffix}")
         }
-    }
-    menu_fill(mut b.names, ids, names)
+    } else { names.push("Choose a bin") }
+    menu_fill(mut b.names, ids, names, true)
+    OutputKit.enable(b.names.view, view.online && view.status.is_some() && !view.turning_bins)
     let bin = menu_id(b.names).to_u32()
     let selected = deck_event(view, event)
+    let usable = run && !view.turning_bins && bin > 0
     let member = selected is .Some(e) && e.bins.contains(bin)
     if selected is .Some(e) {
         let speed = e.playlist_speed ?? .Full
@@ -68,14 +72,15 @@ priv fn paint_deck_bins(mut b: DeckBins, view: DeckView, event: u64, run: bool) 
         }
     } else { b.displayed = .None }
     OutputKit.enable(b.create, run)
-    OutputKit.enable(b.add, run && event > 0 && bin > 0 && !member)
-    OutputKit.enable(b.remove, run && member)
-    OutputKit.enable(b.first, run && bin > 0 && count > 0)
-    OutputKit.enable(b.second, run && bin > 0 && count > 1)
+    OutputKit.enable(b.add, usable && event > 0 && !member)
+    OutputKit.enable(b.remove, usable && member)
+    OutputKit.enable(b.first, usable && count > 0)
+    OutputKit.enable(b.second, usable && count > 1)
     OutputKit.enable(b.apply, run && selected.is_some())
 }
 
-priv fn bin_press(status: freemix.protocol.ReplayStatusMessage, tag: i64, bin: u32, event: u32, speed: freemix.protocol.ReplaySpeed, name: str) -> Press {
+priv fn bin_press(view: DeckView, tag: i64, bin: u32, event: u32, speed: freemix.protocol.ReplaySpeed, name: str) -> Press {
+    let .Some(status) = view.status else { return .Not("wait for the replay status") }
     if tag == BIN_NEW {
         if !freemix.protocol.replay_bin_name_is_valid(name) { return .Not("enter a bin name of 1 to 64 bytes in Name") }
         return .Act(.Replay(.Library { change: .AddBin { name: name.clone() } }))
@@ -84,7 +89,7 @@ priv fn bin_press(status: freemix.protocol.ReplayStatusMessage, tag: i64, bin: u
         if event == 0 { return .Not("choose an event") }
         return .Act(.Replay(.Library { change: .PlaylistSpeed { event, speed } }))
     }
-    if bin == 0 || !(status.bins.any { row => row.id == bin }) { return .Not("choose a bin") }
+    if deck_chosen_bin(view, bin).is_none() { return .Not("choose a bin") }
     if tag == BIN_A || tag == BIN_B {
         let at: u64 = if tag == BIN_A { 0 } else { 1 }
         if at >= status.players.len() { return .Not("this player has no Replay input") }

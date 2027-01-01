@@ -1,0 +1,162 @@
+namespace freemix_studio_main
+
+// No launcher worker, media devices, live connection or image export. Each
+// test uses the production window and an autorelease pool on the main thread.
+test "Studio AppKit: selecting every window and control page survives a language change" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let app = OutputKit.shared(OutputKit.app_class())
+            let w = build_project_picker()?
+            defer OutputKit.release(w.win)
+            defer OutputKit.close(w.win)
+            let s = new_project_picker(false, .En)
+            paint_project_picker(mut w, app, s)
+            assert !OutputKit.visible(w.win)
+            for surface in picker_surfaces() {
+                pick_value(w.surface, surface)
+                s.form = read_project_picker(w, s.form)
+                paint_project_picker(mut w, app, s)
+                assert s.form.surface == surface && OutputKit.covered(w.page.view) == (surface != .Outputs)
+            }
+            pick_value(w.surface, ProjectPickerSurface.Outputs)
+            for i in 0..WINDOW_PAGES.len() {
+                OutputKit.choose(w.page.view, i.to_i64())
+                s.form = read_project_picker(w, s.form)
+                assert window_page(s.form.page) == page_at(i)
+            }
+            s.form.lang = .Es
+            paint_project_picker(mut w, app, s)
+            let read = read_project_picker(w, s.form)
+            assert read.lang == .Es && read.surface == .Outputs && read.page == s.form.page
+        }
+    }
+}
+
+test "Studio AppKit: all control pages mount with named controls in both languages" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn, freemix.desktop.AppKit } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_board()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let p = build_native_panes(b)?
+            let g = build_guidance(mut b, mut p, freemix.ui.guide_locale(.En))
+            assert g.unpaired == 0
+            for lang in [freemix.ui.GuideLanguage.En, .Es] {
+                let _ = guidance_language(mut g, mut b, mut p, lang)
+                for page in WINDOW_PAGES {
+                    set_page(mut b, page)
+                    assert picked(b.pages) == page_index(page)
+                    let visible = guide_visible(g, page)
+                    let count = 0u64
+                    for i in 0..visible.len() {
+                        if visible[i] && g.controls[i].page == .Some(page) { count += 1 }
+                    }
+                    assert count > 0
+                }
+                assert b.warp.lang == lang
+                for v in b.warp.fields { assert guide_find(g, v.raw, .Projection).is_some() }
+            }
+        }
+    }
+}
+
+test "Studio AppKit: offline control, routing, mixes, inputs and authoring windows emit the intended actions" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn, freemix.desktop.AppKit } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            assert check_board()?
+            assert check_routes()?
+            for page in [OutputPage.Mixes, .Playlist, .Inputs, .Designer, .Presenter, .MediaLists, .Triggers, .Sources] {
+                let local = OutputKit.pool()
+                defer OutputKit.drain(local)
+                assert check_output_page(page)?
+            }
+        }
+    }
+}
+
+test "Studio AppKit: switching pages or losing focus consumes stale clicks and output confirmations" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_board()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let view = freemix.studio_admin.OutputView {
+                online: true, role: "admin", show: "Offscreen",
+                recorders: [freemix.studio_admin.RecorderRow { slot: 1, desired: true }],
+                streams: [freemix.studio_admin.StreamRow { target: 9, name: "Hall", desired: false }],
+            }
+            paint_board(mut b, view, 1)
+            OutputKit.click(b.recorders[0].button, .None)
+            assert take_input(mut b, view, 2).actions.is_empty() && b.armed != 0
+            OutputKit.click(b.recorders[0].button, .None)
+            OutputKit.click(b.streams[0].button, .None)
+            assert take_input(mut b, view, 3, .None, true).actions.is_empty() && b.armed == 0
+            OutputKit.click(b.recorders[0].button, .None)
+            assert take_input(mut b, view, 4).actions.is_empty() && b.armed != 0
+            OutputKit.click(b.streams[0].button, .None)
+            // A popup and a switcher command arrive in the same burst.
+            OutputKit.choose(b.pages, page_index(.Mixes).to_i64())
+            let turn = take_input(mut b, view, 5, .Some(page_index(.Projection)))
+            assert turn.actions.is_empty() && turn.natives.is_empty() && b.page == .Projection && b.armed == 0
+            b.warp.armed = WARP_SAVE
+            b.mixes.hand.dragging = true
+            assert take_input(mut b, view, 6, .Some(page_index(.Controls))).actions.is_empty()
+            assert !b.mixes.hand.dragging && b.warp.armed == 0
+            OutputKit.click(b.streams[0].button, .None)
+            assert take_input(mut b, view, 7, .Some(page_index(.Controls))).actions.is_empty()
+            assert take_input(mut b, view, 8).actions.is_empty()
+            OutputKit.click(b.streams[0].button, .None)
+            assert take_input(mut b, view, 9).actions == [.Stream { target: 9, on: true }]
+        }
+    }
+}
+
+test "Studio AppKit: the multiview and replay windows operate on simulated feeds" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            assert check_wall()?
+            assert check_deck()?
+        }
+    }
+}
+
+test "Studio AppKit: a camera replacement revokes motion until the operator selects it again" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn, freemix.client.ClientTransport.Memory } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_camera_window()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            let s = camera_session(.Operator)?
+            camera_paint(mut b, s, true)
+            assert b.selected == 2 && b.slots.ids.len() == 3 && OutputKit.enabled(b.buttons[0])
+            let other = camera_fixture("new")
+            other.cameras[0].generation += 1
+            s.ptz.page = .Some(other)
+            camera_paint(mut b, s, true)
+            camera_paint(mut b, s, true)
+            assert b.selected == 0 && !OutputKit.enabled(b.buttons[0]) && !OutputKit.enabled(b.joystick)
+            OutputKit.choose(b.inputs.view, 0)
+            camera_paint(mut b, s, false)
+            assert b.selected == 2 && !OutputKit.enabled(b.joystick)
+            assert td_sent()?.is_empty()
+            s.close()
+        }
+    }
+}

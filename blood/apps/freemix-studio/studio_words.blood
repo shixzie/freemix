@@ -34,6 +34,12 @@ pub layer StudioWords.Loaded(speech: freemix.catalog.CatalogSpeech): StudioWords
     fn built_in(tag: str) { studio_built_in(state, tag) }
 }
 
+// The switcher emits only trusted captions and help. Leave language loading
+// and catalog ownership here, shared with its companion windows.
+priv layer StudioSwitcherWords: freemix.desktop.SwitcherWords needs { StudioWords } {
+    fn say(text: str) -> str { StudioWords.say(text) }
+}
+
 /// A built-in language: its numbers, and for Spanish what the code has in English only.
 priv fn studio_own(tag: str) -> freemix.catalog.CatalogSpeech {
     if tag == "es" { freemix.catalog.catalog_pairs_speech("es", "studio", studio_spanish().view_of()) } else { freemix.catalog.catalog_numbers(tag) }
@@ -43,6 +49,25 @@ priv fn studio_own(tag: str) -> freemix.catalog.CatalogSpeech {
 /// the language Studio starts in.
 priv fn studio_speech(f: GuideFiles, language: freemix.ui.GuideLanguage = .En) -> freemix.catalog.CatalogSpeech {
     if f.at is .Some(at) { freemix.catalog.catalog_speech(f.files[at], "studio") } else { studio_own(if language == .Es { "es" } else { "en" }) }
+}
+
+// Catalog lookup sees only the trusted pattern. If a partial translation
+// would drop a field, keep the original pattern. Fill once so a project
+// named "Preview / Program {angle}" stays literal in every context.
+priv fn studio_named(pattern: str, values: [(str, str)]) -> str needs { StudioWords } {
+    let local = StudioWords.say(pattern)
+    let form = if local == pattern || freemix.catalog.catalog_same_slots(pattern, local) { local } else { pattern.clone() }
+    freemix.ui.guide_locale(.En).fill(form, values)
+}
+
+// For a line with already resolved captions and user values. Reuse its
+// native string for the tooltip, and leave unchanged VoiceOver text alone.
+priv fn given_line(mut line: TextLine, text: str, tip: bool = true) needs { OutputKit } {
+    if line.text == text { return }
+    let value = given(text)
+    if tip { OutputKit.tip(line.view, value) }
+    OutputKit.set_text(line.view, value)
+    line.text = text.clone()
 }
 
 /// Speak a row in one language. Translate the action and state separately

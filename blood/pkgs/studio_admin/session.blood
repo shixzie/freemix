@@ -188,6 +188,7 @@ pub struct OutputView {
     pub show_rate: freemix.types.FrameRate = freemix.types.FPS_30
     pub playlist: freemix.protocol.PlaylistStatus = freemix.protocol.PlaylistStatus {}
     pub main_mix_busy: bool = false
+    pub replay_keys: [u64; 2] = [0, 0]
     pub main_stinger: Option<freemix.protocol.WireStingerSlotId> = .None
     pub can_take_mix: bool = false
     pub can_preview_mix: bool = false
@@ -249,7 +250,7 @@ pub struct OutputView {
 
 /// No command awaits an answer and the model includes every accepted one.
 pub fn OutputSession.settled(s: OutputSession) -> bool {
-    s.phase == .Live && s.sent is .None && !s.resync && s.model.revision >= s.accepted
+    s.phase == .Live && s.sent is .None && s.keys.clock.is_none() && !s.resync && s.model.revision >= s.accepted
 }
 
 /// The daemon and show of the current connection. None until its snapshot is
@@ -347,7 +348,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         audio_buses: m.audio_buses.map { row => OutputChoice { id: row.id.value, name: row.name.clone() } },
         mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(), fade_settings: m.fade_settings.clone(), project_guides: m.project_guides.clone(),
         secondary_mixes: m.secondary_mixes.clone(), secondary_mix_states: m.secondary_mix_states.clone(),
-        main_mix: freemix.ui.studio_main_mix(m),
+        main_mix: freemix.ui.studio_main_mix(m), replay_keys: keymap_player_choices(s),
         stingers: m.stingers.clone(), mix_frame: m.mix_frame,
         show_rate: m.show_rate, playlist: m.playlist_status.clone(),
         main_mix_busy: m.main_mix_busy, main_stinger: m.main_stinger,
@@ -457,6 +458,7 @@ priv fn greet(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { fr
 
 // Advances the session without blocking. Call it every few milliseconds.
 pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    keymap_expire(mut s, now_ms)
     if s.phase == .Idle {
         if now_ms < s.retry_at { return }
         greet(mut s, target, now_ms)
@@ -527,6 +529,7 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
 pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTransport } {
     // Without a clock here, every camera that was ever pushed is asked.
     camera_leave(mut s, 0)
+    keymap_refresh(mut s)
     freemix.client.ClientTransport.close()
     reset_screens(mut s.screens)
     s.meters = .None
@@ -546,6 +549,7 @@ priv fn session_error(mut s: OutputSession, error: freemix.protocol.ErrorMessage
         _ => "The daemon cannot read this now.",
     }
     if camera_refused(mut s, id, why) { return }
+    if clock_key_refused(mut s, id, why) { return }
     if refuse_title_preview(mut s, id, error.error.code, error.error.retryable, now_ms) { return }
     if refuse_editor(mut s, id, why, error.error.retryable, now_ms) { return }
     if s.sent is .Some(sent) && sent.id == id {
@@ -556,6 +560,20 @@ priv fn session_error(mut s: OutputSession, error: freemix.protocol.ErrorMessage
         }
     }
     refused_request(mut s, error, now_ms)
+}
+
+/// A snapshot with a separate playlist is installed only when its second part arrives.
+priv fn accept_snapshot(mut s: OutputSession, move snapshot: freemix.protocol.SnapshotMessage, now_ms: u64)
+    needs { freemix.client.ClientTransport } {
+    if (s.phase == .Greeting && s.initial_revision != .Some(snapshot.revision)) ||
+        (s.phase == .Live && snapshot.revision < s.model.revision) {
+        return offline(mut s, "Unexpected snapshot revision", now_ms)
+    }
+    if snapshot.playlist_follows {
+        s.phase = .Greeting
+        s.began_at = now_ms
+        s.pending_sheet = .Some(move snapshot)
+    } else { install(mut s, snapshot, .None, now_ms) }
 }
 
 // bandage-ignore-next-line high-complexity -- one arm for each wire message and its reconnect checks
@@ -587,17 +605,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
                 s.model = freemix.ui.apply_server_message(s.model, .HandshakeResponse(response), now_ms).model
                 s.model.revision = revision
             }
-            .Snapshot(snapshot) => {
-                if (s.phase == .Greeting && s.initial_revision != .Some(snapshot.revision)) ||
-                    (s.phase == .Live && snapshot.revision < s.model.revision) {
-                    return offline(mut s, "Unexpected snapshot revision", now_ms)
-                }
-                if snapshot.playlist_follows {
-                    s.phase = .Greeting
-                    s.began_at = now_ms
-                    s.pending_sheet = .Some(move snapshot)
-                } else { install(mut s, snapshot, .None, now_ms) }
-            }
+            .Snapshot(snapshot) => accept_snapshot(mut s, move snapshot, now_ms),
             .PlaylistState(message) => {
                 let .Some(snapshot) = s.pending_sheet.take() else {
                     return offline(mut s, "Unexpected playlist snapshot", now_ms)
@@ -622,6 +630,8 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             .MixerDesk(reply) => { if !s.editors.patch.receive(reply, now_ms) { let _ = s.editors.mixer.receive(reply, now_ms) } }
             .CueDesk(reply) => { let _ = s.editors.cues.receive(reply, now_ms) }
             .PtzDesk(reply) => camera_news(mut s, reply, now_ms),
+            .ReplayStatus(status) => keymap_players(mut s, status, now_ms),
+            .ClockDesk(reply) => clock_key_reply(mut s, reply, now_ms),
             .TitlePreviewPart(part) => { let _ = s.editors.preview.receive(part, now_ms) }
             .AudioMeters(sample) => take_meters(mut s, sample, now_ms),
             .HealthStatus(status) => if s.server == .Some(status.server.clone()) { s.alerts.hear(status, now_ms) },
@@ -675,6 +685,7 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
     if !same || m.revision != old.revision { s.own_from = m.revision }
     if !same && old.has_view { s.alerts.forget() }
     s.model = move m
+    keymap_refresh(mut s)
     connect_editors(mut s, old, same)
     s.phase = .Live
     s.resync = false
@@ -826,6 +837,7 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
             if !sent.plain { s.resync = true }
             let issue = if fields.is_empty() || fields[0].code.is_empty() { code.clone() } else { fields[0].code.clone() }
             let why = if code == "revision_conflict" { "the show changed; check it and try again" }
+                else if code != "outcome_unknown" && freemix.ui.input_refusal_text(issue) is .Some(hint) { hint.clone() }
                 else if sent.title { title_refusal_text(issue) } else { message.clone() }
             // A drag that is overtaken is retried by its page.
             if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, refusal_words(label, code, why)) }
@@ -893,7 +905,10 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
 // A tagged action that is not sent has its receipt at once.
 priv fn act_tagged(mut s: OutputSession, action: OutputAction, tag: Option<EditorTag>, now_ms: u64) -> bool
     needs { freemix.client.ClientTransport } {
-    if send_action(mut s, action, tag, now_ms) { return true }
+    // The live order for a page exists only inside ask_page_key. A caller
+    // cannot supply its own resolved target or wait behind a quiet edit.
+    if action is .Live { order: .Page { .. } } { say(mut s, .Warn, "Press the page key again.") }
+    else if send_action(mut s, action, tag, now_ms) { return true }
     s.refused_changes = s.refused_changes.saturating_add(1)
     let reason = s.note.clone()
     file_receipt(mut s, tag, .Refused { issue: "", reason })
@@ -974,7 +989,7 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
         }
     }
     if action is .Live { order, .. } && live_message(order).is_none() {
-        match live_command(s, order) {
+        match live_command(s, order, now_ms) {
             .Ok(payload) => { editing = .Some(payload) }
             .Err(why) => {
                 say(mut s, .Warn, "${label}: not sent, ${why}")

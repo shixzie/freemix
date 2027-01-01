@@ -87,6 +87,7 @@ priv fn guide_effect_modes(mut g: GuideDesk, page: Option<WindowPage>, sheet: De
 }
 
 priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { OutputKit } {
+    guide_bind_warp(mut g, l, b.warp)
     let page: Option<WindowPage> = .Some(.Controls)
     guide_pair(mut g, l, page, GUIDE_LAN_FIELDS, [b.enable, b.source, b.viewers, b.pin, b.clear])
     guide_bind(mut g, l, page, [b.apply, b.revert])
@@ -324,6 +325,7 @@ priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page
 }
 
 priv fn guide_native_reason(b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView, page: WindowPage, c: GuideControl) -> str needs { OutputKit } {
+    if page == .Projection { return warp_tip(b.warp, c.tag) }
     if guide_media_reason(n, page, c) is .Some(why) { return why }
     if page == .Settings { return settings_guide_reason(n.settings, c.tag) }
     if guide_author_reason(n.author, page, c) is .Some(why) { return why }
@@ -394,6 +396,7 @@ priv fn guide_faces(faces: [Face], language: freemix.ui.GuideLanguage) needs { O
 }
 
 priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    warp_language(mut b.warp, l)
     b.lang = l
     for i in 0..b.recorders.len() { b.recorders[i].lang = l }
     for i in 0..b.streams.len() { b.streams[i].lang = l }
@@ -482,7 +485,11 @@ priv fn guide_label_natives(mut p: NativePanes, l: freemix.ui.GuideLanguage, but
     let sections = DESIGNER_SECTIONS.to_vec().map { section => guide_section_title(section, l) }
     // Already in this language.
     guide_refill(p.designer.sections.view, sections, .En)
-    guide_relist(mut p.keymap.target, l)
+    p.keymap.target.lang = l
+    // The scope labels use the localized page names. Refresh the loaded
+    // catalogue too when switching back to built-in English.
+    p.keymap.scope_source = .None
+    guide_relist(mut p.keymap.scope, .En)
     guide_relist(mut p.keymap.kind, l)
     guide_relist(mut p.keymap.cue_kind, l)
     guide_relist(mut p.titles.filter, l)
@@ -501,7 +508,11 @@ priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs 
             let title = guide_button_title(buttons, g.controls[i].tag, g.locale.language)
             if !title.is_empty() { OutputKit.title(g.controls[i].view, words(title)) }
         }
-        if g.controls[i].say { OutputKit.speak(g.controls[i].view, words(guide_name(g.controls[i].entry, g.locale, g.controls[i].place))) }
+        let c = g.controls[i]
+        if !c.say { continue }
+        if g.files.at is .Some(at) && guide_file_name(g.files.files[at], c.entry, g.locale, c.place) is .Some(title) {
+            OutputKit.speak(c.view, given(title))
+        } else { OutputKit.speak(c.view, words(guide_name(c.entry, g.locale, c.place))) }
     }
     guide_label_board(mut b, g.locale.language)
     guide_label_natives(mut p, g.locale.language, buttons)
@@ -535,15 +546,17 @@ priv fn guide_visible(g: GuideDesk, page: WindowPage) -> Vec<bool> needs { Outpu
     out
 }
 
-priv fn guide_show(mut g: GuideDesk) needs { OutputKit, StudioWords } {
+priv fn guide_show(mut g: GuideDesk) needs { OutputKit } {
     let .Some(at) = g.at else { return }
     let c = g.controls[at]
-    let lines = guide_loaded_lines(g.files, c.entry, g.locale, c.place, c.reason, c.key)
-    // The reason comes before the description when there is room for one.
-    if !c.reason.is_empty() && lines.len() > 1 { lines = [guide_name(c.entry, g.locale, c.place), lines[1].clone(), lines[0].clone()].to_vec() }
-    let text = std.text.join(lines, "  ·  ")
-    if g.line.text != text { OutputKit.tip(g.line.view, given(std.text.join(guide_loaded_lines(g.files, c.entry, g.locale, c.place, c.reason, c.key), "\n"))) }
-    put(mut g.line, text)
+    let help = guide_explanation(g.files, c.entry, g.locale, c.place, c.reason, c.key)
+    let text = guide_summary(help, !c.reason.is_empty())
+    if g.line.text == text { return }
+    // Already translated as a whole. A second dictionary lookup would
+    // translate fragments of fallback text and could rewrite key names.
+    OutputKit.tip(g.line.view, given(std.text.join(help.lines, "\n")))
+    OutputKit.set_text(g.line.view, given(text))
+    g.line.text = move text
 }
 
 priv fn guide_refresh(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView) needs { OutputKit, StudioWords } {
@@ -565,10 +578,19 @@ priv fn guide_refresh(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState
     guide_show(mut g)
 }
 
+// While editing, the same NSText field editor moves between controls. Follow
+// its delegate for help only. Shortcut dispatch still sees a text responder.
+priv fn guide_focus(win: Ref) -> u64 needs { KeyKit } {
+    let .Some(who) = KeyKit.responder(win) else { return 0 }
+    if KeyKit.is_a(who, KeyKit.text_class()) && KeyKit.text_delegate(who) is .Some(control)
+        && KeyKit.is_a(control, KeyKit.control_class()) { return control.raw }
+    who.raw
+}
+
 /// Call at the end of each pass, after `native_pass`. Moving the keyboard to a
 /// control explains it in the line at the bottom.
 priv fn paint_guidance(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords, KeyKit } {
-    let focus = if KeyKit.responder(b.win) is .Some(who) { who.raw } else { 0 }
+    let focus = guide_focus(b.win)
     let moved = focus != g.focus
     g.focus = focus
     if moved && guide_find(g, focus, b.page) is .Some(i) { g.at = .Some(i) } else { moved = false }
@@ -604,11 +626,12 @@ priv fn guidance_press(mut g: GuideDesk, mut b: Board, mut p: NativePanes, tag: 
     g.due = 0
     if guide_tag_language(tag) is .Some(language) { return guidance_language(mut g, mut b, mut p, language) }
     if tag == GUIDE_HERE {
-        let focus = if KeyKit.responder(b.win) is .Some(who) { who.raw } else { 0 }
+        let focus = guide_focus(b.win)
         if guide_find(g, focus, b.page) is .Some(i) { g.at = .Some(i) }
         else {
             put(mut g.line, freemix.ui.guide_text("No control has the keyboard. Explain Next Control goes through them all.",
                 "Ningún control tiene el teclado. «Explicar el siguiente control» los recorre todos.").pick(g.locale.language))
+            OutputKit.tip(g.line.view, given(""))
             g.at = .None
         }
         return false

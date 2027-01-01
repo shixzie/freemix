@@ -87,7 +87,9 @@ test "shortcut control: conflicts, unsupported actions and unknown IDs are refus
             (.Create { shortcut: 3, spec: osc }, "conflict:osc:osc_in_use"),
             (.Update { shortcut: 2, patch: freemix.protocol.ShortcutPatch {
                 key: .Some(.Bind(freemix.protocol.parse_shortcut_key("Ctrl+K@cues") ?? { assert false; return })) } }, "conflict:key:key_in_use"),
-            (.Create { shortcut: 3, spec: sc_spec("X", "F8@replay", [sc_take(.Preview)]) }, "unsupported_command:key:scope_unsupported"),
+            // A plausible but unavailable window. A completely unknown name
+            // is refused earlier, by the key parser.
+            (.Create { shortcut: 3, spec: sc_spec("X", "F8@replay-window", [sc_take(.Preview)]) }, "unsupported_command:key:scope_unsupported"),
             (.Create { shortcut: 3, spec: sc_spec("X", "F8", [off]) }, "unsupported_command:action:action_unsupported"),
             (.Update { shortcut: 9, patch: freemix.protocol.ShortcutPatch { enabled: .Some(true) } }, "not_found:shortcut:unknown_shortcut"),
             (.Remove { shortcut: 9 }, "not_found:shortcut:unknown_shortcut"),

@@ -1,0 +1,111 @@
+namespace freemix_studio_main
+
+// AppKit only. Neither pane has a worker, a transport, a file or a device.
+// A native click must reach just the expected control of the visible page.
+priv fn replay_page_click(mut b: Board, button: Ref, tag: i64) -> bool needs { OutputKit, StudioWords } {
+    if OutputKit.covered(button) || !OutputKit.enabled(button) { return false }
+    OutputKit.click(button, .None)
+    let input = take_input(mut b, freemix.studio_admin.OutputView {}, 1_010)
+    input.natives == [tag] && input.actions.is_empty()
+}
+
+priv fn replay_highlights_fit(p: HighlightsPane) -> bool needs { OutputKit } {
+    let targets = [p.reels.view].to_vec()
+    for row in p.rows { targets.push(row.button) }
+    for cell in p.cells { targets.push(cell.view) }
+    for button in p.buttons { targets.push(button.view) }
+    targets_fit(OutputKit.bounds(p.root), targets.view_of())
+}
+
+priv fn replay_highlights_press(mut b: Board, p: HighlightsPane, tag: i64) -> bool needs { OutputKit, StudioWords } {
+    for button in p.buttons { if button.tag == tag { return replay_page_click(mut b, button.view, tag) } }
+    false
+}
+
+test "Studio AppKit: Replay pages keep all Highlights targets separate across edits, language changes and uncertain saves" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_board()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            set_page(mut b, .Highlights)
+            let p = build_highlights_pane(author_root(b, .Highlights), b.picks)
+            let jobs = std.sync.Channel.new<HighlightsJob>(1)
+            defer std.sync.Channel.release(move jobs)
+            let spec = hbt_spec()
+            while spec.clips.len() <= HB_ROWS { spec.clips.push(hbt_clip(11)) }
+            let data = hbt_data(.Admin, spec)
+            let m = HighlightsMount { state: hbt_state(data), data }
+            let names = [(1u64, "Preview / Program")].to_vec()
+            paint_highlights(mut p, m.state, m.data, names)
+            assert !OutputKit.visible(b.win) && replay_highlights_fit(p)
+            assert p.rows[0].text.text.contains("Preview / Program")
+            put_field(p.cells[HB_START].view, "12")
+            highlights_language(mut p, .Es)
+            highlights_collect(mut p, mut m.state)
+            paint_highlights(mut p, m.state, m.data, names)
+            assert hbt_clips(m.state)[0].trim_in_frames == 12 && p.rows[0].text.text.contains("recorte")
+            let last = HB_ROWS - 1
+            assert replay_page_click(mut b, p.rows[last].button, HB_ROW + last.to_i64())
+            highlights_pressed(mut p, mut m, HB_ROW + last.to_i64(), 1_010, jobs)
+            assert m.state.clip == last && highlights_unsaved(m.state)
+            paint_highlights(mut p, m.state, m.data, names)
+            assert replay_highlights_press(mut b, p, HB_SAVE)
+            highlights_pressed(mut p, mut m, HB_SAVE, 1_020, jobs)
+            let .Ok(.Send { operation, .. }) = jobs.try_recv() else { return assert false }
+            assert hb_answer(mut m.state, operation.token, .Unknown)
+            paint_highlights(mut p, m.state, m.data, names)
+            assert replay_highlights_fit(p) && highlights_keep_open(mut m, 10)
+            assert replay_highlights_press(mut b, p, HB_DISMISS)
+            highlights_pressed(mut p, mut m, HB_DISMISS, 1_030, jobs)
+            assert m.state.doubt.is_none() && jobs.try_recv().is_err()
+        }
+    }
+}
+
+priv fn replay_quad_click(mut b: Board, p: QuadPane, tag: i64) -> bool needs { OutputKit, StudioWords } {
+    for button in p.buttons { if button.tag == tag { return replay_page_click(mut b, button.view, tag) } }
+    false
+}
+
+test "Studio AppKit: Replay pages keep all quad targets separate and page eight angles without sending a change" {
+    if std.os.target() is .MacOs {
+        provide { OutputKit, StudioWords.BuiltIn } {
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let _ = OutputKit.shared(OutputKit.app_class())
+            let b = build_board()?
+            defer OutputKit.release(b.win)
+            defer OutputKit.close(b.win)
+            set_page(mut b, .Quad)
+            let root = author_root(b, .Quad)
+            let p = build_quad_pane(root, b.picks)
+            let v = QuadView {}
+            quad_view_pass(mut v, true, [(1u64, "Preview / Program")].to_vec(), 1_000)
+            v.out = []
+            quad_view_take(mut v, .Status(qvt_status([])), 1_000)
+            paint_quad(mut p, v)
+            let targets: Vec<Ref> = []
+            for row in p.buttons {
+                assert !OutputKit.covered(row.view)
+                targets.push(row.view)
+            }
+            assert !OutputKit.visible(b.win) && targets_fit(OutputKit.bounds(root), targets.view_of())
+            let tag = QV_ANGLE + QV_ANGLES.to_i64() - 1
+            assert replay_quad_click(mut b, p, tag)
+            quad_view_press(mut v, tag)
+            assert quad_chosen(v) == [8u64]
+            assert replay_quad_click(mut b, p, QV_MORE)
+            quad_view_press(mut v, QV_MORE)
+            p.lang = .Es
+            paint_quad(mut p, v)
+            assert v.page == 1 && !replay_quad_click(mut b, p, tag) && v.out.is_empty()
+            assert replay_quad_click(mut b, p, QV_ANGLE)
+            quad_view_press(mut v, QV_ANGLE)
+            assert quad_chosen(v) == [8u64, 9] && v.out.is_empty()
+        }
+    }
+}

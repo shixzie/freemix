@@ -28,6 +28,7 @@ pub const ADMIN_PRINCIPAL_ID: u64 = 4
 @derive(Eq)
 pub struct DaemonRuntimeOptions {
     pub bundle: str
+    studio_project: Option<freemix.types.StudioProjectCheck> = .None
     pub listen_text: str
     /// IPv4 address in host byte order (matches `http.ServeOptions.addr`).
     pub bind_addr: u32
@@ -43,6 +44,7 @@ pub struct DaemonRuntimeOptions {
     pub unset: UnsetTokens = UnsetTokens {}
     /// The optional UDP listener is always on 127.0.0.1.
     osc_listen: Option<u16> = .None
+    osc_clock: bool = false
     surface_file: Option<str> = .None
     lighting_file: Option<str> = .None
     visual_file: Option<str> = .None
@@ -619,11 +621,19 @@ priv fn native_option(option: str, given: bool, native: bool) fails { freemix.da
 priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
+    let studio = read_studio_check(args)?
     let (launch, rejoin) = freemix.daemon_arguments.take_rejoin_options(args)?
+    if studio.is_some() {
+        if !rejoin.enabled || launch.is_empty() || launch[launch.len() - 1] != args[args.len() - 1] {
+            fail freemix.daemon_arguments.ArgError { message: STUDIO_PROJECT_REFUSAL }
+        }
+        let i = launch.len() - 1
+        let _ = launch.try_remove(i)
+    }
     let (launch, admissions) = take_admission_options(launch)?
     let (launch, vmix_role) = take_vmix_role_option(launch)?
     let (launch, vmix_files, vmix_folder) = take_vmix_files_option(launch)?
-    let (controllers, osc) = take_osc_option(launch)?
+    let (controllers, osc, osc_clock) = take_osc_option(launch)?
     let (remaining, surface) = take_surface_option(controllers)?
     let (remaining, lighting) = take_grant_file(remaining, "--lighting")?
     let (remaining, visuals) = take_grant_file(remaining, "--visual-plugins")?
@@ -660,11 +670,14 @@ priv fn resolve_options_with_tokens(
             if secrets.viewer is .None { secrets.viewer = viewer.clone() }
             if secrets.admin is .None { secrets.admin = admin.clone() }
             let options = resolve_serve(config, secrets.operator, secrets.viewer, secrets.admin)?
+            if studio.is_some() && options.recover_to_checkpoint { fail freemix.daemon_arguments.ArgError { message: STUDIO_PROJECT_REFUSAL } }
+            options.studio_project = move studio
             check_osc_option(osc, options.keys)?
             if osc.is_some() && (secrets.operator ?? "").len() < 32 {
                 fail freemix.daemon_arguments.ArgError { message: "--osc-listen requires an operator token of at least 32 bytes" }
             }
             options.osc_listen = osc
+            options.osc_clock = osc_clock
             check_vmix_role_option(vmix_role, options.sessions)?
             options.vmix_role = vmix_role ?? .Operator
             check_vmix_files_option(vmix_folder, options.sessions)?

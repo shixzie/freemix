@@ -1,5 +1,35 @@
 namespace freemix.desktop
 
+/// Studio supplies the selected language file at the AppKit boundary. An
+/// independent desktop has the two languages already in its layout.
+pub service SwitcherWords default SwitcherWords.Plain {
+    fn say(text: str) -> str
+}
+
+pub layer SwitcherWords.Plain: SwitcherWords {
+    fn say(text: str) -> str { text.clone() }
+}
+
+// Opt in only where a tile is built from captions. An input, device, layer
+// or status message is literal even when it happens to match a menu title.
+@derive(Copy, Eq)
+priv enum TileWords { Literal, Control, Hint }
+
+priv fn screen_text(text: str) -> str needs { SwitcherWords } {
+    if text.is_empty() { "" } else { SwitcherWords.say(text) }
+}
+
+priv fn screen_tile(source: Tile) -> Tile needs { SwitcherWords } {
+    let item = source.clone()
+    if source.words == .Control {
+        item.spoken = screen_text(source.spoken)
+        item.title = if source.action is .Tool(_) && source.title == "${source.spoken}  ›" { "${item.spoken}  ›" } else { screen_text(source.title) }
+        item.subtitle = screen_text(source.subtitle)
+    }
+    if source.words != .Literal { item.hint = screen_text(source.hint) }
+    item
+}
+
 // Only built-in captions and help go through this boundary. An input name,
 // a message from the daemon, or a device label can contain a literal " / ".
 priv fn switcher_text(both: str, spanish: bool) -> str {

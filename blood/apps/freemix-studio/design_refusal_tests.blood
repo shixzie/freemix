@@ -1,0 +1,67 @@
+namespace freemix_studio_main
+
+priv fn drawing_waiting() -> TplSession {
+    let held = TplOrder { token: 7, title: 5, stamp: 1,
+        command: .Edit { input: freemix.protocol.WireInputId { value: 5 }, edits: [] } }
+    let load = TplLoad { sha256: "", data: [7, 8, 9], id: "part-1", until_ms: 30_000 }
+    TplSession { nonce: "local", phase: .Live, held: .Some(move held), load: .Some(move load),
+        server: .Some(freemix.protocol.ServerIdentity { engine_id: "fixture", project_id: "7", state_epoch: 1, log_id: "run" }) }
+}
+
+test "Studio refusals: a drawing piece answer belongs to the request, input and server and can never acknowledge extra bytes" {
+    let s = drawing_waiting()
+    let .Some(server) = s.server else { return assert false }
+    let part = freemix.protocol.TitleDesignMessage { request_id: "part-1", input: freemix.protocol.WireInputId { value: 8 },
+        server: server.clone(), revision: 5, reply: .Received { bytes: 2 } }
+    tps_take(mut s, part, 1)
+    part.input.value = 5
+    part.request_id = "stale"
+    tps_take(mut s, part, 2)
+    part.request_id = "part-1"
+    part.server.state_epoch += 1
+    tps_take(mut s, part, 3)
+    assert s.load is .Some(wait) && wait.id == "part-1" && wait.have == 0
+    part.server.state_epoch -= 1
+    part.reply = .Received { bytes: 4 }
+    tps_take(mut s, part, 4)
+    assert s.load.is_none() && s.held.is_none() && s.answers.len() == 1
+    assert s.answers[0] is .Refused { token, why } && token == 7 && why == tps_reason("", "invalid_piece")
+}
+
+test "Studio refusals: a refused drawing piece clears only its own upload and a retry retains its bytes" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = drawing_waiting()
+        let failed = freemix.protocol.CommandResult.Rejected { id: "part-1", code: "invalid_command", message: "private path",
+            fields: [freemix.protocol.FieldIssue.new("piece", "invalid_piece", "/private/asset.svg")],
+            current_revision: 5, retryable: false, reason: .None }
+        tps_read_refused(mut s, "stale", "invalid_command", false, "invalid_piece")
+        assert s.answers.is_empty() && s.held.is_some()
+        tps_result(mut s, failed, 100)
+        assert s.load.is_none() && s.held.is_none() && s.answers.len() == 1
+        let .Refused { why, .. } = s.answers[0] else { return assert false }
+        assert tplt_both(why) && why == tps_reason("invalid_piece", "") && !why.contains("private")
+        let retry = drawing_waiting()
+        tps_read_refused(mut retry, "part-1", "resource_exhausted", true)
+        assert retry.load is .Some(next) && next.data == [7u8, 8, 9].to_vec() && next.id.is_empty() && next.again == 1
+        assert retry.held.is_some() && retry.answers.is_empty()
+    }
+}
+
+test "Studio refusals: virtual set and SVG corrections are bilingual and never echo an untrusted server message" {
+    for issue in ["duplicate_virtual_set_entry", "invalid_virtual_desk_command", "invalid_virtual_set", "scene_mismatch", "unreadable_virtual_set"] {
+        let reason = vss_reason("invalid_command", issue)
+        assert tplt_both(reason) && reason != vss_reason("", "")
+    }
+    assert tplt_both(tps_reason("invalid_command", "invalid_drawing"))
+    assert tps_reason("invalid_drawing", "") != tps_reason("invalid_command", "unmapped")
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Admin)?
+        let order = vsst_press(mut r, VS_CUT)?
+        td_answer(.Rejected { id: order.id.clone(), code: "conflict", message: "/private/set.png",
+            fields: [freemix.protocol.FieldIssue.new("set", "scene_mismatch", "/private/layers")],
+            current_revision: 5, retryable: false, reason: .None })?
+        vsst_pass(mut r)?
+        assert r.port.state.flight.is_none() && r.port.state.note == vss_reason("conflict", "scene_mismatch")
+        assert !r.port.state.note.contains("private")
+    }
+}

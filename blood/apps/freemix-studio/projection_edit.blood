@@ -1,0 +1,185 @@
+namespace freemix_studio_main
+
+// A map starts from the slot's actual saved configuration. Every edit,
+// including a drag, is local until an explicit, revision-guarded Save.
+@derive(Eq, Show)
+priv struct WarpEdit {
+    map: freemix.types.DisplayProjection
+    layer: u64 = 0
+    point: u64 = 0
+}
+
+@derive(Eq, Show)
+priv struct WarpForm {
+    size: str = ""
+    mesh: str = ""
+    position: str = ""
+    crop: str = ""
+    edges: str = ""
+    levels: str = ""
+    mask: str = ""
+    turns: u64 = 0
+    flip: u64 = 0
+    invert: bool = false
+    grid: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum WarpFault { Size, Mesh, Position, Crop, Edges, Levels, Mask, Fold, NoDisplay, Offline, Stale, Pending, Unconfirmed, Queue, Local, Refused }
+
+priv fn warp_form(edit: WarpEdit) -> WarpForm {
+    let s = edit.map.slices[edit.layer]
+    let p = s.points[edit.point]
+    let form = WarpForm {
+        size: "${edit.map.width} ${edit.map.height}", mesh: "${s.columns} ${s.rows}", position: "${p.x} ${p.y}",
+        turns: s.turns.to_u64(), flip: if s.flip_x { if s.flip_y { 3 } else { 1 } } else if s.flip_y { 2 } else { 0 },
+        grid: edit.map.test_grid,
+    }
+    if s.crop is .Some(c) { form.crop = "${c.x} ${c.y} ${c.width} ${c.height}" }
+    if s.blend is .Some(b) {
+        form.edges = "${b.left} ${b.top} ${b.right} ${b.bottom}"
+        form.levels = "${b.curve_milli} ${b.gamma_milli} ${b.black_milli}"
+    }
+    if s.mask is .Some(mask) {
+        form.invert = mask.invert
+        let words: Vec<str> = []
+        for v in mask.points { words.push("${v.x} ${v.y}") }
+        form.mask = std.text.join(words, ", ")
+    }
+    move form
+}
+
+// The longest value is eight pairs of mask coordinates. Bound both the
+// parser's input and the number of integers, independently of the UI.
+priv fn warp_numbers(raw: str, count: u64, maximum: u32, fault: WarpFault) -> Vec<u32> fails { WarpFault } {
+    if raw.len() > 160 { fail fault }
+    let out: Vec<u32> = []
+    for field in std.text.split_whitespace(raw.replace(",", " ")) {
+        let value = freemix.protocol.parse_canonical_u64(field) ?? fail fault
+        if value > maximum.to_u64() || out.len() >= 16 { fail fault }
+        out.push(value.to_u32())
+    }
+    if count != 0 && out.len() != count { fail fault }
+    move out
+}
+
+priv fn warp_crop(raw: str) -> Option<freemix.types.ProjectionCrop> fails { WarpFault } {
+    if raw.trim().is_empty() { return .None }
+    let n = warp_numbers(raw, 4, freemix.types.PROJECTION_SIDE, .Crop)?
+    let c = freemix.types.ProjectionCrop { x: n[0], y: n[1], width: n[2], height: n[3] }
+    if !c.fits(freemix.types.PROJECTION_SIDE, freemix.types.PROJECTION_SIDE) { fail WarpFault.Crop }
+    .Some(c)
+}
+
+priv fn warp_mask(raw: str, invert: bool) -> Option<freemix.types.ProjectionMask> fails { WarpFault } {
+    if raw.trim().is_empty() {
+        if invert { fail WarpFault.Mask }
+        return .None
+    }
+    let n = warp_numbers(raw, 0, 1_000, .Mask)?
+    if n.len() < 6 || n.len() % 2 != 0 { fail WarpFault.Mask }
+    let points: Vec<freemix.types.ProjectionPoint> = []
+    for i in 0..(n.len() / 2) { points.push(freemix.types.ProjectionPoint { x: n[i * 2], y: n[i * 2 + 1] }) }
+    .Some(freemix.types.ProjectionMask { points: move points, invert })
+}
+
+priv fn warp_blend(form: WarpForm, width: u32, height: u32) -> Option<freemix.types.ProjectionBlend> fails { WarpFault } {
+    if form.edges.trim().is_empty() && form.levels.trim().is_empty() { return .None }
+    let b = freemix.types.ProjectionBlend {}
+    if !form.edges.trim().is_empty() {
+        let e = warp_numbers(form.edges, 4, freemix.types.PROJECTION_SIDE, .Edges)?
+        if e[0] > width || e[2] > width || e[1] > height || e[3] > height { fail WarpFault.Edges }
+        b.left = e[0]
+        b.top = e[1]
+        b.right = e[2]
+        b.bottom = e[3]
+    }
+    if !form.levels.trim().is_empty() {
+        let n = warp_numbers(form.levels, 3, 8_000, .Levels)?
+        if n[0] < 100 || n[1] < 100 || n[1] > 5_000 || n[2] > 1_000 { fail WarpFault.Levels }
+        b.curve_milli = n[0]
+        b.gamma_milli = n[1]
+        b.black_milli = n[2]
+    }
+    .Some(b)
+}
+
+// Re-sample the old mesh at the new grid knots. Each cell uses the same
+// diagonal as the live display mesh. Use integer weights, rounding once.
+priv fn warp_coordinate(p: u32, b: u32, c: u32, f: u64, g: u64, area: u64) -> u32 {
+    ((p.to_u64() * (area - f - g) + b.to_u64() * f + c.to_u64() * g + area / 2) / area).to_u32()
+}
+
+priv fn warp_knot(s: freemix.types.ProjectionSlice, x: u64, y: u64, across: u64, down: u64)
+    -> freemix.types.ProjectionPoint fails { WarpFault } {
+    let u = x * (s.columns.to_u64() - 1)
+    let v = y * (s.rows.to_u64() - 1)
+    let col = std.num.min(u / across, s.columns.to_u64() - 2)
+    let row = std.num.min(v / down, s.rows.to_u64() - 2)
+    let points = s.cell(col, row) ?? fail WarpFault.Mesh
+    let i = (u - col * across) * down
+    let j = (v - row * down) * across
+    let (b, f, g) = if i >= j { (points[1], i - j, j) } else { (points[3], j - i, i) }
+    freemix.types.ProjectionPoint {
+        x: warp_coordinate(points[0].x, b.x, points[2].x, f, g, across * down),
+        y: warp_coordinate(points[0].y, b.y, points[2].y, f, g, across * down),
+    }
+}
+
+priv fn warp_regrid(mut edit: WarpEdit, cols: u32, rows: u32) fails { WarpFault } {
+    if cols < 2 || rows < 2 || cols > 9 || rows > 9 { fail WarpFault.Mesh }
+    let layer = edit.layer
+    if edit.map.slices[layer].columns.to_u32() == cols && edit.map.slices[layer].rows.to_u32() == rows { return }
+    let knots: Vec<freemix.types.ProjectionPoint> = []
+    for y in 0..rows.to_u64() {
+        for x in 0..cols.to_u64() {
+            knots.push(warp_knot(edit.map.slices[layer], x, y, cols.to_u64() - 1, rows.to_u64() - 1)?)
+        }
+    }
+    edit.map.slices[layer].columns = cols.to_u8()
+    edit.map.slices[layer].rows = rows.to_u8()
+    edit.map.slices[layer].points = move knots
+    edit.point = 0
+}
+
+priv fn warp_resize(mut map: freemix.types.DisplayProjection, w: u32, h: u32) fails { WarpFault } {
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > freemix.types.PROJECTION_PIXELS { fail WarpFault.Size }
+    if w == map.width && h == map.height { return }
+    // Pixel edges are relative to the canvas. Crop, mask and blend widths
+    // retain their own units. No product here exceeds 8192 squared.
+    for i in 0..map.slices.len() {
+        for j in 0..map.slices[i].points.len() {
+            let p = map.slices[i].points[j]
+            map.slices[i].points[j] = freemix.types.ProjectionPoint {
+                x: (p.x * w + map.width / 2) / map.width, y: (p.y * h + map.height / 2) / map.height,
+            }
+        }
+    }
+    map.width = w
+    map.height = h
+}
+
+priv fn warp_apply(edit: WarpEdit, form: WarpForm) -> WarpEdit fails { WarpFault } {
+    let size = warp_numbers(form.size, 2, freemix.types.PROJECTION_SIDE, .Size)?
+    let mesh = warp_numbers(form.mesh, 2, 9, .Mesh)?
+    let pos = warp_numbers(form.position, 2, freemix.types.PROJECTION_SIDE, .Position)?
+    if form.turns > 3 || form.flip > 3 { fail WarpFault.Mesh }
+    let next = edit.clone()
+    let layer = edit.layer
+    let was = edit.map.slices[layer].points[edit.point]
+    warp_resize(mut next.map, size[0], size[1])?
+    if pos[0] != was.x || pos[1] != was.y {
+        if pos[0] > size[0] || pos[1] > size[1] { fail WarpFault.Position }
+        next.map.slices[layer].points[edit.point] = freemix.types.ProjectionPoint { x: pos[0], y: pos[1] }
+    }
+    warp_regrid(mut next, mesh[0], mesh[1])?
+    next.map.test_grid = form.grid
+    next.map.slices[layer].turns = form.turns.to_u8()
+    next.map.slices[layer].flip_x = form.flip & 1 != 0
+    next.map.slices[layer].flip_y = form.flip & 2 != 0
+    next.map.slices[layer].crop = warp_crop(form.crop)?
+    next.map.slices[layer].mask = warp_mask(form.mask, form.invert)?
+    next.map.slices[layer].blend = warp_blend(form, size[0], size[1])?
+    if !next.map.is_valid() { fail WarpFault.Fold }
+    move next
+}

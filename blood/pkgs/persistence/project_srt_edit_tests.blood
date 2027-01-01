@@ -1,0 +1,116 @@
+namespace freemix.persistence
+
+// Pure snapshots only. Exercise the same validation and serialized delta as a
+// journal append without opening a bundle, file service or network connection.
+priv fn srt_test_edit() -> SrtTargetEdit {
+    SrtTargetEdit { id: 1, create: true, output: 1, address: "192.0.2.8:9010", confirm_address: "192.0.2.8:9010",
+        latency_ms: 225, bitrate_kbps: 6000, policy: .Encrypted }
+}
+
+priv fn srt_test_replace() -> SrtTargetEdit {
+    SrtTargetEdit { create: false, replace: true, output: 2, ..srt_test_edit() }
+}
+
+test "SRT target editor: an empty show acquires one stopped stream and a replayable delta" {
+    let starter = starter_project("Friday")?
+    let basis = project_srt_basis(starter, 0, .None)
+    assert basis.next_id == .Some(1) && basis.outputs.len() == 4
+    let edit = srt_test_edit()
+    let saved = srt_edit_project(starter, 0, basis, edit)?
+    assert starter.stream_targets.is_empty() && saved.stream_targets.len() == 1
+    let target = saved.stream_targets[0]
+    assert target.id == 1 && target.name == "SRT 1" && !target.running && target.startup == .Stopped
+    assert target.output.value == 1 && target.endpoint == "srt://192.0.2.8:9010" && target.protocol == .Srt
+    assert target.srt_latency_ms == .Some(225) && target.video_bitrate_kbps == 6000
+    assert target.srt_session == .Some(.Encrypted) && target.srt_passphrase.is_none() && target.key.is_none()
+    let delta = project_delta(starter, saved)?
+    assert apply_project_delta(starter, delta)? == saved
+    let rows = project_srt_targets(saved)
+    assert rows.len() == 1 && rows[0].encrypted && !rows[0].running && rows[0].address == edit.address
+    let (clean, report) = template_project(saved)
+    let public_copy = encode_project_document(clean)?
+    assert report.streams == 1 && clean.stream_targets[0].key.is_none() && !public_copy.contains(edit.address)
+    assert project_srt_targets(clean)[0].issue == .Some(.Address)
+}
+
+test "SRT target editor: converting a stored key requires explicit retirement and never copies a secret" {
+    let show = starter_project("Friday")?
+    show.stream_targets.push(freemix.model.StreamTarget { id: 1, name: "Tour", protocol: .Srt, endpoint: "srt://192.0.2.8:9010",
+        startup: .ReconcileDesiredState, key: .Some("old-session-id"), srt_passphrase: .Some("old-session-password") })
+    let basis = project_srt_basis(show, 3, .None)
+    let edit = srt_test_replace()
+    assert (try srt_edit_project(show, 3, basis, edit)) is .Err(.Remove)
+    edit.retire_saved = true
+    edit.address = "[2001:db8::1]:9010"
+    assert (try srt_edit_project(show, 3, basis, edit)) is .Err(.Confirm)
+    edit.confirm_address = edit.address.clone()
+    let saved = srt_edit_project(show, 3, basis, edit)?
+    assert saved.stream_targets[0].output.value == 2 && saved.stream_targets[0].startup == .Stopped
+    assert saved.stream_targets[0].key.is_none() && saved.stream_targets[0].srt_passphrase.is_none()
+    let text = encode_project_document(saved)?
+    let delta = project_delta(show, saved)?
+    assert !text.contains("old-session") && !delta.insert.contains("old-session")
+    assert apply_project_delta(show, delta)? == saved
+    assert (try srt_edit_project(saved, 4, project_srt_basis(saved, 4, .None), edit)) is .Err(.Remove)
+    edit.retire_saved = false
+    edit.policy = .Plain
+    let replaced = srt_edit_project(saved, 4, project_srt_basis(saved, 4, .None), edit)?
+    assert replaced.stream_targets[0].srt_session == .Some(.Plain) && !project_srt_targets(replaced)[0].encrypted
+    edit.replace = false
+    assert (try srt_edit_project(show, 3, basis, edit)) is .Err(.Confirm)
+}
+
+test "SRT target editor: reject stale snapshots, running streams, backups and unrelated protocols" {
+    let base = starter_project("Friday")?
+    let show = srt_edit_project(base, 0, project_srt_basis(base, 0, .None), srt_test_edit())?
+    let old = project_srt_basis(show, 1, .None)
+    let edit = srt_test_replace()
+    assert (try srt_edit_project(show, 2, old, edit)) is .Err(.Changed)
+    let rerouted = show.clone()
+    rerouted.outputs[0].video_source = freemix.types.SceneId { value: 90 }
+    assert (try srt_edit_project(rerouted, 1, old, edit)) is .Err(.Changed)
+    show.stream_targets[0].key = .Some("changed-id")
+    assert (try srt_edit_project(show, 1, old, edit)) is .Err(.Changed)
+    show.stream_targets[0].key = .None
+    show.locked = true
+    assert (try srt_edit_project(show, 1, project_srt_basis(show, 1, .None), edit)) is .Err(.Locked)
+    show.locked = false
+    show.stream_targets[0].running = true
+    assert (try srt_edit_project(show, 1, project_srt_basis(show, 1, .None), edit)) is .Err(.Running)
+    show.stream_targets[0].running = false
+    show.stream_targets[0].backup_endpoint = .Some("srt://192.0.2.9:9010")
+    assert (try srt_edit_project(show, 1, project_srt_basis(show, 1, .None), edit)) is .Err(.Target)
+    show.stream_targets[0] = freemix.model.StreamTarget { protocol: .Rtmp, endpoint: "rtmp://example.test/app", key: .Some("rtmp-key") }
+    let remaining = project_srt_basis(show, 1, .None)
+    assert remaining.next_id == .Some(2)
+    assert (try srt_edit_project(show, 1, remaining, edit)) is .Err(.Target)
+    assert (try srt_edit_project(show, 1, remaining, srt_test_edit())) is .Err(.Target)
+}
+
+test "SRT target editor: reject ambiguous endpoints, invalid selections and out of range controls" {
+    let show = starter_project("Test")?
+    let basis = project_srt_basis(show, 7, .None)
+    let edit = srt_test_edit()
+    for bad in ["srt://192.0.2.1:9010", "0.0.0.0:9000", "host.test:1234", "192.0.2.2:0", "192.0.2.1:123?key=x", "192.0.2.1:123\n"] {
+        edit.address = bad.clone()
+        edit.confirm_address = bad.clone()
+        assert (try check_srt_edit(basis, [], edit)) is .Err(.Address)
+    }
+    edit = srt_test_edit()
+    check_srt_edit(basis, [], edit)?
+    edit.output = 0
+    assert (try check_srt_edit(basis, [], edit)) is .Err(.Output)
+    edit.output = 1
+    edit.latency_ms = 19
+    assert (try check_srt_edit(basis, [], edit)) is .Err(.Latency)
+    edit.latency_ms = 60000
+    edit.bitrate_kbps = 100001
+    assert (try check_srt_edit(basis, [], edit)) is .Err(.Bitrate)
+}
+
+test "SRT target editor: only private unshared manifests and journals meet the mode policy" {
+    assert private_srt_file(0o600, true) && !private_srt_file(0o600, false)
+    assert !private_srt_file(0o644, true) && !private_srt_file(0o660, true) && !private_srt_file(0o4600, true)
+    assert private_srt_folder(0o700, true) && !private_srt_folder(0o750, true)
+    assert private_srt_folder(0o755, false) && !private_srt_folder(0o775, false) && !private_srt_folder(0o777, false)
+}

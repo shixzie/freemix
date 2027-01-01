@@ -190,6 +190,12 @@ priv fn sources_part(text: str) -> Result<Option<freemix.protocol.AdmissionCrop>
 }
 
 priv fn sources_form(s: SourcesPageState) -> Result<freemix.protocol.AdmissionSource, freemix.ui.GuideText> {
+    // A blank option can grant the entire display or drop a login. Reject
+    // unreadable fields before any trimming or default selection.
+    if !freemix.protocol.no_control_bytes(s.name) || !freemix.protocol.no_control_bytes(s.target)
+        || !freemix.protocol.no_control_bytes(s.extra) || !freemix.protocol.no_control_bytes(s.second) {
+        return .Err(sources_said(freemix.protocol.admission_bad_words()))
+    }
     let target = s.target.trim().clone()
     let rate = freemix.ui.guide_text("Enter frames per second from 1 to 240.", "Indica fotogramas por segundo, de 1 a 240.")
     .Ok(match s.kind {
