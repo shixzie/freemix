@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""CI for the Blood tree on boat machines. Every command takes --json.
+"""CI for the Blood tree. Every command takes --json.
 
   fmci change [--src DIR] [--base REF | --base-src DIR]  the change pipeline: what the changed files can break. The base is a commit (HEAD), or a folder
                                                        that holds blood/; what fails there too is not blamed on the change
               [--untrusted]                            on a new machine that is deleted afterwards
+              [--here]                                 on this computer, in the CI image: GitHub's runner uses this, and nothing of boat is started
               [--pool N]                               on machine N of the slots' pool, as jobs in its queue: nothing is started. --tree is another word
                                                        for --src; a folder without .git takes --base from the repository that holds this tool
   fmci plan   [--src DIR] [--base REF | --base-src DIR]  what `change` would run; starts nothing. --files a,b names the changed files itself
@@ -42,6 +43,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import here  # noqa: E402
 import plan  # noqa: E402
 import pool  # noqa: E402
 
@@ -340,7 +342,7 @@ def release(machine, untrusted=False):
 
 # ---- a run -------------------------------------------------------------------
 
-def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, untrusted=False, base=None, number=None):
+def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, untrusted=False, base=None, number=None, local=False):
     """Runs the steps on one machine and returns the report. The report is on disk after every step."""
     data, tree = pack(src)
     held = plan.quarantine(datetime.datetime.now(datetime.timezone.utc).date())
@@ -362,6 +364,27 @@ def execute(kind, slot, src, steps, image, once=False, why=None, minutes=None, u
     begin, machine, lines, trouble = time.time(), None, [], ""
     size = plan.size(steps)
     say("run %s, tree %s, %d steps" % (run, tree[:12], len(steps)))
+    if local:
+        try:
+            here.prepare(os.path.join(src, "blood"), image)
+            report.update(machine="here", type="local")
+            lines = here.run(folder)
+            for line in lines:
+                if line.get("event") == "result":
+                    told(line)
+        except here.Fail as error:
+            trouble = str(error)
+        except KeyboardInterrupt:
+            trouble = "interrupted"
+            subprocess.run(["docker", "ps", "-q", "--filter", "name=fm-step"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ended = [l for l in lines if l.get("event") == "end"]
+        trouble = trouble or (ended[0].get("error", "") if ended else "the runner did not finish")
+        for result in [l for l in lines if l.get("event") == "result"]:
+            for log, digest in ((result.get("log"), result.get("log_sha256")), (result.get("base_log"), result.get("base_log_sha256"))):
+                path = os.path.join(folder, log or "")
+                if log and (not os.path.isfile(path) or hashlib.sha256(open(path, "rb").read()).hexdigest() != digest):
+                    raise Infra("the log of %s is not the one the runner wrote" % result["step"])
+        return finish(report, folder, [dict(name="unpack", kind="setup", limit=600)] + steps, lines, trouble, begin, None)
     if number:
         try:
             with pool.held(RUNS, number, say):
@@ -612,13 +635,15 @@ def green(run, src):
 
 def options(args):
     """The named options, and what is left."""
-    got, rest, args = dict(src=os.environ.get("FM_SRC") or os.path.dirname(os.path.dirname(os.path.dirname(HERE))), base="HEAD", base_src=None, files=None, untrusted=False, pool=None), [], list(args)
+    got, rest, args = dict(src=os.environ.get("FM_SRC") or os.path.dirname(os.path.dirname(os.path.dirname(HERE))), base="HEAD", base_src=None, files=None, untrusted=False, pool=None, here=False), [], list(args)
     while args:
         word = args.pop(0)
         if word in ("--src", "--tree", "--base", "--base-src", "--files", "--pool") and args:
             got["src" if word == "--tree" else word[2:].replace("-", "_")] = args.pop(0)
         elif word == "--untrusted":
             got["untrusted"] = True
+        elif word == "--here":
+            got["here"] = True
         elif word.startswith("--") and word not in EXTRA and " " not in word:
             raise plan.Wrong("unknown option " + word)
         else:
@@ -640,6 +665,8 @@ def main(args):
             refuse_repositories(opt["src"])   # Before any git command.
         if opt["pool"] and (opt["untrusted"] or GIVEN):
             raise plan.Wrong("--pool goes neither with --untrusted nor with FMCI_MACHINE: other slots work on those machines")
+        if opt["here"] and (opt["pool"] or GIVEN):
+            raise plan.Wrong("--here runs on this computer; it goes neither with --pool nor with FMCI_MACHINE")
         if opt["files"] is None and not opt["base_src"] and not opt["untrusted"] and not os.path.exists(os.path.join(opt["src"], ".git")):
             opt["base_src"] = base_folder(opt["base"])
         files = [f for f in opt["files"].split(",") if f] if opt["files"] is not None else differing(opt["src"], opt["base_src"]) if opt["base_src"] else changed_files(opt["src"], opt["base"])
@@ -648,8 +675,8 @@ def main(args):
             show(dict(why=why, steps=steps), "%d files, changed: %s\ntests of %d of %d packages\n%s" % (
                 why["files"], ", ".join(why["changed"]) or "no package", why["members"], why["of"], "\n".join("  " + s["name"] for s in steps)))
             return 0
-        report = execute("change", "change", opt["src"], steps, conf["image"], why=why, minutes=None if opt["pool"] else conf["minutes"], untrusted=opt["untrusted"],
-                         base=(files, before(opt["src"], opt["base"], opt["base_src"], files)), number=opt["pool"])   # Without a changed file too: what is red then is red in the base.
+        report = execute("change", "change", opt["src"], steps, conf["image"], why=why, minutes=None if opt["pool"] or opt["here"] else conf["minutes"], untrusted=opt["untrusted"],
+                         base=(files, before(opt["src"], opt["base"], opt["base_src"], files)), number=opt["pool"], local=opt["here"])   # Without a changed file too: what is red then is red in the base.
         show(report, screen(report))
         return report["exit"]
     if what == "budget" and len(rest) == 1:

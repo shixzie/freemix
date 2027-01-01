@@ -176,8 +176,9 @@ Rules for reading results:
 - Some scripts have no recorded pass on the present tree. The ledger names them.
 
 **CI.** `.github/workflows/blood.yml` judges a change with `fmci`
-([README](../../blood/tools/ci/README.md)) on Boat machines. A standalone run passed in
-18:56. The GitHub workflow requires a configured secret. `.github/workflows/tools.yml` needs no secret. It runs the tests of
+([README](../../blood/tools/ci/README.md)) on GitHub's `ubuntu-latest` runner, with
+`fmci change --here` inside the CI image. The job that runs the change needs no secret.
+`.github/workflows/tools.yml` needs no secret. It runs the tests of
 the CI tools and refuses Rust files.
 
 ## 9. State of the evidence

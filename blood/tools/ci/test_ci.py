@@ -318,6 +318,10 @@ class Outside(unittest.TestCase):
         with self.assertRaisesRegex(plan.Wrong, "is a link"):
             fmci.refuse_repositories(self.src)
 
+    def test_here_is_refused_with_the_pool_or_a_given_machine(self):
+        with self.assertRaisesRegex(plan.Wrong, "--here"):
+            fmci.main(["change", "--here", "--pool", "12", "--src", self.src, "--base", self.base])
+
     def test_the_log_holds_no_command_for_the_runner(self):
         for text in ("::set-env name=A::b", "x\r::add-mask::y", "  ::error::z", "##[error]q", "\x1b[31m"):
             said = fmci.tame(text)

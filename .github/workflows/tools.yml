@@ -1,5 +1,5 @@
 # What can be judged without a build machine or a secret: the CI tools' own tests, and that no Rust comes back.
-# The Blood tree itself is built and tested by blood.yml on boat machines.
+# The Blood tree itself is built and tested by blood.yml on GitHub's ubuntu-latest runner.
 name: Tools
 on:
   push:

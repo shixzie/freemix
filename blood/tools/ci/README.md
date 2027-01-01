@@ -1,17 +1,18 @@
 # CI for the Blood tree
 
-`fmci` builds and tests on boat machines that are made from a saved image. It needs Python 3.11 and the `boat` command line, nothing else, and runs
-on any computer. `fmci help` lists the commands; every one takes `--json`.
+`fmci` builds and tests a change. On GitHub, `.github/workflows/blood.yml` runs `fmci change --here` on `ubuntu-latest`: that builds the CI image
+and runs the same pipeline in Docker on the runner. Locally, `fmci change` can still use boat machines. `fmci help` lists the commands; every one takes `--json`.
 
 | File | What |
 |---|---|
 | `fmci` | the pool of machines, runs, reports, the slots' four verbs |
+| `here.py` | the same pipeline on this computer, in the CI image |
 | `pool.py` | the same pipeline on a machine of the slots' pool, through its job server |
 | `plan.py`, `pipelines/change.toml` | which steps a change needs; what a result means |
 | `onhost.py` | runs the steps on the machine, each attempt in a new container |
 | `quarantine.tsv` | failures that do not block, 14 days at most; only the coordinator lands a line |
 | `image/` | the image: `build.sh` makes and saves one, `selftest.sh` proves it, `machine.sh` brings up a machine that serves `fm-sbx` |
-| `.github/workflows/blood.yml` (repository root) | the workflow; it fails until the secret below exists |
+| `.github/workflows/blood.yml` (repository root) | the workflow; it needs Docker on GitHub's runner and no boat secret |
 | `test_ci.py`, `test_jobserver.py` | tests that need no machine: `python3 -P tools/ci/test_ci.py` |
 
 **Results.** Each run is a folder in `FMCI_RUNS`: `report.txt` (the first screen), `report.json`, `results.jsonl` (one line for each start and
@@ -55,77 +56,30 @@ never built while a pipeline waits for it.
 **On a machine that is there already:** `FMCI_MACHINE=ID fmci change` runs on that machine, if it comes from the pipeline's image. It starts nothing and
 never stops that machine.
 
-## Switching the workflow on
+## The workflow on GitHub
 
-Only the repository's owner can do this; nothing in it happens by itself. Until it is done, `.github/workflows/blood.yml` ends at "The boat command line" and
-judges nothing. It needs an administrator of the repository with `gh`, and `boat` signed in in a browser (not with a key).
+`.github/workflows/blood.yml` needs no boat secret. Job `change` runs on `ubuntu-latest` with `contents: read` only. It builds the CI image, then
+`fmci change --here` runs the same check, build, test, quality and daemon-guard steps in Docker on that runner. Job `comment` writes the report on a
+pull request of this repository; it does not run the change.
 
-1. **The key.** It can make, use, stop and delete its own build machines and read the plan's hours; it cannot spend money, make keys or change the account:
+A fork's pull request gets no repository secret. The change's code runs in the container on a throwaway runner. GREEN on a fork is no proof that the
+change is honest: after reading and merging it, judge the commit on `master` by hand.
 
-       boat api-key create freemix-ci --ttl 90d --actions sandbox.create,sandbox.read,sandbox.update,sandbox.stop,sandbox.delete-own,exec,file.write,network.write,snapshot.read,account.read
+A first run by hand, on a commit that changes nothing below `blood/`:
 
-   It prints the secret (`boat_...`) once. Keep it for step 4.
-2. **The environment `freemix-ci`**, for branches of this repository and for runs by hand. Settings > Environments > New environment > `freemix-ci`. Under
-   "Deployment branches and tags" choose "Selected branches and tags" and add the branch rule `master`. No reviewer.
-3. **The environment `freemix-ci-outside`**, for pull requests from forks. The same, and also tick "Required reviewers" and add yourself. Leave "Prevent self-review"
-   off if you are the only reviewer. **Make it before step 4:** GitHub creates an environment that a workflow names, without any protection, the first time it is used.
-4. **The secret, in both environments:**
+    gh workflow run blood.yml --repo OWNER/REPOSITORY --ref master -f commit=FULL_SHA_OF_SUCH_A_COMMIT
+    gh run watch --repo OWNER/REPOSITORY
 
-       gh secret set BOAT_API_KEY --repo OWNER/REPOSITORY --env freemix-ci
-       gh secret set BOAT_API_KEY --repo OWNER/REPOSITORY --env freemix-ci-outside
-
-   Each asks for the value. Never as a repository secret (without `--env`): a fork's pull request would then get it without a reviewer.
-5. **The first run**, on a commit that changes nothing below `blood/`, so that it is short (check and quality gate, on one new `large` machine):
-
-       gh workflow run blood.yml --repo OWNER/REPOSITORY --ref master -f commit=FULL_SHA_OF_SUCH_A_COMMIT
-       gh run watch --repo OWNER/REPOSITORY
-
-**When it works:** "The boat command line" is green; "Judge the change" writes `machine bx_..., new, ready after N s`, then a line for each step that ends, then the
-report, which also stands on the run's summary page. Its first word is `GREEN`. The artifact `runs` holds the logs. A pull request gets one comment with the
-report, and later runs replace it. The build machine stops by itself ten minutes later.
+**When it works:** "Judge the change" writes the image size and the runner's memory and disk, then a line for each step that ends, then the report.
+Its first word is `GREEN`. The artifact `runs` holds the logs.
 
 **When it does not:**
 
 | What the run shows | Meaning |
 |---|---|
-| `BOAT_API_KEY is empty` | step 4 is missing for this environment, or the secret has another name |
-| `The boat key is refused` | the key ended (90 days) or was revoked: steps 1 and 4 again |
-| the job does not start: "Branch ... is not allowed to deploy" | the run was not started from `master`, or the rule in step 2 names another branch |
-| the job waits for a review | a fork's pull request. Read the change, then approve it. Each new commit asks again |
-| `NO VERDICT: machine, provider or budget` | nothing is said about the change. The line `trouble:` has the reason; a missing right of the key is named there too |
+| `the CI image did not build` | Docker or the Debian snapshot failed; the log ends with the build's last lines |
+| `this computer has no /dev/net/tun` | the runner cannot give the container the tun device the image expects |
+| `NO VERDICT` | the machine was short of something; this says nothing about the change |
 | `RED: the change` | the report names the step, the test and the file |
 
-### Pull requests from forks: what can go wrong, and what stands against it
-
-Anybody can send one. The job on GitHub's runner is signed in with the boat key and checks the change out next to its own tools (`allow-unsafe-pr-checkout: true`;
-without that line a fork cannot be judged). So the question is whether anything in those files can make that job do something.
-
-- **It runs nothing of the change.** `fmci`, the pipelines and the workflow come from `master`. The change's programs, tests and scripts run only on a build machine that
-  was made for this run, holds no login and no key, and is deleted afterwards.
-- **You approve each run first** (`freemix-ci-outside`). Look above all for new files with odd names, links, and changes in `tools/`.
-- **Files that look like a git repository.** Git obeys the `config` in any repository it finds, and that can name a program to run. Until 25 December 2026 `fmci` could be
-  caught that way. Now every git call names `change/.git`, git is told to use no other (`safe.bareRepository`), and such a change is refused before git runs.
-- **Links.** They are sent as links, never followed. A package list or table that is a link out of the change is refused.
-- **Text.** What the change's code prints ends up in the log, the summary and the comment. The runner is told to take no commands from it, control characters are removed,
-  and the comment is one block of plain text of limited size.
-
-What is left:
-- **The change's code has full control of its build machine, so it can write its own result.** GREEN on a fork's pull request is no proof. After reading and merging it,
-  judge the commit on `master` by hand.
-- It can use that machine, with its network, until the job's limit of 60 minutes: about 2 VM-hours. The next change of the same author needs a new approval.
-- The rest rests on GitHub's runner, git and Python handling hostile files correctly. If the key did get out, it could start machines and use up the plan's hours, but not
-  buy, make keys or change the account: revoke it (`boat api-key revoke ID`).
-
-To leave forks out altogether: remove the `allow-unsafe-pr-checkout` line. Their runs then fail at the checkout; everything else works as before.
-
-**What a run costs:** a small change about 0.3 VM-hours on a machine that has to be started, a change that reaches the daemon 0.5 to 1 (measured: 16 minutes, 0.54), a change
-of `workspace.blood`, `package.lock` or the CI tools 1.5 and about 45 minutes, because everything is tested. `fmci` starts nothing when fewer than 80 VM-hours are left.
-
 **What it does not do:** it judges pull requests and commits given by hand. A push to `master` starts nothing.
-
-**Afterwards:** a new key every 90 days (steps 1 and 4). To switch it off: `gh workflow disable blood.yml`, or `boat api-key revoke ID`.
-
-The job itself runs on GitHub's `ubuntu-latest` runner. `fmci` still starts the boat machines that build and test the change.
-
-**Not proven yet:** the workflow on GitHub, and the key's list of rights, which was made from the provider's documentation. Rehearsed on 25 December 2026: the text
-of its steps, with a missing key, a refused key, a fork that is behind, a commit already on the default branch, and one whole run on a build machine. On 26 December, from a developer's computer: `fmci change` starting its own machine from image 6.
