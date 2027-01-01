@@ -132,7 +132,7 @@ class Run:
         command = ["docker", "run", "--rm", "--init", "--name", box, "--network", "fm", "--privileged", "--shm-size", "2g", "-v", "fm-ws:/root/ws",
                    "-v", "/dev:/dev", "-v", "/lib/modules:/lib/modules:ro", "-v", self.dir + ":/run-dir:ro", "-e", "S=" + self.job["slot"],
                    "-e", "TREE=" + self.job["tree"], "-e", "FM_IMAGE_STRICT=1", "-e", "BLOOD_JOBS=%d" % min(8, os.cpu_count() or 8), "-e", "FM_BIN=%s/bin" % base, "-e", "FM_WORK=%s/scratch-%d" % (base, count),
-                   "-e", "QUALITY_DB=%s/%s" % (base, step.get("db", "db")), "-e", "BLOOD_CACHE_DIR=%s/cache" % base, "-e", "BLOOD_CACHE_MAX_GB=off", "-e", "PATH=/root/.blood/bin:/root/fm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                   "-e", "QUALITY_DB=%s%s/%s" % (base, where, step.get("db", "db")), "-e", "BLOOD_CACHE_DIR=%s/cache" % base, "-e", "BLOOD_CACHE_MAX_GB=off", "-e", "PATH=/root/.blood/bin:/root/fm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                    self.job["image"], "sh", "-c", start + 'exec "$@"', "step"] + argv
         self.note(event="start", step=step["name"], attempt=number, at=time.time())
         before, begin, state, peak = stolen(), time.time(), "done", 0

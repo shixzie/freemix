@@ -540,6 +540,11 @@ priv fn studio_spanish() -> Vec<(str, str)> {
         ("Cues", "Cues"),
         ("Plugins", "Plugins"),
         ("Auto", "Auto"),
+        ("Projection Mapping", "Mapeo de proyección"),
+        ("Player 1", "Reproductor 1"),
+        ("Player 2", "Reproductor 2"),
+        ("Rotation", "Rotación"),
+        ("Rating {i} of 5", "Valoración {i} de 5"),
     ].to_vec()
     for pair in camera_words() { rows.push(pair.clone()) }
     for pair in deck_audio_words() { rows.push(pair.clone()) }

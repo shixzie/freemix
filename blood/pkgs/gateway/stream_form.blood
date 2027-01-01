@@ -63,7 +63,8 @@ priv fn stream_press(form: str, room: bool) -> Option<StreamPress> {
             "held" | "music" if room && (value == "0" || value == "1") => (),
             "page" if !room => (),
             "live" if !room && (value == "0" || value == "1") => (),
-            "confirm" if !room && value == "yes" => (),
+            // `confirm=no` is the second look again, not a stop. The page asks until the value is yes.
+            "confirm" if !room && (value == "yes" || value == "no") => (),
             _ => return .None,
         }
         keys.push(move key)

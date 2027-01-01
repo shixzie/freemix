@@ -10167,7 +10167,7 @@ msgctxt "cli.c2e7251dc6bb"
 msgid "the system library {a} cannot be loaded; FFGL plug-ins cannot be visual effects, ISF shaders can"
 msgstr "تعذّر تحميل مكتبة النظام {a}؛ لا يمكن استخدام إضافات FFGL مؤثراتٍ بصرية، أما تظليلات ISF فيمكن"
 
-msgctxt "cli.710e5a52d7af"
+msgctxt "cli.215bd932a30c"
 msgid "Install libglew2.2 or libglew2.3 to match your FFGL plug-in. On Fedora install libGLEW."
 msgstr "ثبّت libglew2.2 أو libglew2.3 حسب متطلبات إضافة FFGL. على Fedora ثبّت libGLEW."
 
@@ -16782,10 +16782,6 @@ msgstr "العتامة"
 msgctxt "studio.f102986b39ef"
 msgid "Scale"
 msgstr "المقياس"
-
-msgctxt "studio.57b5e2fc1bba"
-msgid "Rotation"
-msgstr "الدوران"
 
 msgctxt "studio.9498a1877483"
 msgid "Tilt"
@@ -23711,11 +23707,19 @@ msgctxt "studio.3998fa4b5c85"
 msgid "Fire Stinger #"
 msgstr "إطلاق Stinger رقم #"
 
-msgctxt "studio.c66feb5eb8f2"
+msgctxt "studio.c66feb5eb8f2.b3aad4"
 msgid "Move up"
 msgstr "نقل لأعلى"
 
-msgctxt "studio.40bb50da160c"
+msgctxt "studio.c66feb5eb8f2.288b12"
+msgid "Move up"
+msgstr "نقل لأعلى"
+
+msgctxt "studio.40bb50da160c.297486"
+msgid "Move down"
+msgstr "نقل لأسفل"
+
+msgctxt "studio.40bb50da160c.f4f52c"
 msgid "Move down"
 msgstr "نقل لأسفل"
 
@@ -27967,9 +27971,9 @@ msgctxt "studio.1758a7fdcf1b"
 msgid "It does nothing while you type in a text field."
 msgstr "لا يعمل أثناء الكتابة في حقل نصي."
 
-msgctxt "studio.2efbaf11a20e"
-msgid "Only a click or the wheel works on a multiview tile, and “pointed” needs one."
-msgstr "لا يعمل على بلاطة العرض المتعدد إلا النقر أو العجلة، ويتطلب «pointed» بلاطة."
+msgctxt "studio.bd852a1eb19e"
+msgid "For “pointed”, use a click or wheel on a tile. Choose Multiview or Everywhere."
+msgstr "لـ«pointed»، استخدم النقر أو العجلة على خلية. اختر العرض المتعدد أو في كل مكان."
 
 msgctxt "studio.7359f36d3167"
 msgid "A system-wide key is one F key, or one key with Cmd, Ctrl or Option."
@@ -40785,6 +40789,10 @@ msgctxt "studio.4a543cf36844"
 msgid "Previous slice"
 msgstr "الشريحة السابقة"
 
+msgctxt "studio.07f0c428a3eb"
+msgid "Connected to the running show"
+msgstr "متصل بالعرض الجاري"
+
 msgctxt "studio.c92c0a578bfc"
 msgid "Projection Mapping"
 msgstr "تخطيط الإسقاط"
@@ -43577,7 +43585,7 @@ msgstr "لا يوجد تسجيل لأن مصادر الإعادة غير محد�
 
 msgctxt "studio.803a9d468924"
 msgid "Not sent: {why}"
-msgstr "لم يُرسل بسبب {why}"
+msgstr "لم يُرسل: {why}"
 
 msgctxt "studio.1aef93991721"
 msgid "not set"
@@ -45647,7 +45655,7 @@ msgstr "عمود غير معروف. {how}"
 
 msgctxt "studio.efe0a039a57b"
 msgid "{name}: another operator changed it. Reload theirs or keep yours."
-msgstr "{name}: غيّره مشغّل آخر. أعد تحميل نسخته أو احتفظ بنسختك."
+msgstr "{name}: غيّره مشغّل آخر. أعد تحميل قيمته أو احتفظ بقيمتك."
 
 msgctxt "studio.a85f46f8c3d1"
 msgid "Clip sound"
@@ -45669,15 +45677,15 @@ msgctxt "studio.6d8018543716"
 msgid "sound off"
 msgstr "الصوت متوقف"
 
-msgctxt "studio.4f557444a340"
-msgid "{n} clip"
-msgid_plural "{n} clips"
-msgstr[0] "عدد المقاطع: {n}"
-msgstr[1] "مقطع واحد ({n})"
-msgstr[2] "مقطعان ({n})"
-msgstr[3] "{n} مقاطع"
-msgstr[4] "{n} مقطعًا"
-msgstr[5] "{n} مقطع"
+msgctxt "studio.e87cfc248399"
+msgid "{n} highlight clip"
+msgid_plural "{n} highlight clips"
+msgstr[0] "لا مقاطع في الملخص ({n})"
+msgstr[1] "مقطع واحد في الملخص ({n})"
+msgstr[2] "مقطعان في الملخص ({n})"
+msgstr[3] "{n} مقاطع في الملخص"
+msgstr[4] "{n} مقطعًا في الملخص"
+msgstr[5] "{n} مقطع في الملخص"
 
 msgctxt "studio.96032c8948cb"
 msgid "{n} frame lost"
@@ -46906,10 +46914,6 @@ msgstr "انتظر اكتمال الأمر المعلّق قبل تبديل ال
 msgctxt "studio.de63da689386"
 msgid "{title}, unavailable during input inspection"
 msgstr "{title}، غير متاح أثناء فحص المدخل"
-
-msgctxt "studio.dc1f7ed61b0f"
-msgid "slideshow, images: {len}"
-msgstr "عرض شرائح، عدد الصور: {len}"
 
 msgctxt "studio.07052befac30"
 msgid "Decrease, {value}"
@@ -49433,17 +49437,33 @@ msgctxt "studio.02da56f0088c"
 msgid "Max. lines"
 msgstr "أقصى عدد سطور"
 
-msgctxt "studio.b967d162555d"
-msgid "Move {1}"
-msgstr "نقل {1}"
+msgctxt "studio.6c94221edd26"
+msgid "Move left"
+msgstr "نقل إلى اليسار"
+
+msgctxt "studio.8d60decd44f3"
+msgid "Move right"
+msgstr "نقل إلى اليمين"
 
 msgctxt "studio.26c84ac387ac"
 msgid "Moves"
 msgstr "يتحرك"
 
-msgctxt "studio.efa8e7517b78"
-msgid "Moves the selection 10 pixels {1}."
-msgstr "ينقل التحديد 10 بكسلات {1}."
+msgctxt "studio.f596c4fccc8f"
+msgid "Moves the selection 10 pixels left."
+msgstr "ينقل التحديد 10 بكسلات إلى اليسار."
+
+msgctxt "studio.7fcb8f526c8e"
+msgid "Moves the selection 10 pixels right."
+msgstr "ينقل التحديد 10 بكسلات إلى اليمين."
+
+msgctxt "studio.b497645efbf8"
+msgid "Moves the selection 10 pixels up."
+msgstr "ينقل التحديد 10 بكسلات إلى الأعلى."
+
+msgctxt "studio.07af61c35831"
+msgid "Moves the selection 10 pixels down."
+msgstr "ينقل التحديد 10 بكسلات إلى الأسفل."
 
 msgctxt "studio.914fb20df906"
 msgid "Multi ●"
@@ -51671,3 +51691,43 @@ msgstr "طلب محرر الإضافة ليس تغييرًا في المشروع
 msgctxt "cli.dfe7fcdc756b"
 msgid "the editor request was sent but not answered. Read `plugins` before you open it again"
 msgstr "أُرسل طلب المحرر لكن لم يُرد عليه. اقرأ `plugins` قبل فتحه مرة أخرى"
+
+msgctxt "cli.d469d1963304"
+msgid "replay play|pause|speed.25|speed.50|speed.75|speed.100|step.-10|step.-1|step.1|step.10 id:ID controls a cued, off-air deck."
+msgstr "replay play|pause|speed.25|speed.50|speed.75|speed.100|step.-10|step.-1|step.1|step.10 id:ID يتحكم في مشغّل جاهز وخارج البث."
+
+msgctxt "cli.58a61c0597a8"
+msgid "These replay keys need the replay grant. They cannot run system-wide, while typing or behind a pending change."
+msgstr "تحتاج مفاتيح الإعادة هذه إلى صلاحية replay. لا تعمل على مستوى النظام، ولا أثناء الكتابة، ولا خلف تغيير معلّق."
+
+msgctxt "cli.aea17b7dc400"
+msgid "page next|previous|first|last|NUMBER INPUT turns a slide or chapter. Use a number from 1 to 16384, for example page 3 id:5."
+msgstr "page next|previous|first|last|NUMBER INPUT يقلب شريحة أو فصلًا. استخدم رقمًا من 1 إلى 16384، مثل page 3 id:5."
+
+msgctxt "cli.a44e991699d0"
+msgid "Page keys need operator access and a fresh local press. They never repeat or wait behind a pending change."
+msgstr "تحتاج مفاتيح الصفحات إلى وصول operator وضغطة محلية جديدة. لا تتكرر ولا تنتظر خلف تغيير معلّق."
+
+msgctxt "cli.28b9e7f0a045"
+msgid "beat tap|slower|faster|halve|double|resync|start|stop|continue runs the beat clock. Slower and faster change tempo by 0.1 BPM."
+msgstr "beat tap|slower|faster|halve|double|resync|start|stop|continue يشغّل ساعة الإيقاع. Slower وfaster يغيّران السرعة بمقدار 0.1 BPM."
+
+msgctxt "cli.76679b84c14d"
+msgid "pad LAYER COLUMN [beat|bar|phrase] or column COLUMN [beat|bar|phrase] launches clips. Press again to release a Hold pad or cancel its pending launch."
+msgstr "pad LAYER COLUMN [beat|bar|phrase] أو column COLUMN [beat|bar|phrase] يطلق المقاطع. اضغط مرة أخرى لتحرير لوحة Hold أو إلغاء إطلاقها المعلّق."
+
+msgctxt "cli.4434c6eff9d1"
+msgid "Use page=clocks for the Clocks page. Clock and clip keys require operator access, ignore repeat and expire after 400 ms."
+msgstr "استخدم page=clocks لصفحة الساعات. تحتاج مفاتيح الساعة والمقطع إلى وصول operator، وتتجاهل التكرار وتنتهي بعد 400 ms."
+
+msgctxt "cli.7f133c48c2c5"
+msgid "ACTION = cut | take:TARGET | fade:TARGET:FRAMES | preview:TARGET | overlay:CHANNEL:TARGET[:cut] | overlay-off:CHANNEL[:cut] | to-black:FRAMES | from-black:FRAMES | title:TARGET:FIELD:TEXT | media:TARGET:play|pause|restart|seek@FRAME | page:TARGET:NUMBER | visual:SCENE:LAYER:KEY:INDEX:MILLIONTHS | script:ID | cue:LIST:go[@CUE]|stop|back|skip|reset. Page NUMBER is 1 to 16384 or first. TARGET = an input ID, preview, program or selected. A cue runs alone. KEY = [Ctrl+][Shift+][Alt+]KEY[@PANEL]"
+msgstr "ACTION = cut | take:TARGET | fade:TARGET:FRAMES | preview:TARGET | overlay:CHANNEL:TARGET[:cut] | overlay-off:CHANNEL[:cut] | to-black:FRAMES | from-black:FRAMES | title:TARGET:FIELD:TEXT | media:TARGET:play|pause|restart|seek@FRAME | page:TARGET:NUMBER | visual:SCENE:LAYER:KEY:INDEX:MILLIONTHS | script:ID | cue:LIST:go[@CUE]|stop|back|skip|reset. Page NUMBER من 1 إلى 16384 أو first. TARGET = معرّف مدخل أو preview أو program أو selected. تعمل الإشارة وحدها. KEY = [Ctrl+][Shift+][Alt+]KEY[@PANEL]"
+
+msgctxt "cli.32ab113ebe1a"
+msgid "Timed sources use beats or ms. sine|triangle|rise|fall|square:DUTY|random:SEED [phase=0..1], steps:0,0.5,1 [glide=0..1], envelope:ATTACK,HOLD,RELEASE. Audio sources use level|follower|onset|band:0..7|bin:0..512. Up to four sources share the first tap."
+msgstr "المصادر الموقوتة تستخدم beats أو ms. sine|triangle|rise|fall|square:DUTY|random:SEED [phase=0..1], steps:0,0.5,1 [glide=0..1], envelope:ATTACK,HOLD,RELEASE. مصادر الصوت تستخدم level|follower|onset|band:0..7|bin:0..512. حتى أربعة مصادر تشترك في أول tap."
+
+msgctxt "cli.1511e1bfd76c"
+msgid "On a graphics device an admin can bind visual.SCENE.LAYER.KEY.INDEX to a fader without motor or touch, or an encoder with style=offset, sign-bit or twos-complement. Cross the current value to take over."
+msgstr "على جهاز رسوميات يمكن للمسؤول ربط visual.SCENE.LAYER.KEY.INDEX بمقبض بلا محرك ولا لمس، أو بمرمّز بأسلوب style=offset أو sign-bit أو twos-complement. اعبر القيمة الحالية لتتولى التحكم."

@@ -35,7 +35,7 @@ test "native media pages: each page owns its whole range, its menu, a key and a 
         (WindowPage.Triggers, TB_FIRST, TB_LAST), (WindowPage.Overlays, OB_FIRST, OB_LAST), (WindowPage.Highlights, HB_FIRST, HB_LAST),
         (WindowPage.CueAuthor, CA_FIRST, CA_LAST), (WindowPage.MediaLists, LB_FIRST, LB_LAST), (WindowPage.Templates, TPL_FIRST, TPL_LAST), (WindowPage.Browser, BW_FIRST, BW_LAST), (WindowPage.Feeds, DF_FIRST, DF_LAST), (WindowPage.Surfaces, SP_FIRST, SP_LAST),
         (WindowPage.Nodes, RN_FIRST, RN_LAST), (WindowPage.Statistics, ST_FIRST, ST_LAST), (WindowPage.Scripts, SR_FIRST, SR_LAST), (WindowPage.ConsoleKeys, KY_FIRST, KY_LAST), (WindowPage.Intercom, IR_FIRST, IR_LAST), (WindowPage.Presenter, SV_FIRST, SV_LAST), (WindowPage.Sources, AM_FIRST, AM_LAST), (WindowPage.Headphones, HP_FIRST, HP_LAST), (WindowPage.Projection, WARP_FIRST, WARP_LAST)]
-    let keys = ["6", "7", "8", "9", "a", "c", "t", "m", "g", "1", "2", "3", "4", "5", "6", "7", "9", "0", "b", "e", "j", "c", "y", "w", "g", "v", "z", "p", "h", "l"]
+    let keys = ["6", "7", "8", "9", "a", "c", "t", "m", "g", "1", "2", "3", "4", "5", "6", "7", "9", "0", "b", "e", "j", "c", "y", "w", "g", "v", "z", "p", "h", "f"]
     assert rows.len() == PAGE_TAG_RANGES.len()
     for i in 0..rows.len() {
         assert (rows[i].1, rows[i].2) == PAGE_TAG_RANGES[i] && native_page(rows[i].0)

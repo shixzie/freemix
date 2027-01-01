@@ -45,7 +45,7 @@ test "hdr clip: the command of an SDR clip is what it was, letter by letter" {
     // As the reader wrote it before it knew of HDR.
     let end = "format=rgba,pad=64:64:(ow-iw)/2:(oh-ih)/2:color=black@0"
     let start = "fps=25/1:start_time=0,scale=iw*sar:ih"
-    let fit = "scale=64:64:force_original_aspect_ratio=decrease"
+    let fit = "scale=64:64:flags=accurate_rnd+full_chroma_int:force_original_aspect_ratio=decrease"
     for (pixel, more, chain) in [
         ("yuv420p", "color_space=bt709\n", "${start}:in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=0:out_v_chr_pos=128,setsar=1,${fit}:in_h_chr_pos=0:in_v_chr_pos=128,${end}"),
         ("yuv422p10le", "color_space=bt709\ncolor_transfer=bt709\n", "${start}:in_h_chr_pos=0:out_h_chr_pos=0,setsar=1,${fit}:in_h_chr_pos=0,${end}"),

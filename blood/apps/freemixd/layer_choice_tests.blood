@@ -107,6 +107,78 @@ test "layer choice: a presenter turned off is unsupported and a file of screens 
     }
 }
 
+priv service VideoHeard {
+    fn opens() -> u64
+    fn works() -> u64
+}
+
+priv layer CountedVideo(opens: std.sync.Shared<std.sync.Mutex<u64>>, works: std.sync.Shared<std.sync.Mutex<u64>>): freemix.av.Video, VideoHeard {
+    fn opens() -> u64 { opens.with_mutex { n => n } }
+    fn works() -> u64 { works.with_mutex { n => n } }
+    fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> {
+        let _ = (width, height, rate, bitrate_bps)
+        opens.with_mutex { mut n => n += 1 }
+        .Some(1)
+    }
+    fn open_x264_720() -> Option<u64> {
+        opens.with_mutex { mut n => n += 1 }
+        .Some(2)
+    }
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> freemix.av.VideoOffer {
+        let _ = (id, pts_ms, force_keyframe, i420)
+        .Accepted
+    }
+    fn poll(id: u64) -> freemix.av.VideoPoll {
+        let _ = id
+        .Pending
+    }
+    fn close(id: u64) { let _ = id }
+    fn work() -> bool {
+        works.with_mutex { mut n => n += 1 }
+        true
+    }
+}
+
+test "layer choice: guest video turned off is the Off layer and leaves the live one alone" {
+    let opens = std.sync.Shared.new_mutex<u64>(0)
+    let works = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move opens)
+    defer std.sync.Shared.release_mutex(move works)
+    provide { CountedVideo(opens, works) } {
+        provide { VideoWhen(false) } {
+            assert freemix.av.Video.open_vp8(64, 64, 30, 1_000).is_none()
+            assert freemix.av.Video.open_x264_720().is_none()
+            assert freemix.av.Video.offer(1, 0, false, [0u8]) == .Failed
+            assert freemix.av.Video.poll(1) is .Failed
+            assert !freemix.av.Video.work()
+            freemix.av.Video.close(1)
+        }
+        assert VideoHeard.opens() == 0 && VideoHeard.works() == 0
+        provide { VideoWhen(true) } {
+            assert freemix.av.Video.open_vp8(64, 64, 30, 1_000) == .Some(1)
+            assert freemix.av.Video.work()
+        }
+        assert VideoHeard.opens() == 1 && VideoHeard.works() == 1
+    }
+}
+
+test "layer choice: projection turned off refuses mapped slots and leaves the live queue alone" {
+    provide { freemix.presenter.ProjectionQueue.Live } {
+        provide { ProjectionQueueWhen(false) } {
+            assert !freemix.presenter.ProjectionQueue.enabled()
+            assert freemix.presenter.ProjectionQueue.next().is_none()
+            assert freemix.presenter.ProjectionQueue.take(0).is_none()
+            freemix.presenter.ProjectionQueue.invalidate(0)
+            freemix.presenter.ProjectionQueue.close()
+        }
+        assert freemix.presenter.ProjectionQueue.enabled()
+        provide { ProjectionQueueWhen(true) } {
+            assert freemix.presenter.ProjectionQueue.enabled()
+        }
+        freemix.presenter.ProjectionQueue.close()
+    }
+}
+
 test "layer choice: without a wanted device Metal refuses like Unavailable" {
     provide { freemix.metal.MetalSys } {
         provide { freemix.metal.MetalCompositor.Auto(false, freemix.metal.MetalConfig {}) } {

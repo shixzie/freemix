@@ -1076,14 +1076,19 @@ class OutsideChanges(unittest.TestCase):
     def test_end_own_ends_a_program_by_its_run_and_its_name(self):
         with tempfile.TemporaryDirectory() as root:
             program = root + "/fm-end-own"
-            shutil.copy(shutil.which("sleep"), program)
+            # Ubuntu's sleep is a coreutils applet: a copy named fm-end-own exits at once.
+            source = program + ".c"
+            with open(source, "w", encoding="utf-8") as file:
+                file.write("#include <unistd.h>\nint main(void) { pause(); return 0; }\n")
+            built = subprocess.run(["cc", "-o", program, source], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
             clean = {"PATH": os.environ["PATH"]}
             mine, other = root + "/run.1", root + "/run.10"
             started = {
-                "mine by its environment": subprocess.Popen([program, "60"], env=dict(clean, FM_WORK=mine)),
-                "mine in a folder below": subprocess.Popen([program, "60"], env=dict(clean, FM_WORK=mine + "/3")),
-                "of a run whose name begins the same": subprocess.Popen([program, "60"], env=dict(clean, FM_WORK=other)),
-                "of nobody": subprocess.Popen([program, "60"], env=clean),
+                "mine by its environment": subprocess.Popen([program], env=dict(clean, FM_WORK=mine)),
+                "mine in a folder below": subprocess.Popen([program], env=dict(clean, FM_WORK=mine + "/3")),
+                "of a run whose name begins the same": subprocess.Popen([program], env=dict(clean, FM_WORK=other)),
+                "of nobody": subprocess.Popen([program], env=clean),
                 "another program of mine": subprocess.Popen(["sleep", "60"], env=dict(clean, FM_WORK=mine, SAID=program)),
             }
             try:

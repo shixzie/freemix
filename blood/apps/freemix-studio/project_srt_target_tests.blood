@@ -96,7 +96,12 @@ test "SRT target editor: cancelled and invalid replacements preserve the existin
 
 test "SRT target editor: unavailable or stale projects never authorize a write" {
     let d = srt_pick_drive()
+    let .Some(project) = d.state.launcher.chosen else { return assert false }
+    let ready = project.clone()
+    project.srt_edit = .None
+    d.state.launcher.chosen = .Some(project.clone())
     assert picker_refusal(d.state, .Srt(.NewTarget)).is_some()
+    d.state.launcher.chosen = .Some(ready)
     let p = srt_editor_show(false)
     p.srt[1].running = true
     d.state.launcher.chosen = .Some(p.clone())

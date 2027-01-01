@@ -7,8 +7,16 @@ test "Studio refusals: import capacity and protected inputs explain recovery wit
     ] {
         provide { freemix.client.ClientTransport.Memory } {
             let s = start(.Admin)?
+            let .Snapshot(data) = picture(5, freemix.protocol.LiveLanEntry {}) else { return assert false }
+            data.inputs = [freemix.protocol.InputStatus {
+                input: freemix.protocol.WireInputId { value: 1 }, name: "Camera",
+                lifecycle: freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None },
+            }]
+            inject(.Snapshot(data))?
+            s.step(target()?, 3)
+            while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
             let op = freemix.protocol.InputCommand.Rename { input: freemix.protocol.WireInputId { value: 1 }, name: "New" }
-            assert s.act(.Inputs { operation: move op, revision: 5 }, 3)
+            assert s.act(.Inputs { operation: move op, revision: 5 }, 4)
             let cmd = last_command()?
             answer(.Rejected { id: cmd.id, code: code.clone(), message: "/private/denied",
                 fields: [freemix.protocol.FieldIssue.new("inputs", issue, "/private/show.mp4")],

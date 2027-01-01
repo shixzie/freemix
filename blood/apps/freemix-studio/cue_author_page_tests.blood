@@ -47,12 +47,13 @@ test "page keys: editing a page saves once, respects live locks and checks the c
     ca_type_step(mut m.state, m.link.data, CaStep { kind: .Page, target: .Selected, first: "9" })
     show.revision = 7
     show.lists[0].cues[0].name = "Changed elsewhere"
-    cat_changed(mut m, show, 1_500)
-    assert ca_clash(m.state) == .Changed && cat_press(mut m, CA_SAVE, 1_600).is_none()
+    // A reading waits CA_PACE_MS after the one at 1,400.
+    cat_changed(mut m, show, 1_700)
+    assert ca_clash(m.state) == .Changed && cat_press(mut m, CA_SAVE, 1_800).is_none()
     show.busy = .Some(1)
     let locked = cat_open(show)
     ca_type_step(mut locked.state, locked.link.data, CaStep { kind: .Page, target: .Preview, first: "2" })
-    assert cat_press(mut locked, CA_SAVE, 1_700).is_none() && locked.state.note.en.contains("running")
-    ca_mount_take(mut m, .Online { server: td_server(), role: .Viewer, revision: 7 }, 1_800)
-    assert m.state.draft.is_none() && cat_press(mut m, CA_SAVE, 1_900).is_none()
+    assert cat_press(mut locked, CA_SAVE, 1_900).is_none() && locked.state.note.en.contains("running")
+    ca_mount_take(mut m, .Online { server: td_server(), role: .Viewer, revision: 7 }, 2_000)
+    assert m.state.draft.is_none() && cat_press(mut m, CA_SAVE, 2_100).is_none()
 }

@@ -243,11 +243,11 @@ priv fn template_board_entries(mut o: Vec<GuideEntry>) {
         let row = sides[i]
         guide_add(mut o, "template.align.${row.0}", TPL_ALIGN + i.to_i64(), 1, .Open, row.1, row.2, "Lines up the ${row.3}. One element uses the canvas.", "Alinea ${row.4}. Un solo elemento usa el lienzo.")
     }
-    let ways: [(str, str, str); 4] = [("left", "left", "a la izquierda"), ("right", "right", "a la derecha"), ("up", "up", "arriba"), ("down", "down", "abajo")]
-    for i in 0..ways.len() {
-        let row = ways[i]
-        guide_add(mut o, "template.move.${row.0}", TPL_NUDGE + i.to_i64(), 1, .Open, "Move ${row.1}", "Mover ${row.2}", "Moves the selection 10 pixels ${row.1}.", "Mueve la selección 10 píxeles ${row.2}.")
-    }
+    // Whole names, so a catalog can tell "Move left" from the countdown "{time} left".
+    guide_add(mut o, "template.move.left", TPL_NUDGE, 1, .Open, "Move left", "Mover a la izquierda", "Moves the selection 10 pixels left.", "Mueve la selección 10 píxeles a la izquierda.")
+    guide_add(mut o, "template.move.right", TPL_NUDGE + 1, 1, .Open, "Move right", "Mover a la derecha", "Moves the selection 10 pixels right.", "Mueve la selección 10 píxeles a la derecha.")
+    guide_add(mut o, "template.move.up", TPL_NUDGE + 2, 1, .Open, "Move up", "Mover arriba", "Moves the selection 10 pixels up.", "Mueve la selección 10 píxeles arriba.")
+    guide_add(mut o, "template.move.down", TPL_NUDGE + 3, 1, .Open, "Move down", "Mover abajo", "Moves the selection 10 pixels down.", "Mueve la selección 10 píxeles abajo.")
     let tabs: [(str, str, str, str, str); 5] = [("place", "Place settings", "Ajustes de lugar", "Shows name, position, size, layer and opacity.", "Muestra nombre, posición, tamaño, capa y opacidad."),
         ("letters", "Letter settings", "Ajustes de letra", "Shows font, size, spacing and alignment.", "Muestra fuente, tamaño, espaciado y alineación."),
         ("look", "Colour settings", "Ajustes de color", "Shows colours, outline and shadow.", "Muestra colores, contorno y sombra."),

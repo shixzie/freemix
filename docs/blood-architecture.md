@@ -470,7 +470,7 @@ The commands are in [`blood/README.md`](../blood/README.md) and in the repositor
   each needs.
 - `blood/tools/e2e/quality.sh` compares formatter and linter findings with a baseline.
 - `blood/tools/e2e/mem_daemon.sh` builds the daemon under a memory limit of 11,264 MiB. The
-  last recorded peak is 9,488 MiB.
+  last recorded peak is 10,682 MiB.
 
 **CI.** `blood/tools/ci/fmci` builds and tests a change. `.github/workflows/blood.yml`
 calls `fmci change --here` for changes under `blood/`, on GitHub's `ubuntu-latest` runner,
