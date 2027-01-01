@@ -125,8 +125,7 @@ of `workspace.blood`, `package.lock` or the CI tools 1.5 and about 45 minutes, b
 
 **Afterwards:** a new key every 90 days (steps 1 and 4). To switch it off: `gh workflow disable blood.yml`, or `boat api-key revoke ID`.
 
-The job itself runs on GitHub's own runner. To run it on a boat runner instead: `boat ci connect`; `boat ci public OWNER on --users "..."`; then set the
-repository variable `FMCI_DISPATCHER` to `boat-small`.
+The job itself runs on GitHub's `ubuntu-latest` runner. `fmci` still starts the boat machines that build and test the change.
 
 **Not proven yet:** the workflow on GitHub, and the key's list of rights, which was made from the provider's documentation. Rehearsed on 25 December 2026: the text
 of its steps, with a missing key, a refused key, a fork that is behind, a commit already on the default branch, and one whole run on a build machine. On 26 December, from a developer's computer: `fmci change` starting its own machine from image 6.

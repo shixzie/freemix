@@ -3,10 +3,7 @@
 # IT NEEDS SETTING UP ONCE by the repository's owner: blood/tools/ci/README.md, "Switching the workflow on". Until then every run ends at
 # "The boat command line" with "BOAT_API_KEY is empty".
 #
-# WHERE THE JOB ITSELF RUNS is one line, `runs-on` below:
-#   ubuntu-latest   the default: GitHub's own runner, free for a public repository.
-#   boat-small      a boat runner; costs VM-hours while it waits and needs `boat ci connect` and `boat ci public`.
-# Without an edit: set the repository variable FMCI_DISPATCHER to the other name.
+# The job itself runs on GitHub's ubuntu-latest runner. `fmci` still starts the boat machines that build and test the change.
 #
 # pull_request_target takes this file, fmci and the pipelines from the default branch, never from the change. The change is checked out as data beside
 # it: this job packs its files and runs nothing of it (blood/tools/ci/README.md, "Pull requests from forks", has the threats and what stands against each). Its code runs only on the build machine, which holds no login and no key.
@@ -27,7 +24,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   change:
-    runs-on: ${{ vars.FMCI_DISPATCHER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     # Both environments hold BOAT_API_KEY and allow the default branch only. The second one also asks a maintainer before each run.
     environment: ${{ (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && 'freemix-ci' || 'freemix-ci-outside' }}
