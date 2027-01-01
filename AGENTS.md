@@ -37,10 +37,10 @@ ported from is in history (last commit `40aeab3a`).
 
 ## CI
 
-- `.github/workflows/blood.yml` judges a change to `blood/**` with `fmci` (`blood/tools/ci`) on boat machines. It needs the
-  `BOAT_API_KEY` secret described in `blood/tools/ci/README.md` and fails without it.
+- `.github/workflows/blood.yml` judges a change to `blood/**` with `fmci change --here` (`blood/tools/ci`) on GitHub's `ubuntu-latest` runner.
+  The job builds the CI image and runs the same pipeline in Docker. It needs no boat secret.
 - `.github/workflows/tools.yml` needs no secret: it runs the CI tools' own tests and fails if a Rust file comes back.
-- From any computer with Python 3.11 and the `boat` command line: `python3 blood/tools/ci/fmci help`.
+- From any computer with Python 3.11 and Docker: `python3 blood/tools/ci/fmci change --here`. `fmci help` lists the other commands.
 
 ## Contracts And Test Quirks
 

@@ -472,10 +472,10 @@ The commands are in [`blood/README.md`](../blood/README.md) and in the repositor
 - `blood/tools/e2e/mem_daemon.sh` builds the daemon under a memory limit of 11,264 MiB. The
   last recorded peak is 9,488 MiB.
 
-**CI.** `blood/tools/ci/fmci` builds and tests a change on rented Linux machines.
-`.github/workflows/blood.yml` calls it for changes under `blood/`. It needs a secret and
-has not been proven on GitHub. One run of `fmci` was green, in 18:56; the target is 15
-minutes. `.github/workflows/tools.yml` needs no secret: it runs the tests of the CI tools
+**CI.** `blood/tools/ci/fmci` builds and tests a change. `.github/workflows/blood.yml`
+calls `fmci change --here` for changes under `blood/`, on GitHub's `ubuntu-latest` runner,
+inside the CI image. The job that runs the change holds no repository secret.
+`.github/workflows/tools.yml` needs no secret: it runs the tests of the CI tools
 and fails if a Rust file comes back.
 
 **Progress.** [The ledger](../blood/roadmap.toml) covers 106 original requirements
