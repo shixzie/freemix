@@ -211,7 +211,7 @@ test "chroma siting: a clip's place is read from its probe and named to the scal
     // An 8-bit file comes as RGBA in a linear show as well.
     assert sited_chain(sited_probe("yuv420p", "left"), true)?.contains("blend")
     // A picture with chroma at full size is scaled as ever.
-    assert sited_chain(sited_probe("rgb24", ""), false)?.contains("scale=iw*sar:ih,setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease,format=rgba")
+    assert sited_chain(sited_probe("rgb24", ""), false)?.contains("scale=iw*sar:ih,setsar=1,scale=1920:1080:flags=accurate_rnd+full_chroma_int:force_original_aspect_ratio=decrease,format=rgba")
     // A stream says nothing before it is open. What carries it does, unless it can be a Motion JPEG camera.
     for (url, sure) in [("srt://h:1", true), ("udp://h:1", true), ("rtmp://h/a/b", true), ("https://h/a.m3u8", true), ("http://h/video", false), ("rtsp://h/a", false)] {
         let args = decode_args(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL) }, 0, Span { at_us: 0 }, true, false)?
@@ -223,7 +223,7 @@ test "chroma siting: a clip's place is read from its probe and named to the scal
         let deep = decode_args(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL) }, 0, Span { at_us: 0 }, true, false, 2, Picture { deep: .Some(signal) })?
         assert deep.any { a => a.contains("decrease:in_h_chr_pos=0:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p10le,") == sure && a.contains("format=p010le") }
         // It can be RGB too, whose colour no FFmpeg may move, whichever of the two makes it smaller.
-        assert deep.any { a => a.contains("scale=iw*sar:ih:flags=bicubic+full_chroma_inp:") && a.contains(":flags=bicubic+full_chroma_inp:force_original") } == sure
+        assert deep.any { a => a.contains("scale=iw*sar:ih:flags=bicubic+full_chroma_inp+accurate_rnd+full_chroma_int:") && a.contains(":flags=bicubic+full_chroma_inp+accurate_rnd+full_chroma_int:force_original") } == sure
     }
 }
 
@@ -274,7 +274,7 @@ test "chroma siting: a stream's colour edges are in place whatever its size and 
         // Noise in 4:4:4 and RGB of the canvas's size comes out as it does without any of this.
         for pixel in ["yuv444p", "gbrp", "yuv444p10le"] {
             let seen: Vec<Vec<u8>> = []
-            for filter in [stream_picture(256, 64), "scale=iw*sar:ih,setsar=1,scale=256:64:force_original_aspect_ratio=decrease,"] {
+            for filter in [stream_picture(256, 64), "scale=iw*sar:ih,setsar=1,scale=256:64:flags=accurate_rnd+full_chroma_int:force_original_aspect_ratio=decrease,"] {
                 assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=256x64:d=0.04,noise=alls=40:all_seed=7,format=${pixel}", "-vf", "${filter}format=rgba", "-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", out.clone()])?
                 seen.push(std.sys.Fs.read(out)?)
             }
@@ -286,7 +286,7 @@ test "chroma siting: a stream's colour edges are in place whatever its size and 
 test "chroma siting: the centre of a stream's chroma is named so that no FFmpeg moves full chroma" {
     // FFmpeg 7.1 and from 9.0 on forgive a real place, so with those only the words tell.
     let chain = stream_picture(256, 64)
-    assert chain.contains(":flags=bicubic+full_chroma_inp:in_h_chr_pos=0:out_h_chr_pos=-1,")
+    assert chain.contains(":flags=bicubic+full_chroma_inp+accurate_rnd+full_chroma_int:in_h_chr_pos=0:out_h_chr_pos=-1,")
     assert chain.ends_with("setsar=1,scale=in_h_chr_pos=-1,")
     assert !chain.contains("chr_pos=128")
 }
@@ -369,7 +369,7 @@ test "chroma siting: 10-bit 4:2:2 is moved to the left only when it lies elsewhe
     assert sited_chain(sited_probe("yuv422p10le", "center"), true)?.contains("fillborders=left=2:mode=smear[cs];[ca][cs]${THREE_PARTS},scale=1920:1080:")
     // On the left already: nothing but what the scaler is told.
     let plain = sited_chain(sited_probe("yuv422p10le", "unspecified"), true)?
-    assert plain.contains("scale=iw*sar:ih:in_h_chr_pos=0:out_h_chr_pos=0,setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease:in_h_chr_pos=0:out_h_chr_pos=0,format=yuv422p10le,")
+    assert plain.contains("scale=iw*sar:ih:in_h_chr_pos=0:out_h_chr_pos=0,setsar=1,scale=1920:1080:flags=accurate_rnd+full_chroma_int:force_original_aspect_ratio=decrease:in_h_chr_pos=0:out_h_chr_pos=0,format=yuv422p10le,")
     for turn in ["", "TAG:rotate=90\n"] { assert !sited_chain(sited_probe("yuv422p10le", "unspecified", turn), true)?.contains("blend=") }
 }
 

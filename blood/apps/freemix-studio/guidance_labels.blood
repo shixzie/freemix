@@ -18,6 +18,7 @@ priv fn guide_short(english: str) -> str {
         "Lock project" => "Bloquear proyecto", "Unlock project" => "Desbloquear proyecto",
         "Save" => "Guardar", "Reload" => "Recargar", "Clear" => "Quitar", "Remove" => "Eliminar", "Confirm" => "Confirma", "Keep mine" => "Conservar",
         "Keep" => "El mío", "Discard" => "Descartar", "Previous" => "Anterior", "Next" => "Siguiente", "Rename" => "Nombrar", "Replace" => "Reemplazar",
+        "Rendezvous" => "Rendezvous",
         "Save Route" => "Guardar ruta", "Save Display" => "Guardar", "Save Mix" => "Guardar mezcla", "Save Slot" => "Guardar hueco", "Retry Preload" => "Reintentar",
         "Set Preview" => "A Previo", "Cut To" => "Corte a", "Auto" => "Auto", "Auto To" => "Auto a", "Fade to Black" => "Fundir a negro",
         "Return to Live" => "Volver al directo", "Start T-bar" => "Iniciar palanca", "Commit" => "Confirmar", "Cancel" => "Cancelar", "On" => "Poner", "Off" => "Quitar",

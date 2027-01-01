@@ -98,13 +98,19 @@ def build(blood, image):
 
 
 def swap():
-    """A swap file if the disk can spare it. The quality gate and the daemon build want room; GitHub's runner starts with none."""
-    if shutil.which("swapon") and subprocess.run(["swapon", "--show=NAME", "--noheadings"], capture_output=True, text=True).stdout.strip():
+    """Swap enough for the quality gate, the daemon build and the whole-tree tests. Boat machines add 16 GiB; GitHub's runner already has a few."""
+    want = 16 * 2**30
+    have = 0
+    if shutil.which("swapon"):
+        shown = subprocess.run(["swapon", "--show=SIZE", "--bytes", "--noheadings"], capture_output=True, text=True).stdout
+        have = sum(int(line) for line in shown.split() if line.isdigit())
+    if have >= want:
+        say("swap %.1f GiB, already enough" % (have / 2**30))
         return
     free = shutil.disk_usage("/").free
-    size = min(8 * 2**30, max(0, free - 20 * 2**30))
+    size = min(want - have, max(0, free - 20 * 2**30))
     if size < 2 * 2**30:
-        say("no swap: %.1f GiB free is not enough to spare a swap file" % (free / 2**30))
+        say("no extra swap: %.1f GiB free is not enough to spare a swap file" % (free / 2**30))
         return
     path = "/var/tmp/fm-swap"
     try:
@@ -112,9 +118,9 @@ def swap():
         subprocess.run(["sudo", "chmod", "600", path], check=True, capture_output=True)
         subprocess.run(["sudo", "mkswap", path], check=True, capture_output=True)
         subprocess.run(["sudo", "swapon", path], check=True, capture_output=True)
-        say("swap %.1f GiB" % (size / 2**30))
+        say("swap %.1f GiB more, %.1f GiB in all" % (size / 2**30, (have + size) / 2**30))
     except (OSError, subprocess.CalledProcessError) as error:
-        say("no swap: %s" % error)
+        say("no extra swap: %s" % error)
 
 
 def prepare(blood, image):

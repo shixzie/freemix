@@ -453,7 +453,10 @@ def main():
             expect(refused and "grant_required" in str(why) and refused in str(why), "%s with %s: %s" % (method, grants, why))
             return
         expect(not refused, "%s was accepted with %s" % (method, grants))
-    named, looks = "script:%d" % CUTTER, "preview:%s" % show.agent("show.get", {})["program"]
+    # Previewing the input on Program, or the input already on Preview, is refused, and the shortcut then starts nothing.
+    shown = show.agent("show.get", {})
+    spare = next(str(n) for n in range(1, int(shown["inputCount"]) + 1) if str(n) not in (shown["program"], shown["preview"]))
+    named, looks = "script:%d" % CUTTER, "preview:" + spare
     saved = {"create": True, "name": "Cutter", "enabled": True, "steps": [looks, named]}
     agent_shortcut("shortcuts.save", "sc-1", "edit,switch", "Step 2 (%s)" % named, **saved)
     agent_shortcut("shortcuts.save", "sc-2", "edit," + named, "Step 1 (preview)", **saved)

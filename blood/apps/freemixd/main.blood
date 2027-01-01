@@ -63,11 +63,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             freemix.discovery.BonjourSys, freemix.discovery.Responder.System("avahi-publish-service"),
                             freemix.discovery.Discovery.Live } {
                             provide { freemix.av.Opus.Live, KitFeedsWhen(mac), MidiWhen(mac, freemix.raw_midi.RawPlace {}) } {
-                                if !returns_wanted(options.guests.rtc.is_some(), options.phones) || guest_video_command() {
-                                    provide { freemix.av.Video.Off } { run_with_signals(with_locales(launch)) }
-                                } else {
-                                    provide { freemix.av.Video.Live } { run_with_signals(with_locales(launch)) }
-                                }
+                                keep_direct_presenter()
+                                // One set of layers: Video.Off and Video.Live on two paths would each copy the rest of the daemon.
+                                let live_video = returns_wanted(options.guests.rtc.is_some(), options.phones) && !guest_video_command()
+                                provide { freemix.av.Video.Live } { provide { VideoWhen(live_video) } { run_with_signals(with_locales(launch)) } }
                             }
                         }
                     }
@@ -142,6 +141,13 @@ priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs { freemix.av
     } }
 }
 
+/// Hosts without a projection worker mount DirectPresenter. The daemon mounts the queue itself, and still reaches that bundle.
+priv fn keep_direct_presenter() needs { freemix.presenter.Stage } {
+    provide { freemix.presenter.DirectPresenter } {
+        let _ = freemix.presenter.ProjectionQueue.enabled()
+    }
+}
+
 /// Only a daemon that was told to use the displays asks an X11 server for them.
 priv fn x11_wanted(options: DaemonRuntimeOptions) -> bool {
     std.os.target() is .Linux && options.native is .Some(c) && c.fullscreen_program && c.display_inventory.is_none()
@@ -157,17 +163,15 @@ priv fn run_with_displays(options: DaemonRuntimeOptions, x11: bool) -> u8 needs 
     if options.native is .Some(c) && c.display_inventory is .Some(file) { path = .Some(file.clone()) }
     let shown = path.is_some() || std.os.target() is .MacOs || x11
     let mapped = shown && options.native is .Some(c) && (c.fullscreen_program || c.display_inventory.is_some()) && c.display_outputs.is_empty()
-    if !mapped {
-        return provide { ChosenStage(path), freemix.presenter.DirectPresenter } {
-            provide { PresenterWhen(shown) } { run_with_access(options) }
-        }
-    }
+    // One set of layers: DirectPresenter and the projection worker on two paths would each copy the rest of the daemon.
     provide { ChosenStage(path), freemix.presenter.ProjectionQueue.Live, freemix.presenter.Presenter.Live } {
-        scope {
-            let worker = fork { display_projection_worker() }
-            let code = provide { PresenterWhen(shown) } { run_with_access(options) }
-            freemix.presenter.ProjectionQueue.close()
-            if std.tasks.Task.join(move worker).is_err() && code == 0 { 1u8 } else { code }
+        provide { ProjectionQueueWhen(mapped) } {
+            scope {
+                let worker = fork { if mapped { display_projection_worker() } }
+                let code = provide { PresenterWhen(shown) } { run_with_access(options) }
+                if mapped { freemix.presenter.ProjectionQueue.close() }
+                if std.tasks.Task.join(move worker).is_err() && code == 0 { 1u8 } else { code }
+            }
         }
     }
 }

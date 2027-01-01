@@ -11,6 +11,44 @@ namespace freemixd_main
 // Each layer wraps the live one. Turned off, it answers as the service's `Off`
 // layer does and never calls the live one, which then stays empty.
 
+/// Mapped display projection, or the Off answers when this launch has no projection worker.
+priv layer ProjectionQueueWhen(on: bool): freemix.presenter.ProjectionQueue needs { freemix.presenter.ProjectionQueue } {
+    fn enabled() -> bool { on && freemix.presenter.ProjectionQueue.enabled() }
+    fn offer(output: u64, map: freemix.types.DisplayProjection, frame: freemix.types.RawVideo) fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.Unsupported }
+        freemix.presenter.ProjectionQueue.offer(output, map, frame)?
+    }
+    fn invalidate(output: u64) { if on { freemix.presenter.ProjectionQueue.invalidate(output) } }
+    fn take(output: u64) -> Option<freemix.presenter.ProjectionResult> {
+        if on { freemix.presenter.ProjectionQueue.take(output) } else { .None }
+    }
+    fn next() -> Option<freemix.presenter.ProjectionJob> {
+        if on { freemix.presenter.ProjectionQueue.next() } else { .None }
+    }
+    fn finish(output: u64, move image: Option<freemix.types.RawVideo>) {
+        if on { freemix.presenter.ProjectionQueue.finish(output, move image) }
+    }
+    fn close() { if on { freemix.presenter.ProjectionQueue.close() } }
+}
+
+/// Guest return video, or the Off answers when this launch encodes elsewhere.
+priv layer VideoWhen(on: bool): freemix.av.Video needs { freemix.av.Video } {
+    fn open_vp8(width: u64, height: u64, rate: u64, bitrate_bps: u64) -> Option<u64> {
+        if on { freemix.av.Video.open_vp8(width, height, rate, bitrate_bps) } else { .None }
+    }
+    fn open_x264_720() -> Option<u64> {
+        if on { freemix.av.Video.open_x264_720() } else { .None }
+    }
+    fn offer(id: u64, pts_ms: u64, force_keyframe: bool, i420: [u8]) -> freemix.av.VideoOffer {
+        if on { freemix.av.Video.offer(id, pts_ms, force_keyframe, i420) } else { .Failed }
+    }
+    fn poll(id: u64) -> freemix.av.VideoPoll {
+        if on { freemix.av.Video.poll(id) } else { .Failed }
+    }
+    fn close(id: u64) { if on { freemix.av.Video.close(id) } }
+    fn work() -> bool { on && freemix.av.Video.work() }
+}
+
 priv layer KitFeedsWhen(on: bool): freemix.live_source.KitFeeds needs { freemix.live_source.KitFeeds } {
     fn available() -> bool { on && freemix.live_source.KitFeeds.available() }
     fn list() -> freemix.devices.KitInventory fails { freemix.live_source.SourceError } {

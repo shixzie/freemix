@@ -37,7 +37,7 @@ def child_alone(latency):
     # As `stream_picture` of pkgs/live_source writes it.
     keeps = "eq(sar,1)*eq(min(%d/w,%d/h),1)*(eq(w,%d)+eq(mod(w,2),0))" % (W, H, W)
     fit = ("setsar='if(%s,1,sar*1000)':max=1000000,scale=w='if(eq(sar,1),iw,min(%d,2*round(%d*dar/2000)))':h='if(eq(sar,1),ih,min(%d,round(%d*1000/dar)))'"
-           ":flags=bicubic+full_chroma_inp:in_h_chr_pos=0:out_h_chr_pos=-1,") % (keeps, W, H, H, W)
+           ":flags=bicubic+full_chroma_inp+accurate_rnd+full_chroma_int:in_h_chr_pos=0:out_h_chr_pos=-1,") % (keeps, W, H, H, W)
     moved = "gt(hsub,1)*eq(sar,1)"
     k = "if(%s,2*floor(iw/2)-2,2)" % moved
     seat = ("split=3[ca][cb][cc];[ca]crop='{k}':ih:0:0:exact=1[cd];[cb]crop='{k}':ih:'2*{m}':0:exact=1[ce];[cc]crop='iw-{k}':ih:'{k}':0:exact=1[cf];"
